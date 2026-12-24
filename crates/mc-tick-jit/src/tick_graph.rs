@@ -3193,13 +3193,61 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn sense(
+    /// Uncached 14-step BFS collecting ALL reachable upstream edges without
+    /// floor pruning. Used exclusively for initially unsettled gates (e.g., a
+    /// stale `lit=true` torch with `rear_const >= 1` in a schematic snapshot)
+    /// so upstream wire updates still wake them up on the exact vanilla tick.
+    fn collect_wire_edges_unpruned(&mut self, p: Pos, out: &mut Terms) {
+        self.dust_visited.clear();
+        self.dust_visited.insert(p);
+        self.dust_q.clear();
+        self.dust_q.push_back((p, 0u8));
+        while let Some((v, d)) = self.dust_q.pop_front() {
+            let mut t = Terms::default();
+            for dd in ALL_DIRS {
+                self.sense_inner(v.offset(dd), dd.opposite(), false, false, false, false, &mut t);
+            }
+            for &(src, loss) in &t.edges {
+                let total = loss.saturating_add(d);
+                if total < 15 {
+                    out.add_edge(src, total);
+                }
+            }
+            if d == 14 {
+                continue;
+            }
+            let covered = self.solid(v.offset(Up));
+            for dir in FLAT {
+                let adj = v.offset(dir);
+                let adj_solid = self.solid(adj);
+                if matches!(self.kind(adj), BlockKind::Wire) && self.dust_visited.insert(adj) {
+                    self.dust_q.push_back((adj, d + 1));
+                }
+                let stair = if !adj_solid {
+                    Some(adj.offset(Down))
+                } else if !covered {
+                    Some(adj.offset(Up))
+                } else {
+                    None
+                };
+                if let Some(q) = stair {
+                    if matches!(self.kind(q), BlockKind::Wire) && self.dust_visited.insert(q) {
+                        self.dust_q.push_back((q, d + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sense_inner(
         &mut self,
         p: Pos,
         toward: Dir,
         side: bool,
         wires: bool,
         allow_wire_into_solid: bool,
+        prune_floor: bool,
         terms: &mut Terms,
     ) {
         let p_part = self.part(p);
@@ -3222,10 +3270,12 @@ impl<'a> Extractor<'a> {
         {
             return;
         }
-        terms.floor = terms.floor.max(self.power(p, toward, side));
-        if terms.floor == 15 {
-            terms.edges.clear();
-            return;
+        if prune_floor {
+            terms.floor = terms.floor.max(self.power(p, toward, side));
+            if terms.floor == 15 {
+                terms.edges.clear();
+                return;
+            }
         }
         let probe_one = |ex: &mut Self, s: Pos, part: Part, terms: &mut Terms| {
             let Some(&src_id) = ex.pos_to_id.get(&s) else {
@@ -3272,6 +3322,44 @@ impl<'a> Extractor<'a> {
                 };
                 if strong_possible {
                     probe_one(self, s, part, terms);
+                }
+            }
+        }
+    }
+
+    fn sense(
+        &mut self,
+        p: Pos,
+        toward: Dir,
+        side: bool,
+        wires: bool,
+        allow_wire_into_solid: bool,
+        terms: &mut Terms,
+    ) {
+        self.sense_inner(p, toward, side, wires, allow_wire_into_solid, true, terms);
+    }
+
+    fn sense_with_wires_unpruned(&mut self, p: Pos, toward: Dir, side: bool, terms: &mut Terms) {
+        self.sense_inner(p, toward, side, false, true, false, terms);
+        if matches!(self.kind(p), BlockKind::Wire) {
+            let w_part = self.part(p);
+            self.world.set(p, w_part.on);
+            let val = self.power(p, toward, side);
+            self.world.set(p, w_part.off);
+            if val == 15 {
+                self.collect_wire_edges_unpruned(p, terms);
+            }
+        } else if !side && self.solid(p) {
+            for d in ALL_DIRS {
+                let w = p.offset(d);
+                if matches!(self.kind(w), BlockKind::Wire) {
+                    let w_part = self.part(w);
+                    self.world.set(w, w_part.on);
+                    let val = self.power(p, toward, false);
+                    self.world.set(w, w_part.off);
+                    if val == 15 {
+                        self.collect_wire_edges_unpruned(w, terms);
+                    }
                 }
             }
         }
@@ -3555,6 +3643,86 @@ impl RawNode {
                 None
             }
             TickNodeKind::Wall { .. } => None,
+        }
+    }
+
+    /// True when `rear_const` (or `side_const`) alone would already drive this
+    /// gate away from its initial snapshot state (`init_out` / `init_locked`).
+    /// Dominated edges MUST NOT be pruned on such unsettled gates because in
+    /// vanilla any upstream wire transition still neighbor-notifies the gate and
+    /// reconciles it to steady state.
+    fn rear_needs_wakeup(&self) -> bool {
+        match self.kind {
+            TickNodeKind::Lever
+            | TickNodeKind::Button { .. }
+            | TickNodeKind::DelayChain { .. }
+            | TickNodeKind::Observer
+            | TickNodeKind::Wall { .. } => false,
+            TickNodeKind::Repeater { .. } => {
+                self.init_locked == 0
+                    && (self.side_const > 0 || (self.rear_const > 0 && self.init_out == 0))
+            }
+            TickNodeKind::Torch => self.rear_const > 0 && self.init_out != 0,
+            TickNodeKind::Lamp | TickNodeKind::NoteBlock | TickNodeKind::Trapdoor => {
+                self.rear_const > 0 && self.init_out == 0
+            }
+            TickNodeKind::CopperBulb => self.rear_const > 0 && self.init_locked == 0,
+            TickNodeKind::WireProbe => self.rear_const > self.init_out,
+            TickNodeKind::Comparator {
+                subtract,
+                container_direct,
+                container_through,
+                ..
+            } => {
+                let rear_base = if let Some(a) = container_direct {
+                    a
+                } else if self.rear_const < 15 {
+                    container_through.unwrap_or(self.rear_const)
+                } else {
+                    self.rear_const
+                };
+                if subtract {
+                    (self.side_const == 15 && self.init_out != 0)
+                        || (self.rear_const > 0
+                            && self.init_out != rear_base.saturating_sub(self.side_const))
+                        || (self.side_const > 0
+                            && self.init_out > 15u8.saturating_sub(self.side_const))
+                } else {
+                    let want_const = if self.side_const > rear_base {
+                        0
+                    } else {
+                        rear_base
+                    };
+                    (self.side_const == 15 && rear_base < 15 && self.init_out != 0)
+                        || (self.rear_const > 0 && self.init_out != want_const)
+                }
+            }
+        }
+    }
+
+    fn side_needs_wakeup(&self) -> bool {
+        match self.kind {
+            TickNodeKind::Repeater { .. } => self.init_locked == 0 && self.side_const > 0,
+            TickNodeKind::Comparator {
+                subtract,
+                container_direct,
+                container_through,
+                ..
+            } => {
+                let rear_base = if let Some(a) = container_direct {
+                    a
+                } else if self.rear_const < 15 {
+                    container_through.unwrap_or(self.rear_const)
+                } else {
+                    self.rear_const
+                };
+                if subtract {
+                    self.side_const > 0 && self.init_out > 15u8.saturating_sub(self.side_const)
+                } else {
+                    self.side_const == 15 && rear_base < 15 && self.init_out != 0
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -4401,22 +4569,7 @@ fn extract_tick_graph_with_exclusions(
             _ => unreachable!(),
         };
 
-        for &(src, _) in &rear.edges {
-            let s_idx = src as usize;
-            if s_idx >= raw_fanout.len() {
-                raw_fanout.resize_with(s_idx + 1, Vec::new);
-            }
-            raw_fanout[s_idx].push(id);
-        }
-        for &(src, _) in &side.edges {
-            let s_idx = src as usize;
-            if s_idx >= raw_fanout.len() {
-                raw_fanout.resize_with(s_idx + 1, Vec::new);
-            }
-            raw_fanout[s_idx].push(id);
-        }
-
-        raw_nodes.push(RawNode {
+        let mut rn = RawNode {
             pos,
             kind: node_kind,
             rear_const: rear.floor,
@@ -4425,7 +4578,81 @@ fn extract_tick_graph_with_exclusions(
             side_edges: side.edges,
             init_out: initial_output[id_usize],
             init_locked: initial_locked[id_usize],
-        });
+        };
+        if rn.rear_const > 0 && rn.rear_needs_wakeup() {
+            let mut extra = Terms::default();
+            match kind {
+                BlockKind::Repeater(facing, _) => {
+                    ex.sense_with_wires_unpruned(pos.offset(facing), facing.opposite(), false, &mut extra);
+                }
+                BlockKind::Comparator(facing, _)
+                    if matches!(
+                        node_kind,
+                        TickNodeKind::Comparator {
+                            container_direct: None,
+                            ..
+                        }
+                    ) =>
+                {
+                    ex.sense_with_wires_unpruned(
+                        pos.offset(facing),
+                        facing.opposite(),
+                        false,
+                        &mut extra,
+                    );
+                }
+                BlockKind::Torch(att) => {
+                    ex.sense_with_wires_unpruned(pos.offset(att), att.opposite(), false, &mut extra);
+                }
+                BlockKind::Lamp
+                | BlockKind::CopperBulb
+                | BlockKind::NoteBlock
+                | BlockKind::Trapdoor => {
+                    for d in ALL_DIRS {
+                        ex.sense_with_wires_unpruned(pos.offset(d), d.opposite(), false, &mut extra);
+                    }
+                }
+                BlockKind::WireProbe => {
+                    ex.collect_wire_edges_unpruned(pos, &mut extra);
+                }
+                _ => {}
+            }
+            for &(src, loss) in &extra.edges {
+                if !rn.rear_edges.iter().any(|&(s, l)| s == src && l <= loss) {
+                    rn.rear_edges.push((src, loss));
+                }
+            }
+        }
+        if rn.side_const > 0 && rn.side_needs_wakeup() {
+            if let BlockKind::Comparator(facing, _) = kind {
+                let mut extra = Terms::default();
+                for sd in sides(facing) {
+                    ex.sense_with_wires_unpruned(pos.offset(sd), sd.opposite(), true, &mut extra);
+                }
+                for &(src, loss) in &extra.edges {
+                    if !rn.side_edges.iter().any(|&(s, l)| s == src && l <= loss) {
+                        rn.side_edges.push((src, loss));
+                    }
+                }
+            }
+        }
+
+        for &(src, _) in &rn.rear_edges {
+            let s_idx = src as usize;
+            if s_idx >= raw_fanout.len() {
+                raw_fanout.resize_with(s_idx + 1, Vec::new);
+            }
+            raw_fanout[s_idx].push(id);
+        }
+        for &(src, _) in &rn.side_edges {
+            let s_idx = src as usize;
+            if s_idx >= raw_fanout.len() {
+                raw_fanout.resize_with(s_idx + 1, Vec::new);
+            }
+            raw_fanout[s_idx].push(id);
+        }
+
+        raw_nodes.push(rn);
     }
 
     // Append dynamically discovered external input ports as `RawNode`s (`static_raw_count..raw_count`).
@@ -4521,12 +4748,14 @@ fn extract_tick_graph_with_exclusions(
                     i += 1;
                 }
             }
-            if dn.rear_const == 15 {
-                dn.rear_edges.clear();
-            } else if dn.rear_const > 0 {
-                let rc = dn.rear_const;
-                dn.rear_edges
-                    .retain(|&(_, loss)| 15u8.saturating_sub(loss) > rc);
+            if !dn.rear_needs_wakeup() {
+                if dn.rear_const == 15 {
+                    dn.rear_edges.clear();
+                } else if dn.rear_const > 0 {
+                    let rc = dn.rear_const;
+                    dn.rear_edges
+                        .retain(|&(_, loss)| 15u8.saturating_sub(loss) > rc);
+                }
             }
             // Substitute `u -> val` in side_edges
             let mut j = 0;
@@ -4539,12 +4768,14 @@ fn extract_tick_graph_with_exclusions(
                     j += 1;
                 }
             }
-            if dn.side_const == 15 {
-                dn.side_edges.clear();
-            } else if dn.side_const > 0 {
-                let sc = dn.side_const;
-                dn.side_edges
-                    .retain(|&(_, loss)| 15u8.saturating_sub(loss) > sc);
+            if !dn.side_needs_wakeup() {
+                if dn.side_const == 15 {
+                    dn.side_edges.clear();
+                } else if dn.side_const > 0 {
+                    let sc = dn.side_const;
+                    dn.side_edges
+                        .retain(|&(_, loss)| 15u8.saturating_sub(loss) > sc);
+                }
             }
             if let Some(dv) = dn.constant_value() {
                 const_val[d_idx] = Some(dv);
@@ -4653,6 +4884,21 @@ fn extract_tick_graph_with_exclusions(
             let mut side = std::mem::take(&mut raw_nodes[i].side_edges);
             normalize_edges(&mut rear, &rep_of, &raw_nodes, bool_rear);
             normalize_edges(&mut side, &rep_of, &raw_nodes, bool_side);
+            // Never merge a self-looping gate (`i` reads its own output) with a
+            // non-self-looping gate: vanilla suppresses self-notifications during
+            // `on_scheduled_tick` (`is_pending_or_running`), which only applies to `i`.
+            if matches!(
+                raw_nodes[i].kind,
+                TickNodeKind::Torch
+                    | TickNodeKind::Repeater { .. }
+                    | TickNodeKind::Comparator { .. }
+            ) && (rear.iter().any(|&(s, _)| s == i as u32)
+                || side.iter().any(|&(s, _)| s == i as u32))
+            {
+                raw_nodes[i].rear_edges = rear;
+                raw_nodes[i].side_edges = side;
+                continue;
+            }
             let key = CseKey {
                 kind_tag,
                 rear_const: raw_nodes[i].rear_const,
@@ -5148,13 +5394,24 @@ fn extract_tick_graph_with_exclusions(
         let new_id = new_idx as u32;
         let rn = &raw_nodes[old_u32 as usize];
 
+        // Vanilla `RedstoneTorchBlock`, `DiodeBlock`, and `ComparatorBlock` all
+        // guard `on_neighbor_changed` with `is_pending_or_running(pos)`, so a
+        // gate firing its own scheduled tick never self-schedules via its own
+        // neighbor-update fanout. Keep the self-edge in `rear_edges`/`side_edges`
+        // (external neighbors still evaluate it) while omitting it from `fanout`.
+        let suppress_self_notify = matches!(
+            rn.kind,
+            TickNodeKind::Torch | TickNodeKind::Repeater { .. } | TickNodeKind::Comparator { .. }
+        );
         let rear_start = rear_edges.len() as u32;
         for &(old_src, loss) in &rn.rear_edges {
             let ns = old_to_new[old_src as usize];
             debug_assert_ne!(ns, u32::MAX);
             rear_edges.push(TickEdge { src: ns, loss });
             rear_edges_packed.push((ns << 4) | u32::from(loss & 15));
-            fanout_lists[ns as usize].push(new_id);
+            if !(suppress_self_notify && ns == new_id) {
+                fanout_lists[ns as usize].push(new_id);
+            }
         }
         let rear_len = rear_edges.len() as u32 - rear_start;
 
@@ -5164,7 +5421,9 @@ fn extract_tick_graph_with_exclusions(
             debug_assert_ne!(ns, u32::MAX);
             side_edges.push(TickEdge { src: ns, loss });
             side_edges_packed.push((ns << 4) | u32::from(loss & 15));
-            fanout_lists[ns as usize].push(new_id);
+            if !(suppress_self_notify && ns == new_id) {
+                fanout_lists[ns as usize].push(new_id);
+            }
         }
         let side_len = side_edges.len() as u32 - side_start;
 

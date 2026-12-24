@@ -2269,3 +2269,245 @@ fn wallstone_hybrid_piston_driven_and_static_exact() {
         );
     }
 }
+
+/// Regression test for Bycl's t=50 divergence at `(90, 160, 79)`:
+/// a stale `lit=true` torch whose support is already weakly powered at strength
+/// `1` by a folded `Constant(2)` comparator (Case A) OR a permanent `floor=1`
+/// from a `redstone_block` at distance `14` (Case B) MUST retain dominated
+/// wake-up edges (`15 - 14 = 1`) so an upstream wire transition wakes the torch
+/// and turns it OFF on the exact vanilla tick (`t=2`).
+#[test]
+fn stale_unsettled_torch_wakes_on_dominated_const_and_floor_edges() {
+    let build_case = |use_redstone_block_floor: bool| -> (Simulation, Pos, Pos) {
+        let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(26, 8, 12));
+        let mut sim = Simulation::new(bounds);
+        let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+        let wire0 = sim
+            .registry_mut()
+            .intern("minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]")
+            .unwrap();
+        let lever_off = sim
+            .registry_mut()
+            .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+            .unwrap();
+        let torch_lit = sim
+            .registry_mut()
+            .intern("minecraft:redstone_wall_torch[facing=east,lit=true]")
+            .unwrap();
+        let rb = sim.registry_mut().intern("minecraft:redstone_block").unwrap();
+        let comp_sub_on = sim
+            .registry_mut()
+            .intern("minecraft:comparator[facing=north,mode=subtract,powered=true]")
+            .unwrap();
+        let comp_cmp_on = sim
+            .registry_mut()
+            .intern("minecraft:comparator[facing=west,mode=compare,powered=true]")
+            .unwrap();
+        let wire15 = sim
+            .registry_mut()
+            .intern("minecraft:redstone_wire[east=side,north=side,power=15,south=side,west=side]")
+            .unwrap();
+
+        intern_companions(sim.registry_mut());
+        {
+            let mut table = std::mem::take(sim.behaviours_mut());
+            register_all(sim.registry_mut(), &mut table);
+            *sim.behaviours_mut() = table;
+        }
+
+        // Floor across z=1..=7, x=1..=22
+        for x in 1..=22 {
+            for z in 1..=7 {
+                sim.world_mut().set(Pos::new(x, 1, z), stone);
+            }
+        }
+        // Wire line x=4..=18 at z=4 (distance 14 from x=4 to x=18 -> 15 - 14 = 1!).
+        for x in 4..=18 {
+            sim.world_mut().set(Pos::new(x, 2, 4), wire0);
+        }
+        // Support block at (19, 2, 4) with stale `lit=true` torch at (20, 2, 4).
+        let torch_pos = Pos::new(20, 2, 4);
+        sim.world_mut().set(Pos::new(19, 2, 4), stone);
+        sim.world_mut().set(torch_pos, torch_lit);
+
+        // Toggleable lever at (3, 2, 4) -> distance 14 to (18, 2, 4) (`loss=14`).
+        let lever_pos = Pos::new(3, 2, 4);
+        sim.world_mut().set(lever_pos, lever_off);
+
+        if use_redstone_block_floor {
+            // Permanent `redstone_block` at (4, 2, 5) -> distance 14 to (18, 2, 4) via wire.
+            // Place directly on the wire network at distance 14: (4, 2, 4) would be d=14,
+            // so put rb at (4, 2, 5) feeding (4, 2, 4) with power 15 -> 1 at (18, 2, 4)!
+            sim.world_mut().set(Pos::new(4, 2, 5), rb);
+        } else {
+            // Folded `Constant(2)` subtract comparator directly north of (17, 2, 4):
+            // outputs 15 - 13 = 2 onto (17, 2, 4) -> loss=1 to (18, 2, 4) -> `rear_const = 1`!
+            let cmp_pos = Pos::new(17, 2, 3);
+            let side_cmp_pos = Pos::new(16, 2, 3);
+            sim.world_mut().set(Pos::new(17, 2, 1), rb);
+            sim.world_mut().set(Pos::new(17, 2, 2), wire15);
+            sim.world_mut().set(cmp_pos, comp_sub_on);
+            sim.set_comparator_output(cmp_pos, 2);
+            // Side comparator producing constant 13 (`rb` at x=12 -> 15 -> 14 -> 13 -> cmp at x=16).
+            let w14 = sim
+                .registry_mut()
+                .intern("minecraft:redstone_wire[east=side,north=side,power=14,south=side,west=side]")
+                .unwrap();
+            let w13 = sim
+                .registry_mut()
+                .intern("minecraft:redstone_wire[east=side,north=side,power=13,south=side,west=side]")
+                .unwrap();
+            sim.world_mut().set(Pos::new(12, 2, 3), rb);
+            sim.world_mut().set(Pos::new(13, 2, 3), wire15);
+            sim.world_mut().set(Pos::new(14, 2, 3), w14);
+            sim.world_mut().set(Pos::new(15, 2, 3), w13);
+            sim.world_mut().set(side_cmp_pos, comp_cmp_on);
+            sim.set_comparator_output(side_cmp_pos, 13);
+        }
+
+        // Write `sim` directly without settling (preserving the stale `lit=true` torch!).
+        sim.discard_recording();
+        (sim, lever_pos, torch_pos)
+    };
+
+    for (label, use_rb_floor) in [("constant-fold-rear-const", false), ("redstone-block-floor", true)] {
+        let (mut van, lever, torch) = build_case(use_rb_floor);
+        let (raw_sim, _, _) = build_case(use_rb_floor);
+        let mut tg = TickGraph::compile(&raw_sim).expect("compile stale torch graph");
+        #[cfg(feature = "native")]
+        let mut nj = mc_tick_jit::NativeTickGraph::compile(
+            TickGraph::compile(&raw_sim).unwrap(),
+            4096,
+        )
+        .expect("compile stale torch native");
+
+        // Before flipping the lever, the stale torch remains `lit=true` in both.
+        assert_eq!(sim_gate_output(&van, torch), 15, "{label}: vanilla starts stale lit=true");
+        assert_eq!(tg.read_pos(torch).unwrap(), 15, "{label}: TickGraph starts stale lit=true");
+
+        van.use_block(lever);
+        tg.use_block(lever).unwrap();
+        #[cfg(feature = "native")]
+        nj.use_block(lever).unwrap();
+
+        for t in 1..=10 {
+            van.step();
+            tg.step();
+            let want = sim_gate_output(&van, torch);
+            assert_eq!(
+                tg.read_pos(torch).unwrap(),
+                want,
+                "{label}: TickGraph mismatch at t={t}"
+            );
+            #[cfg(feature = "native")]
+            {
+                nj.step();
+                assert_eq!(
+                    nj.read_pos(torch).unwrap(),
+                    want,
+                    "{label}: NativeTickGraph mismatch at t={t}"
+                );
+            }
+        }
+        assert_eq!(
+            sim_gate_output(&van, torch),
+            0,
+            "{label}: vanilla torch should have woken and turned OFF"
+        );
+    }
+}
+
+/// Regression test for Bycl's t=2996..10060 self-looping torch at `(107, 139, 165)`:
+/// in vanilla Minecraft (`is_pending_or_running(pos)`), a redstone torch that powers
+/// its own support block through an overhead block + wire does NOT self-schedule
+/// during its own `on_scheduled_tick`, so it stays steadily `lit=true` instead of
+/// oscillating `true/true/false/false`.
+#[test]
+fn self_loop_torch_suppresses_self_schedule_matching_vanilla() {
+    let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(12, 8, 12));
+    let mut sim = Simulation::new(bounds);
+    let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+    let lever_on = sim
+        .registry_mut()
+        .intern("minecraft:lever[face=floor,facing=west,powered=true]")
+        .unwrap();
+    let torch_off = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wall_torch[facing=west,lit=false]")
+        .unwrap();
+    let wire = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]")
+        .unwrap();
+    let rep_on = sim
+        .registry_mut()
+        .intern("minecraft:repeater[delay=1,facing=east,locked=false,powered=true]")
+        .unwrap();
+    intern_companions(sim.registry_mut());
+    {
+        let mut table = std::mem::take(sim.behaviours_mut());
+        register_all(sim.registry_mut(), &mut table);
+        *sim.behaviours_mut() = table;
+    }
+
+    let lever = Pos::new(8, 2, 4);
+    let rep = Pos::new(7, 2, 4);
+    let support = Pos::new(6, 2, 4);
+    let torch = Pos::new(5, 2, 4);
+    for x in 3..=9 {
+        for z in 3..=5 {
+            sim.world_mut().set(Pos::new(x, 1, z), stone);
+        }
+    }
+    sim.place_block(support, stone);
+    sim.place_block(Pos::new(5, 3, 4), stone); // block directly above torch (strongly powered when lit)
+    sim.place_block(Pos::new(6, 3, 4), wire); // wire on top of support, powered by (5,3,4) -> feeds support!
+    sim.place_block(torch, torch_off);
+    sim.place_block(rep, rep_on);
+    sim.place_block(lever, lever_on);
+    sim.run_until_quiescent(100);
+    assert!(sim.is_quiescent(), "self-loop fixture should start quiescent");
+    assert_eq!(
+        sim_gate_output(&sim, torch),
+        0,
+        "torch={:?} support={:?} rep={:?} lever={:?} wire={:?}",
+        sim.registry().descriptor(sim.world().get(torch)),
+        sim.registry().descriptor(sim.world().get(support)),
+        sim.registry().descriptor(sim.world().get(rep)),
+        sim.registry().descriptor(sim.world().get(lever)),
+        sim.registry().descriptor(sim.world().get(Pos::new(6, 3, 4))),
+    );
+
+    let mut tg = TickGraph::compile(&sim).expect("compile self-loop torch");
+    #[cfg(feature = "native")]
+    let mut nj =
+        mc_tick_jit::NativeTickGraph::compile(TickGraph::compile(&sim).unwrap(), 4096)
+            .expect("compile self-loop torch native");
+
+    // Turn external lever OFF: torch lights at t=2 and MUST stay steadily lit (never oscillate!).
+    sim.use_block(lever);
+    tg.use_block(lever).unwrap();
+    #[cfg(feature = "native")]
+    nj.use_block(lever).unwrap();
+
+    for t in 1..=40 {
+        sim.step();
+        tg.step();
+        let want = sim_gate_output(&sim, torch);
+        assert_eq!(
+            tg.read_pos(torch).unwrap(),
+            want,
+            "TickGraph self-loop torch mismatch at t={t}"
+        );
+        #[cfg(feature = "native")]
+        {
+            nj.step();
+            assert_eq!(
+                nj.read_pos(torch).unwrap(),
+                want,
+                "NativeTickGraph self-loop torch mismatch at t={t}"
+            );
+        }
+    }
+    assert_eq!(sim_gate_output(&sim, torch), 15, "torch should remain steadily lit");
+}
