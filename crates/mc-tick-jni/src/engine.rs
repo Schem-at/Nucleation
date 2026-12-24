@@ -21,7 +21,10 @@ use mc_tick::structure::{
     SpawnedWindCharge,
 };
 use mc_tick::{Bounds, Pos, Simulation, StateId, StopReason, TickPriority};
-use mc_tick_jit::{HybridStepOutcome, HybridTickGraph, NativeTickGraph, TickGraph};
+use mc_tick_jit::{
+    HybridStepOutcome, HybridTickGraph, NativeTickGraph, SyncStateCache, TickGraph,
+    NATIVE_JIT_NODE_THRESHOLD,
+};
 
 use crate::heatmap::ActivityTracker;
 
@@ -363,6 +366,10 @@ impl SparseFlushedStates {
 
 enum ActiveJit {
     Pure(Box<NativeTickGraph>),
+    PureCompact {
+        graph: Box<TickGraph>,
+        sync_cache: Box<SyncStateCache>,
+    },
     Hybrid(Box<HybridTickGraph>),
 }
 
@@ -370,6 +377,7 @@ impl ActiveJit {
     fn tick_count(&self) -> u64 {
         match self {
             Self::Pure(j) => j.tick_count(),
+            Self::PureCompact { graph, .. } => graph.tick_count(),
             Self::Hybrid(h) => h.tick_count(),
         }
     }
@@ -377,6 +385,7 @@ impl ActiveJit {
     fn code_bytes(&self) -> usize {
         match self {
             Self::Pure(j) => j.code_bytes(),
+            Self::PureCompact { .. } => 0,
             Self::Hybrid(h) => h.code_bytes(),
         }
     }
@@ -385,6 +394,10 @@ impl ActiveJit {
         match self {
             Self::Pure(j) => {
                 j.sync_to_sim(sim);
+                false
+            }
+            Self::PureCompact { graph, sync_cache } => {
+                graph.sync_to_sim_cached(sim, sync_cache);
                 false
             }
             Self::Hybrid(h) => {
@@ -1877,11 +1890,20 @@ impl FabricRegionEngine {
         let has_halo_blocks = self.has_non_air_halo();
         if !has_entities && !has_halo_blocks {
             let pure_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                TickGraph::compile(&self.sim)
-                    .and_then(|graph| NativeTickGraph::compile(graph, DEFAULT_MAX_JIT_NODES))
+                let graph = TickGraph::compile(&self.sim)?;
+                if graph.node_count() <= NATIVE_JIT_NODE_THRESHOLD {
+                    Ok::<_, mc_tick_jit::CompileError>(ActiveJit::Pure(Box::new(
+                        NativeTickGraph::compile(graph, DEFAULT_MAX_JIT_NODES)?,
+                    )))
+                } else {
+                    Ok(ActiveJit::PureCompact {
+                        graph: Box::new(graph),
+                        sync_cache: Box::new(SyncStateCache::default()),
+                    })
+                }
             }));
-            if let Ok(Ok(native)) = pure_res {
-                self.jit_graph = Some(ActiveJit::Pure(Box::new(native)));
+            if let Ok(Ok(active)) = pure_res {
+                self.jit_graph = Some(active);
                 self.jit_dirty = false;
                 return;
             }
@@ -2326,6 +2348,13 @@ impl FabricRegionEngine {
             match jit {
                 ActiveJit::Pure(pure) => {
                     if pure.use_block(local_pos).is_ok() {
+                        self.jit_dirty = true;
+                        return Ok(());
+                    }
+                    self.drop_jit();
+                }
+                ActiveJit::PureCompact { graph, .. } => {
+                    if graph.use_block(local_pos).is_ok() {
                         self.jit_dirty = true;
                         return Ok(());
                     }
@@ -3376,6 +3405,30 @@ impl FabricRegionEngine {
                             jit_code_bytes: pure.code_bytes() as u64,
                             elapsed_ns,
                             total_ticks: pure.tick_count(),
+                        };
+                    }
+                    ActiveJit::PureCompact { graph, .. } => {
+                        let (ticks_run, stop_reason) = if stop_on_quiescent {
+                            let ran = graph.run_until_quiescent(ticks);
+                            let reason = if graph.is_quiescent() { 1 } else { 2 };
+                            (ran, reason)
+                        } else {
+                            graph.run(ticks);
+                            (ticks, 0)
+                        };
+                        if ticks_run > 0 {
+                            self.jit_dirty = true;
+                        }
+                        self.last_tier = ExecutionTier::CraneliftJit;
+                        let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        return StepStats {
+                            ticks_run,
+                            stop_reason,
+                            tier: ExecutionTier::CraneliftJit as u8,
+                            compiled_compiles: self.sim.compiled_tick_compiles(),
+                            jit_code_bytes: 0,
+                            elapsed_ns,
+                            total_ticks: graph.tick_count(),
                         };
                     }
                     ActiveJit::Hybrid(hybrid) => {

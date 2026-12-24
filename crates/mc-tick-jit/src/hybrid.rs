@@ -42,9 +42,158 @@ use mc_tick::{Descriptor, Dir, Pos, Simulation, StateId, ALL_DIRS};
 
 use crate::native_tick_graph::NativeTickGraph;
 use crate::tick_graph::{
-    dir_idx, DynEmitLuts, DynPortMode, TickGraph, TickNodeKind,
+    dir_idx, DynEmitLuts, DynPortMode, SyncStateCache, TickGraph, TickNodeKind,
 };
 use crate::{CompileError, FxBuildHasher, FxHashMap, FxHashSet};
+
+/// Upper static-node threshold for choosing Cranelift per-gate native JIT over the
+/// L1-I-cache-resident compact [`TickGraph`] engine. Compact circuits (`<= 2048` static
+/// nodes) fit completely inside L1 instruction cache (~100-400 KB) under Cranelift JIT,
+/// while larger circuits (e.g. 74K-83K gate CPUs/computers) run 3-4× faster with zero
+/// compile/lazy-promotion stalls on the compact L1-resident engine.
+pub const NATIVE_JIT_NODE_THRESHOLD: usize = 2_048;
+
+enum StaticEngine {
+    Native(NativeTickGraph),
+    Compact {
+        graph: TickGraph,
+        sync_cache: SyncStateCache,
+    },
+}
+
+impl StaticEngine {
+    #[inline]
+    fn node_count(&self) -> usize {
+        match self {
+            Self::Native(j) => j.node_count(),
+            Self::Compact { graph, .. } => graph.node_count(),
+        }
+    }
+
+    #[inline]
+    fn jit_node_count(&self) -> usize {
+        match self {
+            Self::Native(j) => j.jit_node_count(),
+            Self::Compact { graph, .. } => graph.node_count(),
+        }
+    }
+
+    #[inline]
+    fn code_bytes(&self) -> usize {
+        match self {
+            Self::Native(j) => j.code_bytes(),
+            Self::Compact { .. } => 0,
+        }
+    }
+
+    #[inline]
+    fn node_at(&self, pos: Pos) -> Option<u32> {
+        match self {
+            Self::Native(j) => j.node_at(pos),
+            Self::Compact { graph, .. } => graph.node_at(pos),
+        }
+    }
+
+    #[inline]
+    fn use_block(&mut self, pos: Pos) -> Result<(), CompileError> {
+        match self {
+            Self::Native(j) => j.use_block(pos),
+            Self::Compact { graph, .. } => graph.use_block(pos),
+        }
+    }
+
+    #[inline]
+    fn is_quiescent(&self) -> bool {
+        match self {
+            Self::Native(j) => j.is_quiescent(),
+            Self::Compact { graph, .. } => graph.is_quiescent(),
+        }
+    }
+
+    #[inline]
+    fn run(&mut self, ticks: u64) {
+        match self {
+            Self::Native(j) => j.run(ticks),
+            Self::Compact { graph, .. } => graph.run(ticks),
+        }
+    }
+
+    #[inline]
+    fn run_burst_until_outport(
+        &mut self,
+        max_ticks: u64,
+        outport_nodes: &[u32],
+        outport_last: &[u8],
+    ) -> u64 {
+        match self {
+            Self::Native(j) => j.run_burst_until_outport(max_ticks),
+            Self::Compact { graph, .. } => {
+                graph.run_burst_until_outport(max_ticks, outport_nodes, outport_last)
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_tick(&mut self) {
+        match self {
+            Self::Native(j) => j.advance_tick(),
+            Self::Compact { graph, .. } => graph.advance_tick(),
+        }
+    }
+
+    #[inline]
+    fn fire_current_tick_prios(&mut self, prio_filter: u8) {
+        match self {
+            Self::Native(j) => j.fire_current_tick_prios(prio_filter),
+            Self::Compact { graph, .. } => graph.fire_current_tick_prios(prio_filter),
+        }
+    }
+
+    #[inline]
+    fn set_external_signal_by_id(&mut self, id: u32, strength: u8) -> bool {
+        match self {
+            Self::Native(j) => j.set_external_signal_by_id(id, strength),
+            Self::Compact { graph, .. } => graph.set_external_signal_by_id(id, strength),
+        }
+    }
+
+    #[inline]
+    fn raw_state(&self, id: u32) -> u8 {
+        match self {
+            Self::Native(j) => j.raw_state(id),
+            Self::Compact { graph, .. } => graph.raw_state(id),
+        }
+    }
+
+    #[inline]
+    fn update_outport_last(&mut self, idx: usize, state: u8) {
+        if let Self::Native(j) = self {
+            j.update_outport_last(idx, state);
+        }
+    }
+
+    #[inline]
+    fn is_chain_active(&self, chain_node: u32) -> bool {
+        match self {
+            Self::Native(j) => j.is_chain_active(chain_node),
+            Self::Compact { graph, .. } => graph.is_chain_active(chain_node),
+        }
+    }
+
+    #[inline]
+    fn sync_to_sim_hybrid_with_cb<F: FnMut(usize)>(
+        &mut self,
+        sim: &mut Simulation,
+        on_node_changed: F,
+    ) -> usize {
+        match self {
+            Self::Native(j) => j.sync_to_sim_hybrid_with_cb(sim, on_node_changed),
+            Self::Compact { graph, sync_cache } => {
+                graph.sync_to_sim_with_cache(sim, sync_cache, false, on_node_changed)
+            }
+        }
+    }
+}
 
 /// Minimum number of active static logic nodes required for hybrid Cranelift
 /// partitioning to pay off over pure Tier 0/1 execution.
@@ -129,7 +278,7 @@ struct StaticWireCell {
 
 /// Partitioned static-Cranelift-JIT + dynamic-`mc-tick` co-execution engine.
 pub struct HybridTickGraph {
-    jit: NativeTickGraph,
+    jit: StaticEngine,
     luts: DynEmitLuts,
     stats: HybridStats,
     dyn_cells: FxHashSet<Pos>,
@@ -1138,19 +1287,34 @@ impl HybridTickGraph {
         let num_wire_nets = wire_sync.net_offsets.len().saturating_sub(1);
         let wire_power_scratch = vec![0u8; wire_sync.cells.len()];
 
-        // 10. Compile static logic graph to Cranelift native code!
-        let mut jit = NativeTickGraph::compile(graph, max_jit_nodes)?;
+        // 10. Select optimal static execution backend:
+        //     - Compact circuits (`<= NATIVE_JIT_NODE_THRESHOLD` static nodes) compile to
+        //       L1-I-cache-resident Cranelift native machine code.
+        //     - Large circuits (`> NATIVE_JIT_NODE_THRESHOLD`, e.g. 74K-83K gate CPUs/computers)
+        //       run on the L1-I-cache-resident compact `TickGraph` engine with zero compile stalls.
         let mut watched_outport_nodes = Vec::new();
         for nid in 0..n_nodes {
             if node_out_offsets[nid] != node_out_offsets[nid + 1] {
                 watched_outport_nodes.push(nid as u32);
             }
         }
+        let mut jit = if n_nodes <= NATIVE_JIT_NODE_THRESHOLD && max_jit_nodes > 0 {
+            let mut native = NativeTickGraph::compile(graph, max_jit_nodes)?;
+            native.set_hybrid_outport_watch(&watched_outport_nodes);
+            StaticEngine::Native(native)
+        } else {
+            StaticEngine::Compact {
+                graph,
+                sync_cache: SyncStateCache::default(),
+            }
+        };
         let watched_outport_last: Vec<u8> = watched_outport_nodes
             .iter()
             .map(|&nid| jit.raw_state(nid))
             .collect();
-        jit.set_hybrid_outport_watch(&watched_outport_nodes);
+        if let StaticEngine::Native(ref mut native) = jit {
+            native.set_hybrid_outport_watch(&watched_outport_nodes);
+        }
         let sim_bounds_opt = sim.world().sim_bounds();
         let mut wire_net_on_boundary = vec![false; num_wire_nets];
         if let Some(sb) = sim_bounds_opt {
@@ -1298,7 +1462,11 @@ impl HybridTickGraph {
             // finish, the static wheel empties, or any watched out-port actually changes.
             if dyn_idle {
                 let rem = ticks - ran;
-                let stepped = self.jit.run_burst_until_outport(rem);
+                let stepped = self.jit.run_burst_until_outport(
+                    rem,
+                    &self.watched_outport_nodes,
+                    &self.watched_outport_last,
+                );
                 self.tick += stepped;
                 ran += stepped;
                 if stepped > 0 {

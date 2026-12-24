@@ -27,13 +27,14 @@ mod trace;
 pub mod tick_graph;
 pub mod wgsl;
 #[cfg(feature = "native")]
-pub use hybrid::{HybridStats, HybridStepOutcome, HybridTickGraph};
+pub use hybrid::{HybridStats, HybridStepOutcome, HybridTickGraph, NATIVE_JIT_NODE_THRESHOLD};
 #[cfg(feature = "native")]
 pub use native::Native;
 #[cfg(feature = "native")]
 pub use native_tick_graph::NativeTickGraph;
 pub use tick_graph::{
-    ActivityReport, GateRef, TickEdge, TickGraph, TickGraphStats, TickNode, TickNodeKind,
+    ActivityReport, GateRef, SyncStateCache, TickEdge, TickGraph, TickGraphStats, TickNode,
+    TickNodeKind,
 };
 pub use wgsl::{WgslKernel, WgslMode, WgslProgram};
 

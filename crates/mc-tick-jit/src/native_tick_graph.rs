@@ -38,8 +38,8 @@ use crate::tick_graph::{
     EXT_NOTE_BLOCK, EXT_OBSERVER, EXT_TRAPDOOR, EXT_WALL, EXT_WIRE_PROBE, KIND_BUTTON,
     KIND_COMPARATOR, KIND_DELAY_CHAIN, KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH,
     META_CHAIN_INVERT_BIT, META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK,
-    PRIO_EXTREMELY_HIGH, PRIO_HIGH, PRIO_NORMAL, PRIO_VERY_HIGH, TAG_LOCK_BANK, TAG_SHIFT,
-    WHEEL_MASK, WHEEL_SIZE,
+    PRIO_EXTREMELY_HIGH, PRIO_HIGH, PRIO_NORMAL, PRIO_VERY_HIGH, TAG_LOCK_BANK,
+    TAG_REAR_BANK_GROUP, TAG_SHIFT, WHEEL_MASK, WHEEL_SIZE,
 };
 use crate::CompileError;
 
@@ -266,6 +266,25 @@ impl NativeHost {
             let dst = entry & NODE_ID_MASK;
             if tag == TAG_LOCK_BANK {
                 self.notify_lock_bank(ctx, dst, src_on);
+            } else if tag == TAG_REAR_BANK_GROUP {
+                let g = unsafe { *self.graph.topo.rear_bank_groups.get_unchecked(dst as usize) };
+                let start = g.entries_start as usize;
+                let end = start + usize::from(g.len);
+                let want_st = if src_on { 0u8 } else { 15u8 };
+                for i in start..end {
+                    let e = unsafe { *self.graph.topo.rear_bank_entries.get_unchecked(i) };
+                    let d_idx = (e.dst_tagged & NODE_ID_MASK) as usize;
+                    if unsafe { *self.graph.state.get_unchecked(d_idx) } == want_st {
+                        let prio = if e.prioritize != 0 {
+                            PRIO_EXTREMELY_HIGH
+                        } else if src_on {
+                            PRIO_HIGH
+                        } else {
+                            PRIO_VERY_HIGH
+                        };
+                        self.schedule_flat(ctx, d_idx as u32, 2, prio);
+                    }
+                }
             } else {
                 self.notify_one_generic_ext(ctx, dst, shape_changed);
             }
@@ -281,7 +300,7 @@ impl NativeHost {
         for pos in f_start..f_end {
             let entry = unsafe { *self.graph.topo.fanout_tagged.get_unchecked(pos) };
             let tag = entry >> TAG_SHIFT;
-            if tag == TAG_LOCK_BANK {
+            if tag == TAG_LOCK_BANK || tag == TAG_REAR_BANK_GROUP {
                 continue;
             }
             let dst = entry & NODE_ID_MASK;
@@ -2915,7 +2934,9 @@ fn emit_notify_fanout(
     }
     let small_graph = graph.node_count() <= INLINE_LIMIT;
     let max_fanout_inline = if small_graph { 36 } else { 12 };
-    if f_len > max_fanout_inline && filter == FanoutFilter::All {
+    let has_rear_bank_group = (f_start..f_end)
+        .any(|p| (graph.topo.fanout_tagged[p] >> TAG_SHIFT) == TAG_REAR_BANK_GROUP);
+    if (f_len > max_fanout_inline || has_rear_bank_group) && filter == FanoutFilter::All {
         let sid_v = b.ins().iconst(types::I32, i64::from(src_id));
         let on_v = b.ins().iconst(types::I32, i64::from(u8::from(src_on)));
         b.ins().call(refs.cold_fanout, &[regs.ctx, sid_v, on_v]);
@@ -2927,6 +2948,24 @@ fn emit_notify_fanout(
         let entry = graph.topo.fanout_tagged[pos];
         let tag = entry >> TAG_SHIFT;
         let dst = entry & NODE_ID_MASK;
+
+        if tag == TAG_REAR_BANK_GROUP {
+            if matches!(
+                filter,
+                FanoutFilter::ObserversOnly | FanoutFilter::GeneralComparatorsOnly
+            ) {
+                continue;
+            }
+            let g = graph.topo.rear_bank_groups[dst as usize];
+            let es = g.entries_start as usize;
+            let ee = es + usize::from(g.len);
+            for i in es..ee {
+                let target_id = graph.topo.rear_bank_entries[i].dst_tagged & NODE_ID_MASK;
+                let dst_v = b.ins().iconst(types::I32, i64::from(target_id));
+                b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
+            }
+            continue;
+        }
 
         if tag == TAG_LOCK_BANK {
             if matches!(
@@ -3691,7 +3730,7 @@ fn fanout_has_observer(graph: &TickGraph, src_id: u32) -> bool {
     let f_end = graph.topo.hot_nodes[s_idx + 1].fanout_start as usize;
     for pos in f_start..f_end {
         let entry = graph.topo.fanout_tagged[pos];
-        if (entry >> TAG_SHIFT) == TAG_LOCK_BANK {
+        if (entry >> TAG_SHIFT) == TAG_LOCK_BANK || (entry >> TAG_SHIFT) == TAG_REAR_BANK_GROUP {
             continue;
         }
         let dst = (entry & NODE_ID_MASK) as usize;
@@ -3847,6 +3886,7 @@ fn emit_gate_fire(
                 && (f_start..f_end).any(|p| {
                     let e = graph.topo.fanout_tagged[p];
                     (e >> TAG_SHIFT) != TAG_LOCK_BANK
+                        && (e >> TAG_SHIFT) != TAG_REAR_BANK_GROUP
                         && is_general_comparator_target(graph, id, e & NODE_ID_MASK)
                 });
             let want_nz = b.ins().icmp_imm(IntCC::NotEqual, want, 0);
