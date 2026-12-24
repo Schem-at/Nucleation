@@ -361,6 +361,7 @@ public final class RegionEngine {
         Heightmap hmWorldSurface;
         ChunkHolder holder;
         boolean holderRegistered;
+        boolean markedUnsaved;
         boolean trackedByPlayer;
         boolean viewedByPlayer;
 
@@ -372,6 +373,7 @@ public final class RegionEngine {
             this.hmWorldSurface = ch.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE);
             this.holder = null;
             this.holderRegistered = false;
+            this.markedUnsaved = false;
             this.trackedByPlayer = tracked;
             this.viewedByPlayer = viewed;
         }
@@ -384,6 +386,7 @@ public final class RegionEngine {
             this.hmWorldSurface = null;
             this.holder = null;
             this.holderRegistered = false;
+            this.markedUnsaved = false;
             this.trackedByPlayer = false;
             this.viewedByPlayer = false;
         }
@@ -4584,9 +4587,26 @@ public final class RegionEngine {
      *       and player-visible light-emitting blocks (lamps, torches, copper bulbs).</li>
      * </ol>
      */
+    private static void safeMarkUnsaved(LevelChunk chunk, FlushChunkEntry entry) {
+        if (entry != null && entry.markedUnsaved) {
+            return;
+        }
+        try {
+            chunk.markUnsaved();
+            if (entry != null) {
+                entry.markedUnsaved = true;
+            }
+        } catch (RuntimeException e) {
+            NucleationTickMod.LOGGER.warn(
+                    "[nucleation-tick] Ignored ChunkMap.setChunkUnsaved error for chunk {}: {}",
+                    chunk.getPos(), e.toString());
+        }
+    }
+
     private BlockState applyBlockStateFast(
             ServerChunkCache chunkSource,
             LevelChunk chunk,
+            FlushChunkEntry chunkEntry,
             Heightmap hmMotionBlocking,
             Heightmap hmMotionBlockingNoLeaves,
             Heightmap hmOceanFloor,
@@ -4617,13 +4637,13 @@ public final class RegionEngine {
                     Block b = cur.getBlock();
                     if (isFastSectionFlushBlock(b)) {
                         section.setBlockState(lx, ly, lz, newState, false);
-                        chunk.markUnsaved();
+                        safeMarkUnsaved(chunk, chunkEntry);
                         return cur;
                     }
                     if (fastLightSkip && isFastLightToggleBlock(b)) {
                         section.setBlockState(lx, ly, lz, newState, false);
                         deferredRelightChunks.add(chunk.getPos().pack());
-                        chunk.markUnsaved();
+                        safeMarkUnsaved(chunk, chunkEntry);
                         return cur;
                     }
                 }
@@ -4658,7 +4678,7 @@ public final class RegionEngine {
                             }
                             deferredRelightChunks.add(chunk.getPos().pack());
                         }
-                        chunk.markUnsaved();
+                        safeMarkUnsaved(chunk, chunkEntry);
                         return cur;
                     }
                 }
@@ -4969,7 +4989,7 @@ public final class RegionEngine {
                 BlockState newState = resolveBlockState(level, sid);
                 boolean remoteMapOnlyChunk = !ignoreBudget && visualMapOnly && !cachedEntry.viewedByPlayer;
                 BlockState oldState = applyBlockStateFast(
-                        chunkSource, cachedChunk,
+                        chunkSource, cachedChunk, cachedEntry,
                         cachedEntry.hmMotionBlocking, cachedEntry.hmMotionBlockingNoLeaves,
                         cachedEntry.hmOceanFloor, cachedEntry.hmWorldSurface,
                         wp, newState, fastLightSkip || remoteMapOnlyChunk, remoteMapOnlyChunk
@@ -5039,7 +5059,7 @@ public final class RegionEngine {
                 BlockEntity be = cachedChunk.getBlockEntity(wp);
                 if (be instanceof ComparatorBlockEntity comp) {
                     comp.setOutputSignal(sig);
-                    cachedChunk.markUnsaved();
+                    safeMarkUnsaved(cachedChunk, null);
                 }
                 if (lx == simMinX || lx == simMaxX || ly == simMinY || ly == simMaxY || lz == simMinZ || lz == simMaxZ) {
                     deferredComparatorPositions.add(wp.immutable());
@@ -5754,7 +5774,7 @@ public final class RegionEngine {
                 BlockState newState = resolveBlockState(level, sid);
                 boolean remoteMapOnlyChunk = !ignoreBudget && visualMapOnly && !cachedEntry.viewedByPlayer;
                 BlockState oldState = applyBlockStateFast(
-                        chunkSource, cachedChunk,
+                        chunkSource, cachedChunk, cachedEntry,
                         cachedEntry.hmMotionBlocking, cachedEntry.hmMotionBlockingNoLeaves,
                         cachedEntry.hmOceanFloor, cachedEntry.hmWorldSurface,
                         wp, newState, fastLightSkip || remoteMapOnlyChunk, remoteMapOnlyChunk

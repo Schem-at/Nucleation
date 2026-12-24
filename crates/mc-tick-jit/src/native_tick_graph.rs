@@ -38,8 +38,8 @@ use crate::tick_graph::{
     EXT_NOTE_BLOCK, EXT_OBSERVER, EXT_TRAPDOOR, EXT_WALL, EXT_WIRE_PROBE, KIND_BUTTON,
     KIND_COMPARATOR, KIND_DELAY_CHAIN, KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH,
     META_CHAIN_INVERT_BIT, META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK,
-    PRIO_EXTREMELY_HIGH, PRIO_HIGH, PRIO_NORMAL, PRIO_VERY_HIGH, TAG_LOCK_BANK,
-    TAG_REAR_BANK_GROUP, TAG_SHIFT, WHEEL_MASK, WHEEL_SIZE,
+    PRIO_EXTREMELY_HIGH, PRIO_HIGH, PRIO_NORMAL, PRIO_VERY_HIGH, TAG_ANALOG_RC_EDGE,
+    TAG_BCAST_BANK, TAG_LOCK_BANK, TAG_REAR_BANK_GROUP, TAG_SHIFT, WHEEL_MASK, WHEEL_SIZE,
 };
 use crate::CompileError;
 
@@ -171,24 +171,71 @@ impl NativeHost {
         }
         let delay = u64::from(bank.delay);
         let rears_start = bank.rears_start as usize;
+        if bank.rear_len == 0 {
+            crate::tick_graph::simd_and_15(&mut self.graph.state[base..base + len]);
+            for k in 0..len {
+                let d_idx = base + k;
+                if !self.graph.is_scheduled(d_idx) {
+                    let cur_on = unsafe { *self.graph.state.get_unchecked(d_idx) } != 0;
+                    let hn = unsafe { *self.graph.topo.hot_nodes.get_unchecked(d_idx) };
+                    if self.graph.eval_rear_bool(d_idx, &hn) != cur_on {
+                        let prio = if bank.prioritize {
+                            PRIO_EXTREMELY_HIGH
+                        } else if cur_on {
+                            PRIO_VERY_HIGH
+                        } else {
+                            PRIO_HIGH
+                        };
+                        self.schedule_flat(ctx, d_idx as u32, delay, prio);
+                    }
+                }
+            }
+            return;
+        }
         let mut offset = 0usize;
         while offset < len {
             let chunk_len = (len - offset).min(16);
             let st_base = base + offset;
             let diff_mask: u16 = if chunk_len == 16 {
-                if bank.rear_contiguous {
-                    let r_base = bank.rear_base as usize + offset;
-                    simd_unlock_and_diff_16_contiguous(&mut self.graph.state, st_base, r_base)
+                if bank.rear_len == 1 {
+                    if bank.rear_contiguous {
+                        let r_base = bank.rear_base as usize + offset;
+                        simd_unlock_and_diff_16_contiguous(&mut self.graph.state, st_base, r_base)
+                    } else {
+                        let mut rear_buf = [0u8; 16];
+                        let rears = unsafe {
+                            self.graph
+                                .topo
+                                .lock_bank_rears
+                                .get_unchecked(rears_start + offset..rears_start + offset + 16)
+                        };
+                        for k in 0..16 {
+                            rear_buf[k] =
+                                unsafe { *self.graph.state.get_unchecked(rears[k] as usize) };
+                        }
+                        simd_unlock_and_diff_16_buf(
+                            &mut self.graph.state[st_base..st_base + 16],
+                            &rear_buf,
+                        )
+                    }
                 } else {
                     let mut rear_buf = [0u8; 16];
-                    let rears = unsafe {
+                    let r0s = unsafe {
                         self.graph
                             .topo
                             .lock_bank_rears
                             .get_unchecked(rears_start + offset..rears_start + offset + 16)
                     };
+                    let r1s = unsafe {
+                        self.graph.topo.lock_bank_rears.get_unchecked(
+                            rears_start + len + offset..rears_start + len + offset + 16,
+                        )
+                    };
                     for k in 0..16 {
-                        rear_buf[k] = unsafe { *self.graph.state.get_unchecked(rears[k] as usize) };
+                        rear_buf[k] = unsafe {
+                            *self.graph.state.get_unchecked(r0s[k] as usize)
+                                | *self.graph.state.get_unchecked(r1s[k] as usize)
+                        };
                     }
                     simd_unlock_and_diff_16_buf(
                         &mut self.graph.state[st_base..st_base + 16],
@@ -203,19 +250,43 @@ impl NativeHost {
                     unsafe {
                         *self.graph.state.get_unchecked_mut(d_idx) = cur_out;
                     }
-                    let r_idx = if bank.rear_contiguous {
-                        bank.rear_base as usize + offset + k
+                    let rear_on = if bank.rear_len == 1 {
+                        let r_idx = if bank.rear_contiguous {
+                            bank.rear_base as usize + offset + k
+                        } else {
+                            unsafe {
+                                *self
+                                    .graph
+                                    .topo
+                                    .lock_bank_rears
+                                    .get_unchecked(rears_start + offset + k)
+                                    as usize
+                            }
+                        };
+                        (unsafe { *self.graph.state.get_unchecked(r_idx) } & 15) != 0
                     } else {
-                        unsafe {
+                        let r0 = unsafe {
                             *self
                                 .graph
                                 .topo
                                 .lock_bank_rears
                                 .get_unchecked(rears_start + offset + k)
                                 as usize
-                        }
+                        };
+                        let r1 = unsafe {
+                            *self
+                                .graph
+                                .topo
+                                .lock_bank_rears
+                                .get_unchecked(rears_start + len + offset + k)
+                                as usize
+                        };
+                        ((unsafe {
+                            *self.graph.state.get_unchecked(r0)
+                                | *self.graph.state.get_unchecked(r1)
+                        }) & 15)
+                            != 0
                     };
-                    let rear_on = (unsafe { *self.graph.state.get_unchecked(r_idx) } & 15) != 0;
                     if rear_on != (cur_out != 0) {
                         mask |= 1u16 << k;
                     }
@@ -285,6 +356,14 @@ impl NativeHost {
                         self.schedule_flat(ctx, d_idx as u32, 2, prio);
                     }
                 }
+            } else if tag == TAG_BCAST_BANK {
+                let b = unsafe { *self.graph.topo.vec_banks.get_unchecked(dst as usize) };
+                for k in 0..u32::from(b.len) {
+                    self.notify_one_generic_ext(ctx, b.base + k, shape_changed);
+                }
+            } else if tag == TAG_ANALOG_RC_EDGE {
+                let ae = unsafe { *self.graph.topo.analog_rc_edges.get_unchecked(dst as usize) };
+                self.notify_one_generic_ext(ctx, ae.sched_tagged & NODE_ID_MASK, shape_changed);
             } else {
                 self.notify_one_generic_ext(ctx, dst, shape_changed);
             }
@@ -300,7 +379,11 @@ impl NativeHost {
         for pos in f_start..f_end {
             let entry = unsafe { *self.graph.topo.fanout_tagged.get_unchecked(pos) };
             let tag = entry >> TAG_SHIFT;
-            if tag == TAG_LOCK_BANK || tag == TAG_REAR_BANK_GROUP {
+            if tag == TAG_LOCK_BANK
+                || tag == TAG_REAR_BANK_GROUP
+                || tag == TAG_BCAST_BANK
+                || tag == TAG_ANALOG_RC_EDGE
+            {
                 continue;
             }
             let dst = entry & NODE_ID_MASK;
@@ -2577,7 +2660,7 @@ fn emit_lock_bank_inline(
     let bank = graph.topo.lock_banks[bank_id as usize];
     let base = bank.base as usize;
     let len = bank.len as usize;
-    if len > MAX_INLINE_LOCK_BANK_LANES {
+    if len > MAX_INLINE_LOCK_BANK_LANES || (!locked && bank.rear_len != 1) {
         let bid_v = b.ins().iconst(types::I32, i64::from(bank_id));
         let on_v = b.ins().iconst(types::I32, i64::from(u8::from(locked)));
         b.ins().call(refs.lock_bank, &[regs.ctx, bid_v, on_v]);
@@ -2934,8 +3017,10 @@ fn emit_notify_fanout(
     }
     let small_graph = graph.node_count() <= INLINE_LIMIT;
     let max_fanout_inline = if small_graph { 36 } else { 12 };
-    let has_rear_bank_group = (f_start..f_end)
-        .any(|p| (graph.topo.fanout_tagged[p] >> TAG_SHIFT) == TAG_REAR_BANK_GROUP);
+    let has_rear_bank_group = (f_start..f_end).any(|p| {
+        let t = graph.topo.fanout_tagged[p] >> TAG_SHIFT;
+        t == TAG_REAR_BANK_GROUP || t == TAG_BCAST_BANK || t == TAG_ANALOG_RC_EDGE
+    });
     if (f_len > max_fanout_inline || has_rear_bank_group) && filter == FanoutFilter::All {
         let sid_v = b.ins().iconst(types::I32, i64::from(src_id));
         let on_v = b.ins().iconst(types::I32, i64::from(u8::from(src_on)));
@@ -2964,6 +3049,36 @@ fn emit_notify_fanout(
                 let dst_v = b.ins().iconst(types::I32, i64::from(target_id));
                 b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
             }
+            continue;
+        }
+
+        if tag == TAG_BCAST_BANK {
+            if matches!(
+                filter,
+                FanoutFilter::ObserversOnly | FanoutFilter::GeneralComparatorsOnly
+            ) {
+                continue;
+            }
+            let vb = graph.topo.vec_banks[dst as usize];
+            for k in 0..u32::from(vb.len) {
+                let dst_v = b.ins().iconst(types::I32, i64::from(vb.base + k));
+                b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
+            }
+            continue;
+        }
+
+        if tag == TAG_ANALOG_RC_EDGE {
+            if matches!(
+                filter,
+                FanoutFilter::ObserversOnly | FanoutFilter::GeneralComparatorsOnly
+            ) {
+                continue;
+            }
+            let ae = graph.topo.analog_rc_edges[dst as usize];
+            let dst_v = b
+                .ins()
+                .iconst(types::I32, i64::from(ae.sched_tagged & NODE_ID_MASK));
+            b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
             continue;
         }
 
@@ -3730,7 +3845,11 @@ fn fanout_has_observer(graph: &TickGraph, src_id: u32) -> bool {
     let f_end = graph.topo.hot_nodes[s_idx + 1].fanout_start as usize;
     for pos in f_start..f_end {
         let entry = graph.topo.fanout_tagged[pos];
-        if (entry >> TAG_SHIFT) == TAG_LOCK_BANK || (entry >> TAG_SHIFT) == TAG_REAR_BANK_GROUP {
+        if (entry >> TAG_SHIFT) == TAG_LOCK_BANK
+            || (entry >> TAG_SHIFT) == TAG_REAR_BANK_GROUP
+            || (entry >> TAG_SHIFT) == TAG_BCAST_BANK
+            || (entry >> TAG_SHIFT) == TAG_ANALOG_RC_EDGE
+        {
             continue;
         }
         let dst = (entry & NODE_ID_MASK) as usize;
@@ -3887,6 +4006,8 @@ fn emit_gate_fire(
                     let e = graph.topo.fanout_tagged[p];
                     (e >> TAG_SHIFT) != TAG_LOCK_BANK
                         && (e >> TAG_SHIFT) != TAG_REAR_BANK_GROUP
+                        && (e >> TAG_SHIFT) != TAG_BCAST_BANK
+                        && (e >> TAG_SHIFT) != TAG_ANALOG_RC_EDGE
                         && is_general_comparator_target(graph, id, e & NODE_ID_MASK)
                 });
             let want_nz = b.ins().icmp_imm(IntCC::NotEqual, want, 0);

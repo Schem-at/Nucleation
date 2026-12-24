@@ -189,7 +189,7 @@ impl StaticEngine {
         match self {
             Self::Native(j) => j.sync_to_sim_hybrid_with_cb(sim, on_node_changed),
             Self::Compact { graph, sync_cache } => {
-                graph.sync_to_sim_with_cache(sim, sync_cache, false, on_node_changed)
+                graph.sync_to_sim_with_cache(sim, sync_cache, true, on_node_changed)
             }
         }
     }

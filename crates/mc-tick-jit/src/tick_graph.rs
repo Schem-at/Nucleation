@@ -70,8 +70,8 @@ const LEN_OVERFLOW: u32 = 255;
 /// so the dominant 1-input, 2-input, and lockable pure-digital gates skip `HotNode`
 /// meta decode, `eval_side`, `eval_rear`, and container checks completely while
 /// keeping the inlined hot loop compact enough to stay 100% L1 I-cache resident.
-pub(crate) const NODE_ID_MASK: u32 = 0x0FFF_FFFF;
-pub(crate) const TAG_SHIFT: u32 = 28;
+pub(crate) const NODE_ID_MASK: u32 = 0x03FF_FFFF;
+pub(crate) const TAG_SHIFT: u32 = 26;
 pub(crate) const TAG_GENERAL: u32 = 0;
 /// Tags 1..=9 form a single contiguous zero-jump-table range on `SRC_ON == true`:
 /// - `1..=6` (repeaters): schedule iff `state[d] == 0` (`1..=4` -> `PRIO_HIGH`, `5..=6` -> `PRIO_EXTREMELY_HIGH`)
@@ -112,6 +112,27 @@ pub(crate) const TAG_FAST_TORCH_ANALOG: u32 = 14;
 /// Collapsed group of `>= 3` rear-only `LockBank` latch targets sharing one 64-bank
 /// `bank_unlocked_bits` word (`fanout_tagged` only: dst = index into `topo.rear_bank_groups`).
 pub(crate) const TAG_REAR_BANK_GROUP: u32 = 15;
+/// Auto-SLP SIMD Vector Datapath Bank:
+/// - In the tick wheel: 2-word entry `[(TAG_VEC_BANK << TAG_SHIFT) | bank_id, lane_mask]`.
+/// - In `fanout_tagged`: 1-to-N broadcast edge `(TAG_BCAST_BANK << TAG_SHIFT) | bank_id`.
+pub(crate) const TAG_VEC_BANK: u32 = 16;
+pub(crate) const TAG_BCAST_BANK: u32 = 16;
+/// Multi-input or container Comparator edge where `src` is a REAR-only input (`fanout_tagged` only).
+pub(crate) const TAG_COMP_MULTI_REAR: u32 = 17;
+/// Multi-input or container Comparator edge where `src` is a SIDE-only input (`fanout_tagged` only).
+pub(crate) const TAG_COMP_MULTI_SIDE: u32 = 18;
+/// Single-rear Comparator (`TAG_FAST_COMP_1R`) edge where `src` is a REAR-only input (`fanout_tagged` only).
+pub(crate) const TAG_COMP_1R_REAR: u32 = 19;
+/// Single-rear Comparator (`TAG_FAST_COMP_1R`) edge where `src` is a SIDE-only input (`fanout_tagged` only).
+pub(crate) const TAG_COMP_1R_SIDE: u32 = 20;
+/// Single-digital-side-lock edge for an un-banked `delay=2` lockable Repeater (`fanout_tagged` only).
+pub(crate) const TAG_REP_SIDE_LOCK1: u32 = 21;
+/// O(1) refcounted multi-input pure-digital unlocked Repeater (`2 <= rear_len <= 255, delay=2, prio=false`).
+pub(crate) const TAG_FAST_OR_REP_RC: u32 = 22;
+/// O(1) refcounted multi-input pure-digital Torch (`2 <= rear_len <= 255`).
+pub(crate) const TAG_FAST_NOR_TORCH_RC: u32 = 23;
+/// Threshold-gated Comparator (`loss > 0`) -> refcounted `OR_REP_RC` / `NOR_TORCH_RC` edge (`fanout_tagged` only).
+pub(crate) const TAG_ANALOG_RC_EDGE: u32 = 24;
 
 const NUM_WHEEL_BUCKETS: usize = WHEEL_SIZE * 4;
 const TG_INIT_BUCKET_CAP: usize = 64;
@@ -273,18 +294,31 @@ impl DelayChainState {
     }
 }
 
-/// Auto-SLP SIMD Lock Bank: `len >= 4` contiguous lockable 1-input pure-digital
+/// Threshold-gated Comparator (`loss > 0`) edge into a refcounted `OR_REP_RC` / `NOR_TORCH_RC` node.
+#[derive(Clone, Copy)]
+pub(crate) struct AnalogRcEdge {
+    /// `(TAG_FAST_OR_REP_RC << TAG_SHIFT) | dst` or `(TAG_FAST_NOR_TORCH_RC << TAG_SHIFT) | dst`.
+    pub(crate) sched_tagged: u32,
+    /// Wire attenuation loss (`1..=14`); edge is active iff `src_val > loss`.
+    pub(crate) loss: u8,
+}
+
+/// Auto-SLP SIMD Lock Bank: `len >= 4` contiguous lockable pure-digital
 /// repeaters (`base .. base + len`) sharing one lock-driver `side_src`, `delay`,
-/// and `prioritize` flag. Updated 16 lanes at a time via ARM64 NEON / x86_64 SSE2.
+/// `prioritize` flag, and `rear_len` bucket (`1`, `2`, or `0` for `>= 3`).
+/// Updated 16 lanes at a time via ARM64 NEON / x86_64 SSE2.
 #[derive(Clone, Copy)]
 pub(crate) struct LockBank {
     pub(crate) base: u32,
     pub(crate) len: u16,
     pub(crate) delay: u8,
     pub(crate) prioritize: bool,
-    /// Start index into `TickTopology::lock_bank_rears` (`len` rear source node IDs).
+    /// `1` = 1-input fast path, `2` = 2-input OR2 SIMD path, `0` = general `>= 3` inputs.
+    pub(crate) rear_len: u8,
+    /// Start index into `TickTopology::lock_bank_rears` (`len` entries for `rear_len==1`,
+    /// `2 * len` entries `[r0_0..r0_{len-1}, r1_0..r1_{len-1}]` for `rear_len==2`).
     pub(crate) rears_start: u32,
-    /// `true` iff `lock_bank_rears[k] == rear_base + k` (enables 1-load contiguous SIMD!).
+    /// `true` iff `rear_len == 1` and `lock_bank_rears[k] == rear_base + k`.
     pub(crate) rear_contiguous: bool,
     pub(crate) rear_base: u32,
 }
@@ -309,6 +343,54 @@ pub(crate) struct RearBankEntry {
     pub(crate) bank_bit: u8,
     /// `1` if `prioritize == true`, `0` otherwise.
     pub(crate) prioritize: u8,
+}
+
+pub(crate) const VB_REP1: u8 = 0;
+pub(crate) const VB_TORCH1: u8 = 1;
+pub(crate) const VB_REP2: u8 = 2;
+pub(crate) const VB_TORCH2: u8 = 3;
+
+pub(crate) const VSRC_CONTIG: u8 = 0;
+pub(crate) const VSRC_BCAST: u8 = 1;
+pub(crate) const VSRC_GATHER: u8 = 2;
+
+/// Auto-SLP SIMD General Datapath Bank (`4 <= len <= 16` contiguous, 64-word-aligned
+/// independent pure-digital `d=2` gates evaluated & propagated in 128-bit NEON/SSE2).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VecBank {
+    pub(crate) base: u32,
+    /// Input 0 base (contiguous start ID, broadcast scalar ID, or `vec_bank_rears` offset).
+    pub(crate) src0: u32,
+    /// Input 1 base (2-input kinds only; unused for 1-input kinds).
+    pub(crate) src1: u32,
+    /// Start index into `TickTopology::vec_bank_edges`.
+    pub(crate) edges_start: u32,
+    /// Start index into `TickTopology::vec_residual_offsets` (`len + 1` entries).
+    pub(crate) residual_base: u32,
+    /// Word index `base >> 6` into `TickGraph::scheduled` (all lanes fit in one `u64`!).
+    pub(crate) sched_word: u32,
+    /// `(1u16 << len) - 1` (or `0xFFFF` for `len == 16`).
+    pub(crate) len_mask: u16,
+    /// Bitmask of lanes in `0..len` that still have non-collapsed residual scalar fanouts.
+    pub(crate) scalar_fanout_mask: u16,
+    pub(crate) len: u8,
+    /// bits 0..2: kind (`VB_REP1..=VB_TORCH2`)
+    /// bit 2: prioritize (`Repeater` only)
+    /// bits 3..5: src0_mode (`VSRC_CONTIG..=VSRC_GATHER`)
+    /// bits 5..7: src1_mode (`VSRC_CONTIG..=VSRC_GATHER`)
+    pub(crate) flags: u8,
+    /// Bit shift `base & 63` within `TickGraph::scheduled[sched_word]`.
+    pub(crate) sched_shift: u8,
+    pub(crate) edges_len: u8,
+}
+
+/// One 1-to-1 lane-aligned vector edge from a source [`VecBank`] to `dst_bank`.
+#[derive(Clone, Copy)]
+pub(crate) struct VecBankEdge {
+    pub(crate) dst_bank: u32,
+    pub(crate) lane_mask: u16,
+    pub(crate) _pad: u16,
 }
 
 /// Compiled metadata for one active wallstone column node (`TickNodeKind::Wall`).
@@ -360,6 +442,16 @@ pub(crate) struct TickTopology {
     pub(crate) rear_bank_groups: Vec<RearBankGroup>,
     /// Flat member table referenced by `RearBankGroup::entries_start`.
     pub(crate) rear_bank_entries: Vec<RearBankEntry>,
+    /// Auto-SLP SIMD general datapath banks (`4..=16` contiguous pure-digital `d=2` gates).
+    pub(crate) vec_banks: Vec<VecBank>,
+    /// Flat gather input table referenced by `VecBank::src0` / `src1` when `VSRC_GATHER`.
+    pub(crate) vec_bank_rears: Vec<u32>,
+    /// Flat 1-to-1 bank-to-bank vector edge table referenced by `VecBank::edges_start`.
+    pub(crate) vec_bank_edges: Vec<VecBankEdge>,
+    /// CSR offsets into `vec_residual_fanout` indexed by `VecBank::residual_base + lane`.
+    pub(crate) vec_residual_offsets: Vec<u32>,
+    /// Residual non-collapsed tagged fanout edges for `VecBank` lanes (shares `fanout_tagged` format).
+    pub(crate) vec_residual_fanout: Vec<u32>,
     /// Flat comparator container overrides `(direct, through)` where `255` = `None`.
     /// Empty when the circuit has no container comparators; O(1) unchecked load when present!
     pub(crate) containers: Vec<(u8, u8)>,
@@ -368,6 +460,10 @@ pub(crate) struct TickTopology {
     pub(crate) overflow_side_len: FxHashMap<u32, u32>,
     /// Packed initial node state: `output(4b) | (locked << 4)`.
     pub(crate) initial_state: Vec<u8>,
+    /// Initial active-rear-input counts for `TAG_FAST_OR_REP_RC` / `TAG_FAST_NOR_TORCH_RC` nodes.
+    pub(crate) initial_or_count: Vec<u8>,
+    /// Threshold-gated analog comparator edges referenced by `TAG_ANALOG_RC_EDGE`.
+    pub(crate) analog_rc_edges: Vec<AnalogRcEdge>,
 
     // Inspection / GPU-upload metadata
     pub(crate) nodes: Vec<TickNode>,
@@ -822,6 +918,29 @@ impl TickWheel {
     }
 
     #[inline(always)]
+    fn push_vec_bank_d2(
+        &mut self,
+        bank_id: u32,
+        lane_mask: u16,
+        slot_d2: usize,
+        prio: usize,
+        d2_prio_mask: &mut u8,
+    ) {
+        let bucket = (slot_d2 << 2) | prio;
+        let len = unsafe { *self.len.get_unchecked(bucket) } as usize;
+        if len + 2 > self.bucket_cap {
+            self.grow();
+        }
+        let pos = (bucket << self.bucket_cap_shift) + len;
+        unsafe {
+            *self.data.get_unchecked_mut(pos) = (TAG_VEC_BANK << TAG_SHIFT) | bank_id;
+            *self.data.get_unchecked_mut(pos + 1) = u32::from(lane_mask);
+            *self.len.get_unchecked_mut(bucket) = (len + 2) as u32;
+        }
+        *d2_prio_mask |= 1u8 << prio;
+    }
+
+    #[inline(always)]
     fn schedule_slot(&mut self, scheduled: &mut [u64], tagged: u32, slot: usize, prio: usize) {
         let idx = (tagged & NODE_ID_MASK) as usize;
         let word = unsafe { scheduled.get_unchecked_mut(idx >> 6) };
@@ -854,6 +973,8 @@ pub struct TickGraph {
     pub(crate) tick: u64,
     /// `state[id] = (output & 15) | (locked << 4)`
     pub(crate) state: Vec<u8>,
+    /// O(1) active-input refcount for `TAG_FAST_OR_REP_RC` / `TAG_FAST_NOR_TORCH_RC` gates.
+    pub(crate) or_count: Vec<u8>,
     /// 1-bit-per-node scheduled bitset (`ceil(N / 64)` words; fits in L1 cache).
     pub(crate) scheduled: Vec<u64>,
     wheel: TickWheel,
@@ -863,6 +984,9 @@ pub struct TickGraph {
     /// Kept L1-resident (e.g. 136 bytes for 1,038 banks) so `TAG_REAR_BANK_GROUP` skips
     /// all locked register/RAM bank latches on a data bus in a single bitmask test.
     bank_unlocked_bits: Vec<u64>,
+    /// Previous/new `0..=15` output of the most recently fired Comparator (used by `TAG_ANALOG_RC_EDGE`).
+    last_src_old: u8,
+    last_src_new: u8,
     pub(crate) total_updates: u64,
 }
 
@@ -874,10 +998,13 @@ impl Clone for TickGraph {
             topo: Arc::clone(&self.topo),
             tick: self.tick,
             state: self.state.clone(),
+            or_count: self.or_count.clone(),
             scheduled: self.scheduled.clone(),
             wheel,
             chains: self.chains.clone(),
             bank_unlocked_bits: self.bank_unlocked_bits.clone(),
+            last_src_old: self.last_src_old,
+            last_src_new: self.last_src_new,
             total_updates: self.total_updates,
         }
     }
@@ -947,7 +1074,6 @@ impl TickGraph {
         self.topo.all_gates.len()
     }
 
-    /// Compute a structural summary of this compiled graph (works on any circuit).
     pub fn stats(&self) -> TickGraphStats {
         let mut s = TickGraphStats {
             total_gates: self.total_gate_count(),
@@ -1199,20 +1325,25 @@ impl TickGraph {
             }
         }
 
-        // Preserve Auto-SLP SIMD lock-bank contiguity inside the compacted layout!
-        let order = group_lock_banks_in_order(
+        // Preserve Auto-SLP SIMD lock-bank & datapath vector-bank contiguity inside the compacted layout!
+        let (order, vec_spans) = group_slp_banks_in_order(
             order,
             &self.topo.nodes,
             &self.topo.rear_edges,
             &self.topo.side_edges,
+            &self.topo.fanout,
             &self.topo.external_nodes,
         );
 
-        Ok(self.rebuild_with_order(&order))
+        Ok(self.rebuild_with_order_and_vec_banks(&order, &vec_spans))
     }
 
     /// Rebuild this `TickGraph` with active node IDs permuted by `new_to_old`.
-    pub(crate) fn rebuild_with_order(&self, new_to_old: &[u32]) -> Self {
+    pub(crate) fn rebuild_with_order_and_vec_banks(
+        &self,
+        new_to_old: &[u32],
+        vec_spans: &[(u32, u8)],
+    ) -> Self {
         let n = self.topo.nodes.len();
         debug_assert_eq!(new_to_old.len(), n);
         let mut old_to_new = vec![0u32; n];
@@ -1393,8 +1524,8 @@ impl TickGraph {
             .collect();
 
         let (
-            node_tag,
-            fanout_tagged,
+            mut node_tag,
+            mut fanout_tagged,
             lock_banks,
             lock_bank_rears,
             rear_bank_groups,
@@ -1408,9 +1539,40 @@ impl TickGraph {
             &external_nodes,
             &initial_state,
         );
-        let fast_nodes = build_fast_nodes(&hot_nodes, n);
+        let (
+            vec_banks,
+            vec_bank_rears,
+            vec_bank_edges,
+            vec_residual_offsets,
+            mut vec_residual_fanout,
+        ) = build_vec_banks(
+            vec_spans,
+            &nodes,
+            &rear_edges,
+            &fanout,
+            &mut hot_nodes,
+            &mut fanout_tagged,
+            &external_nodes,
+        );
+        let (initial_or_count, analog_rc_edges) = promote_or_refcounts(
+            &nodes,
+            &rear_edges,
+            &side_edges,
+            &hot_nodes,
+            &external_nodes,
+            &initial_state,
+            &vec_banks,
+            &mut node_tag,
+            &mut fanout_tagged,
+            &mut vec_residual_fanout,
+        );
+        let fast_nodes = build_fast_nodes(&hot_nodes, &fanout_tagged, n);
 
+        // Pad `initial_state` / `state` with 16 trailing zero bytes so 16-byte SIMD
+        // loads on any `VecBank` never require bounds checks or tail branches.
+        initial_state.resize(n + 16, 0);
         let state = initial_state.clone();
+        let or_count = initial_or_count.clone();
         let bank_unlocked_bits = init_bank_unlocked_bits(&lock_banks, &state);
         let chains = initial_chains.clone();
         let scheduled = vec![0u64; n.div_ceil(64).max(1)];
@@ -1426,10 +1588,17 @@ impl TickGraph {
             lock_bank_rears,
             rear_bank_groups,
             rear_bank_entries,
+            vec_banks,
+            vec_bank_rears,
+            vec_bank_edges,
+            vec_residual_offsets,
+            vec_residual_fanout,
             containers,
             overflow_rear_len,
             overflow_side_len,
             initial_state,
+            initial_or_count,
+            analog_rc_edges,
             nodes,
             rear_edges,
             side_edges,
@@ -1453,10 +1622,13 @@ impl TickGraph {
             topo,
             tick: 0,
             state,
+            or_count,
             scheduled,
             wheel: TickWheel::new(),
             chains,
             bank_unlocked_bits,
+            last_src_old: 0,
+            last_src_new: 0,
             total_updates: 0,
         }
     }
@@ -1547,7 +1719,7 @@ impl TickGraph {
                 }
             }
             cache.synced_state.clear();
-            cache.synced_state.extend_from_slice(cur_state);
+            cache.synced_state.extend_from_slice(&cur_state[..n]);
         }
 
         for &(pos, is_torch, chain_node, rem_ticks, invert) in &self.topo.chain_taps {
@@ -1998,7 +2170,7 @@ impl TickGraph {
 
     /// Packed live state slice (`state[id] = output(4b) | (locked << 4)`).
     pub fn packed_states(&self) -> &[u8] {
-        &self.state
+        &self.state[..self.topo.nodes.len()]
     }
 
     /// Current simulated game tick.
@@ -2083,6 +2255,7 @@ impl TickGraph {
     pub fn reset(&mut self) {
         self.tick = 0;
         self.state.copy_from_slice(&self.topo.initial_state);
+        self.or_count.copy_from_slice(&self.topo.initial_or_count);
         self.chains.copy_from_slice(&self.topo.initial_chains);
         self.scheduled.fill(0);
         let mut wm = self.wheel.mask;
@@ -2209,10 +2382,15 @@ impl TickGraph {
 
     #[inline(always)]
     pub(crate) fn eval_rear(&self, idx: usize, hn: &HotNode) -> u8 {
+        self.eval_rear_capped(idx, hn, 15)
+    }
+
+    #[inline(always)]
+    pub(crate) fn eval_rear_capped(&self, idx: usize, hn: &HotNode, cap: u8) -> u8 {
         let m = hn.meta;
         let mut v = ((m >> 8) & 15) as u8;
         let rlen = (m >> 16) & 255;
-        if v == 15 || rlen == 0 {
+        if v >= cap || rlen == 0 {
             return v;
         }
         if rlen == 1 {
@@ -2241,8 +2419,8 @@ impl TickGraph {
             let s2 = (unsafe { *state.add((e2 >> 4) as usize) } & 15).saturating_sub((e2 & 15) as u8);
             let s3 = (unsafe { *state.add((e3 >> 4) as usize) } & 15).saturating_sub((e3 & 15) as u8);
             v = v.max(s0.max(s1).max(s2.max(s3)));
-            if v == 15 {
-                return 15;
+            if v >= cap {
+                return v;
             }
             i += 4;
         }
@@ -2443,238 +2621,474 @@ impl TickGraph {
         d2_prio_mask: &mut u8,
     ) {
         let s_idx = src as usize;
-        let fast_ptr = self.topo.fast_nodes.as_ptr();
-        let fp = unsafe { (*fast_ptr.add(s_idx)).fanout_packed };
+        let fp = unsafe { (*self.topo.fast_nodes.as_ptr().add(s_idx)).fanout_packed };
+        self.notify_fanout_packed_d2::<SRC_ON>(s_idx, fp, shape_changed, slot_d2, d2_prio_mask);
+    }
+
+    #[inline(always)]
+    fn notify_fanout_packed_d2<const SRC_ON: bool>(
+        &mut self,
+        s_idx: usize,
+        fp: u32,
+        shape_changed: bool,
+        slot_d2: usize,
+        d2_prio_mask: &mut u8,
+    ) {
+        if (fp as i32) < 0 {
+            // Inline single-fanout fast path (51.8% of all fires!):
+            // bit 31 == 1 -> bits 0..31 ARE the exact `fanout_tagged` entry!
+            // Zero `fanout_tagged` cache miss, zero loop setup, zero `hot_nodes` load!
+            self.notify_one_d2::<SRC_ON>(fp & 0x7FFF_FFFF, shape_changed, slot_d2, d2_prio_mask);
+            return;
+        }
         let f_len = (fp & 255) as usize;
         if f_len == 0 {
             return;
         }
-        let hot_ptr = self.topo.hot_nodes.as_ptr();
         let (f_start, f_end) = if f_len < 255 {
             let s = (fp >> 8) as usize;
             (s, s + f_len)
         } else {
+            let hot_ptr = self.topo.hot_nodes.as_ptr();
             let s = unsafe { (*hot_ptr.add(s_idx)).fanout_start } as usize;
             let e = unsafe { (*hot_ptr.add(s_idx + 1)).fanout_start } as usize;
             (s, e)
         };
-        let fanout_ptr = self.topo.fanout_tagged.as_ptr();
-        let rear_ptr = self.topo.rear_edges_packed.as_ptr();
-        for pos in f_start..f_end {
-            let entry = unsafe { *fanout_ptr.add(pos) };
-            let tag = entry >> TAG_SHIFT;
-            let dst = entry & NODE_ID_MASK;
-            let d_idx = dst as usize;
+        let fanout_ptr = unsafe { self.topo.fanout_tagged.as_ptr().add(f_start) };
+        self.notify_slice_d2::<SRC_ON>(
+            fanout_ptr,
+            f_end - f_start,
+            shape_changed,
+            slot_d2,
+            d2_prio_mask,
+        );
+    }
 
-            // Zero-jump-table fast path: eliminates indirect `br` branch mispredictions
-            // on 52% of `SRC_ON=true` edges (tags 1..=9) and 31% of `SRC_ON=false` edges (tags 3..=7)!
+    #[inline(always)]
+    fn notify_slice_d2<const SRC_ON: bool>(
+        &mut self,
+        fanout_ptr: *const u32,
+        count: usize,
+        shape_changed: bool,
+        slot_d2: usize,
+        d2_prio_mask: &mut u8,
+    ) {
+        for pos in 0..count {
+            let entry = unsafe { *fanout_ptr.add(pos) };
+            self.notify_one_d2::<SRC_ON>(entry, shape_changed, slot_d2, d2_prio_mask);
+        }
+    }
+
+    #[inline(always)]
+    fn notify_one_d2<const SRC_ON: bool>(
+        &mut self,
+        entry: u32,
+        shape_changed: bool,
+        slot_d2: usize,
+        d2_prio_mask: &mut u8,
+    ) {
+        let tag = entry >> TAG_SHIFT;
+        let dst = entry & NODE_ID_MASK;
+        let d_idx = dst as usize;
+
+        // Zero-jump-table fast path: eliminates indirect `br` branch mispredictions
+        // on 52% of `SRC_ON=true` edges (tags 1..=9) and 31% of `SRC_ON=false` edges (tags 3..=7)!
+        if SRC_ON {
+            let t = tag.wrapping_sub(1);
+            if t <= 8 {
+                let st = unsafe { *self.state.get_unchecked(d_idx) };
+                if (st == 0) == (t <= 5) {
+                    let prio = ((0b11_11_11_00_00_10_10_10_10u32 >> (t * 2)) & 3) as usize;
+                    self.wheel.schedule_d2_cached(
+                        &mut self.scheduled,
+                        entry,
+                        slot_d2,
+                        prio,
+                        d2_prio_mask,
+                    );
+                }
+                return;
+            }
+        } else {
+            let t = tag.wrapping_sub(3);
+            if t <= 4 {
+                let st = unsafe { *self.state.get_unchecked(d_idx) };
+                let want_st = if t == 4 { 0u8 } else { 15u8 };
+                if st == want_st {
+                    let prio = ((0b11_00_00_01_01u32 >> (t * 2)) & 3) as usize;
+                    self.wheel.schedule_d2_cached(
+                        &mut self.scheduled,
+                        entry,
+                        slot_d2,
+                        prio,
+                        d2_prio_mask,
+                    );
+                }
+                return;
+            }
+        }
+
+        // 2. O(1) Refcounted Multi-Input OR Repeaters & NOR Torches (tags 22..=24):
+        //    ZERO HotNode load, ZERO rear_edges scan, ZERO notify_slow_tag_d2 call!
+        if tag >= TAG_FAST_OR_REP_RC {
             if SRC_ON {
-                let t = tag.wrapping_sub(1);
-                if t <= 8 {
-                    let st = unsafe { *self.state.get_unchecked(d_idx) };
-                    if (st == 0) == (t <= 5) {
-                        let prio = ((0b11_11_11_00_00_10_10_10_10u32 >> (t * 2)) & 3) as usize;
-                        self.wheel.schedule_d2_cached(
-                            &mut self.scheduled,
-                            entry,
-                            slot_d2,
-                            prio,
-                            d2_prio_mask,
-                        );
+                if tag == TAG_ANALOG_RC_EDGE {
+                    let ae = unsafe { *self.topo.analog_rc_edges.get_unchecked(d_idx) };
+                    let was_on = self.last_src_old > ae.loss;
+                    let now_on = self.last_src_new > ae.loss;
+                    if was_on == now_on {
+                        return;
                     }
-                    continue;
+                    let t_dst = (ae.sched_tagged & NODE_ID_MASK) as usize;
+                    let is_rep = (ae.sched_tagged >> TAG_SHIFT) == TAG_FAST_OR_REP_RC;
+                    let c = unsafe { self.or_count.get_unchecked_mut(t_dst) };
+                    if now_on {
+                        let prev = *c;
+                        *c = prev.wrapping_add(1);
+                        if prev == 0 {
+                            let want_st = if is_rep { 0u8 } else { 15u8 };
+                            if unsafe { *self.state.get_unchecked(t_dst) } == want_st {
+                                let prio = if is_rep { PRIO_HIGH } else { PRIO_NORMAL };
+                                self.wheel.schedule_d2_cached(
+                                    &mut self.scheduled,
+                                    ae.sched_tagged,
+                                    slot_d2,
+                                    prio,
+                                    d2_prio_mask,
+                                );
+                            }
+                        }
+                    } else {
+                        let next = c.wrapping_sub(1);
+                        *c = next;
+                        if next == 0 {
+                            let want_st = if is_rep { 15u8 } else { 0u8 };
+                            if unsafe { *self.state.get_unchecked(t_dst) } == want_st {
+                                let prio = if is_rep {
+                                    PRIO_VERY_HIGH
+                                } else {
+                                    PRIO_NORMAL
+                                };
+                                self.wheel.schedule_d2_cached(
+                                    &mut self.scheduled,
+                                    ae.sched_tagged,
+                                    slot_d2,
+                                    prio,
+                                    d2_prio_mask,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                if shape_changed {
+                    let c = unsafe { self.or_count.get_unchecked_mut(d_idx) };
+                    let prev = *c;
+                    *c = prev.wrapping_add(1);
+                    if prev == 0 {
+                        let is_rep = tag == TAG_FAST_OR_REP_RC;
+                        let want_st = if is_rep { 0u8 } else { 15u8 };
+                        if unsafe { *self.state.get_unchecked(d_idx) } == want_st {
+                            let prio = if is_rep { PRIO_HIGH } else { PRIO_NORMAL };
+                            self.wheel.schedule_d2_cached(
+                                &mut self.scheduled,
+                                entry,
+                                slot_d2,
+                                prio,
+                                d2_prio_mask,
+                            );
+                        }
+                    }
                 }
             } else {
-                let t = tag.wrapping_sub(3);
-                if t <= 4 {
-                    let st = unsafe { *self.state.get_unchecked(d_idx) };
-                    let want_st = if t == 4 { 0u8 } else { 15u8 };
-                    if st == want_st {
-                        let prio = ((0b11_00_00_01_01u32 >> (t * 2)) & 3) as usize;
+                let (e_eff, tag_eff, idx_eff) = if tag == TAG_ANALOG_RC_EDGE {
+                    let ae = unsafe { *self.topo.analog_rc_edges.get_unchecked(d_idx) };
+                    if self.last_src_old <= ae.loss {
+                        return;
+                    }
+                    (
+                        ae.sched_tagged,
+                        ae.sched_tagged >> TAG_SHIFT,
+                        (ae.sched_tagged & NODE_ID_MASK) as usize,
+                    )
+                } else {
+                    (entry, tag, d_idx)
+                };
+                let c = unsafe { self.or_count.get_unchecked_mut(idx_eff) };
+                let next = c.wrapping_sub(1);
+                *c = next;
+                if next == 0 {
+                    let is_rep = tag_eff == TAG_FAST_OR_REP_RC;
+                    let want_st = if is_rep { 15u8 } else { 0u8 };
+                    if unsafe { *self.state.get_unchecked(idx_eff) } == want_st {
+                        let prio = if is_rep {
+                            PRIO_VERY_HIGH
+                        } else {
+                            PRIO_NORMAL
+                        };
                         self.wheel.schedule_d2_cached(
                             &mut self.scheduled,
-                            entry,
+                            e_eff,
                             slot_d2,
                             prio,
                             d2_prio_mask,
                         );
                     }
-                    continue;
                 }
             }
+            return;
+        }
 
-            // Direct fast-check for `TAG_FAST_COMP_MULTI` (24% of all notifies) and
-            // `TAG_REAR_BANK_GROUP` before hitting the slow switch!
-            if tag == TAG_FAST_COMP_MULTI {
+        // 3. Monotonicity-pruned single-sided Comparator edges (tags 17..=20: COMP_MULTI_REAR/SIDE
+        //    & COMP_1R_REAR/SIDE — 29.2% of ALL edges in ONE single range check!):
+        if tag.wrapping_sub(TAG_COMP_MULTI_REAR) <= 3 {
+            if !SRC_ON || shape_changed {
+                let skip_st = if ((tag & 1) != 0) ^ SRC_ON { 0u8 } else { 15u8 };
+                if unsafe { *self.state.get_unchecked(d_idx) } == skip_st {
+                    return;
+                }
+            }
+            if tag <= TAG_COMP_MULTI_SIDE {
                 if !self.is_scheduled(d_idx) {
                     let p1 = self.comparator_needs_schedule(d_idx);
                     if p1 != 0 {
                         self.wheel.schedule_d2_cached(
                             &mut self.scheduled,
-                            entry,
+                            (TAG_FAST_COMP_MULTI << TAG_SHIFT) | dst,
                             slot_d2,
                             (p1 - 1) as usize,
                             d2_prio_mask,
                         );
                     }
                 }
-                continue;
+                return;
             }
-            if tag == TAG_REAR_BANK_GROUP {
-                let g = unsafe { *self.topo.rear_bank_groups.get_unchecked(d_idx) };
-                let active = unsafe { *self.bank_unlocked_bits.get_unchecked(g.word_idx as usize) }
-                    & g.bank_mask;
-                if active != 0 {
-                    self.notify_rear_bank_group::<SRC_ON>(g, active, slot_d2, d2_prio_mask);
-                }
-                continue;
+        } else if SRC_ON && tag == TAG_REP_SIDE_LOCK1 {
+            unsafe {
+                *self.state.get_unchecked_mut(d_idx) |= 16;
             }
-
-            let sched_prio: usize = match tag {
-                TAG_FAST_COMP_1R => {
-                    if self.is_scheduled(d_idx) {
-                        continue;
-                    }
-                    let hn = unsafe { *hot_ptr.add(d_idx) };
-                    let m = hn.meta;
-                    let re = hn.rear_ref;
-                    let mut want = (unsafe { *self.state.get_unchecked((re >> 4) as usize) } & 15)
-                        .saturating_sub((re & 15) as u8);
-                    if want > 0 {
-                        let mut side = ((m >> 12) & 15) as u8;
-                        if (m >> 24) != 0 {
-                            let se = hn.side_ref;
-                            let s = (unsafe { *self.state.get_unchecked((se >> 4) as usize) } & 15)
-                                .saturating_sub((se & 15) as u8);
-                            side = side.max(s);
-                        }
-                        if (m & META_SUBTRACT_BIT) != 0 {
-                            want = want.saturating_sub(side);
-                        } else if side > want {
-                            want = 0;
-                        }
-                    }
-                    let cur = unsafe { *self.state.get_unchecked(d_idx) } & 15;
-                    if want == cur {
-                        continue;
-                    }
-                    if (m & META_PRIO_BIT) != 0 { PRIO_HIGH } else { PRIO_NORMAL }
-                }
-                TAG_FAST_REP_ANALOG_D2 => {
-                    let st = unsafe { *self.state.get_unchecked(d_idx) };
-                    if (st & 16) != 0 {
-                        continue;
-                    }
-                    let cur_on = st != 0;
-                    if (!SRC_ON && !cur_on) || self.is_scheduled(d_idx) {
-                        continue;
-                    }
-                    let hn = unsafe { *hot_ptr.add(d_idx) };
-                    let should_on = self.eval_rear_bool(d_idx, &hn);
-                    if should_on == cur_on {
-                        continue;
-                    }
-                    if (hn.meta & META_PRIO_BIT) != 0 {
-                        PRIO_EXTREMELY_HIGH
-                    } else if cur_on {
-                        PRIO_VERY_HIGH
-                    } else {
-                        PRIO_HIGH
-                    }
-                }
-                TAG_FAST_TORCH_ANALOG => {
-                    let lit = unsafe { *self.state.get_unchecked(d_idx) } != 0;
-                    if (!SRC_ON && lit) || self.is_scheduled(d_idx) {
-                        continue;
-                    }
-                    let hn = unsafe { *hot_ptr.add(d_idx) };
-                    let powered = self.eval_rear_bool(d_idx, &hn);
-                    if lit != powered {
-                        continue;
-                    }
-                    PRIO_NORMAL
-                }
-                TAG_FAST_OR2_REP => {
-                    if unsafe { *self.state.get_unchecked(d_idx) } == 0
-                        || self.is_scheduled(d_idx)
-                    {
-                        continue;
-                    }
-                    let start = unsafe { (*fast_ptr.add(d_idx)).rear_ref } as usize;
-                    let e0 = (unsafe { *rear_ptr.add(start) } >> 4) as usize;
-                    let e1 = (unsafe { *rear_ptr.add(start + 1) } >> 4) as usize;
-                    if ((unsafe { *self.state.get_unchecked(e0) }
-                        | unsafe { *self.state.get_unchecked(e1) })
-                        & 15)
-                        != 0
-                    {
-                        continue;
-                    }
-                    PRIO_VERY_HIGH
-                }
-                TAG_FAST_NOR2_TORCH => {
-                    if unsafe { *self.state.get_unchecked(d_idx) } != 0
-                        || self.is_scheduled(d_idx)
-                    {
-                        continue;
-                    }
-                    let start = unsafe { (*fast_ptr.add(d_idx)).rear_ref } as usize;
-                    let e0 = (unsafe { *rear_ptr.add(start) } >> 4) as usize;
-                    let e1 = (unsafe { *rear_ptr.add(start + 1) } >> 4) as usize;
-                    if ((unsafe { *self.state.get_unchecked(e0) }
-                        | unsafe { *self.state.get_unchecked(e1) })
-                        & 15)
-                        != 0
-                    {
-                        continue;
-                    }
-                    PRIO_NORMAL
-                }
-                TAG_FAST_OR_N_REP => {
-                    if unsafe { *self.state.get_unchecked(d_idx) } == 0
-                        || self.is_scheduled(d_idx)
-                    {
-                        continue;
-                    }
-                    let hn = unsafe { *hot_ptr.add(d_idx) };
-                    if self.eval_rear_digital_any(d_idx, &hn) {
-                        continue;
-                    }
-                    PRIO_VERY_HIGH
-                }
-                TAG_FAST_NOR_N_TORCH => {
-                    if unsafe { *self.state.get_unchecked(d_idx) } != 0
-                        || self.is_scheduled(d_idx)
-                    {
-                        continue;
-                    }
-                    let hn = unsafe { *hot_ptr.add(d_idx) };
-                    if self.eval_rear_digital_any(d_idx, &hn) {
-                        continue;
-                    }
-                    PRIO_NORMAL
-                }
-                TAG_LOCK_BANK => {
-                    self.notify_lock_bank::<SRC_ON>(dst);
-                    continue;
-                }
-                _ => {
-                    if shape_changed {
-                        self.on_neighbor_changed_ext::<true>(dst);
-                    } else {
-                        self.on_neighbor_changed_ext::<false>(dst);
-                    }
-                    continue;
-                }
-            };
-            self.wheel.schedule_d2_cached(
-                &mut self.scheduled,
-                entry,
-                slot_d2,
-                sched_prio,
-                d2_prio_mask,
-            );
+            return;
+        } else if tag == TAG_REAR_BANK_GROUP {
+            let g = unsafe { *self.topo.rear_bank_groups.get_unchecked(d_idx) };
+            let active = unsafe { *self.bank_unlocked_bits.get_unchecked(g.word_idx as usize) }
+                & g.bank_mask;
+            if active != 0 {
+                self.notify_rear_bank_group::<SRC_ON>(g, active, slot_d2, d2_prio_mask);
+            }
+            return;
         }
+
+        self.notify_slow_tag_d2::<SRC_ON>(entry, tag, dst, shape_changed, slot_d2, d2_prio_mask);
+    }
+
+    /// Outlined dispatcher for secondary/complex edge tags so `fire_slot_prios` stays
+    /// ultra-compact (~5 KB) in L1 I-cache with zero code duplication across `fp < 0` and loops!
+    #[inline(never)]
+    fn notify_slow_tag_d2<const SRC_ON: bool>(
+        &mut self,
+        entry: u32,
+        tag: u32,
+        dst: u32,
+        shape_changed: bool,
+        slot_d2: usize,
+        d2_prio_mask: &mut u8,
+    ) {
+        let fast_ptr = self.topo.fast_nodes.as_ptr();
+        let hot_ptr = self.topo.hot_nodes.as_ptr();
+        let rear_ptr = self.topo.rear_edges_packed.as_ptr();
+        let d_idx = dst as usize;
+        let mut sched_entry = entry;
+
+        let sched_prio: usize = match tag {
+            TAG_FAST_COMP_MULTI => {
+                if self.is_scheduled(d_idx) {
+                    return;
+                }
+                let p1 = self.comparator_needs_schedule(d_idx);
+                if p1 == 0 {
+                    return;
+                }
+                (p1 - 1) as usize
+            }
+            TAG_FAST_COMP_1R | TAG_COMP_1R_REAR | TAG_COMP_1R_SIDE => {
+                if self.is_scheduled(d_idx) {
+                    return;
+                }
+                let hn = unsafe { *hot_ptr.add(d_idx) };
+                let m = hn.meta;
+                let re = hn.rear_ref;
+                let mut want = (unsafe { *self.state.get_unchecked((re >> 4) as usize) } & 15)
+                    .saturating_sub((re & 15) as u8);
+                if want > 0 {
+                    let mut side = ((m >> 12) & 15) as u8;
+                    if (m >> 24) != 0 {
+                        let se = hn.side_ref;
+                        let s = (unsafe { *self.state.get_unchecked((se >> 4) as usize) } & 15)
+                            .saturating_sub((se & 15) as u8);
+                        side = side.max(s);
+                    }
+                    if (m & META_SUBTRACT_BIT) != 0 {
+                        want = want.saturating_sub(side);
+                    } else if side > want {
+                        want = 0;
+                    }
+                }
+                let cur = unsafe { *self.state.get_unchecked(d_idx) } & 15;
+                if want == cur {
+                    return;
+                }
+                sched_entry = (TAG_FAST_COMP_1R << TAG_SHIFT) | dst;
+                if (m & META_PRIO_BIT) != 0 {
+                    PRIO_HIGH
+                } else {
+                    PRIO_NORMAL
+                }
+            }
+            TAG_FAST_REP_ANALOG_D2 => {
+                let st = unsafe { *self.state.get_unchecked(d_idx) };
+                if (st & 16) != 0 {
+                    return;
+                }
+                let cur_on = st != 0;
+                if (SRC_ON && shape_changed && cur_on)
+                    || (!SRC_ON && !cur_on)
+                    || self.is_scheduled(d_idx)
+                {
+                    return;
+                }
+                let hn = unsafe { *hot_ptr.add(d_idx) };
+                let should_on = self.eval_rear_bool(d_idx, &hn);
+                if should_on == cur_on {
+                    return;
+                }
+                if (hn.meta & META_PRIO_BIT) != 0 {
+                    PRIO_EXTREMELY_HIGH
+                } else if cur_on {
+                    PRIO_VERY_HIGH
+                } else {
+                    PRIO_HIGH
+                }
+            }
+            TAG_FAST_TORCH_ANALOG => {
+                let lit = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                if (SRC_ON && shape_changed && !lit)
+                    || (!SRC_ON && lit)
+                    || self.is_scheduled(d_idx)
+                {
+                    return;
+                }
+                let hn = unsafe { *hot_ptr.add(d_idx) };
+                let powered = self.eval_rear_bool(d_idx, &hn);
+                if lit != powered {
+                    return;
+                }
+                PRIO_NORMAL
+            }
+            TAG_REP_SIDE_LOCK1 => {
+                if SRC_ON {
+                    unsafe {
+                        *self.state.get_unchecked_mut(d_idx) |= 16;
+                    }
+                    return;
+                }
+                let st = unsafe { *self.state.get_unchecked(d_idx) } & 15;
+                unsafe {
+                    *self.state.get_unchecked_mut(d_idx) = st;
+                }
+                if self.is_scheduled(d_idx) {
+                    return;
+                }
+                let hn = unsafe { *hot_ptr.add(d_idx) };
+                let cur_on = st != 0;
+                if self.eval_rear_bool(d_idx, &hn) == cur_on {
+                    return;
+                }
+                let base_tag = u32::from(unsafe { *self.topo.node_tag.get_unchecked(d_idx) });
+                sched_entry = (base_tag << TAG_SHIFT) | dst;
+                if (hn.meta & META_PRIO_BIT) != 0 {
+                    PRIO_EXTREMELY_HIGH
+                } else if cur_on {
+                    PRIO_VERY_HIGH
+                } else {
+                    PRIO_HIGH
+                }
+            }
+            TAG_FAST_OR2_REP => {
+                if unsafe { *self.state.get_unchecked(d_idx) } != 15 || self.is_scheduled(d_idx) {
+                    return;
+                }
+                let start = unsafe { (*fast_ptr.add(d_idx)).rear_ref } as usize;
+                let e0 = (unsafe { *rear_ptr.add(start) } >> 4) as usize;
+                let e1 = (unsafe { *rear_ptr.add(start + 1) } >> 4) as usize;
+                if ((unsafe { *self.state.get_unchecked(e0) }
+                    | unsafe { *self.state.get_unchecked(e1) })
+                    & 15)
+                    != 0
+                {
+                    return;
+                }
+                PRIO_VERY_HIGH
+            }
+            TAG_FAST_NOR2_TORCH => {
+                if unsafe { *self.state.get_unchecked(d_idx) } != 0 || self.is_scheduled(d_idx) {
+                    return;
+                }
+                let start = unsafe { (*fast_ptr.add(d_idx)).rear_ref } as usize;
+                let e0 = (unsafe { *rear_ptr.add(start) } >> 4) as usize;
+                let e1 = (unsafe { *rear_ptr.add(start + 1) } >> 4) as usize;
+                if ((unsafe { *self.state.get_unchecked(e0) }
+                    | unsafe { *self.state.get_unchecked(e1) })
+                    & 15)
+                    != 0
+                {
+                    return;
+                }
+                PRIO_NORMAL
+            }
+            TAG_FAST_OR_N_REP => {
+                if unsafe { *self.state.get_unchecked(d_idx) } != 15 || self.is_scheduled(d_idx) {
+                    return;
+                }
+                let hn = unsafe { *hot_ptr.add(d_idx) };
+                if self.eval_rear_digital_any(d_idx, &hn) {
+                    return;
+                }
+                PRIO_VERY_HIGH
+            }
+            TAG_FAST_NOR_N_TORCH => {
+                if unsafe { *self.state.get_unchecked(d_idx) } != 0 || self.is_scheduled(d_idx) {
+                    return;
+                }
+                let hn = unsafe { *hot_ptr.add(d_idx) };
+                if self.eval_rear_digital_any(d_idx, &hn) {
+                    return;
+                }
+                PRIO_NORMAL
+            }
+            TAG_LOCK_BANK => {
+                self.notify_lock_bank::<SRC_ON>(dst);
+                return;
+            }
+            TAG_BCAST_BANK => {
+                self.notify_vec_bank_bcast::<SRC_ON>(dst, slot_d2, d2_prio_mask);
+                return;
+            }
+            _ => {
+                if shape_changed {
+                    self.on_neighbor_changed_ext::<true>(dst);
+                } else {
+                    self.on_neighbor_changed_ext::<false>(dst);
+                }
+                return;
+            }
+        };
+        self.wheel.schedule_d2_cached(
+            &mut self.scheduled,
+            sched_entry,
+            slot_d2,
+            sched_prio,
+            d2_prio_mask,
+        );
     }
 
     #[inline(never)]
@@ -2735,38 +3149,76 @@ impl TickGraph {
         let hn = unsafe { *self.topo.hot_nodes.get_unchecked(d_idx) };
         let m = hn.meta;
         let cur = unsafe { *self.state.get_unchecked(d_idx) } & 15;
-        let rear = if (m & META_CONTAINER_BIT) != 0 {
-            let (c_dir, c_thr) = unsafe { *self.topo.containers.get_unchecked(d_idx) };
-            if c_dir < 16 {
-                c_dir
-            } else {
-                let r = self.eval_rear(d_idx, &hn);
-                if r < 15 && c_thr < 16 {
-                    c_thr
+        let subtract = (m & META_SUBTRACT_BIT) != 0;
+        let slen = m >> 24;
+        let sconst = ((m >> 12) & 15) as u8;
+        let no_cont = (m & META_CONTAINER_BIT) == 0;
+
+        let changed = if slen == 0 && no_cont {
+            // Fast Path 1: side is purely constant (`50%` of all `COMP_MULTI` calls!).
+            // Early-exit `eval_rear_capped` as soon as rear crosses the exact threshold.
+            if subtract {
+                if cur == 0 {
+                    sconst < 15 && self.eval_rear_capped(d_idx, &hn, sconst + 1) > sconst
                 } else {
-                    r
+                    let need = cur + sconst;
+                    self.eval_rear_capped(d_idx, &hn, need + 1) != need
                 }
-            }
-        } else {
-            self.eval_rear(d_idx, &hn)
-        };
-        let changed = if rear < cur {
-            true
-        } else if rear == 0 {
-            false
-        } else if (m & META_SUBTRACT_BIT) != 0 {
-            if cur == 0 {
-                self.eval_side_capped(d_idx, &hn, rear) < rear
+            } else if cur == 0 {
+                let thresh = sconst.max(1);
+                self.eval_rear_capped(d_idx, &hn, thresh) >= thresh
+            } else if cur < sconst {
+                true
             } else {
-                let need = rear - cur;
-                self.eval_side_capped(d_idx, &hn, need + 1) != need
+                self.eval_rear_capped(d_idx, &hn, cur + 1) != cur
             }
-        } else if cur == 0 {
-            self.eval_side_capped(d_idx, &hn, rear + 1) <= rear
-        } else if rear == cur {
-            self.eval_side_capped(d_idx, &hn, rear + 1) > rear
+        } else if cur == 0 && slen == 1 && no_cont {
+            // Fast Path 2: `cur == 0` with single side input — check side FIRST (1 load!).
+            // If `subtract && side == 15`, output is guaranteed 0 without scanning rear!
+            let se = hn.side_ref;
+            let s = (unsafe { *self.state.get_unchecked((se >> 4) as usize) } & 15)
+                .saturating_sub((se & 15) as u8);
+            let side = sconst.max(s);
+            if subtract {
+                side < 15 && self.eval_rear_capped(d_idx, &hn, side + 1) > side
+            } else {
+                let thresh = side.max(1);
+                self.eval_rear_capped(d_idx, &hn, thresh) >= thresh
+            }
         } else {
-            true
+            let rear = if !no_cont {
+                let (c_dir, c_thr) = unsafe { *self.topo.containers.get_unchecked(d_idx) };
+                if c_dir < 16 {
+                    c_dir
+                } else {
+                    let r = self.eval_rear(d_idx, &hn);
+                    if r < 15 && c_thr < 16 {
+                        c_thr
+                    } else {
+                        r
+                    }
+                }
+            } else {
+                self.eval_rear(d_idx, &hn)
+            };
+            if rear < cur {
+                true
+            } else if rear == 0 {
+                false
+            } else if subtract {
+                if cur == 0 {
+                    self.eval_side_capped(d_idx, &hn, rear) < rear
+                } else {
+                    let need = rear - cur;
+                    self.eval_side_capped(d_idx, &hn, need + 1) != need
+                }
+            } else if cur == 0 {
+                self.eval_side_capped(d_idx, &hn, rear + 1) <= rear
+            } else if rear == cur {
+                self.eval_side_capped(d_idx, &hn, rear + 1) > rear
+            } else {
+                true
+            }
         };
         if changed {
             if (m & META_PRIO_BIT) != 0 {
@@ -2838,24 +3290,76 @@ impl TickGraph {
         let delay = u64::from(bank.delay);
         let slot = ((self.tick + delay) as usize) & WHEEL_MASK;
         let rears_start = bank.rears_start as usize;
-        let mut offset = 0usize;
 
+        if bank.rear_len == 0 {
+            // General multi-input (`>= 3` rear inputs) lock bank: clear lock bits with
+            // 16-lane SIMD then evaluate `eval_rear_bool` per lane (lock path already
+            // ran `simd_or_16` with zero rear reads!).
+            simd_and_15(&mut self.state[base..base + len]);
+            for k in 0..len {
+                let d_idx = base + k;
+                if self.is_scheduled(d_idx) {
+                    continue;
+                }
+                let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                let hn = unsafe { *self.topo.hot_nodes.get_unchecked(d_idx) };
+                if self.eval_rear_bool(d_idx, &hn) != cur_on {
+                    let tag = u32::from(unsafe { *self.topo.node_tag.get_unchecked(d_idx) });
+                    let tagged = (tag << TAG_SHIFT) | (d_idx as u32);
+                    if bank.prioritize {
+                        self.schedule_slot_const::<PRIO_EXTREMELY_HIGH>(tagged, slot);
+                    } else if cur_on {
+                        self.schedule_slot_const::<PRIO_VERY_HIGH>(tagged, slot);
+                    } else {
+                        self.schedule_slot_const::<PRIO_HIGH>(tagged, slot);
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut offset = 0usize;
         while offset < len {
             let chunk_len = (len - offset).min(16);
             let st_base = base + offset;
             let diff_mask: u16 = if chunk_len == 16 {
-                if bank.rear_contiguous {
-                    let r_base = bank.rear_base as usize + offset;
-                    simd_unlock_and_diff_16_contiguous(&mut self.state, st_base, r_base)
+                if bank.rear_len == 1 {
+                    if bank.rear_contiguous {
+                        let r_base = bank.rear_base as usize + offset;
+                        simd_unlock_and_diff_16_contiguous(&mut self.state, st_base, r_base)
+                    } else {
+                        let mut rear_buf = [0u8; 16];
+                        let rears = unsafe {
+                            self.topo
+                                .lock_bank_rears
+                                .get_unchecked(rears_start + offset..rears_start + offset + 16)
+                        };
+                        for k in 0..16 {
+                            rear_buf[k] = unsafe { *self.state.get_unchecked(rears[k] as usize) };
+                        }
+                        simd_unlock_and_diff_16_buf(
+                            &mut self.state[st_base..st_base + 16],
+                            &rear_buf,
+                        )
+                    }
                 } else {
+                    // `rear_len == 2`: 16-lane OR2 SIMD unlock!
                     let mut rear_buf = [0u8; 16];
-                    let rears = unsafe {
+                    let r0s = unsafe {
                         self.topo
                             .lock_bank_rears
                             .get_unchecked(rears_start + offset..rears_start + offset + 16)
                     };
+                    let r1s = unsafe {
+                        self.topo.lock_bank_rears.get_unchecked(
+                            rears_start + len + offset..rears_start + len + offset + 16,
+                        )
+                    };
                     for k in 0..16 {
-                        rear_buf[k] = unsafe { *self.state.get_unchecked(rears[k] as usize) };
+                        rear_buf[k] = unsafe {
+                            *self.state.get_unchecked(r0s[k] as usize)
+                                | *self.state.get_unchecked(r1s[k] as usize)
+                        };
                     }
                     simd_unlock_and_diff_16_buf(&mut self.state[st_base..st_base + 16], &rear_buf)
                 }
@@ -2867,12 +3371,33 @@ impl TickGraph {
                     unsafe {
                         *self.state.get_unchecked_mut(d_idx) = cur_out;
                     }
-                    let r_idx = if bank.rear_contiguous {
-                        bank.rear_base as usize + offset + k
+                    let rear_on = if bank.rear_len == 1 {
+                        let r_idx = if bank.rear_contiguous {
+                            bank.rear_base as usize + offset + k
+                        } else {
+                            unsafe {
+                                *self.topo.lock_bank_rears.get_unchecked(rears_start + offset + k)
+                                    as usize
+                            }
+                        };
+                        (unsafe { *self.state.get_unchecked(r_idx) } & 15) != 0
                     } else {
-                        unsafe { *self.topo.lock_bank_rears.get_unchecked(rears_start + offset + k) as usize }
+                        let r0 = unsafe {
+                            *self.topo.lock_bank_rears.get_unchecked(rears_start + offset + k)
+                                as usize
+                        };
+                        let r1 = unsafe {
+                            *self
+                                .topo
+                                .lock_bank_rears
+                                .get_unchecked(rears_start + len + offset + k)
+                                as usize
+                        };
+                        ((unsafe {
+                            *self.state.get_unchecked(r0) | *self.state.get_unchecked(r1)
+                        }) & 15)
+                            != 0
                     };
-                    let rear_on = (unsafe { *self.state.get_unchecked(r_idx) } & 15) != 0;
                     if rear_on != (cur_out != 0) {
                         mask |= 1u16 << k;
                     }
@@ -3222,12 +3747,28 @@ impl TickGraph {
             let due_ptr = unsafe { self.wheel.data.as_ptr().add(base) };
             let mut updates = 0u64;
 
-            for k in 0..len {
+            let mut k = 0usize;
+            while k < len {
                 let entry = unsafe { *due_ptr.add(k) };
+                k += 1;
                 let tag = entry >> TAG_SHIFT;
+                if tag == TAG_VEC_BANK {
+                    let lane_mask = unsafe { *due_ptr.add(k) } as u16;
+                    k += 1;
+                    self.fire_vec_bank(
+                        entry & NODE_ID_MASK,
+                        lane_mask,
+                        slot_d2,
+                        &mut d2_prio_mask,
+                        &mut updates,
+                    );
+                    continue;
+                }
                 let id = entry & NODE_ID_MASK;
                 let idx = id as usize;
                 self.clear_scheduled(idx);
+                // Single 64-bit load fetches BOTH `rear_ref` AND `fanout_packed` together!
+                let fast_rec = unsafe { *fast_ptr.add(idx) };
 
                 // `notify`: 0 = none, 1 = off, 2 = on (shape changed), 3 = on (analog no-shape)
                 let notify: u8 = match tag {
@@ -3239,7 +3780,7 @@ impl TickGraph {
                         if (st_val & 16) != 0 {
                             0
                         } else {
-                            let src = (unsafe { (*fast_ptr.add(idx)).rear_ref } >> 4) as usize;
+                            let src = (fast_rec.rear_ref >> 4) as usize;
                             let should_on = (unsafe { *self.state.get_unchecked(src) } & 15) != 0;
                             if st_val != 0 && !should_on {
                                 unsafe {
@@ -3268,7 +3809,7 @@ impl TickGraph {
                         }
                     }
                     TAG_FAST_TORCH => {
-                        let src = (unsafe { (*fast_ptr.add(idx)).rear_ref } >> 4) as usize;
+                        let src = (fast_rec.rear_ref >> 4) as usize;
                         let powered = (unsafe { *self.state.get_unchecked(src) } & 15) != 0;
                         let st = unsafe { self.state.get_unchecked_mut(idx) };
                         let lit = *st != 0;
@@ -3339,8 +3880,59 @@ impl TickGraph {
                             }
                         }
                     }
+                    TAG_FAST_OR_REP_RC => {
+                        let st_val = unsafe { *self.state.get_unchecked(idx) };
+                        if (st_val & 16) != 0 {
+                            0
+                        } else {
+                            let should_on = unsafe { *self.or_count.get_unchecked(idx) } != 0;
+                            let powered = st_val != 0;
+                            if powered && !should_on {
+                                unsafe {
+                                    *self.state.get_unchecked_mut(idx) = 0;
+                                }
+                                updates += 1;
+                                1
+                            } else if !powered {
+                                unsafe {
+                                    *self.state.get_unchecked_mut(idx) = 15;
+                                }
+                                updates += 1;
+                                if !should_on {
+                                    self.wheel.schedule_d2_cached(
+                                        &mut self.scheduled,
+                                        entry,
+                                        slot_d2,
+                                        PRIO_VERY_HIGH,
+                                        &mut d2_prio_mask,
+                                    );
+                                }
+                                2
+                            } else {
+                                0
+                            }
+                        }
+                    }
+                    TAG_FAST_NOR_TORCH_RC => {
+                        let powered = unsafe { *self.or_count.get_unchecked(idx) } != 0;
+                        let st = unsafe { self.state.get_unchecked_mut(idx) };
+                        let lit = *st != 0;
+                        if lit == powered {
+                            if powered {
+                                *st = 0;
+                                updates += 1;
+                                1
+                            } else {
+                                *st = 15;
+                                updates += 1;
+                                2
+                            }
+                        } else {
+                            0
+                        }
+                    }
                     TAG_FAST_OR2_REP => {
-                        let start = unsafe { (*fast_ptr.add(idx)).rear_ref } as usize;
+                        let start = fast_rec.rear_ref as usize;
                         let e0 = (unsafe { *rear_ptr.add(start) } >> 4) as usize;
                         let e1 = (unsafe { *rear_ptr.add(start + 1) } >> 4) as usize;
                         let should_on = ((unsafe { *self.state.get_unchecked(e0) }
@@ -3371,7 +3963,7 @@ impl TickGraph {
                         }
                     }
                     TAG_FAST_NOR2_TORCH => {
-                        let start = unsafe { (*fast_ptr.add(idx)).rear_ref } as usize;
+                        let start = fast_rec.rear_ref as usize;
                         let e0 = (unsafe { *rear_ptr.add(start) } >> 4) as usize;
                         let e1 = (unsafe { *rear_ptr.add(start + 1) } >> 4) as usize;
                         let powered = ((unsafe { *self.state.get_unchecked(e0) }
@@ -3466,6 +4058,8 @@ impl TickGraph {
                             unsafe {
                                 *self.state.get_unchecked_mut(idx) = want;
                             }
+                            self.last_src_old = cur;
+                            self.last_src_new = want;
                             updates += 1;
                             if want > 0 {
                                 if cur == 0 { 2 } else { 3 }
@@ -3484,6 +4078,8 @@ impl TickGraph {
                             unsafe {
                                 *self.state.get_unchecked_mut(idx) = want;
                             }
+                            self.last_src_old = cur;
+                            self.last_src_new = want;
                             updates += 1;
                             if want > 0 {
                                 if cur == 0 { 2 } else { 3 }
@@ -3499,9 +4095,21 @@ impl TickGraph {
 
                 if notify != 0 {
                     if notify == 1 {
-                        self.notify_fanout_d2::<false>(id, true, slot_d2, &mut d2_prio_mask);
+                        self.notify_fanout_packed_d2::<false>(
+                            idx,
+                            fast_rec.fanout_packed,
+                            true,
+                            slot_d2,
+                            &mut d2_prio_mask,
+                        );
                     } else {
-                        self.notify_fanout_d2::<true>(id, notify == 2, slot_d2, &mut d2_prio_mask);
+                        self.notify_fanout_packed_d2::<true>(
+                            idx,
+                            fast_rec.fanout_packed,
+                            notify == 2,
+                            slot_d2,
+                            &mut d2_prio_mask,
+                        );
                     }
                 }
             }
@@ -3516,6 +4124,264 @@ impl TickGraph {
         }
         if !self.wheel.retired.is_empty() {
             self.wheel.retired.clear();
+        }
+    }
+
+    #[inline(always)]
+    fn eval_vec_src_mask(&self, mode: u8, src: u32, len: usize, len_mask: u16) -> u16 {
+        match mode {
+            VSRC_CONTIG => {
+                simd_nonzero_mask_16(unsafe { self.state.as_ptr().add(src as usize) }) & len_mask
+            }
+            VSRC_BCAST => {
+                if (unsafe { *self.state.get_unchecked(src as usize) } & 15) != 0 {
+                    len_mask
+                } else {
+                    0
+                }
+            }
+            _ => {
+                let rears = unsafe {
+                    self.topo
+                        .vec_bank_rears
+                        .get_unchecked(src as usize..src as usize + len)
+                };
+                let mut mask = 0u16;
+                for (k, &r) in rears.iter().enumerate() {
+                    if (unsafe { *self.state.get_unchecked(r as usize) } & 15) != 0 {
+                        mask |= 1u16 << k;
+                    }
+                }
+                mask
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval_vec_bank_inputs(&self, bank: &VecBank) -> u16 {
+        let len = bank.len as usize;
+        let lm = bank.len_mask;
+        let m0 = self.eval_vec_src_mask((bank.flags >> 3) & 3, bank.src0, len, lm);
+        if (bank.flags & 3) >= VB_REP2 {
+            let m1 = self.eval_vec_src_mask((bank.flags >> 5) & 3, bank.src1, len, lm);
+            m0 | m1
+        } else {
+            m0
+        }
+    }
+
+    #[inline(never)]
+    fn notify_vec_bank_bcast<const SRC_ON: bool>(
+        &mut self,
+        bank_id: u32,
+        slot_d2: usize,
+        d2_prio_mask: &mut u8,
+    ) {
+        let bank = unsafe { *self.topo.vec_banks.get_unchecked(bank_id as usize) };
+        let (rising, falling) = if SRC_ON {
+            (bank.len_mask, 0u16)
+        } else {
+            (0u16, bank.len_mask)
+        };
+        self.notify_vec_bank_masks(bank_id, bank, rising, falling, slot_d2, d2_prio_mask);
+    }
+
+    #[inline(always)]
+    fn notify_vec_bank_masks(
+        &mut self,
+        bank_id: u32,
+        bank: VecBank,
+        rising_mask: u16,
+        falling_mask: u16,
+        slot_d2: usize,
+        d2_prio_mask: &mut u8,
+    ) {
+        let src_changed = (rising_mask | falling_mask) & bank.len_mask;
+        if src_changed == 0 {
+            return;
+        }
+        let sw = unsafe { *self.scheduled.get_unchecked(bank.sched_word as usize) };
+        let pend = ((sw >> bank.sched_shift) as u16) & bank.len_mask;
+        let cand = src_changed & !pend;
+        if cand == 0 {
+            return;
+        }
+        let cur_mask =
+            simd_nonzero_mask_16(unsafe { self.state.as_ptr().add(bank.base as usize) })
+                & bank.len_mask;
+        let kind = bank.flags & 3;
+        let (sched_on, sched_off): (u16, u16) = match kind {
+            VB_REP1 => (cand & rising_mask & !cur_mask, cand & falling_mask & cur_mask),
+            VB_TORCH1 => (cand & falling_mask & !cur_mask, cand & rising_mask & cur_mask),
+            VB_REP2 => {
+                let s_on = cand & rising_mask & !cur_mask;
+                let fall_cand = cand & falling_mask & cur_mask;
+                let s_off = if fall_cand != 0 {
+                    fall_cand & !self.eval_vec_bank_inputs(&bank)
+                } else {
+                    0
+                };
+                (s_on, s_off)
+            }
+            _ => {
+                // VB_TORCH2
+                let s_off = cand & rising_mask & cur_mask;
+                let fall_cand = cand & falling_mask & !cur_mask;
+                let s_on = if fall_cand != 0 {
+                    fall_cand & !self.eval_vec_bank_inputs(&bank)
+                } else {
+                    0
+                };
+                (s_on, s_off)
+            }
+        };
+        let all_sched = sched_on | sched_off;
+        if all_sched == 0 {
+            return;
+        }
+        unsafe {
+            *self.scheduled.get_unchecked_mut(bank.sched_word as usize) |=
+                u64::from(all_sched) << bank.sched_shift;
+        }
+        if kind == VB_TORCH1 || kind == VB_TORCH2 {
+            self.wheel
+                .push_vec_bank_d2(bank_id, all_sched, slot_d2, PRIO_NORMAL, d2_prio_mask);
+        } else if (bank.flags & 4) != 0 {
+            self.wheel.push_vec_bank_d2(
+                bank_id,
+                all_sched,
+                slot_d2,
+                PRIO_EXTREMELY_HIGH,
+                d2_prio_mask,
+            );
+        } else {
+            if sched_off != 0 {
+                self.wheel.push_vec_bank_d2(
+                    bank_id,
+                    sched_off,
+                    slot_d2,
+                    PRIO_VERY_HIGH,
+                    d2_prio_mask,
+                );
+            }
+            if sched_on != 0 {
+                self.wheel
+                    .push_vec_bank_d2(bank_id, sched_on, slot_d2, PRIO_HIGH, d2_prio_mask);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn fire_vec_bank(
+        &mut self,
+        bank_id: u32,
+        lane_mask: u16,
+        slot_d2: usize,
+        d2_prio_mask: &mut u8,
+        updates: &mut u64,
+    ) {
+        let bank = unsafe { *self.topo.vec_banks.get_unchecked(bank_id as usize) };
+        // Clear pending bits for all firing lanes in 1 instruction.
+        unsafe {
+            *self.scheduled.get_unchecked_mut(bank.sched_word as usize) &=
+                !(u64::from(lane_mask) << bank.sched_shift);
+        }
+        let base = bank.base as usize;
+        let len = bank.len as usize;
+        let cur_mask =
+            simd_nonzero_mask_16(unsafe { self.state.as_ptr().add(base) }) & bank.len_mask;
+        let in_mask = self.eval_vec_bank_inputs(&bank);
+        let kind = bank.flags & 3;
+
+        let (rising, falling, resched): (u16, u16, u16) =
+            if kind == VB_TORCH1 || kind == VB_TORCH2 {
+                let want_on = !in_mask & bank.len_mask;
+                (
+                    lane_mask & !cur_mask & want_on,
+                    lane_mask & cur_mask & !want_on,
+                    0,
+                )
+            } else {
+                let was_off = lane_mask & !cur_mask;
+                (
+                    was_off,
+                    lane_mask & cur_mask & !in_mask,
+                    was_off & !in_mask,
+                )
+            };
+
+        let changed = rising | falling;
+        if changed == 0 {
+            return;
+        }
+        *updates += u64::from(changed.count_ones());
+
+        // Write updated lane outputs into `self.state[base..base+len]`.
+        let new_on = (cur_mask | rising) & !falling;
+        if len == 16 {
+            simd_write_16_mask(unsafe { self.state.as_mut_ptr().add(base) }, new_on);
+        } else if len == 8 {
+            simd_write_8_mask(unsafe { self.state.as_mut_ptr().add(base) }, new_on as u8);
+        } else {
+            let mut m = changed;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                unsafe {
+                    *self.state.get_unchecked_mut(base + k) =
+                        if ((rising >> k) & 1) != 0 { 15 } else { 0 };
+                }
+            }
+        }
+
+        // Repeater short-pulse self-reschedule (`!powered && !should_on`).
+        if resched != 0 {
+            unsafe {
+                *self.scheduled.get_unchecked_mut(bank.sched_word as usize) |=
+                    u64::from(resched) << bank.sched_shift;
+            }
+            self.wheel
+                .push_vec_bank_d2(bank_id, resched, slot_d2, PRIO_VERY_HIGH, d2_prio_mask);
+        }
+
+        // 1. Propagate 1-to-1 vector edges (`VecBank A -> VecBank B`) in SIMD!
+        let e_start = bank.edges_start as usize;
+        let e_end = e_start + usize::from(bank.edges_len);
+        for ei in e_start..e_end {
+            let edge = unsafe { *self.topo.vec_bank_edges.get_unchecked(ei) };
+            let r = rising & edge.lane_mask;
+            let f = falling & edge.lane_mask;
+            if (r | f) != 0 {
+                let dst_bank = unsafe { *self.topo.vec_banks.get_unchecked(edge.dst_bank as usize) };
+                self.notify_vec_bank_masks(
+                    edge.dst_bank,
+                    dst_bank,
+                    r,
+                    f,
+                    slot_d2,
+                    d2_prio_mask,
+                );
+            }
+        }
+
+        // 2. Propagate residual non-collapsed scalar fanouts only for changed lanes that have them!
+        let mut rem = changed & bank.scalar_fanout_mask;
+        if rem != 0 {
+            let res_base = bank.residual_base as usize;
+            let res_off_ptr = self.topo.vec_residual_offsets.as_ptr();
+            let res_fan_ptr = self.topo.vec_residual_fanout.as_ptr();
+            while rem != 0 {
+                let k = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let s = unsafe { *res_off_ptr.add(res_base + k) } as usize;
+                let e = unsafe { *res_off_ptr.add(res_base + k + 1) } as usize;
+                let ptr = unsafe { res_fan_ptr.add(s) };
+                if ((rising >> k) & 1) != 0 {
+                    self.notify_slice_d2::<true>(ptr, e - s, true, slot_d2, d2_prio_mask);
+                } else {
+                    self.notify_slice_d2::<false>(ptr, e - s, true, slot_d2, d2_prio_mask);
+                }
+            }
         }
     }
 
@@ -3581,6 +4447,8 @@ impl TickGraph {
                     unsafe {
                         *self.state.get_unchecked_mut(idx) = want;
                     }
+                    self.last_src_old = cur;
+                    self.last_src_new = want;
                     *updates += 1;
                     if want > 0 {
                         if cur == 0 { 2 } else { 3 }
@@ -6389,15 +7257,16 @@ fn extract_tick_graph_with_exclusions(
                 container_direct,
                 container_through,
             } => {
-                let has_c = container_direct.is_some() || container_through.is_some();
+                // Direct container signal unconditionally overrides rear redstone in vanilla,
+                // so fold `container_direct` directly into `HotNode.meta.rear_const` with
+                // `rear_len = 0` and `META_CONTAINER_BIT = 0` (eliminates `containers[]` load
+                // and `eval_rear` completely for ROM/barrel comparators!).
+                let has_c = container_direct.is_none() && container_through.is_some();
                 if has_c {
                     if containers.is_empty() {
                         containers.resize(n_active, (255u8, 255u8));
                     }
-                    containers[new_idx] = (
-                        container_direct.unwrap_or(255),
-                        container_through.unwrap_or(255),
-                    );
+                    containers[new_idx] = (255u8, container_through.unwrap_or(255));
                 }
                 (KIND_COMPARATOR, prioritize, subtract, has_c, 0, 0u32)
             }
@@ -6492,6 +7361,13 @@ fn extract_tick_graph_with_exclusions(
             side_len
         };
 
+        let (eff_rear_const, eff_rlen_field) = match rn.kind {
+            TickNodeKind::Comparator {
+                container_direct: Some(c_dir),
+                ..
+            } => (c_dir, 0u32),
+            _ => (rn.rear_const, rlen_field),
+        };
         let meta = if chain_idx_opt.is_some() {
             kind_code
                 | if prio { META_PRIO_BIT } else { 0 }
@@ -6509,9 +7385,9 @@ fn extract_tick_graph_with_exclusions(
                 | if sub { META_SUBTRACT_BIT } else { 0 }
                 | if has_c { META_CONTAINER_BIT } else { 0 }
                 | (param_bits << 6)
-                | (u32::from(rn.rear_const & 15) << 8)
+                | (u32::from(eff_rear_const & 15) << 8)
                 | (u32::from(rn.side_const & 15) << 12)
-                | (rlen_field << 16)
+                | (eff_rlen_field << 16)
                 | (slen_field << 24)
         };
 
@@ -6620,8 +7496,8 @@ fn extract_tick_graph_with_exclusions(
     }
 
     let (
-        node_tag,
-        fanout_tagged,
+        mut node_tag,
+        mut fanout_tagged,
         lock_banks,
         lock_bank_rears,
         rear_bank_groups,
@@ -6635,9 +7511,24 @@ fn extract_tick_graph_with_exclusions(
         &external_nodes,
         &initial_state,
     );
+    let mut empty_residual: Vec<u32> = Vec::new();
+    let (initial_or_count, analog_rc_edges) = promote_or_refcounts(
+        &nodes,
+        &rear_edges,
+        &side_edges,
+        &hot_nodes,
+        &external_nodes,
+        &initial_state,
+        &[],
+        &mut node_tag,
+        &mut fanout_tagged,
+        &mut empty_residual,
+    );
 
-    let fast_nodes = build_fast_nodes(&hot_nodes, n_active);
+    let fast_nodes = build_fast_nodes(&hot_nodes, &fanout_tagged, n_active);
+    initial_state.resize(n_active + 16, 0);
     let state = initial_state.clone();
+    let or_count = initial_or_count.clone();
     let bank_unlocked_bits = init_bank_unlocked_bits(&lock_banks, &state);
     let chains = initial_chains.clone();
     let scheduled = vec![0u64; n_active.div_ceil(64).max(1)];
@@ -6653,10 +7544,17 @@ fn extract_tick_graph_with_exclusions(
         lock_bank_rears,
         rear_bank_groups,
         rear_bank_entries,
+        vec_banks: Vec::new(),
+        vec_bank_rears: Vec::new(),
+        vec_bank_edges: Vec::new(),
+        vec_residual_offsets: Vec::new(),
+        vec_residual_fanout: Vec::new(),
         containers,
         overflow_rear_len,
         overflow_side_len,
         initial_state,
+        initial_or_count,
+        analog_rc_edges,
         nodes,
         rear_edges,
         side_edges,
@@ -6680,31 +7578,35 @@ fn extract_tick_graph_with_exclusions(
         topo,
         tick: 0,
         state,
+        or_count,
         scheduled,
         wheel: TickWheel::new(),
         chains,
         bank_unlocked_bits,
+        last_src_old: 0,
+        last_src_new: 0,
         total_updates: 0,
     };
 
-    // Automatically pack >=4-wide shared-lock repeater banks contiguously at compile time
-    // so Auto-SLP 16-lane NEON/SSE2 `TAG_LOCK_BANK` activates on EVERY circuit (including
-    // quiescent CPUs/RAM/register files) without needing `optimize_hot_layout`!
+    // Automatically pack >=4-wide shared-lock repeater banks and 4..=16-wide pure-digital
+    // datapath `VecBank`s contiguously at compile time so Auto-SLP 16-lane NEON/SSE2
+    // activates on EVERY circuit without needing `optimize_hot_layout`!
     if n_active >= 4 {
         let base_order: Vec<u32> = (0..n_active as u32).collect();
-        let grouped = group_lock_banks_in_order(
+        let (grouped, vec_spans) = group_slp_banks_in_order(
             base_order,
             &tg.topo.nodes,
             &tg.topo.rear_edges,
             &tg.topo.side_edges,
+            &tg.topo.fanout,
             &tg.topo.external_nodes,
         );
-        if grouped.iter().enumerate().any(|(i, &old)| old as usize != i) {
+        if !vec_spans.is_empty() || grouped.iter().enumerate().any(|(i, &old)| old as usize != i) {
             let mut remap = vec![0u32; n_active];
             for (new_id, &old_id) in grouped.iter().enumerate() {
                 remap[old_id as usize] = new_id as u32;
             }
-            tg = tg.rebuild_with_order(&grouped);
+            tg = tg.rebuild_with_order_and_vec_banks(&grouped, &vec_spans);
             for spec in &mut dyn_in_specs {
                 spec.node_id = remap[spec.node_id as usize];
             }
@@ -6714,15 +7616,56 @@ fn extract_tick_graph_with_exclusions(
     Ok((tg, dyn_in_specs))
 }
 
-/// Reorder `order` so any Auto-SLP SIMD lock bank (`>= 4` lockable 1-input pure-digital
-/// repeaters sharing one `(side_src, delay, prioritize)`) occupies contiguous node IDs.
-pub(crate) fn group_lock_banks_in_order(
+#[inline]
+fn vec_bank_sig(
+    id: usize,
+    nodes: &[TickNode],
+    rear_edges: &[TickEdge],
+    external_nodes: &[bool],
+) -> Option<(u8, bool)> {
+    if external_nodes.get(id).copied().unwrap_or(false) {
+        return None;
+    }
+    let n = &nodes[id];
+    if n.side_len != 0 || n.rear_const != 0 || n.side_const != 0 {
+        return None;
+    }
+    let (vb_kind, prio) = match (n.kind, n.rear_len) {
+        (TickNodeKind::Repeater { delay: 2, prioritize }, 1) => (VB_REP1, prioritize),
+        (TickNodeKind::Torch, 1) => (VB_TORCH1, false),
+        (TickNodeKind::Repeater { delay: 2, prioritize }, 2) => (VB_REP2, prioritize),
+        (TickNodeKind::Torch, 2) => (VB_TORCH2, false),
+        _ => return None,
+    };
+    let rs = n.rear_start as usize;
+    let re_slice = &rear_edges[rs..rs + n.rear_len as usize];
+    for &e in re_slice {
+        if e.loss != 0
+            && (external_nodes.get(e.src as usize).copied().unwrap_or(false)
+                || matches!(
+                    nodes[e.src as usize].kind,
+                    TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
+                ))
+        {
+            return None;
+        }
+    }
+    Some((vb_kind, prio))
+}
+
+/// Reorder `order` so both Auto-SLP SIMD `LockBank`s (`>= 4` lockable repeaters sharing
+/// `(side_src, delay, prioritize, rear_len_bucket)`) and 4..=16-wide pure-digital datapath
+/// `VecBank`s occupy contiguous node IDs, with every `VecBank` aligned within a single
+/// 64-node `scheduled` word (zero dummy nodes!).
+pub(crate) fn group_slp_banks_in_order(
     order: Vec<u32>,
     nodes: &[TickNode],
     rear_edges: &[TickEdge],
     side_edges: &[TickEdge],
+    fanout: &[u32],
     external_nodes: &[bool],
-) -> Vec<u32> {
+) -> (Vec<u32>, Vec<(u32, u8)>) {
+    let n = nodes.len();
     let is_digital_edge = |e: TickEdge| -> bool {
         e.loss == 0
             || (!external_nodes.get(e.src as usize).copied().unwrap_or(false)
@@ -6731,64 +7674,624 @@ pub(crate) fn group_lock_banks_in_order(
                     TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
                 ))
     };
-    let mut pos_in_order = vec![0u32; nodes.len()];
+    let mut pos_in_order = vec![0u32; n];
     for (p, &id) in order.iter().enumerate() {
         pos_in_order[id as usize] = p as u32;
     }
-    let mut bank_groups: FxHashMap<(u32, u8, bool), Vec<(u32, u32)>> =
+
+    // 1. Reserve all Auto-SLP `LockBank`s first.
+    type LockGroupKey = (u32, u8, bool, u8);
+    let mut lock_groups: FxHashMap<LockGroupKey, Vec<(u32, u32)>> =
         FxHashMap::with_hasher(FxBuildHasher);
     for &id in &order {
-        let n = &nodes[id as usize];
-        if let TickNodeKind::Repeater { delay, prioritize } = n.kind {
-            if n.rear_len == 1 && n.side_len == 1 && n.rear_const == 0 && n.side_const == 0 {
-                let re = rear_edges[n.rear_start as usize];
-                let se = side_edges[n.side_start as usize];
-                if re.src != se.src && is_digital_edge(re) && is_digital_edge(se) {
-                    bank_groups
-                        .entry((se.src, delay, prioritize))
+        let nd = &nodes[id as usize];
+        if let TickNodeKind::Repeater { delay, prioritize } = nd.kind {
+            if nd.rear_len >= 1 && nd.side_len == 1 && nd.rear_const == 0 && nd.side_const == 0 {
+                let se = side_edges[nd.side_start as usize];
+                let rs = nd.rear_start as usize;
+                let re_slice = &rear_edges[rs..rs + nd.rear_len as usize];
+                if is_digital_edge(se)
+                    && re_slice
+                        .iter()
+                        .all(|&re| re.src != se.src && is_digital_edge(re))
+                {
+                    let r_bucket = if nd.rear_len <= 2 { nd.rear_len as u8 } else { 0u8 };
+                    lock_groups
+                        .entry((se.src, delay, prioritize, r_bucket))
                         .or_default()
-                        .push((pos_in_order[re.src as usize], id));
+                        .push((pos_in_order[re_slice[0].src as usize], id));
                 }
             }
         }
     }
-    let mut member_bank: FxHashMap<u32, usize> = FxHashMap::with_hasher(FxBuildHasher);
-    let mut banks_sorted: Vec<Vec<u32>> = Vec::new();
-    for mut members in bank_groups.into_values() {
+    let mut assigned = vec![false; n];
+    let mut lock_banks_sorted: Vec<Vec<u32>> = Vec::new();
+    for mut members in lock_groups.into_values() {
         if members.len() >= 4 {
             members.sort_unstable_by_key(|&(r_ord, id)| (r_ord, id));
-            let b_idx = banks_sorted.len();
             let ids: Vec<u32> = members.into_iter().map(|(_, id)| id).collect();
             for &id in &ids {
-                member_bank.insert(id, b_idx);
+                assigned[id as usize] = true;
             }
-            banks_sorted.push(ids);
+            lock_banks_sorted.push(ids);
         }
     }
-    if banks_sorted.is_empty() {
-        return order;
+
+    // Helper: verify a candidate `VecBank` is an independent set (zero internal edges)
+    // and no two lanes share an immediate 0-tick target (Lamp/Bulb/NoteBlock/Trapdoor/Observer/Wall/WireProbe).
+    let is_valid_vec_bank = |members: &[u32]| -> bool {
+        if members.len() < 4 || members.len() > 16 {
+            return false;
+        }
+        let mut imm_targets: FxHashSet<u32> = FxHashSet::with_hasher(FxBuildHasher);
+        for &m in members {
+            let nd = &nodes[m as usize];
+            let fs = nd.fanout_start as usize;
+            let fe = fs + nd.fanout_len as usize;
+            for &d in &fanout[fs..fe] {
+                if members.contains(&d) {
+                    return false;
+                }
+                if !matches!(
+                    nodes[d as usize].kind,
+                    TickNodeKind::Repeater { .. }
+                        | TickNodeKind::Torch
+                        | TickNodeKind::Comparator { .. }
+                        | TickNodeKind::DelayChain { .. }
+                ) && !imm_targets.insert(d)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // 2. Discover 4..=16-wide pure-digital `VecBank`s reachable from Broadcast entry points
+    //    (keeping purely-scalar datapaths in their optimal BFS cache locality order!).
+    let mut vec_groups: Vec<Vec<u32>> = Vec::new();
+    let mut seed_queue: VecDeque<Vec<u32>> = VecDeque::new();
+
+    // Seed A: Broadcast banks (src -> >= 4 unassigned targets of identical `(vb_kind, prio)`).
+    let mut bcast_cands: Vec<(usize, Vec<u32>)> = Vec::new();
+    for s in 0..n {
+        let nd = &nodes[s];
+        let fs = nd.fanout_start as usize;
+        let fe = fs + nd.fanout_len as usize;
+        if fe - fs < 4 {
+            continue;
+        }
+        let mut by_sig: FxHashMap<(u8, bool), Vec<u32>> = FxHashMap::with_hasher(FxBuildHasher);
+        for &d in &fanout[fs..fe] {
+            if assigned[d as usize] {
+                continue;
+            }
+            if let Some(sig) = vec_bank_sig(d as usize, nodes, rear_edges, external_nodes) {
+                by_sig.entry(sig).or_default().push(d);
+            }
+        }
+        for (_, members) in by_sig {
+            if members.len() >= 4 {
+                bcast_cands.push((members.len(), members));
+            }
+        }
     }
-    let mut emitted_bank = vec![false; banks_sorted.len()];
-    let mut grouped = Vec::with_capacity(order.len());
-    for id in order {
-        if let Some(&b_idx) = member_bank.get(&id) {
-            if !emitted_bank[b_idx] {
-                emitted_bank[b_idx] = true;
-                grouped.extend_from_slice(&banks_sorted[b_idx]);
+    bcast_cands.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (_, raw) in bcast_cands {
+        let members: Vec<u32> = raw.into_iter().filter(|&m| !assigned[m as usize]).collect();
+        for chunk in members.chunks(16) {
+            if is_valid_vec_bank(chunk) {
+                for &m in chunk {
+                    assigned[m as usize] = true;
+                }
+                let v = chunk.to_vec();
+                seed_queue.push_back(v.clone());
+                vec_groups.push(v);
+            }
+        }
+    }
+
+    // Seed B: BFS 1-to-1 Forward & Backward Datapath Propagation (preserving lane alignment!).
+    while let Some(lanes) = seed_queue.pop_front() {
+        if lanes.len() < 4 {
+            continue;
+        }
+        // Forward
+        type LaneBuckets = Vec<(usize, Vec<u32>)>;
+        let mut sig_to_lanes: FxHashMap<(u8, bool), LaneBuckets> =
+            FxHashMap::with_hasher(FxBuildHasher);
+        for (k, &src) in lanes.iter().enumerate() {
+            let nd = &nodes[src as usize];
+            let fs = nd.fanout_start as usize;
+            let fe = fs + nd.fanout_len as usize;
+            let mut local: FxHashMap<(u8, bool), Vec<u32>> = FxHashMap::with_hasher(FxBuildHasher);
+            for &d in &fanout[fs..fe] {
+                if assigned[d as usize] {
+                    continue;
+                }
+                if let Some(sig) = vec_bank_sig(d as usize, nodes, rear_edges, external_nodes) {
+                    local.entry(sig).or_default().push(d);
+                }
+            }
+            for (sig, ds) in local {
+                sig_to_lanes.entry(sig).or_default().push((k, ds));
+            }
+        }
+        for (_, per_lane) in sig_to_lanes {
+            if per_lane.len() < 4 {
+                continue;
+            }
+            let max_slots = per_lane.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+            for slot in 0..max_slots {
+                let mut cand = Vec::with_capacity(per_lane.len());
+                for (_, v) in &per_lane {
+                    if slot < v.len() {
+                        let t = v[slot];
+                        if !assigned[t as usize] && !cand.contains(&t) {
+                            cand.push(t);
+                        }
+                    }
+                }
+                for chunk in cand.chunks(16) {
+                    if is_valid_vec_bank(chunk) {
+                        for &m in chunk {
+                            assigned[m as usize] = true;
+                        }
+                        let v = chunk.to_vec();
+                        seed_queue.push_back(v.clone());
+                        vec_groups.push(v);
+                    }
+                }
+            }
+        }
+        // Forward-only propagation from Broadcast-seeded banks so every `VecBank` is
+        // actually reachable from a vector entry point without scrambling scalar BFS locality!
+    }
+
+    if lock_banks_sorted.is_empty() && vec_groups.is_empty() {
+        return (order, Vec::new());
+    }
+
+    // 3. Emit final order keeping every `LockBank` contiguous and every `VecBank`
+    //    contained inside a single 64-node `scheduled` word (using unassigned scalars
+    //    to fill any 64-word boundary gaps — ZERO dummy nodes!).
+    // Tag each node: 0 = scalar, 1..=L = LockBank (idx = v - 1), -(V+1) = VecBank (idx = -v - 1).
+    let mut member_tag = vec![0i32; n];
+    for (bi, ids) in lock_banks_sorted.iter().enumerate() {
+        for &id in ids {
+            member_tag[id as usize] = (bi as i32) + 1;
+        }
+    }
+    for (vi, ids) in vec_groups.iter().enumerate() {
+        for &id in ids {
+            member_tag[id as usize] = -((vi as i32) + 1);
+        }
+    }
+
+    let mut scalars: VecDeque<u32> = VecDeque::new();
+    let mut bank_seq: Vec<i32> = Vec::with_capacity(lock_banks_sorted.len() + vec_groups.len());
+    let mut seen_lock = vec![false; lock_banks_sorted.len()];
+    let mut seen_vec = vec![false; vec_groups.len()];
+    for &id in &order {
+        let t = member_tag[id as usize];
+        if t == 0 {
+            scalars.push_back(id);
+        } else if t > 0 {
+            let bi = (t - 1) as usize;
+            if !seen_lock[bi] {
+                seen_lock[bi] = true;
+                bank_seq.push(t);
             }
         } else {
-            grouped.push(id);
+            let vi = (-t - 1) as usize;
+            if !seen_vec[vi] {
+                seen_vec[vi] = true;
+                bank_seq.push(t);
+            }
         }
     }
-    grouped
+
+    let mut grouped: Vec<u32> = Vec::with_capacity(n);
+    let mut vec_spans: Vec<(u32, u8)> = Vec::with_capacity(vec_groups.len());
+    for t in bank_seq {
+        if t > 0 {
+            let bi = (t - 1) as usize;
+            grouped.extend_from_slice(&lock_banks_sorted[bi]);
+        } else {
+            let vi = (-t - 1) as usize;
+            let lanes = &vec_groups[vi];
+            let l = lanes.len();
+            let rem_in_word = 64 - (grouped.len() & 63);
+            if rem_in_word < l && scalars.len() >= rem_in_word {
+                for _ in 0..rem_in_word {
+                    grouped.push(scalars.pop_front().unwrap());
+                }
+            }
+            let base = grouped.len();
+            grouped.extend_from_slice(lanes);
+            if (base >> 6) == ((base + l - 1) >> 6) {
+                vec_spans.push((base as u32, l as u8));
+            }
+        }
+    }
+    while let Some(id) = scalars.pop_front() {
+        grouped.push(id);
+    }
+    debug_assert_eq!(grouped.len(), n);
+    (grouped, vec_spans)
 }
 
-fn build_fast_nodes(hot_nodes: &[HotNode], n: usize) -> Vec<FastNode> {
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn build_vec_banks(
+    vec_spans: &[(u32, u8)],
+    nodes: &[TickNode],
+    rear_edges: &[TickEdge],
+    fanout: &[u32],
+    hot_nodes: &mut [HotNode],
+    fanout_tagged: &mut Vec<u32>,
+    external_nodes: &[bool],
+) -> (Vec<VecBank>, Vec<u32>, Vec<VecBankEdge>, Vec<u32>, Vec<u32>) {
+    if vec_spans.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    let n = nodes.len();
+    let mut node_to_vbank = vec![u32::MAX; n];
+    let mut node_to_vlane = vec![0u8; n];
+    let mut vec_banks: Vec<VecBank> = Vec::with_capacity(vec_spans.len());
+    let mut vec_bank_rears: Vec<u32> = Vec::new();
+
+    // 1. Construct `VecBank` descriptors with smart 2-input canonicalization (Broadcast/Contiguous).
+    for &(base_u32, len_u8) in vec_spans {
+        let base = base_u32 as usize;
+        let len = len_u8 as usize;
+        if !(4..=16).contains(&len) || base + len > n || (base >> 6) != ((base + len - 1) >> 6) {
+            continue;
+        }
+        let Some((vb_kind, prio)) = vec_bank_sig(base, nodes, rear_edges, external_nodes) else {
+            continue;
+        };
+        let mut ok = true;
+        for k in 1..len {
+            if vec_bank_sig(base + k, nodes, rear_edges, external_nodes) != Some((vb_kind, prio)) {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        let classify_src = |srcs: &[u32], rears_buf: &mut Vec<u32>| -> (u8, u32) {
+            let s0 = srcs[0];
+            if srcs.iter().all(|&s| s == s0) {
+                (VSRC_BCAST, s0)
+            } else if srcs
+                .iter()
+                .enumerate()
+                .all(|(k, &s)| s == s0.wrapping_add(k as u32))
+            {
+                (VSRC_CONTIG, s0)
+            } else {
+                let start = rears_buf.len() as u32;
+                rears_buf.extend_from_slice(srcs);
+                (VSRC_GATHER, start)
+            }
+        };
+
+        let (src0_mode, src0, src1_mode, src1) = if vb_kind < VB_REP2 {
+            let mut s0s = [0u32; 16];
+            for k in 0..len {
+                s0s[k] = rear_edges[nodes[base + k].rear_start as usize].src;
+            }
+            let (m0, r0) = classify_src(&s0s[..len], &mut vec_bank_rears);
+            (m0, r0, 0u8, 0u32)
+        } else {
+            let mut p0 = [0u32; 16];
+            let mut p1 = [0u32; 16];
+            for k in 0..len {
+                let rs = nodes[base + k].rear_start as usize;
+                p0[k] = rear_edges[rs].src;
+                p1[k] = rear_edges[rs + 1].src;
+            }
+            // Smart canonicalization:
+            // (a) Check if a single broadcast scalar appears in every lane `{p0[k], p1[k]}`.
+            let cands = [p0[0], p1[0]];
+            let mut aligned = false;
+            for c in cands {
+                if (0..len).all(|k| p0[k] == c || p1[k] == c) {
+                    for k in 0..len {
+                        if p1[k] == c {
+                            p1[k] = p0[k];
+                            p0[k] = c;
+                        }
+                    }
+                    aligned = true;
+                    break;
+                }
+            }
+            // (b) Else check if either unordered side forms a contiguous run `s0 + k`.
+            if !aligned {
+                for start_s in [p0[0], p1[0]] {
+                    if (0..len).all(|k| {
+                        let want = start_s.wrapping_add(k as u32);
+                        p0[k] == want || p1[k] == want
+                    }) {
+                        for k in 0..len {
+                            let want = start_s.wrapping_add(k as u32);
+                            if p1[k] == want {
+                                p1[k] = p0[k];
+                                p0[k] = want;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            let (m0, r0) = classify_src(&p0[..len], &mut vec_bank_rears);
+            let (m1, r1) = classify_src(&p1[..len], &mut vec_bank_rears);
+            (m0, r0, m1, r1)
+        };
+
+        let bid = vec_banks.len() as u32;
+        for k in 0..len {
+            node_to_vbank[base + k] = bid;
+            node_to_vlane[base + k] = k as u8;
+        }
+        let len_mask = if len == 16 { 0xFFFFu16 } else { (1u16 << len) - 1 };
+        let flags = (vb_kind & 3)
+            | (u8::from(prio) << 2)
+            | ((src0_mode & 3) << 3)
+            | ((src1_mode & 3) << 5);
+        vec_banks.push(VecBank {
+            base: base_u32,
+            src0,
+            src1,
+            edges_start: 0,
+            residual_base: 0,
+            sched_word: (base >> 6) as u32,
+            len_mask,
+            scalar_fanout_mask: 0,
+            len: len_u8,
+            flags,
+            sched_shift: (base & 63) as u8,
+            edges_len: 0,
+        });
+    }
+
+    if vec_banks.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    // Helper: check if node `z` has any direct edge to or from any lane of `VecBank dst_bid`.
+    let has_cross_edge_with_bank = |z: u32, dst_bid: u32, vbanks: &[VecBank]| -> bool {
+        let db = vbanks[dst_bid as usize];
+        let d_lo = db.base;
+        let d_hi = db.base + u32::from(db.len);
+        // z -> B?
+        let zn = &nodes[z as usize];
+        let fs = zn.fanout_start as usize;
+        let fe = fs + zn.fanout_len as usize;
+        if fanout[fs..fe].iter().any(|&t| t >= d_lo && t < d_hi) {
+            return true;
+        }
+        // B -> z?
+        for k in 0..usize::from(db.len) {
+            let bn = &nodes[d_lo as usize + k];
+            let bfs = bn.fanout_start as usize;
+            let bfe = bfs + bn.fanout_len as usize;
+            if fanout[bfs..bfe].contains(&z) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // 2. Collapse 1-to-N Broadcast edges (`scalar_src -> ALL lanes of VecBank B`) in `fanout_tagged`!
+    //    Rebuilds `fanout_tagged` and updates `hot_nodes[s].fanout_start` cleanly.
+    let old_ft = std::mem::take(fanout_tagged);
+    fanout_tagged.reserve(old_ft.len());
+    let mut bcast_hits: FxHashMap<u32, u16> = FxHashMap::with_hasher(FxBuildHasher);
+    for s in 0..n {
+        let old_s = hot_nodes[s].fanout_start as usize;
+        let old_e = hot_nodes[s + 1].fanout_start as usize;
+        let new_s = fanout_tagged.len() as u32;
+        hot_nodes[s].fanout_start = new_s;
+        let slice = &old_ft[old_s..old_e];
+        if slice.len() < 4 {
+            fanout_tagged.extend_from_slice(slice);
+            continue;
+        }
+        bcast_hits.clear();
+        for &entry in slice {
+            let tag = entry >> TAG_SHIFT;
+            if tag == TAG_LOCK_BANK || tag == TAG_REAR_BANK_GROUP || tag == TAG_BCAST_BANK {
+                continue;
+            }
+            let d = (entry & NODE_ID_MASK) as usize;
+            let bid = node_to_vbank[d];
+            if bid != u32::MAX {
+                *bcast_hits.entry(bid).or_insert(0) |= 1u16 << node_to_vlane[d];
+            }
+        }
+        let mut full_banks: Vec<u32> = bcast_hits
+            .iter()
+            .filter_map(|(&bid, &m)| {
+                if m == vec_banks[bid as usize].len_mask {
+                    Some(bid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if full_banks.is_empty() {
+            fanout_tagged.extend_from_slice(slice);
+            continue;
+        }
+        // Strict vanilla tie-break safety: only collapse `bid` if no other target `z` of `s`
+        // outside `bid` has a direct edge to/from `bid`.
+        full_banks.retain(|&bid| {
+            slice.iter().all(|&entry| {
+                let tag = entry >> TAG_SHIFT;
+                if tag == TAG_LOCK_BANK || tag == TAG_REAR_BANK_GROUP || tag == TAG_BCAST_BANK {
+                    return true;
+                }
+                let d = entry & NODE_ID_MASK;
+                if node_to_vbank[d as usize] == bid {
+                    return true;
+                }
+                !has_cross_edge_with_bank(d, bid, &vec_banks)
+            })
+        });
+        if full_banks.is_empty() {
+            fanout_tagged.extend_from_slice(slice);
+            continue;
+        }
+        let mut emitted: Vec<u32> = Vec::with_capacity(full_banks.len());
+        for &entry in slice {
+            let tag = entry >> TAG_SHIFT;
+            if tag != TAG_LOCK_BANK && tag != TAG_REAR_BANK_GROUP && tag != TAG_BCAST_BANK {
+                let d = (entry & NODE_ID_MASK) as usize;
+                let bid = node_to_vbank[d];
+                if bid != u32::MAX && full_banks.contains(&bid) {
+                    if !emitted.contains(&bid) {
+                        emitted.push(bid);
+                        fanout_tagged.push((TAG_BCAST_BANK << TAG_SHIFT) | (bid & NODE_ID_MASK));
+                    }
+                    continue;
+                }
+            }
+            fanout_tagged.push(entry);
+        }
+    }
+    hot_nodes[n].fanout_start = fanout_tagged.len() as u32;
+
+    // 3. Discover 1-to-1 `VecBank -> VecBank` vector edges + build per-lane `residual_fanout`!
+    let mut vec_bank_edges: Vec<VecBankEdge> = Vec::new();
+    let mut vec_residual_offsets: Vec<u32> = Vec::new();
+    let mut vec_residual_fanout: Vec<u32> = Vec::new();
+    let mut edge_hits: FxHashMap<u32, u16> = FxHashMap::with_hasher(FxBuildHasher);
+
+    for bi in 0..vec_banks.len() {
+        let bank = vec_banks[bi];
+        let base = bank.base as usize;
+        let len = bank.len as usize;
+        edge_hits.clear();
+
+        for k in 0..len {
+            let fs = hot_nodes[base + k].fanout_start as usize;
+            let fe = hot_nodes[base + k + 1].fanout_start as usize;
+            for &entry in &fanout_tagged[fs..fe] {
+                let tag = entry >> TAG_SHIFT;
+                if tag == TAG_LOCK_BANK || tag == TAG_REAR_BANK_GROUP || tag == TAG_BCAST_BANK {
+                    continue;
+                }
+                let d = (entry & NODE_ID_MASK) as usize;
+                let dbi = node_to_vbank[d];
+                if dbi != u32::MAX && dbi != bi as u32 && usize::from(node_to_vlane[d]) == k {
+                    *edge_hits.entry(dbi).or_insert(0) |= 1u16 << k;
+                }
+            }
+        }
+
+        let mut cand_edges: Vec<(u32, u16)> = edge_hits
+            .iter()
+            .filter_map(|(&dbi, &m)| if m.count_ones() >= 4 { Some((dbi, m)) } else { None })
+            .collect();
+        cand_edges.sort_unstable_by_key(|&(dbi, _)| dbi);
+
+        // Strict vanilla tie-break safety: verify no residual target `z` of `bank` (or another
+        // target bank) has a direct cross-edge with any collapsed target bank `dbi`.
+        let mut accepted: Vec<(u32, u16)> = Vec::new();
+        for &(dbi, lmask) in &cand_edges {
+            if accepted.len() >= 255 {
+                break;
+            }
+            let mut safe = true;
+            'outer: for k in 0..len {
+                let fs = hot_nodes[base + k].fanout_start as usize;
+                let fe = hot_nodes[base + k + 1].fanout_start as usize;
+                for &entry in &fanout_tagged[fs..fe] {
+                    let tag = entry >> TAG_SHIFT;
+                    if tag == TAG_LOCK_BANK || tag == TAG_REAR_BANK_GROUP || tag == TAG_BCAST_BANK {
+                        continue;
+                    }
+                    let d = entry & NODE_ID_MASK;
+                    if node_to_vbank[d as usize] == dbi && usize::from(node_to_vlane[d as usize]) == k
+                    {
+                        continue;
+                    }
+                    if has_cross_edge_with_bank(d, dbi, &vec_banks) {
+                        safe = false;
+                        break 'outer;
+                    }
+                }
+            }
+            if safe {
+                accepted.push((dbi, lmask));
+            }
+        }
+
+        let edges_start = vec_bank_edges.len() as u32;
+        for &(dbi, lmask) in &accepted {
+            vec_bank_edges.push(VecBankEdge {
+                dst_bank: dbi,
+                lane_mask: lmask,
+                _pad: 0,
+            });
+        }
+
+        let residual_base = vec_residual_offsets.len() as u32;
+        let mut scalar_mask = 0u16;
+        for k in 0..len {
+            let r_start = vec_residual_fanout.len() as u32;
+            vec_residual_offsets.push(r_start);
+            let fs = hot_nodes[base + k].fanout_start as usize;
+            let fe = hot_nodes[base + k + 1].fanout_start as usize;
+            for &entry in &fanout_tagged[fs..fe] {
+                let tag = entry >> TAG_SHIFT;
+                if tag != TAG_LOCK_BANK && tag != TAG_REAR_BANK_GROUP && tag != TAG_BCAST_BANK {
+                    let d = (entry & NODE_ID_MASK) as usize;
+                    let dbi = node_to_vbank[d];
+                    if dbi != u32::MAX
+                        && usize::from(node_to_vlane[d]) == k
+                        && accepted.iter().any(|&(b, _)| b == dbi)
+                    {
+                        continue;
+                    }
+                }
+                vec_residual_fanout.push(entry);
+            }
+            if vec_residual_fanout.len() as u32 > r_start {
+                scalar_mask |= 1u16 << k;
+            }
+        }
+        vec_residual_offsets.push(vec_residual_fanout.len() as u32);
+
+        vec_banks[bi].edges_start = edges_start;
+        vec_banks[bi].edges_len = accepted.len() as u8;
+        vec_banks[bi].residual_base = residual_base;
+        vec_banks[bi].scalar_fanout_mask = scalar_mask;
+    }
+
+    (
+        vec_banks,
+        vec_bank_rears,
+        vec_bank_edges,
+        vec_residual_offsets,
+        vec_residual_fanout,
+    )
+}
+
+fn build_fast_nodes(hot_nodes: &[HotNode], fanout_tagged: &[u32], n: usize) -> Vec<FastNode> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let f_start = hot_nodes[i].fanout_start;
         let f_len = hot_nodes[i + 1].fanout_start - f_start;
-        let fanout_packed = if f_start < (1 << 24) && f_len < 255 {
+        let fanout_packed = if f_len == 1 {
+            // Bit 31 == 1: inline single `fanout_tagged` entry directly in `FastNode`!
+            // Eliminates `fanout_tagged` L2/L3 cache misses on 51.8% of all gate fires!
+            0x8000_0000 | fanout_tagged[f_start as usize]
+        } else if f_start < (1 << 23) && f_len < 255 {
             (f_start << 8) | f_len
         } else {
             0xFF
@@ -6976,35 +8479,46 @@ fn build_fast_tags_and_lock_banks(
     // Maps `lane_node_id` -> `bank_id` (or `u32::MAX` if not in any `LockBank`).
     let mut node_to_bank: Vec<u32> = vec![u32::MAX; nodes.len()];
 
-    let lock_sig = |idx: usize| -> Option<(u32, u8, bool, u32)> {
+    let lock_sig = |idx: usize| -> Option<(u32, u8, bool, u8, u32)> {
         let n = &nodes[idx];
         let TickNodeKind::Repeater { delay, prioritize } = n.kind else {
             return None;
         };
-        if n.rear_len != 1 || n.side_len != 1 || n.rear_const != 0 || n.side_const != 0 {
+        if n.rear_len < 1 || n.side_len != 1 || n.rear_const != 0 || n.side_const != 0 {
             return None;
         }
-        let re = rear_edges[n.rear_start as usize];
         let se = side_edges[n.side_start as usize];
-        if re.src == se.src || !is_digital_edge(re) || !is_digital_edge(se) {
+        let rs = n.rear_start as usize;
+        let re_slice = &rear_edges[rs..rs + n.rear_len as usize];
+        if !is_digital_edge(se)
+            || !re_slice
+                .iter()
+                .all(|&re| re.src != se.src && is_digital_edge(re))
+        {
             return None;
         }
-        Some((se.src, delay, prioritize, re.src))
+        let r_bucket = if n.rear_len <= 2 { n.rear_len as u8 } else { 0u8 };
+        Some((se.src, delay, prioritize, r_bucket, re_slice[0].src))
     };
 
     let mut i = 0usize;
     while i < nodes.len() {
-        let Some((s_src, delay, prio, r0)) = lock_sig(i) else {
+        let Some((s_src, delay, prio, r_bucket, r0)) = lock_sig(i) else {
             i += 1;
             continue;
         };
         let init_lock = initial_state[i] & 16;
         let mut j = i + 1;
         while j < nodes.len() && (j - i) < u16::MAX as usize {
-            let Some((s2, d2, p2, _)) = lock_sig(j) else {
+            let Some((s2, d2, p2, rb2, _)) = lock_sig(j) else {
                 break;
             };
-            if s2 != s_src || d2 != delay || p2 != prio || (initial_state[j] & 16) != init_lock {
+            if s2 != s_src
+                || d2 != delay
+                || p2 != prio
+                || rb2 != r_bucket
+                || (initial_state[j] & 16) != init_lock
+            {
                 break;
             }
             j += 1;
@@ -7013,21 +8527,40 @@ fn build_fast_tags_and_lock_banks(
         if run_len >= 4 {
             let bank_id = lock_banks.len() as u32;
             let rears_start = lock_bank_rears.len() as u32;
-            let mut rear_contiguous = true;
-            for k in 0..run_len {
-                let (_, _, _, r_src) = lock_sig(i + k).unwrap();
-                if r_src != r0.wrapping_add(k as u32) {
-                    rear_contiguous = false;
+            let mut rear_contiguous = r_bucket == 1;
+            if r_bucket == 1 {
+                for k in 0..run_len {
+                    let (_, _, _, _, r_src) = lock_sig(i + k).unwrap();
+                    if r_src != r0.wrapping_add(k as u32) {
+                        rear_contiguous = false;
+                    }
+                    lock_bank_rears.push(r_src);
+                    lane_in_bank_of[i + k] = s_src;
+                    node_to_bank[i + k] = bank_id;
                 }
-                lock_bank_rears.push(r_src);
-                lane_in_bank_of[i + k] = s_src;
-                node_to_bank[i + k] = bank_id;
+            } else if r_bucket == 2 {
+                for k in 0..run_len {
+                    let rs = nodes[i + k].rear_start as usize;
+                    lock_bank_rears.push(rear_edges[rs].src);
+                    lane_in_bank_of[i + k] = s_src;
+                    node_to_bank[i + k] = bank_id;
+                }
+                for k in 0..run_len {
+                    let rs = nodes[i + k].rear_start as usize;
+                    lock_bank_rears.push(rear_edges[rs + 1].src);
+                }
+            } else {
+                for k in 0..run_len {
+                    lane_in_bank_of[i + k] = s_src;
+                    node_to_bank[i + k] = bank_id;
+                }
             }
             lock_banks.push(LockBank {
                 base: i as u32,
                 len: run_len as u16,
                 delay,
                 prioritize: prio,
+                rear_len: r_bucket,
                 rears_start,
                 rear_contiguous,
                 rear_base: r0,
@@ -7053,7 +8586,44 @@ fn build_fast_tags_and_lock_banks(
             let ss = dn.side_start as usize;
             let se = ss + dn.side_len as usize;
             if side_edges[ss..se].iter().any(|e| e.src == src_id) {
+                if let TickNodeKind::Repeater { delay: 2, .. } = dn.kind {
+                    if dn.side_len == 1
+                        && dn.side_const == 0
+                        && dn.rear_const == 0
+                        && is_digital_edge(side_edges[ss])
+                    {
+                        let rs = dn.rear_start as usize;
+                        let re = rs + dn.rear_len as usize;
+                        if !rear_edges[rs..re].iter().any(|e| e.src == src_id) {
+                            return TAG_REP_SIDE_LOCK1;
+                        }
+                    }
+                }
                 return TAG_GENERAL;
+            }
+        } else if base_tag == TAG_FAST_COMP_MULTI {
+            let rs = dn.rear_start as usize;
+            let re = rs + dn.rear_len as usize;
+            let ss = dn.side_start as usize;
+            let se = ss + dn.side_len as usize;
+            let in_r = rear_edges[rs..re].iter().any(|e| e.src == src_id);
+            let in_s = side_edges[ss..se].iter().any(|e| e.src == src_id);
+            match (in_r, in_s) {
+                (true, false) => return TAG_COMP_MULTI_REAR,
+                (false, true) => return TAG_COMP_MULTI_SIDE,
+                _ => {}
+            }
+        } else if base_tag == TAG_FAST_COMP_1R {
+            let rs = dn.rear_start as usize;
+            let re = rs + dn.rear_len as usize;
+            let ss = dn.side_start as usize;
+            let se = ss + dn.side_len as usize;
+            let in_r = rear_edges[rs..re].iter().any(|e| e.src == src_id);
+            let in_s = side_edges[ss..se].iter().any(|e| e.src == src_id);
+            match (in_r, in_s) {
+                (true, false) => return TAG_COMP_1R_REAR,
+                (false, true) => return TAG_COMP_1R_SIDE,
+                _ => {}
             }
         }
         base_tag
@@ -7161,9 +8731,237 @@ fn build_fast_tags_and_lock_banks(
     )
 }
 
+/// Promote eligible multi-input digital and analog `delay=2, prio=false` Repeaters
+/// (unlocked or lockable) and Torches (not inside a `VecBank`, `1..=255` distinct
+/// non-Observer/non-external sources, initially settled) to O(1) active-input
+/// refcounting (`TAG_FAST_OR_REP_RC` / `TAG_FAST_NOR_TORCH_RC` + threshold-gated
+/// `TAG_ANALOG_RC_EDGE` for comparator edges with `loss > 0`), eliminating `HotNode`
+/// loads and `rear_edges` scans on both notifications and gate firings!
+#[allow(clippy::too_many_arguments)]
+fn promote_or_refcounts(
+    nodes: &[TickNode],
+    rear_edges: &[TickEdge],
+    side_edges: &[TickEdge],
+    hot_nodes: &[HotNode],
+    external_nodes: &[bool],
+    initial_state: &[u8],
+    vec_banks: &[VecBank],
+    node_tag: &mut [u8],
+    fanout_tagged: &mut [u32],
+    vec_residual_fanout: &mut [u32],
+) -> (Vec<u8>, Vec<AnalogRcEdge>) {
+    let n = nodes.len();
+    let mut initial_or_count = vec![0u8; n];
+    let mut analog_rc_edges: Vec<AnalogRcEdge> = Vec::new();
+    let mut in_vec_bank = vec![false; n];
+    for vb in vec_banks {
+        let base = vb.base as usize;
+        let len = vb.len as usize;
+        for b in &mut in_vec_bank[base..base + len] {
+            *b = true;
+        }
+    }
+
+    let mut promoted_any = false;
+    for (i, nd) in nodes.iter().enumerate() {
+        let t = u32::from(node_tag[i]);
+        let is_rep = match t {
+            TAG_FAST_OR2_REP | TAG_FAST_OR_N_REP => true,
+            TAG_FAST_NOR2_TORCH | TAG_FAST_NOR_N_TORCH => false,
+            TAG_FAST_REP_ANALOG_D2 => {
+                if !matches!(
+                    nd.kind,
+                    TickNodeKind::Repeater {
+                        delay: 2,
+                        prioritize: false
+                    }
+                ) || nd.rear_const != 0
+                    || nd.side_const != 0
+                {
+                    continue;
+                }
+                true
+            }
+            TAG_FAST_TORCH_ANALOG => {
+                if nd.rear_const != 0 || nd.side_const != 0 {
+                    continue;
+                }
+                false
+            }
+            _ => continue,
+        };
+        if in_vec_bank[i] || nd.rear_len == 0 || nd.rear_len > 255 {
+            continue;
+        }
+        let rs = nd.rear_start as usize;
+        let re = rs + nd.rear_len as usize;
+        let rslice = &rear_edges[rs..re];
+        let ss = nd.side_start as usize;
+        let se = ss + nd.side_len as usize;
+        let sslice = &side_edges[ss..se];
+        let mut ok = true;
+        let mut init_cnt = 0u8;
+        for (a, ea) in rslice.iter().enumerate() {
+            let s = ea.src as usize;
+            if ea.src == i as u32
+                || external_nodes.get(s).copied().unwrap_or(false)
+                || !matches!(
+                    nodes[s].kind,
+                    TickNodeKind::Repeater { .. }
+                        | TickNodeKind::Torch
+                        | TickNodeKind::Comparator { .. }
+                        | TickNodeKind::Lever
+                        | TickNodeKind::Button { .. }
+                        | TickNodeKind::DelayChain { .. }
+                        | TickNodeKind::CopperBulb
+                )
+                || sslice.iter().any(|se_e| se_e.src == ea.src)
+            {
+                ok = false;
+                break;
+            }
+            for eb in &rslice[a + 1..] {
+                if eb.src == ea.src {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            if (initial_state[s] & 15) > ea.loss {
+                init_cnt += 1;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let is_locked = is_rep && (initial_state[i] & 16) != 0;
+        let out_on = (initial_state[i] & 15) != 0;
+        let settled = if is_locked {
+            true
+        } else if is_rep {
+            (init_cnt > 0) == out_on
+        } else {
+            (init_cnt > 0) != out_on
+        };
+        if !settled {
+            continue;
+        }
+        initial_or_count[i] = init_cnt;
+        node_tag[i] = if is_rep {
+            TAG_FAST_OR_REP_RC as u8
+        } else {
+            TAG_FAST_NOR_TORCH_RC as u8
+        };
+        promoted_any = true;
+    }
+
+    if promoted_any {
+        for s in 0..n {
+            let is_comp = matches!(nodes[s].kind, TickNodeKind::Comparator { .. });
+            let fs = hot_nodes[s].fanout_start as usize;
+            let fe = hot_nodes[s + 1].fanout_start as usize;
+            for e in &mut fanout_tagged[fs..fe] {
+                let t = *e >> TAG_SHIFT;
+                if t == TAG_FAST_OR2_REP
+                    || t == TAG_FAST_OR_N_REP
+                    || t == TAG_FAST_NOR2_TORCH
+                    || t == TAG_FAST_NOR_N_TORCH
+                    || t == TAG_FAST_REP_ANALOG_D2
+                    || t == TAG_FAST_TORCH_ANALOG
+                {
+                    let dst = *e & NODE_ID_MASK;
+                    let nt = u32::from(node_tag[dst as usize]);
+                    if nt == TAG_FAST_OR_REP_RC || nt == TAG_FAST_NOR_TORCH_RC {
+                        let sched_tagged = (nt << TAG_SHIFT) | dst;
+                        if is_comp {
+                            let dn = &nodes[dst as usize];
+                            let rs = dn.rear_start as usize;
+                            let re = rs + dn.rear_len as usize;
+                            let loss = rear_edges[rs..re]
+                                .iter()
+                                .find(|re_e| re_e.src == s as u32)
+                                .map(|re_e| re_e.loss)
+                                .unwrap_or(0);
+                            if loss > 0 {
+                                let ae_idx = analog_rc_edges.len() as u32;
+                                analog_rc_edges.push(AnalogRcEdge { sched_tagged, loss });
+                                *e = (TAG_ANALOG_RC_EDGE << TAG_SHIFT) | (ae_idx & NODE_ID_MASK);
+                                continue;
+                            }
+                        }
+                        *e = sched_tagged;
+                    }
+                }
+            }
+        }
+        for e in vec_residual_fanout.iter_mut() {
+            let t = *e >> TAG_SHIFT;
+            if t == TAG_FAST_OR2_REP
+                || t == TAG_FAST_OR_N_REP
+                || t == TAG_FAST_NOR2_TORCH
+                || t == TAG_FAST_NOR_N_TORCH
+                || t == TAG_FAST_REP_ANALOG_D2
+                || t == TAG_FAST_TORCH_ANALOG
+            {
+                let dst = *e & NODE_ID_MASK;
+                let nt = u32::from(node_tag[dst as usize]);
+                if nt == TAG_FAST_OR_REP_RC || nt == TAG_FAST_NOR_TORCH_RC {
+                    *e = (nt << TAG_SHIFT) | dst;
+                }
+            }
+        }
+    }
+
+    (initial_or_count, analog_rc_edges)
+}
+
 // ---------------------------------------------------------------------------
 // Hardware SIMD kernels for Auto-SLP Lock-Bank broadcasts (NEON / SSE2 / SWAR)
 // ---------------------------------------------------------------------------
+
+#[inline(always)]
+pub(crate) fn simd_and_15(slice: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let m15 = vdupq_n_u8(15);
+        let mut p = slice.as_mut_ptr();
+        let mut rem = slice.len();
+        while rem >= 16 {
+            let v = vld1q_u8(p);
+            vst1q_u8(p, vandq_u8(v, m15));
+            p = p.add(16);
+            rem -= 16;
+        }
+        for i in 0..rem {
+            *p.add(i) &= 15;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let m15 = _mm_set1_epi8(15);
+        let mut p = slice.as_mut_ptr();
+        let mut rem = slice.len();
+        while rem >= 16 {
+            let v = _mm_loadu_si128(p as *const __m128i);
+            _mm_storeu_si128(p as *mut __m128i, _mm_and_si128(v, m15));
+            p = p.add(16);
+            rem -= 16;
+        }
+        for i in 0..rem {
+            *p.add(i) &= 15;
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        for b in slice {
+            *b &= 15;
+        }
+    }
+}
 
 #[inline(always)]
 pub(crate) fn simd_or_16(slice: &mut [u8]) {
@@ -7295,5 +9093,96 @@ pub(crate) fn simd_unlock_and_diff_16_buf(st_chunk: &mut [u8], rear_buf: &[u8; 1
             }
         }
         mask
+    }
+}
+
+/// 16-lane hardware SIMD nonzero test on `ptr[0..16] & 15 != 0`, returning a 16-bit mask.
+/// Caller guarantees `ptr` is valid for 16 bytes (enforced by `+16` zero padding on `state`).
+#[inline(always)]
+fn simd_nonzero_mask_16(ptr: *const u8) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let v = vld1q_u8(ptr);
+        let nz = vtstq_u8(v, vdupq_n_u8(15));
+        neon_movemask_u8(nz)
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let m15 = _mm_set1_epi8(15);
+        let z = _mm_setzero_si128();
+        let v = _mm_and_si128(_mm_loadu_si128(ptr as *const __m128i), m15);
+        (!_mm_movemask_epi8(_mm_cmpeq_epi8(v, z))) as u16
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe {
+        let mut mask = 0u16;
+        for k in 0..16 {
+            if (*ptr.add(k) & 15) != 0 {
+                mask |= 1u16 << k;
+            }
+        }
+        mask
+    }
+}
+
+/// Write 16 bytes of `0` or `15` expanded from a 16-bit bitmask in 1 SIMD store.
+#[inline(always)]
+fn simd_write_16_mask(ptr: *mut u8, mask: u16) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        const BITS8: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let bm = vld1_u8(BITS8.as_ptr());
+        let lo = vtst_u8(vdup_n_u8(mask as u8), bm);
+        let hi = vtst_u8(vdup_n_u8((mask >> 8) as u8), bm);
+        let v = vandq_u8(vcombine_u8(lo, hi), vdupq_n_u8(15));
+        vst1q_u8(ptr, v);
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let m_lo = _mm_set1_epi8(mask as i8);
+        let m_hi = _mm_set1_epi8((mask >> 8) as i8);
+        let packed = _mm_unpacklo_epi64(m_lo, m_hi);
+        let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+        let eq = _mm_cmpeq_epi8(_mm_and_si128(packed, bits), _mm_setzero_si128());
+        let v = _mm_andnot_si128(eq, _mm_set1_epi8(15));
+        _mm_storeu_si128(ptr as *mut __m128i, v);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe {
+        for k in 0..16 {
+            *ptr.add(k) = if ((mask >> k) & 1) != 0 { 15 } else { 0 };
+        }
+    }
+}
+
+/// Write 8 bytes of `0` or `15` expanded from an 8-bit bitmask in 1 64-bit store.
+#[inline(always)]
+fn simd_write_8_mask(ptr: *mut u8, mask: u8) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        const BITS8: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let bm = vld1_u8(BITS8.as_ptr());
+        let v = vand_u8(vtst_u8(vdup_n_u8(mask), bm), vdup_n_u8(15));
+        vst1_u8(ptr, v);
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let packed = _mm_set1_epi8(mask as i8);
+        let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
+        let eq = _mm_cmpeq_epi8(_mm_and_si128(packed, bits), _mm_setzero_si128());
+        let v = _mm_andnot_si128(eq, _mm_set1_epi8(15));
+        std::ptr::write_unaligned(ptr as *mut i64, _mm_cvtsi128_si64(v));
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe {
+        for k in 0..8 {
+            *ptr.add(k) = if ((mask >> k) & 1) != 0 { 15 } else { 0 };
+        }
     }
 }
