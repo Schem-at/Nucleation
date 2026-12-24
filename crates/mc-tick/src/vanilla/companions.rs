@@ -741,12 +741,19 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 .map(|power| descriptor.with("power", &power.to_string()))
                 .collect(),
             "minecraft:water" | "minecraft:bubble_column" => {
-                // Every level a flow can take, and air to empty into. Falling
-                // water beyond level 8 never appears from our spread rules.
-                (0u8..=8)
+                // Every level a flow can take, plus both bubble-column states so
+                // soul_sand / magma_block columns can toggle water <-> bubble_column.
+                let mut v: Vec<String> = (0u8..=8)
                     .map(|l| format!("minecraft:water[level={l}]"))
-                    .collect()
+                    .collect();
+                v.push("minecraft:bubble_column[drag=false]".into());
+                v.push("minecraft:bubble_column[drag=true]".into());
+                v
             }
+            "minecraft:soul_sand" | "minecraft:magma_block" => vec![
+                "minecraft:bubble_column[drag=false]".into(),
+                "minecraft:bubble_column[drag=true]".into(),
+            ],
             "minecraft:piston" | "minecraft:sticky_piston" => {
                 let sticky = descriptor.name == "minecraft:sticky_piston";
                 let kind = if sticky { "sticky" } else { "normal" };

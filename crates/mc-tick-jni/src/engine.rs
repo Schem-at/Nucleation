@@ -808,9 +808,9 @@ impl FabricRegionEngine {
             .checked_mul(sy as usize)
             .and_then(|v| v.checked_mul(sz as usize))
             .ok_or_else(|| "region volume overflow".to_string())?;
-        if vol > 32_000_000 {
+        if vol > 128_000_000 {
             return Err(format!(
-                "region volume {vol} exceeds 32,000,000 cell safety limit"
+                "region volume {vol} exceeds 128,000,000 cell safety limit"
             ));
         }
 
@@ -1798,18 +1798,32 @@ impl FabricRegionEngine {
         };
         let sim_min = self.sim_min;
         let sim_max = self.sim_max;
-        for y in (sim_min.y - 2)..=(sim_max.y + 2) {
-            for z in (sim_min.z - 2)..=(sim_max.z + 2) {
-                for x in (sim_min.x - 2)..=(sim_max.x + 2) {
-                    if x >= sim_min.x
-                        && x <= sim_max.x
-                        && y >= sim_min.y
-                        && y <= sim_max.y
-                        && z >= sim_min.z
-                        && z <= sim_max.z
-                    {
-                        continue;
+        let x0 = sim_min.x - 2;
+        let x1 = sim_max.x + 2;
+        let y0 = sim_min.y - 2;
+        let y1 = sim_max.y + 2;
+        let z0 = sim_min.z - 2;
+        let z1 = sim_max.z + 2;
+        // Scan ONLY the 6 thin 2-block outer halo shells (never the 62M+ interior cells!).
+        for y in [y0, y0 + 1, y1 - 1, y1] {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    if is_active(world.get(Pos::new(x, y, z))) {
+                        return true;
                     }
+                }
+            }
+        }
+        for y in sim_min.y..=sim_max.y {
+            for z in [z0, z0 + 1, z1 - 1, z1] {
+                for x in x0..=x1 {
+                    if is_active(world.get(Pos::new(x, y, z))) {
+                        return true;
+                    }
+                }
+            }
+            for z in sim_min.z..=sim_max.z {
+                for x in [x0, x0 + 1, x1 - 1, x1] {
                     if is_active(world.get(Pos::new(x, y, z))) {
                         return true;
                     }
@@ -3373,10 +3387,16 @@ impl FabricRegionEngine {
         }
         let mut hit_breakpoint = false;
         let mut transition_hit = false;
+        // Keep silent Tier 3 TransitionCache to <= 4M-cell regions (covers giant
+        // piston doors like door4/door7/door8 at 6M-38M TPS while guaranteeing 0 MB
+        // dense snapshot RAM and 0 ms miss-scan overhead on 62M-cell mega-builds).
+        let sim_vol = self.sim.world().raw_states().len();
+        let allow_transition_cache = sim_vol <= 4_000_000;
         let reason = if !need_per_tick
             && !track_activity
             && self.autocompile_enabled
             && self.edit_quiet_ticks == 0
+            && allow_transition_cache
             && self.sim.compiled_tick_rejected()
         {
             let (r, hit) = self.transition_cache.advance_until(

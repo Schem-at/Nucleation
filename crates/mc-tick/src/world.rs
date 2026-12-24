@@ -55,6 +55,10 @@ struct SignalMemo {
     piston_powered: Box<[AtomicU64; MEMO_SLOTS]>,
     /// Entry layout: `(signal: u4) << 60 | (inv_gen: u19) << 41 | (state: u16) << 25 | (world_idx: u25)`.
     analog_signal: Box<[AtomicU64; ANALOG_MEMO_SLOTS]>,
+    /// `non_wire_gen`-stamped L1 cache of wire cell indices whose connected
+    /// component failed falling-edge compression (observer/comparator/live source),
+    /// preventing repeated O(L) failed BFS walks across a 15->0 falling wave.
+    wire_compress_fail: Box<[AtomicU64; 512]>,
 }
 
 impl Default for SignalMemo {
@@ -64,6 +68,7 @@ impl Default for SignalMemo {
             block_signal: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
             piston_powered: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
             analog_signal: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            wire_compress_fail: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
 }
@@ -85,6 +90,9 @@ impl Eq for SignalMemo {}
 impl SignalMemo {
     fn clear_block_signal(&self) {
         for slot in self.block_signal.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for slot in self.wire_compress_fail.iter() {
             slot.store(0, Ordering::Relaxed);
         }
     }
@@ -109,7 +117,7 @@ impl SignalMemo {
 /// until the process dies"; past it, writes are dropped exactly as they were
 /// before the region could grow at all. 32 M cells is a 320x320x320 room —
 /// far more than any contraption needs, and a few hundred MB at worst.
-pub const DEFAULT_GROWTH_LIMIT: u64 = 32_000_000;
+pub const DEFAULT_GROWTH_LIMIT: u64 = 128_000_000;
 
 /// How much the region overshoots a write that lands outside it.
 ///
@@ -908,6 +916,61 @@ impl World {
         acc
     }
 
+    /// Conservative union of `CHUNK_HAS_*` listener bits across all 4×4×4
+    /// subchunks overlapping the Manhattan-radius-2 neighborhood `[pos-2..pos+2]`
+    /// (at most a 2×2×2 = 8-nibble subchunk box).
+    #[inline(always)]
+    pub(crate) fn radius2_listener_bits_interior(&self, meta_version: u64, pos: Pos) -> u8 {
+        if self.chunk_meta_version != meta_version || self.chunk_listener_bits.is_empty() {
+            return 0x0F;
+        }
+        let rx = (pos.x - self.bounds.min.x) as usize;
+        let ry = (pos.y - self.bounds.min.y) as usize;
+        let rz = (pos.z - self.bounds.min.z) as usize;
+        if rx < 2 || ry < 2 || rz < 2 {
+            return 0x0F;
+        }
+        let cx0 = (rx - 2) >> 2;
+        let cx1 = (rx + 2) >> 2;
+        let cy0 = (ry - 2) >> 2;
+        let cy1 = (ry + 2) >> 2;
+        let cz0 = (rz - 2) >> 2;
+        let cz1 = (rz + 2) >> 2;
+        let pcx = self.power_chunk_x;
+        let pc_layer = self.power_chunk_layer;
+        if cx1 >= pcx || (cy1 + 1) * pc_layer > self.power_chunks.len() || (cz1 + 1) * pcx > pc_layer
+        {
+            return 0x0F;
+        }
+        let bits = &self.chunk_listener_bits;
+        #[inline(always)]
+        fn nib(bits: &[u8], idx: usize) -> u8 {
+            (bits[idx >> 1] >> ((idx & 1) << 2)) & 0x0F
+        }
+        let mut acc = 0u8;
+        let mut cy = cy0;
+        loop {
+            let yoff = cy * pc_layer;
+            let mut cz = cz0;
+            loop {
+                let yzoff = yoff + cz * pcx;
+                acc |= nib(bits, yzoff + cx0);
+                if cx1 != cx0 {
+                    acc |= nib(bits, yzoff + cx1);
+                }
+                if cz == cz1 {
+                    break;
+                }
+                cz = cz1;
+            }
+            if cy == cy1 {
+                break;
+            }
+            cy = cy1;
+        }
+        acc
+    }
+
     /// Return `true` when every 4×4×4 subchunk overlapping
     /// `[pos.x-2..=pos.x+2, pos.y-2..=pos.y+max_dy, pos.z-2..=pos.z+2]`
     /// contains zero power-emitting blocks (`INFO_POWERED | INFO_LIT_WIRE`).
@@ -1609,6 +1672,33 @@ impl World {
         let slot = (world_idx.wrapping_mul(0x9E37_79B9) >> 20) & ANALOG_MEMO_MASK;
         let packed = (u64::from(val & 15) << 60) | tag;
         self.memo.analog_signal[slot].store(packed, Ordering::Relaxed);
+    }
+
+    /// Check if `world_idx` already failed falling-edge compression at the
+    /// current `non_wire_gen` (meaning an observer, comparator, or live external
+    /// source is attached to this wire component and hasn't changed).
+    #[inline(always)]
+    pub(crate) fn memo_wire_compress_failed(&self, rules_ptr: usize, world_idx: usize) -> bool {
+        if world_idx >= IDX26_LIMIT {
+            return false;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let slot = (world_idx.wrapping_mul(0x9E37_79B9) >> 23) & 511;
+        let expected = ((self.non_wire_gen & NON_WIRE_GEN_MASK) << 26) | (world_idx as u64);
+        self.memo.wire_compress_fail[slot].load(Ordering::Relaxed) == expected
+    }
+
+    /// Record that `world_idx`'s wire component failed falling-edge compression
+    /// at the current `non_wire_gen`.
+    #[inline(always)]
+    pub(crate) fn memo_wire_compress_mark_failed(&self, rules_ptr: usize, world_idx: usize) {
+        if world_idx >= IDX26_LIMIT {
+            return;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let slot = (world_idx.wrapping_mul(0x9E37_79B9) >> 23) & 511;
+        let expected = ((self.non_wire_gen & NON_WIRE_GEN_MASK) << 26) | (world_idx as u64);
+        self.memo.wire_compress_fail[slot].store(expected, Ordering::Relaxed);
     }
 
     /// Read `(block_signal, incoming_wire_mask_12bit, has_wire_shape_watcher)`

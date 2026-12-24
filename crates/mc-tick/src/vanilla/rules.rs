@@ -1578,6 +1578,38 @@ impl crate::fluid::FluidWorld for VanillaRules {
     fn fluid_info_table(&self) -> Option<&[u8]> {
         (!self.fluid_info.is_empty()).then_some(self.fluid_info.as_slice())
     }
+
+    #[inline]
+    fn bubble_state(&self, drag: bool) -> Option<StateId> {
+        self.bubble_states[usize::from(drag)]
+    }
+
+    #[inline]
+    fn bubble_source_drag(&self, state: StateId) -> Option<bool> {
+        if self.soul_sand_state == Some(state) {
+            Some(false)
+        } else if self.magma_state == Some(state) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn bubble_column_drag(&self, state: StateId) -> Option<bool> {
+        if self.bubble_states[0] == Some(state) {
+            Some(false)
+        } else if self.bubble_states[1] == Some(state) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn is_plain_water_source(&self, state: StateId) -> bool {
+        self.water_levels[0] == Some(state)
+    }
 }
 
 impl crate::fluid::FluidWorld for Arc<VanillaRules> {
@@ -1629,6 +1661,26 @@ impl crate::fluid::FluidWorld for Arc<VanillaRules> {
     #[inline]
     fn fluid_info_table(&self) -> Option<&[u8]> {
         <VanillaRules as crate::fluid::FluidWorld>::fluid_info_table(self.as_ref())
+    }
+
+    #[inline]
+    fn bubble_state(&self, drag: bool) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::bubble_state(self.as_ref(), drag)
+    }
+
+    #[inline]
+    fn bubble_source_drag(&self, state: StateId) -> Option<bool> {
+        <VanillaRules as crate::fluid::FluidWorld>::bubble_source_drag(self.as_ref(), state)
+    }
+
+    #[inline]
+    fn bubble_column_drag(&self, state: StateId) -> Option<bool> {
+        <VanillaRules as crate::fluid::FluidWorld>::bubble_column_drag(self.as_ref(), state)
+    }
+
+    #[inline]
+    fn is_plain_water_source(&self, state: StateId) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::is_plain_water_source(self.as_ref(), state)
     }
 }
 
@@ -2185,6 +2237,11 @@ impl PowerSource for VanillaRules {
             .filter(|&(is_activator, _, _)| is_activator == want_activator)
             .map(|(_, shape, powered)| (shape, powered));
         Some(found)
+    }
+
+    #[inline]
+    fn powered_rail_table(&self) -> Option<&[Option<(bool, crate::minecart::RailShape, bool)>]> {
+        (!self.powered_rail_table.is_empty()).then_some(self.powered_rail_table.as_slice())
     }
 
     #[inline]
@@ -2872,6 +2929,11 @@ impl PowerSource for Arc<VanillaRules> {
         block: &str,
     ) -> Option<Option<(crate::minecart::RailShape, bool)>> {
         <VanillaRules as PowerSource>::powered_rail_at(self.as_ref(), world, pos, block)
+    }
+
+    #[inline]
+    fn powered_rail_table(&self) -> Option<&[Option<(bool, crate::minecart::RailShape, bool)>]> {
+        <VanillaRules as PowerSource>::powered_rail_table(self.as_ref())
     }
 
     fn max_stack_of(&self, id: &str) -> u8 {

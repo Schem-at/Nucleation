@@ -377,7 +377,7 @@ public final class SchematicLoader {
             }
             CompoundTag beNbt = b.getCompoundOrEmpty("nbt");
             if (!beNbt.isEmpty()) {
-                blockEntities.add(new BlockEntitySpec(x, y, z, beNbt.copy()));
+                blockEntities.add(new BlockEntitySpec(x, y, z, normalizeLegacyBlockEntityNbt(beNbt.copy())));
             }
         }
 
@@ -488,7 +488,7 @@ public final class SchematicLoader {
                 }
                 normalized.remove("Pos");
             }
-            blockEntities.add(new BlockEntitySpec(bx, by, bz, normalized));
+            blockEntities.add(new BlockEntitySpec(bx, by, bz, normalizeLegacyBlockEntityNbt(normalized)));
         }
 
         List<EntitySpec> entities = new ArrayList<>();
@@ -644,7 +644,7 @@ public final class SchematicLoader {
                 int ty = oy + te.getIntOr("y", -1);
                 int tz = oz + te.getIntOr("z", -1);
                 if (tx >= 0 && tx < totalX && ty >= 0 && ty < totalY && tz >= 0 && tz < totalZ) {
-                    blockEntities.add(new BlockEntitySpec(tx, ty, tz, te.copy()));
+                    blockEntities.add(new BlockEntitySpec(tx, ty, tz, normalizeLegacyBlockEntityNbt(te.copy())));
                 }
             }
 
@@ -672,6 +672,64 @@ public final class SchematicLoader {
         return new LoadedSchematic(
                 displayName, file, false, totalX, totalY, totalZ, states, nonAir, blockEntities, entities
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Legacy pre-1.20.5 BlockEntity / ItemStack NBT upgrade (Count -> count)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Upgrades pre-1.20.5 (DataVersion &lt; 3837) item stack NBT inside schematic
+     * block entities so MC 26.3 preserves exact stack counts (critical for
+     * comparator signal-strength ROM barrels, shulker boxes, hoppers, and
+     * droppers in Sponge v2 / Litematica schematics).
+     */
+    private static CompoundTag normalizeLegacyBlockEntityNbt(CompoundTag tag) {
+        normalizeLegacyItemList(tag, "Items");
+        normalizeLegacyItemList(tag, "Inventory");
+        normalizeLegacySingleItem(tag, "Book");
+        normalizeLegacySingleItem(tag, "RecordItem");
+        normalizeLegacySingleItem(tag, "item");
+        return tag;
+    }
+
+    private static void normalizeLegacyItemList(CompoundTag parent, String key) {
+        if (!parent.contains(key)) {
+            return;
+        }
+        ListTag list = parent.getListOrEmpty(key);
+        for (int i = 0; i < list.size(); i++) {
+            CompoundTag item = list.getCompoundOrEmpty(i);
+            normalizeLegacyItemStack(item);
+        }
+    }
+
+    private static void normalizeLegacySingleItem(CompoundTag parent, String key) {
+        if (!parent.contains(key)) {
+            return;
+        }
+        CompoundTag item = parent.getCompoundOrEmpty(key);
+        normalizeLegacyItemStack(item);
+    }
+
+    private static void normalizeLegacyItemStack(CompoundTag item) {
+        if (item.isEmpty()) {
+            return;
+        }
+        if (!item.contains("count") && item.contains("Count")) {
+            int cnt = item.getIntOr("Count", item.getByteOr("Count", (byte) 1) & 0xFF);
+            if (cnt <= 0) {
+                cnt = 1;
+            }
+            item.putInt("count", cnt);
+            item.remove("Count");
+        }
+        if (item.contains("tag")) {
+            CompoundTag legacyTag = item.getCompoundOrEmpty("tag");
+            if (legacyTag.contains("BlockEntityTag")) {
+                normalizeLegacyBlockEntityNbt(legacyTag.getCompoundOrEmpty("BlockEntityTag"));
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

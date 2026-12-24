@@ -307,8 +307,11 @@ public final class PlacementGhostManager {
                 origin.getZ() + rotated.sizeZ() - 1
         );
 
-        // 1. Capture pre-paste terrain snapshot for instant /nuc undo.
-        PasteUndoEntry undoSnapshot = captureTerrainSnapshot(level, regionName, box);
+        // 1. Capture pre-paste terrain snapshot for instant /nuc undo (skip for console or >8M mega-builds).
+        long volume = (long) box.getXSpan() * (long) box.getYSpan() * (long) box.getZSpan();
+        PasteUndoEntry undoSnapshot = (initiator != null && volume <= 8_000_000L)
+                ? captureTerrainSnapshot(level, regionName, box)
+                : null;
 
         // 2. Unbind any existing region with the same name cleanly.
         if (NucleationRegionManager.get(regionName) != null) {
@@ -330,19 +333,21 @@ public final class PlacementGhostManager {
         }
 
         if (initiator != null) {
-            PasteUndoEntry finalEntry = new PasteUndoEntry(
-                    undoSnapshot.dimension(),
-                    regionName,
-                    undoSnapshot.box(),
-                    undoSnapshot.previousStates(),
-                    undoSnapshot.previousBlockEntities(),
-                    spawnedUuids
-            );
-            Deque<PasteUndoEntry> stack = UNDO_STACKS.computeIfAbsent(
-                    initiator.getUUID(), k -> new ArrayDeque<>());
-            stack.push(finalEntry);
-            while (stack.size() > MAX_UNDO_HISTORY) {
-                stack.removeLast();
+            if (undoSnapshot != null) {
+                PasteUndoEntry finalEntry = new PasteUndoEntry(
+                        undoSnapshot.dimension(),
+                        regionName,
+                        undoSnapshot.box(),
+                        undoSnapshot.previousStates(),
+                        undoSnapshot.previousBlockEntities(),
+                        spawnedUuids
+                );
+                Deque<PasteUndoEntry> stack = UNDO_STACKS.computeIfAbsent(
+                        initiator.getUUID(), k -> new ArrayDeque<>());
+                stack.push(finalEntry);
+                while (stack.size() > MAX_UNDO_HISTORY) {
+                    stack.removeLast();
+                }
             }
             level.playSound(null, initiator.blockPosition(),
                     SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, 1.15f);

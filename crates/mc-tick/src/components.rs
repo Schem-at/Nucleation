@@ -255,6 +255,12 @@ pub trait PowerSource: Send + Sync {
         None
     }
 
+    /// Dense per-StateId powered/activator rail table `(is_activator, shape, powered)`
+    /// for zero-overhead flat-index rail-chain traversal.
+    fn powered_rail_table(&self) -> Option<&[Option<(bool, crate::minecart::RailShape, bool)>]> {
+        None
+    }
+
     /// An item's max stack size — 64 unless the rules know better. Hopper
     /// merges and comparator fullness both depend on it (shears stop at 1).
     fn max_stack_of(&self, _id: &str) -> u8 {

@@ -15,6 +15,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Standalone verification and benchmark suite for {@link MapDisplaySyncer}.
@@ -1364,6 +1366,47 @@ public final class MapDisplaySyncerTest {
                 changed, bands[0], wire[0], oldFlushMs, newFlushMs,
                 oldFlushMs / Math.max(1e-6, newFlushMs),
                 oldSkyWalkReads / lightBenchIters, newSkyWalkReads);
+    }
+
+    @Test
+    void verifyMultiMapSixDisplayCoverageAndUndergroundFastSkip() {
+        // Mirrors Purplers & Nano's 384x640 Rubik's Cube: 6 disjoint 128x128 maps
+        // at tiles (0,0), (0,2), (0,4), (2,0), (2,2), (2,4) with a non-map CPU column at tile (1,*).
+        MapDisplaySyncer.ColumnSurfaceCache cache = new MapDisplaySyncer.ColumnSurfaceCache();
+        cache.resizeBounds(0, -1, 23, 39); // 384x640 chunks (x: 0..23, z: 0..39) + 1 north row
+        cache.resetCoverage();
+        int[][] mapTiles = { {0, 0}, {0, 2}, {0, 4}, {2, 0}, {2, 2}, {2, 4} };
+        for (int[] t : mapTiles) {
+            int cMinX = t[0] * 8;
+            int cMaxX = cMinX + 7;
+            int cMinZ = t[1] * 8 - 1;
+            int cMaxZ = t[1] * 8 + 7;
+            cache.markCoverageRect(cMinX, cMinZ, cMaxX, cMaxZ);
+        }
+
+        // Central CPU / control-room chunks (x=128..255 -> cx=8..15) must skip in O(1)!
+        assertTrue(cache.canSkipBlockDeltaFast(209, 24, 441), "control room outside map coverage must fast-skip");
+        assertTrue(cache.canSkipBlockDeltaFast(160, 10, 300), "central CPU outside map coverage must fast-skip");
+
+        // Display tile (0,0) chunk (cx=0..7, cz=0..7): before first scan, must NOT skip.
+        assertFalse(cache.canSkipBlockDeltaFast(64, 133, 64), "uninitialized display column must not fast-skip");
+
+        // Warm surface at y=146 (lime wool, opaque, non-fluid).
+        cache.onBlockDelta(64, 146, 64, -64, 19, 19, false, false);
+        cache.resolveEntry(cache.getChunkCacheIfPresent(4, 4), ((64 & 15) << 4) | (64 & 15), 64, 64,
+                new MapDisplaySyncer.ColumnScanner() {
+                    @Override public boolean scanColumn(int wx, int wz, int hint, boolean useWs, MapDisplaySyncer.ColumnSample out) {
+                        out.topY = 146; out.colorId = 19; out.waterDepth = 0; return true;
+                    }
+                    @Override public int measureWaterDepth(int wx, int wz, int sy) { return 0; }
+                });
+
+        // Underground sticky pistons/observers/rails at y=115..138 strictly below y=146 MUST fast-skip!
+        assertTrue(cache.canSkipBlockDeltaFast(64, 133, 64), "underground piston strictly below opaque wool must fast-skip");
+        assertTrue(cache.canSkipBlockDeltaFast(64, 145, 64), "block 1 below opaque wool must fast-skip");
+        // Changes AT or ABOVE y=146 must NEVER skip!
+        assertFalse(cache.canSkipBlockDeltaFast(64, 146, 64), "wool surface change at y=146 must not skip");
+        assertFalse(cache.canSkipBlockDeltaFast(64, 147, 64), "block placed above y=146 must not skip");
     }
 
     @Test

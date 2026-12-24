@@ -980,7 +980,9 @@ fn try_compress_falling_edge(
     row: isize,
     layer: isize,
 ) -> bool {
-    use crate::behaviour::{CHUNK_HAS_WIRE_SHAPE_WATCHER, FLAG_SHAPE_WATCHES_WIRE_POWER};
+    use crate::behaviour::{
+        CHUNK_HAS_COMPARATOR, CHUNK_HAS_WIRE_SHAPE_WATCHER, FLAG_SHAPE_WATCHES_WIRE_POWER,
+    };
     use crate::vanilla::{INFO_COMPARATOR, INFO_CONDUCTOR, INFO_LIT_WIRE, SHIFT_LEVEL};
 
     #[cfg(feature = "live-wire-plans")]
@@ -997,6 +999,9 @@ fn try_compress_falling_edge(
     const MAX_CELLS: usize = 128;
     let pinfo = rules.power_info_slice();
     let rules_ptr = pinfo.as_ptr() as usize;
+    if ctx.world.memo_wire_compress_failed(rules_ptr, start_idx) {
+        return false;
+    }
     let meta_ver = table.chunk_meta_version();
     let orth_steps: [isize; 6] = [-layer, layer, -row, row, -1, 1];
     let horiz: [(isize, i32, i32); 4] = [
@@ -1013,6 +1018,7 @@ fn try_compress_falling_edge(
     let mut len = 1usize;
     visited_idx[0] = start_idx;
 
+    let mut failed = false;
     {
         let states = ctx.world.raw_states();
         let st0 = states[start_idx];
@@ -1022,8 +1028,45 @@ fn try_compress_falling_edge(
         visited_state1[0] = s1_0;
         visited_oldp[0] = ((pinfo[st0.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
 
+        // Fast-reject 1-block wires (or wires with zero lit-wire neighbors of
+        // power >= 2) BEFORE paying for observer/comparator/external-power checks!
+        let up0_st = states[start_idx.wrapping_add_signed(layer)];
+        let cov0 = (pinfo.get(up0_st.raw() as usize).copied().unwrap_or(0) & INFO_CONDUCTOR) != 0;
+        let mut has_compress_target = false;
+        for &(hstep, _, _) in &horiz {
+            let sidx = start_idx.wrapping_add_signed(hstep);
+            let si = pinfo.get(states[sidx].raw() as usize).copied().unwrap_or(0);
+            if (si & INFO_LIT_WIRE) != 0 && ((si >> SHIFT_LEVEL) & 15) >= 2 {
+                has_compress_target = true;
+                break;
+            }
+            if !cov0 {
+                let usi = pinfo
+                    .get(states[sidx.wrapping_add_signed(layer)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if (usi & INFO_LIT_WIRE) != 0 && ((usi >> SHIFT_LEVEL) & 15) >= 2 {
+                    has_compress_target = true;
+                    break;
+                }
+            }
+            if (si & INFO_CONDUCTOR) == 0 {
+                let dsi = pinfo
+                    .get(states[sidx.wrapping_add_signed(-layer)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if (dsi & INFO_LIT_WIRE) != 0 && ((dsi >> SHIFT_LEVEL) & 15) >= 2 {
+                    has_compress_target = true;
+                    break;
+                }
+            }
+        }
+        if !has_compress_target {
+            return false;
+        }
+
         let mut head = 0usize;
-        while head < len {
+        'bfs: while head < len {
             let u_pos = visited_pos[head];
             let u_idx = visited_idx[head];
             head += 1;
@@ -1031,7 +1074,8 @@ fn try_compress_falling_edge(
             if head > 1
                 && (ctx.world.local_reader(u_pos).is_none() || !ctx.world.in_sim_bounds(u_pos))
             {
-                return false;
+                failed = true;
+                break 'bfs;
             }
 
             // 1. Check for any watching observer on the 6 orthogonal faces.
@@ -1044,36 +1088,44 @@ fn try_compress_falling_edge(
                     if ns != StateId::AIR
                         && (table.flags_of(ns) & FLAG_SHAPE_WATCHES_WIRE_POWER) != 0
                     {
-                        return false;
+                        failed = true;
+                        break 'bfs;
                     }
                 }
             }
 
             // 2. Check for any comparator directly adjacent or reading through an
-            //    adjacent conductor block.
-            for (oi, &os) in orth_steps.iter().enumerate() {
-                let nidx = u_idx.wrapping_add_signed(os);
-                let ns = states[nidx];
-                if ns == StateId::AIR {
-                    continue;
-                }
-                let ni = pinfo.get(ns.raw() as usize).copied().unwrap_or(0);
-                if ni & INFO_COMPARATOR != 0 {
-                    return false;
-                }
-                if ni & INFO_CONDUCTOR != 0 {
-                    let opp = oi ^ 1;
-                    for (ci, &cs) in orth_steps.iter().enumerate() {
-                        if ci == opp {
-                            continue;
-                        }
-                        let cs_st = states[nidx.wrapping_add_signed(cs)];
-                        if cs_st != StateId::AIR
-                            && (pinfo.get(cs_st.raw() as usize).copied().unwrap_or(0)
-                                & INFO_COMPARATOR)
-                                != 0
-                        {
-                            return false;
+            //    adjacent conductor block (skipped in O(1) when zero comparators
+            //    exist in the surrounding 2×2×2 subchunk neighborhood!).
+            if (ctx.world.radius2_listener_bits_interior(meta_ver, u_pos) & CHUNK_HAS_COMPARATOR)
+                != 0
+            {
+                for (oi, &os) in orth_steps.iter().enumerate() {
+                    let nidx = u_idx.wrapping_add_signed(os);
+                    let ns = states[nidx];
+                    if ns == StateId::AIR {
+                        continue;
+                    }
+                    let ni = pinfo.get(ns.raw() as usize).copied().unwrap_or(0);
+                    if ni & INFO_COMPARATOR != 0 {
+                        failed = true;
+                        break 'bfs;
+                    }
+                    if ni & INFO_CONDUCTOR != 0 {
+                        let opp = oi ^ 1;
+                        for (ci, &cs) in orth_steps.iter().enumerate() {
+                            if ci == opp {
+                                continue;
+                            }
+                            let cs_st = states[nidx.wrapping_add_signed(cs)];
+                            if cs_st != StateId::AIR
+                                && (pinfo.get(cs_st.raw() as usize).copied().unwrap_or(0)
+                                    & INFO_COMPARATOR)
+                                    != 0
+                            {
+                                failed = true;
+                                break 'bfs;
+                            }
                         }
                     }
                 }
@@ -1084,7 +1136,10 @@ fn try_compress_falling_edge(
             if !ctx.world.no_non_wire_power_near_interior(rules_ptr, u_pos) {
                 match rules.block_signal_cursor(ctx.world, ctx.comparator_out, u_pos) {
                     Some(0) => {}
-                    _ => return false,
+                    _ => {
+                        failed = true;
+                        break 'bfs;
+                    }
                 }
             }
 
@@ -1102,10 +1157,12 @@ fn try_compress_falling_edge(
                 if side_info & INFO_LIT_WIRE != 0 {
                     if !visited_idx[..len].contains(&side_idx) {
                         if len >= MAX_CELLS {
-                            return false;
+                            failed = true;
+                            break 'bfs;
                         }
                         let Some(s1) = rules.wire_with_power_state(side_st, 1) else {
-                            return false;
+                            failed = true;
+                            break 'bfs;
                         };
                         visited_pos[len] = Pos::new(u_pos.x + dx, u_pos.y, u_pos.z + dz);
                         visited_idx[len] = side_idx;
@@ -1123,10 +1180,12 @@ fn try_compress_falling_edge(
                         && !visited_idx[..len].contains(&up_side_idx)
                     {
                         if len >= MAX_CELLS {
-                            return false;
+                            failed = true;
+                            break 'bfs;
                         }
                         let Some(s1) = rules.wire_with_power_state(up_side_st, 1) else {
-                            return false;
+                            failed = true;
+                            break 'bfs;
                         };
                         visited_pos[len] = Pos::new(u_pos.x + dx, u_pos.y + 1, u_pos.z + dz);
                         visited_idx[len] = up_side_idx;
@@ -1144,10 +1203,12 @@ fn try_compress_falling_edge(
                         && !visited_idx[..len].contains(&dn_side_idx)
                     {
                         if len >= MAX_CELLS {
-                            return false;
+                            failed = true;
+                            break 'bfs;
                         }
                         let Some(s1) = rules.wire_with_power_state(dn_side_st, 1) else {
-                            return false;
+                            failed = true;
+                            break 'bfs;
                         };
                         visited_pos[len] = Pos::new(u_pos.x + dx, u_pos.y - 1, u_pos.z + dz);
                         visited_idx[len] = dn_side_idx;
@@ -1158,6 +1219,13 @@ fn try_compress_falling_edge(
                 }
             }
         }
+    }
+
+    if failed {
+        for &idx in &visited_idx[..len] {
+            ctx.world.memo_wire_compress_mark_failed(rules_ptr, idx);
+        }
+        return false;
     }
 
     if len <= 1 {

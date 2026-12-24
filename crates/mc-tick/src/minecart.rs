@@ -1468,98 +1468,271 @@ impl<P: PowerSource> PoweredRail<P> {
         Some((shape, crate::state::prop(descriptor, "powered") == Some("true")))
     }
 
-    /// `findPoweredRailSignal`: walk one rail along the line and recurse.
-    fn find_signal(
-        &self,
-        ctx: &TickCtx<'_>,
-        pos: Pos,
-        shape: RailShape,
-        forward: bool,
-        distance: u32,
-    ) -> bool {
-        if distance >= 8 {
-            return false;
+    /// Iterative `findPoweredRailSignal`: walks up to 8 compatible powered rails
+    /// in `forward` direction without recursion, using flat `World::states_slice()`
+    /// indexing when strictly interior for zero bounds-checks and zero string
+    /// comparisons. Exact match to vanilla `PoweredRailBlock.findPoweredRailSignal`.
+    fn find_signal(&self, ctx: &TickCtx<'_>, start_pos: Pos, start_shape: RailShape, forward: bool) -> bool {
+        if let Some(table) = self.power.powered_rail_table() {
+            let want_act = match self.block {
+                "minecraft:powered_rail" => Some(false),
+                "minecraft:activator_rail" => Some(true),
+                _ => None,
+            };
+            if let Some(want_act) = want_act {
+                let wb = ctx.world.bounds();
+                if start_pos.x >= wb.min.x + 9
+                    && start_pos.x <= wb.max.x - 9
+                    && start_pos.y >= wb.min.y + 9
+                    && start_pos.y <= wb.max.y - 9
+                    && start_pos.z >= wb.min.z + 9
+                    && start_pos.z <= wb.max.z - 9
+                {
+                    if let Some(mut idx) = ctx.world.index(start_pos) {
+                        let states = ctx.world.states_slice();
+                        let row = ctx.world.size_x() as isize;
+                        let layer = ctx.world.layer_stride() as isize;
+                        let tlen = table.len();
+                        let mut pos = start_pos;
+                        let mut shape = start_shape;
+                        for _ in 0..8u32 {
+                            let (dx, dy, dz, descend, expect) = match shape {
+                                RailShape::NorthSouth => {
+                                    if forward {
+                                        (0, 0, 1, true, shape)
+                                    } else {
+                                        (0, 0, -1, true, shape)
+                                    }
+                                }
+                                RailShape::EastWest => {
+                                    if forward {
+                                        (-1, 0, 0, true, shape)
+                                    } else {
+                                        (1, 0, 0, true, shape)
+                                    }
+                                }
+                                RailShape::AscendingEast => {
+                                    if forward {
+                                        (-1, 0, 0, true, RailShape::EastWest)
+                                    } else {
+                                        (1, 1, 0, false, RailShape::EastWest)
+                                    }
+                                }
+                                RailShape::AscendingWest => {
+                                    if forward {
+                                        (-1, 1, 0, false, RailShape::EastWest)
+                                    } else {
+                                        (1, 0, 0, true, RailShape::EastWest)
+                                    }
+                                }
+                                RailShape::AscendingNorth => {
+                                    if forward {
+                                        (0, 0, 1, true, RailShape::NorthSouth)
+                                    } else {
+                                        (0, 1, -1, false, RailShape::NorthSouth)
+                                    }
+                                }
+                                RailShape::AscendingSouth => {
+                                    if forward {
+                                        (0, 1, 1, false, RailShape::NorthSouth)
+                                    } else {
+                                        (0, 0, -1, true, RailShape::NorthSouth)
+                                    }
+                                }
+                                _ => (0, 0, 0, true, shape),
+                            };
+                            let step = (dx as isize) + (dz as isize) * row + (dy as isize) * layer;
+                            let nidx = idx.wrapping_add_signed(step);
+                            let st = states[nidx];
+                            let entry = if st == crate::state::StateId::AIR {
+                                None
+                            } else {
+                                let raw = st.raw() as usize;
+                                if raw < tlen { table[raw] } else { None }
+                            };
+                            let mut matched: Option<(usize, Pos, RailShape)> = None;
+                            let mut saw_unpowered_rail = false;
+                            if let Some((is_act, rshape, rpow)) = entry {
+                                if is_act == want_act {
+                                    let compat = match expect {
+                                        RailShape::EastWest => !matches!(
+                                            rshape,
+                                            RailShape::NorthSouth
+                                                | RailShape::AscendingNorth
+                                                | RailShape::AscendingSouth
+                                        ),
+                                        RailShape::NorthSouth => !matches!(
+                                            rshape,
+                                            RailShape::EastWest
+                                                | RailShape::AscendingEast
+                                                | RailShape::AscendingWest
+                                        ),
+                                        _ => true,
+                                    };
+                                    if rpow && compat {
+                                        matched = Some((
+                                            nidx,
+                                            Pos::new(pos.x + dx, pos.y + dy, pos.z + dz),
+                                            rshape,
+                                        ));
+                                    } else if !rpow {
+                                        // A rail's support sits directly at `y - 1`,
+                                        // so no rail can occupy `nidx - layer`.
+                                        saw_unpowered_rail = true;
+                                    }
+                                }
+                            }
+                            if matched.is_none() && descend && !saw_unpowered_rail {
+                                let didx = nidx.wrapping_add_signed(-layer);
+                                let dst = states[didx];
+                                if dst != crate::state::StateId::AIR {
+                                    let raw = dst.raw() as usize;
+                                    if let Some((is_act, rshape, rpow)) =
+                                        if raw < tlen { table[raw] } else { None }
+                                    {
+                                        if is_act == want_act && rpow {
+                                            let compat = match expect {
+                                                RailShape::EastWest => !matches!(
+                                                    rshape,
+                                                    RailShape::NorthSouth
+                                                        | RailShape::AscendingNorth
+                                                        | RailShape::AscendingSouth
+                                                ),
+                                                RailShape::NorthSouth => !matches!(
+                                                    rshape,
+                                                    RailShape::EastWest
+                                                        | RailShape::AscendingEast
+                                                        | RailShape::AscendingWest
+                                                ),
+                                                _ => true,
+                                            };
+                                            if compat {
+                                                matched = Some((
+                                                    didx,
+                                                    Pos::new(
+                                                        pos.x + dx,
+                                                        pos.y + dy - 1,
+                                                        pos.z + dz,
+                                                    ),
+                                                    rshape,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let Some((next_idx, npos, nshape)) = matched else {
+                                return false;
+                            };
+                            if self.has_neighbor_signal(ctx, npos) {
+                                return true;
+                            }
+                            idx = next_idx;
+                            pos = npos;
+                            shape = nshape;
+                        }
+                        return false;
+                    }
+                }
+            }
         }
-        let (mut x, mut y, mut z) = (pos.x, pos.y, pos.z);
-        let mut descend = true;
-        let mut expect = shape;
-        match shape {
-            RailShape::NorthSouth => {
-                if forward {
-                    z += 1;
-                } else {
-                    z -= 1;
+
+        let mut pos = start_pos;
+        let mut shape = start_shape;
+        for _ in 0..8u32 {
+            let (mut x, mut y, mut z) = (pos.x, pos.y, pos.z);
+            let mut descend = true;
+            let mut expect = shape;
+            match shape {
+                RailShape::NorthSouth => {
+                    if forward {
+                        z += 1;
+                    } else {
+                        z -= 1;
+                    }
                 }
-            }
-            RailShape::EastWest => {
-                if forward {
-                    x -= 1;
-                } else {
-                    x += 1;
+                RailShape::EastWest => {
+                    if forward {
+                        x -= 1;
+                    } else {
+                        x += 1;
+                    }
                 }
-            }
-            RailShape::AscendingEast => {
-                if forward {
-                    x -= 1;
-                } else {
-                    x += 1;
-                    y += 1;
-                    descend = false;
+                RailShape::AscendingEast => {
+                    if forward {
+                        x -= 1;
+                    } else {
+                        x += 1;
+                        y += 1;
+                        descend = false;
+                    }
+                    expect = RailShape::EastWest;
                 }
-                expect = RailShape::EastWest;
-            }
-            RailShape::AscendingWest => {
-                if forward {
-                    x -= 1;
-                    y += 1;
-                    descend = false;
-                } else {
-                    x += 1;
+                RailShape::AscendingWest => {
+                    if forward {
+                        x -= 1;
+                        y += 1;
+                        descend = false;
+                    } else {
+                        x += 1;
+                    }
+                    expect = RailShape::EastWest;
                 }
-                expect = RailShape::EastWest;
-            }
-            RailShape::AscendingNorth => {
-                if forward {
-                    z += 1;
-                } else {
-                    z -= 1;
-                    y += 1;
-                    descend = false;
+                RailShape::AscendingNorth => {
+                    if forward {
+                        z += 1;
+                    } else {
+                        z -= 1;
+                        y += 1;
+                        descend = false;
+                    }
+                    expect = RailShape::NorthSouth;
                 }
-                expect = RailShape::NorthSouth;
-            }
-            RailShape::AscendingSouth => {
-                if forward {
-                    z += 1;
-                    y += 1;
-                    descend = false;
-                } else {
-                    z -= 1;
+                RailShape::AscendingSouth => {
+                    if forward {
+                        z += 1;
+                        y += 1;
+                        descend = false;
+                    } else {
+                        z -= 1;
+                    }
+                    expect = RailShape::NorthSouth;
                 }
-                expect = RailShape::NorthSouth;
+                _ => {}
             }
-            // Golden rails are never curves.
-            _ => {}
+
+            let stepped = Pos::new(x, y, z);
+            let next = if let Some(s) = self.compat_powered_rail(ctx, stepped, expect) {
+                Some((stepped, s))
+            } else if descend {
+                let down = Pos::new(x, y - 1, z);
+                self.compat_powered_rail(ctx, down, expect).map(|s| (down, s))
+            } else {
+                None
+            };
+            let Some((npos, nshape)) = next else {
+                return false;
+            };
+            if self.has_neighbor_signal(ctx, npos) {
+                return true;
+            }
+            pos = npos;
+            shape = nshape;
         }
-        let stepped = Pos::new(x, y, z);
-        if self.same_rail_with_power(ctx, stepped, forward, distance, expect) {
-            return true;
-        }
-        descend && self.same_rail_with_power(ctx, Pos::new(x, y - 1, z), forward, distance, expect)
+        false
     }
 
-    /// `isSameRailWithPower`: shape-compatible, already powered, and fed.
-    fn same_rail_with_power(
+    #[inline(always)]
+    fn compat_powered_rail(
         &self,
         ctx: &TickCtx<'_>,
         pos: Pos,
-        forward: bool,
-        distance: u32,
         expect: RailShape,
-    ) -> bool {
-        let Some((shape, powered)) = self.rail_at(ctx, pos) else {
-            return false;
-        };
+    ) -> Option<RailShape> {
+        let (shape, powered) = self.rail_at(ctx, pos)?;
+        if !powered {
+            return None;
+        }
         let incompatible = match expect {
             RailShape::EastWest => matches!(
                 shape,
@@ -1571,11 +1744,7 @@ impl<P: PowerSource> PoweredRail<P> {
             ),
             _ => false,
         };
-        if incompatible || !powered {
-            return false;
-        }
-        self.has_neighbor_signal(ctx, pos)
-            || self.find_signal(ctx, pos, shape, forward, distance + 1)
+        (!incompatible).then_some(shape)
     }
 }
 
@@ -1589,24 +1758,34 @@ impl<P: PowerSource + 'static> BlockBehaviour for PoweredRail<P> {
 
     /// The same hook off a *write* — `LevelChunk.setBlockState` runs
     /// `onPlace` for a `/setblock` too, and that is the only poke a rail a
-    /// command placed ever gets. Idempotent when the write was the rail's
-    /// own powered flip: the recomputed target equals the state just
-    /// written.
+    /// command placed ever gets. Self-flips use `set_skip_on_state_changed` so
+    /// this only fires on external writes.
     fn on_state_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         self.on_neighbor_changed(ctx, pos, Dir::Up);
     }
 
-    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
         if crate::components::rail_pops_off(&self.power, ctx, pos, self.block) {
             return;
         }
+        // Check the direction the triggering update came from FIRST so power
+        // waves propagating along a rail line short-circuit on step 1!
+        let first_fwd = match self.shape {
+            RailShape::NorthSouth | RailShape::AscendingNorth | RailShape::AscendingSouth => {
+                from == Dir::South
+            }
+            RailShape::EastWest | RailShape::AscendingEast | RailShape::AscendingWest => {
+                from == Dir::West
+            }
+            _ => true,
+        };
         let target = self.has_neighbor_signal(ctx, pos)
-            || self.find_signal(ctx, pos, self.shape, true, 0)
-            || self.find_signal(ctx, pos, self.shape, false, 0);
+            || self.find_signal(ctx, pos, self.shape, first_fwd)
+            || self.find_signal(ctx, pos, self.shape, !first_fwd);
         if target == self.powered {
             return;
         }
-        ctx.set(
+        ctx.set_skip_on_state_changed(
             pos,
             if target {
                 self.states.on
@@ -1615,11 +1794,11 @@ impl<P: PowerSource + 'static> BlockBehaviour for PoweredRail<P> {
             },
         );
         // updateState also updates the neighbours of the block below (and
-        // above, on slopes) — how the change reaches components hanging off
-        // the rail's support block.
-        ctx.update_neighbors_at(pos.offset(Dir::Down));
+        // above, on slopes) — skip self (`Dir::Up` from `down`), which just
+        // settled, and skip queueing altogether if all 5 other neighbours are inert.
+        ctx.update_neighbors_except_skip_inert(pos.offset(Dir::Down), Dir::Up);
         if self.shape.is_ascending() {
-            ctx.update_neighbors_at(pos.offset(Dir::Up));
+            ctx.update_neighbors_except_skip_inert(pos.offset(Dir::Up), Dir::Down);
         }
     }
 

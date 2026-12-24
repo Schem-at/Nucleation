@@ -338,10 +338,16 @@ pub fn register_all_at(
             }
             "minecraft:bubble_column" => {
                 // A bubble column's fluid state is a full water source.
+                let drag = descriptor.get("drag") == Some("true");
                 rules.waters.insert(*id, crate::fluid::WaterKind::Source);
-                rules
-                    .bubbles
-                    .insert(*id, descriptor.get("drag") == Some("true"));
+                rules.bubbles.insert(*id, drag);
+                rules.bubble_states[usize::from(drag)] = Some(*id);
+            }
+            "minecraft:soul_sand" => {
+                rules.soul_sand_state = Some(*id);
+            }
+            "minecraft:magma_block" => {
+                rules.magma_state = Some(*id);
             }
             // A comparator reads a cauldron's fill level directly: 0 when
             // empty, 1-3 for the layers of a water or powder-snow cauldron,
@@ -1467,20 +1473,36 @@ pub fn register_all_at(
                     .get("level")
                     .and_then(|l| l.parse().ok())
                     .unwrap_or(0);
+                // Source water (`level=0`) listens to shape updates from below so
+                // `LiquidBlock.updateShape` schedules the 20-tick bubble column check
+                // when soul_sand / magma_block is placed or pushed underneath it.
+                let flags = if level == 0 {
+                    FLAG_HAS_ON_STATE_CHANGED | FLAG_PLAIN_WATER
+                } else {
+                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED | FLAG_PLAIN_WATER
+                };
                 table.register_vanilla(
                     *id,
                     Box::new(crate::fluid::Water {
                         kind: crate::fluid::WaterKind::from_level(level),
                         rules: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED | FLAG_PLAIN_WATER,
+                    flags,
                 );
             }
-            // Bubble columns are inert as *blocks* here; their column-integrity
-            // ticks are not modelled. Their water and their entity effects live
-            // in the rules and the item physics.
+            // Bubble columns (`BubbleColumnBlock`): vertical column-integrity
+            // ticks (5-tick check, flag-2 column update triggering side observers)
+            // plus water source fluid spreading. Does not override neighborChanged.
             "minecraft:bubble_column" => {
-                table.register_inert(*id, Inert::new("bubble_column"));
+                let drag = descriptor.get("drag") == Some("true");
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::fluid::BubbleColumn {
+                        drag,
+                        rules: rules.clone(),
+                    }),
+                    FLAG_NO_NEIGHBOR,
+                );
             }
             // Building material, checked only once every implemented block has
             // had its say. Order matters: `minecraft:piston_head` ends in

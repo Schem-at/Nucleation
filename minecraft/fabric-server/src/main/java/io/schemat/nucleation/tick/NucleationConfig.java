@@ -33,7 +33,7 @@ public final class NucleationConfig {
     /** Max ms spent flushing visual block changes per server tick (0 = unlimited). */
     public int defaultFlushBudgetMs = 12;
     /** Maximum single-region volume in blocks. */
-    public long maxRegionVolume = 32_000_000L;
+    public long maxRegionVolume = 128_000_000L;
     /** Maximum ticks accepted by /nuc warp. */
     public long maxWarpTicks = 10_000_000L;
     /** Enable the /api/v1/* JSON bridge for Nucleation Studio & MCP (loopback-only unless apiToken is set). */
@@ -91,7 +91,7 @@ public final class NucleationConfig {
         if (defaultShaderStyle == null || defaultShaderStyle.isBlank()) defaultShaderStyle = "frame";
         if (defaultVisualMode == null || defaultVisualMode.isBlank()) defaultVisualMode = "all";
         if (defaultFlushBudgetMs < 0) defaultFlushBudgetMs = 12;
-        if (maxRegionVolume < 1024L || maxRegionVolume > 64_000_000L) maxRegionVolume = 32_000_000L;
+        if (maxRegionVolume < 1024L || maxRegionVolume > 256_000_000L) maxRegionVolume = 128_000_000L;
         if (maxWarpTicks < 100L || maxWarpTicks > 100_000_000L) maxWarpTicks = 10_000_000L;
         if (apiToken == null) apiToken = "";
         if (workerEndpoint == null) workerEndpoint = "";

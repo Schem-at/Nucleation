@@ -31,7 +31,7 @@ public final class SpigotConfig {
     public final long defaultMaxWarp;
 
     public SpigotConfig(FileConfiguration cfg) {
-        this.maxRegionVolume = Math.max(1L, cfg.getLong("max-region-volume", 16_777_216L));
+        this.maxRegionVolume = Math.max(1L, cfg.getLong("max-region-volume", 128_000_000L));
         this.maxWarpTicks = Math.max(1L, cfg.getLong("max-warp-ticks", 10_000_000L));
         this.defaultFlushBudgetMs = Math.max(0, cfg.getInt("default-flush-budget-ms", 12));
         this.defaultVisualMode = cfg.getString("default-visual-mode", "all");

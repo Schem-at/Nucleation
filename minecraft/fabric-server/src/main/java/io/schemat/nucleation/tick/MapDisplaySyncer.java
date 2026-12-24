@@ -415,6 +415,7 @@ public final class MapDisplaySyncer {
         private int chunksW = 0;
         private boolean sparseFallback = false;
         private ColumnChunkCache[] chunkCaches = new ColumnChunkCache[0];
+        private boolean[] chunkCovered = new boolean[0];
         private Long2ObjectOpenHashMap<ColumnChunkCache> sparseCaches = null;
         private ColumnChunkCache[] dirtyChunkList = new ColumnChunkCache[64];
         private int dirtyChunkCount = 0;
@@ -458,10 +459,70 @@ public final class MapDisplaySyncer {
             chunksW = 0;
             sparseFallback = false;
             chunkCaches = new ColumnChunkCache[0];
+            chunkCovered = new boolean[0];
             if (sparseCaches != null) {
                 sparseCaches.clear();
                 sparseCaches = null;
             }
+        }
+
+        void resetCoverage() {
+            if (!sparseFallback && chunkCovered.length != chunkCaches.length) {
+                chunkCovered = new boolean[chunkCaches.length];
+            } else {
+                Arrays.fill(chunkCovered, false);
+            }
+        }
+
+        void markCoverageRect(int cMinX, int cMinZ, int cMaxX, int cMaxZ) {
+            if (sparseFallback || chunksW <= 0) {
+                return;
+            }
+            int x0 = Math.max(minCx, cMinX);
+            int x1 = Math.min(maxCx, cMaxX);
+            int z0 = Math.max(minCz, cMinZ);
+            int z1 = Math.min(maxCz, cMaxZ);
+            for (int cz = z0; cz <= z1; cz++) {
+                int row = (cz - minCz) * chunksW;
+                for (int cx = x0; cx <= x1; cx++) {
+                    chunkCovered[row + (cx - minCx)] = true;
+                }
+            }
+        }
+
+        /**
+         * O(1) pre-filter called before {@code getMapColor}/{@code getFluidState}:
+         * returns {@code true} if {@code (wx, wy, wz)} is guaranteed unable to affect
+         * any overlapping map (either outside every map's chunk coverage, or strictly
+         * below an already-cached opaque non-fluid surface).
+         */
+        boolean canSkipBlockDeltaFast(int wx, int wy, int wz) {
+            int cx = wx >> 4;
+            int cz = wz >> 4;
+            if (cx < minCx || cx > maxCx || cz < minCz || cz > maxCz) {
+                return true;
+            }
+            ColumnChunkCache cc;
+            if (!sparseFallback) {
+                int slot = (cz - minCz) * chunksW + (cx - minCx);
+                if (slot < chunkCovered.length && !chunkCovered[slot]) {
+                    return true;
+                }
+                cc = chunkCaches[slot];
+            } else {
+                cc = sparseCaches != null ? sparseCaches.get(packChunkKey(cx, cz)) : null;
+            }
+            if (cc == null) {
+                return false;
+            }
+            int local = ((wz & 15) << 4) | (wx & 15);
+            short cachedY = cc.topY[local];
+            if (cachedY == ColumnChunkCache.UNINITIALIZED_Y || wy >= cachedY) {
+                return false;
+            }
+            // Strictly below cachedY: skip if valid opaque non-fluid surface (waterDepth == 0).
+            int meta = cc.colorId[local] & 0xFF;
+            return (meta & ColumnChunkCache.NEEDS_RESCAN_BIT) == 0 && cc.waterDepth[local] == 0;
         }
 
         private static long packChunkKey(int cx, int cz) {
@@ -1756,6 +1817,20 @@ public final class MapDisplaySyncer {
             maxCz = Math.max(maxCz, wz1 >> 4);
         }
         surfaceCache.resizeBounds(minCx, minCz, maxCx, maxCz);
+        surfaceCache.resetCoverage();
+        for (int i = 0, n = overlappingMaps.size(); i < n; i++) {
+            TrackedMap tm = overlappingMaps.get(i);
+            int step = tm.step;
+            int pMinX = Math.max(0, Math.floorDiv(box.minX() - tm.originX, step));
+            int pMaxX = Math.min(MAP_SIZE - 1, Math.floorDiv(box.maxX() - tm.originX, step));
+            int pMinZ = Math.max(0, Math.floorDiv(box.minZ() - tm.originZ, step)) - 1;
+            int pMaxZ = Math.min(MAP_SIZE - 1, Math.floorDiv(box.maxZ() - tm.originZ, step) + 1);
+            int wx0 = tm.originX + pMinX * step;
+            int wx1 = tm.originX + pMaxX * step + step - 1;
+            int wz0 = tm.originZ + pMinZ * step;
+            int wz1 = tm.originZ + pMaxZ * step + step - 1;
+            surfaceCache.markCoverageRect(wx0 >> 4, wz0 >> 4, wx1 >> 4, wz1 >> 4);
+        }
     }
 
     private void refreshFullyManagedRegistrations() {
@@ -1848,7 +1923,7 @@ public final class MapDisplaySyncer {
             BlockState oldState,
             BlockState newState
     ) {
-        if (overlappingMaps.isEmpty()) {
+        if (overlappingMaps.isEmpty() || surfaceCache.canSkipBlockDeltaFast(wx, wy, wz)) {
             return;
         }
         // Fast skip for property-only changes on the same non-fluid block with identical MapColor

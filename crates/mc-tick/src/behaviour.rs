@@ -2193,6 +2193,48 @@ impl<'a> TickCtx<'a> {
         self.updates.push(UpdateEntry::neighbors_except(pos, skip));
     }
 
+    /// Fast `update_neighbors_except` that skips queueing when all 5 non-skipped
+    /// neighbors of interior `pos` are inert (`cell_active` bit 0 == 0) and
+    /// update recording is off.
+    #[inline]
+    pub(crate) fn update_neighbors_except_skip_inert(&mut self, pos: Pos, skip: Dir) {
+        if !self.is_recording_updates() {
+            if let Some(table) = self.behaviours {
+                let meta_ver = table.chunk_meta_version();
+                if let Some(reader) = self.world.local_reader(pos) {
+                    if let Some(ca) = self.world.cell_active_slice(meta_ver) {
+                        let base = reader.base;
+                        let row = reader.row;
+                        let layer = reader.layer;
+                        let dirs: [(Dir, isize); 6] = [
+                            (Dir::West, -1),
+                            (Dir::East, 1),
+                            (Dir::Down, -layer),
+                            (Dir::Up, layer),
+                            (Dir::North, -row),
+                            (Dir::South, row),
+                        ];
+                        let mut any = false;
+                        for &(d, step) in &dirs {
+                            if d == skip {
+                                continue;
+                            }
+                            let idx = base.wrapping_add_signed(step);
+                            if ((ca[idx >> 5] >> ((idx & 31) << 1)) & 1) != 0 {
+                                any = true;
+                                break;
+                            }
+                        }
+                        if !any {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.updates.push(UpdateEntry::neighbors_except(pos, skip));
+    }
+
     /// `updateFromNeighbourShapes(pos)`.
     pub fn update_self_shapes(&mut self, pos: Pos) {
         self.updates.push(UpdateEntry::own_shapes(pos));
@@ -2215,6 +2257,19 @@ impl<'a> TickCtx<'a> {
     /// which is what stops two blocks that keep re-asserting the same state
     /// from looping forever.
     pub fn set(&mut self, pos: Pos, state: StateId) {
+        self.set_inner(pos, state, true);
+    }
+
+    /// Flag-3 write that skips `on_state_changed` on the newly written state
+    /// (used by same-block powered flips like `PoweredRail` where `on_state_changed`
+    /// is only for external placement and would otherwise redundantly re-walk the
+    /// entire 16-rail chain on every single flip).
+    pub(crate) fn set_skip_on_state_changed(&mut self, pos: Pos, state: StateId) {
+        self.set_inner(pos, state, false);
+    }
+
+    #[inline(always)]
+    fn set_inner(&mut self, pos: Pos, state: StateId, run_on_state_changed: bool) {
         if !self.world.in_sim_bounds(pos) {
             return;
         }
@@ -2245,7 +2300,7 @@ impl<'a> TickCtx<'a> {
             }
             // `LevelChunk.setBlockState` runs `onPlace` before `markAndNotifyBlock`
             // reaches the neighbours at all.
-            if table.has_on_state_changed(state) {
+            if run_on_state_changed && table.has_on_state_changed(state) {
                 if let Some(behaviour) = table.get(state) {
                     behaviour.on_state_changed(self, pos);
                 }
@@ -3253,8 +3308,11 @@ const SHAPE_ACT_UNKNOWN: u8 = 9;
 pub(crate) const CHUNK_HAS_NB_LISTENER: u8 = 1 << 0;
 pub(crate) const CHUNK_HAS_SHAPE_LISTENER: u8 = 1 << 1;
 pub(crate) const CHUNK_HAS_WIRE_SHAPE_WATCHER: u8 = 1 << 2;
-const CHUNK_ALL_LISTENERS: u8 =
-    CHUNK_HAS_NB_LISTENER | CHUNK_HAS_SHAPE_LISTENER | CHUNK_HAS_WIRE_SHAPE_WATCHER;
+pub(crate) const CHUNK_HAS_COMPARATOR: u8 = 1 << 3;
+const CHUNK_ALL_LISTENERS: u8 = CHUNK_HAS_NB_LISTENER
+    | CHUNK_HAS_SHAPE_LISTENER
+    | CHUNK_HAS_WIRE_SHAPE_WATCHER
+    | CHUNK_HAS_COMPARATOR;
 ///
 /// Any publicly registered custom [`BlockBehaviour`] receives the conservative
 /// full mask so every override executes identically; audited vanilla behaviours
@@ -3534,6 +3592,7 @@ impl BehaviourTable {
                 _ => SHAPE_ACT_OTHER,
             }
         };
+        let is_comp = matches!(behaviour, RegisteredBehaviour::VanillaComparator(_));
         self.entries[index] = Some(behaviour);
         self.flags[index] = flags;
         self.unknown.remove(&state);
@@ -3547,6 +3606,7 @@ impl BehaviourTable {
                 flags,
                 self.nb_action[index],
                 self.shape_action[index],
+                is_comp,
             );
             let kind_bits = (u32::from(flags & FLAG_PISTON != 0) << 20)
                 | (u32::from(self.nb_action[index] == NB_ACT_WIRE) << 21);
@@ -3562,7 +3622,7 @@ impl BehaviourTable {
     }
 
     #[inline(always)]
-    fn listener_bits_for_entry(flags: u16, nb_act: u8, shape_act: u8) -> u8 {
+    fn listener_bits_for_entry(flags: u16, nb_act: u8, shape_act: u8, is_comp: bool) -> u8 {
         if flags == 0 {
             return CHUNK_ALL_LISTENERS;
         }
@@ -3575,6 +3635,9 @@ impl BehaviourTable {
             if flags & FLAG_SHAPE_WATCHES_WIRE_POWER != 0 {
                 b |= CHUNK_HAS_WIRE_SHAPE_WATCHER;
             }
+        }
+        if is_comp {
+            b |= CHUNK_HAS_COMPARATOR;
         }
         b
     }
@@ -3748,7 +3811,11 @@ impl BehaviourTable {
                 .get(raw)
                 .copied()
                 .unwrap_or(SHAPE_ACT_UNKNOWN);
-            let l = Self::listener_bits_for_entry(fl, nb_act, sh_act);
+            let is_comp = matches!(
+                self.entries.get(raw),
+                Some(Some(RegisteredBehaviour::VanillaComparator(_)))
+            );
+            let l = Self::listener_bits_for_entry(fl, nb_act, sh_act, is_comp);
             let kind_bits = (u32::from(fl & FLAG_PISTON != 0) << 20)
                 | (u32::from(nb_act == NB_ACT_WIRE) << 21);
             packed.push((p & (0xFFFF | crate::world::POWER_AFFECTS_BIT)) | (u32::from(l) << 16) | kind_bits);

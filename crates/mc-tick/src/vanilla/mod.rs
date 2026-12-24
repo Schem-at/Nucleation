@@ -244,6 +244,12 @@ pub struct VanillaRules {
     water_levels: [Option<StateId>; 16],
     /// Bubble columns: `Some(drag_down)`.
     bubbles: StateTable<bool>,
+    /// Pre-interned `minecraft:bubble_column[drag=false]` (0) and `[drag=true]` (1).
+    bubble_states: [Option<StateId>; 2],
+    /// Pre-interned `minecraft:soul_sand` (enables `drag=false` bubble columns).
+    soul_sand_state: Option<StateId>,
+    /// Pre-interned `minecraft:magma_block` (enables `drag=true` bubble columns).
+    magma_state: Option<StateId>,
     /// States with live block-entity output (comparators and loaded jukeboxes).
     comparators: StateSet,
     /// States that emit in every direction **except** one — a lit redstone

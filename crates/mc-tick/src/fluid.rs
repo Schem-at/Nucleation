@@ -43,6 +43,10 @@ use crate::world::World;
 
 /// `WaterFluid.getTickDelay`.
 pub const WATER_TICK_DELAY: u64 = 5;
+/// `BubbleColumnBlock.CHECK_PERIOD`.
+pub const BUBBLE_COLUMN_CHECK_PERIOD: u64 = 5;
+/// `LiquidBlock.BUBBLE_COLUMN_CHECK_DELAY`.
+pub const BUBBLE_COLUMN_SOURCE_DELAY: u64 = 20;
 /// `WaterFluid.getDropOff`.
 pub const WATER_DROP_OFF: u8 = 1;
 /// `WaterFluid.getSlopeFindDistance`.
@@ -158,6 +162,30 @@ pub trait FluidWorld: Send + Sync {
     #[inline]
     fn fluid_info_table(&self) -> Option<&[u8]> {
         None
+    }
+
+    /// Pre-interned `minecraft:bubble_column[drag=drag]` state, if any.
+    #[inline]
+    fn bubble_state(&self, _drag: bool) -> Option<StateId> {
+        None
+    }
+
+    /// Returns `Some(false)` for `soul_sand`, `Some(true)` for `magma_block`.
+    #[inline]
+    fn bubble_source_drag(&self, _state: StateId) -> Option<bool> {
+        None
+    }
+
+    /// Returns `Some(drag)` if `state` is `minecraft:bubble_column`.
+    #[inline]
+    fn bubble_column_drag(&self, _state: StateId) -> Option<bool> {
+        None
+    }
+
+    /// Returns `true` iff `state` is plain `minecraft:water[level=0]`.
+    #[inline]
+    fn is_plain_water_source(&self, _state: StateId) -> bool {
+        false
     }
 }
 
@@ -759,17 +787,160 @@ pub struct Water<R: FluidWorld> {
     pub rules: R,
 }
 
+/// `BubbleColumnBlock.updateColumn`: walk upward from `pos`, converting
+/// contiguous `water[level=0]` / `bubble_column` cells to `getColumnState(below)`
+/// via vanilla flag-2 (`set_shape_only`) writes so side observers fire!
+pub fn update_bubble_column<R: FluidWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+) {
+    let cur = ctx.world.get(pos);
+    let can_occupy = |s: StateId| {
+        rules.bubble_column_drag(s).is_some() || rules.is_plain_water_source(s)
+    };
+    if !can_occupy(cur) {
+        return;
+    }
+    let below = ctx.world.get(pos.offset(Dir::Down));
+    let target = if rules.bubble_column_drag(below).is_some() {
+        below
+    } else if let Some(drag) = rules.bubble_source_drag(below) {
+        let Some(st) = rules.bubble_state(drag) else {
+            return;
+        };
+        st
+    } else {
+        let Some(st) = rules.water_state(0) else {
+            return;
+        };
+        st
+    };
+
+    // Match `BubbleColumnBlock.updateColumn`: always write `pos` first (if changed),
+    // then walk upward stopping as soon as a cell cannot occupy or already equals `target`.
+    if cur != target {
+        ctx.set_shape_only(pos, target);
+    }
+    let mut cursor = pos.offset(Dir::Up);
+    while ctx.world.in_sim_bounds(cursor) {
+        let s = ctx.world.get(cursor);
+        if !can_occupy(s) || s == target {
+            break;
+        }
+        ctx.set_shape_only(cursor, target);
+        cursor = cursor.offset(Dir::Up);
+    }
+}
+
+/// `BubbleColumnBlock`: maintains vertical bubble-column integrity and drives
+/// side-watching observers via flag-2 `updateColumn` writes.
+pub struct BubbleColumn<R: FluidWorld> {
+    /// `true` for magma drag-down, `false` for soul-sand push-up.
+    pub drag: bool,
+    /// The world rules.
+    pub rules: R,
+}
+
+impl<R: FluidWorld + 'static> BlockBehaviour for BubbleColumn<R> {
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        schedule_fluid(ctx, pos);
+        let below = ctx.world.get(pos.offset(Dir::Down));
+        let survives = self.rules.bubble_column_drag(below).is_some()
+            || self.rules.bubble_source_drag(below).is_some();
+        let needs_check = !survives
+            || from == Dir::Down
+            || (from == Dir::Up
+                && self
+                    .rules
+                    .is_plain_water_source(ctx.world.get(pos.offset(Dir::Up))));
+        if needs_check {
+            ctx.schedule(
+                pos,
+                BUBBLE_COLUMN_CHECK_PERIOD,
+                crate::schedule::TickPriority::Normal,
+            );
+        }
+    }
+
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        update_bubble_column(&self.rules, ctx, pos);
+    }
+
+    fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        let _ = self.drag;
+        spread(&self.rules, ctx, pos, WaterKind::Source);
+    }
+
+    fn name(&self) -> &'static str {
+        "bubble_column"
+    }
+}
+
 impl<R: FluidWorld + 'static> BlockBehaviour for Water<R> {
     fn on_state_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         // `LiquidBlock.onPlace` schedules the fluid's first tick — unguarded,
         // on every write. Without this a placed source sits inert until a
         // neighbour happens to change.
         schedule_fluid(ctx, pos);
+        if self.kind.is_source()
+            && self
+                .rules
+                .bubble_source_drag(ctx.world.get(pos.offset(Dir::Down)))
+                .is_some()
+        {
+            ctx.schedule(
+                pos,
+                BUBBLE_COLUMN_SOURCE_DELAY,
+                crate::schedule::TickPriority::Normal,
+            );
+        }
     }
 
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
         // LiquidBlock reacts to any neighbour change by scheduling a fluid tick.
         schedule_fluid(ctx, pos);
+        if self.kind.is_source()
+            && self
+                .rules
+                .bubble_source_drag(ctx.world.get(pos.offset(Dir::Down)))
+                .is_some()
+        {
+            ctx.schedule(
+                pos,
+                BUBBLE_COLUMN_SOURCE_DELAY,
+                crate::schedule::TickPriority::Normal,
+            );
+        }
+    }
+
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        if self.kind.is_source() {
+            schedule_fluid(ctx, pos);
+            if from == Dir::Down
+                && self
+                    .rules
+                    .bubble_source_drag(ctx.world.get(pos.offset(Dir::Down)))
+                    .is_some()
+            {
+                ctx.schedule(
+                    pos,
+                    BUBBLE_COLUMN_SOURCE_DELAY,
+                    crate::schedule::TickPriority::Normal,
+                );
+            }
+        }
+    }
+
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.kind.is_source()
+            && self
+                .rules
+                .bubble_source_drag(ctx.world.get(pos.offset(Dir::Down)))
+                .is_some()
+        {
+            update_bubble_column(&self.rules, ctx, pos);
+        }
     }
 
     fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
@@ -930,5 +1101,79 @@ mod tests {
     fn own_height_is_amount_over_nine() {
         assert!((WaterKind::Source.own_height() - 8.0 / 9.0).abs() < 1e-6);
         assert!((WaterKind::Flowing(1).own_height() - 1.0 / 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bubble_column_collapses_and_reforms_driving_side_observer() {
+        use crate::{Bounds, Pos, Simulation};
+        let bounds = Bounds::new(Pos::new(-2, -2, -2), Pos::new(6, 10, 6));
+        let mut sim = Simulation::new(bounds);
+        let soul = sim.registry_mut().intern("minecraft:soul_sand").unwrap();
+        let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+        let bc = sim
+            .registry_mut()
+            .intern("minecraft:bubble_column[drag=false]")
+            .unwrap();
+        let water = sim.registry_mut().intern("minecraft:water[level=0]").unwrap();
+        let obs = sim
+            .registry_mut()
+            .intern("minecraft:observer[facing=west,powered=false]")
+            .unwrap();
+        let lamp = sim
+            .registry_mut()
+            .intern("minecraft:redstone_lamp[lit=false]")
+            .unwrap();
+        crate::intern_companions(sim.registry_mut());
+
+        // Enclosed 4-high bubble column over soul_sand at (2,1,2) with an
+        // observer watching (2,5,2) from (3,5,2) driving a lamp at (4,5,2).
+        for y in 2..=5 {
+            for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                sim.world_mut().set(Pos::new(2 + dx, y, 2 + dz), stone);
+            }
+            sim.world_mut().set(Pos::new(2, y, 2), bc);
+        }
+        sim.world_mut().set(Pos::new(2, 1, 2), soul);
+        sim.world_mut().set(Pos::new(3, 5, 2), obs);
+        sim.world_mut().set(Pos::new(4, 5, 2), lamp);
+
+        let mut table = std::mem::take(sim.behaviours_mut());
+        crate::register_all_at(sim.registry_mut(), &mut table, Pos::new(0, 0, 0));
+        *sim.behaviours_mut() = table;
+        let (sol, fric, hts, webs) = crate::vanilla::physics_tables(sim.registry());
+        sim.set_physics_tables(sol, fric, hts, webs);
+        let (wk, bk) = crate::vanilla::fluid_tables(sim.registry());
+        sim.set_fluid_tables(wk, bk);
+
+        // Replace soul_sand with stone -> bubble column collapses to water[level=0]
+        // in 5 ticks and triggers the side observer at y=5!
+        sim.place_block(Pos::new(2, 1, 2), stone);
+        let mut lamp_lit_on_collapse = false;
+        for _ in 0..12 {
+            sim.step();
+            if sim.registry().descriptor(sim.world().get(Pos::new(4, 5, 2)))
+                == Some("minecraft:redstone_lamp[lit=true]")
+            {
+                lamp_lit_on_collapse = true;
+            }
+        }
+        assert_eq!(sim.world().get(Pos::new(2, 5, 2)), water);
+        assert!(lamp_lit_on_collapse, "collapsing bubble column must fire side observer");
+
+        // Restore soul_sand -> water column reforms to bubble_column[drag=false] in 20 ticks
+        // and triggers the side observer at y=5 again!
+        sim.run(10);
+        sim.place_block(Pos::new(2, 1, 2), soul);
+        let mut lamp_lit_on_reform = false;
+        for _ in 0..28 {
+            sim.step();
+            if sim.registry().descriptor(sim.world().get(Pos::new(4, 5, 2)))
+                == Some("minecraft:redstone_lamp[lit=true]")
+            {
+                lamp_lit_on_reform = true;
+            }
+        }
+        assert_eq!(sim.world().get(Pos::new(2, 5, 2)), bc);
+        assert!(lamp_lit_on_reform, "reforming bubble column must fire side observer");
     }
 }
