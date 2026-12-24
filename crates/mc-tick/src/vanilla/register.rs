@@ -1208,11 +1208,15 @@ pub fn register_all_at(
                     })
                     .map(|(id, _)| *id)
                     .collect();
-                table.register_vanilla(
-                    *id,
-                    Box::new(crate::piston::PistonHead { bases, facing }),
-                    FLAG_NO_SHAPE_UPDATE,
-                );
+                if let Some(fast_head) = crate::piston::FastPistonHead::from_slice(&bases, facing) {
+                    table.register_vanilla_piston_head(*id, fast_head);
+                } else {
+                    table.register_vanilla(
+                        *id,
+                        Box::new(crate::piston::PistonHead { bases, facing }),
+                        FLAG_NO_SHAPE_UPDATE,
+                    );
+                }
             }
             "minecraft:piston" | "minecraft:sticky_piston" => {
                 let Some(facing) = descriptor.facing() else {
@@ -1617,15 +1621,33 @@ pub fn register_all_at(
     // Build the combined power-emitter + 4×4×4 subchunk listener table AFTER
     // all behaviours are registered so `table.flags` is complete.
     let pinfo = rules.power_info_slice();
-    let emit_mask: Vec<u16> = pinfo
+    const POWER_RELEVANT_INFO: u32 = super::INFO_POWERED
+        | super::INFO_LIT_WIRE
+        | super::INFO_CONDUCTOR
+        | super::INFO_WIRE
+        | super::INFO_STURDY_UP
+        | super::INFO_SIGNAL_SOURCE
+        | super::INFO_DIODE
+        | super::INFO_COMPARATOR
+        | super::INFO_REDSTONE_BLOCK;
+    let emit_mask: Vec<u32> = pinfo
         .iter()
-        .map(|&v| {
-            let mut m = 0u16;
+        .enumerate()
+        .map(|(raw, &v)| {
+            let mut m = 0u32;
             if (v & super::INFO_POWERED) != 0 {
                 m |= 0x0001;
             }
             if (v & super::INFO_LIT_WIRE) != 0 {
                 m |= 0x0100;
+            }
+            let sid = StateId(raw as u16);
+            let affects = (v & POWER_RELEVANT_INFO) != 0
+                || [Dir::North, Dir::South, Dir::East, Dir::West]
+                    .into_iter()
+                    .any(|d| rules.wire_connects(sid, d));
+            if affects {
+                m |= crate::world::POWER_AFFECTS_BIT;
             }
             m
         })

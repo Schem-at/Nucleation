@@ -347,9 +347,10 @@ impl ComparatorMode {
 ///
 /// Mirrors `DiodeBlock.checkTickOnNeighbor`: decide whether the output should
 /// change, and if so schedule at the priority the game would choose.
-fn schedule_diode(
+#[inline]
+fn schedule_diode<P: PowerSource>(
     ctx: &mut TickCtx<'_>,
-    power: &dyn PowerSource,
+    power: &P,
     pos: Pos,
     facing: Dir,
     powered: bool,
@@ -405,7 +406,8 @@ fn perpendicular(facing: Dir) -> [Dir; 2] {
 
 /// A diode feeding another diode's input or side gets priority. FACING
 /// points toward the input. Two outputs pointing at each other do not qualify.
-fn should_prioritize(world: &World, power: &dyn PowerSource, pos: Pos, facing: Dir) -> bool {
+#[inline]
+fn should_prioritize<P: PowerSource>(world: &World, power: &P, pos: Pos, facing: Dir) -> bool {
     let output = facing.opposite();
     power
         .diode_facing(world, pos.offset(output))

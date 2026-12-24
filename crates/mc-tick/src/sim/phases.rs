@@ -952,6 +952,11 @@ impl Simulation {
             self.behaviours.chunk_meta_version(),
             self.behaviours.power_emit_mask(),
         );
+        #[cfg(feature = "live-wire-plans")]
+        if !self.compiled_tick_rejected && self.compiled_tick.is_none() {
+            self.compiled_tick_rejected = true;
+            self.world.set_live_wire_plans(false);
+        }
         self.in_tick = true;
         for (idx, phase) in PHASE_ORDER.into_iter().enumerate() {
             let t0 = std::time::Instant::now();
@@ -2218,8 +2223,7 @@ impl Simulation {
                         .collect();
                     eprintln!("[t{}] block ticks: {}", self.tick, names.join(" | "));
                 }
-                for entry in due.iter().copied() {
-                    let state = self.world.get(entry.pos);
+                if !due.is_empty() {
                     let mut ctx = TickCtx {
                         drain: Some(crate::behaviour::Drain {
                             pending: &mut self.pending,
@@ -2250,21 +2254,29 @@ impl Simulation {
                         inv_log: self.inv_log.as_mut(),
                         log: self.log.as_mut(),
                     };
-                    if !self.behaviours.dispatch_scheduled_tick(state, &mut ctx, entry.pos) {
-                        // Unregistered: record it rather than treating the block
-                        // as inert. See BehaviourTable's module docs.
-                        self.unknown_seen.push(state);
-                        continue;
+                    for entry in due.iter().copied() {
+                        let state = ctx.world.get(entry.pos);
+                        if !self.behaviours.dispatch_scheduled_tick(state, &mut ctx, entry.pos) {
+                            if let Some(d) = ctx.drain.as_mut() {
+                                d.unknown_seen.push(state);
+                            }
+                            continue;
+                        }
+                        if ctx.item_entities.refusal.is_some() {
+                            drop(ctx);
+                            due.clear();
+                            self.moving_phase_scratch.due_ticks = due;
+                            return Some(StopReason::Unsupported);
+                        }
+                        if !ctx.updates.is_empty()
+                            || ctx.drain.as_ref().is_some_and(|d| !d.pending.is_empty())
+                        {
+                            ctx.drain();
+                        }
+                        // Off the "will tick this tick" set only once it has run,
+                        // so the ticks still queued behind it stay visible.
+                        ctx.ticks.finished(entry.pos);
                     }
-                    if self.refusal().is_some() {
-                        due.clear();
-                        self.moving_phase_scratch.due_ticks = due;
-                        return Some(StopReason::Unsupported);
-                    }
-                    self.propagate();
-                    // Off the "will tick this tick" set only once it has run,
-                    // so the ticks still queued behind it stay visible.
-                    self.ticks.finished(entry.pos);
                 }
                 due.clear();
                 self.moving_phase_scratch.due_ticks = due;
@@ -2371,7 +2383,53 @@ impl Simulation {
                 // during this pass. Like Level.pendingBlockEntityTickers,
                 // snapshot the active order so it first runs next tick.
                 let be_ticks_before = self.ticks.len();
-                let active = if !self.tickers.is_empty()
+                let use_hot_tickers = !self.tickers.is_empty()
+                    && self.item_entities.items.is_empty()
+                    && self.minecarts.is_empty()
+                    && self.bodies.is_empty()
+                    && self.world.creaking_hearts.is_empty()
+                    && self.world.jukebox_ticks.is_empty();
+                let active = if use_hot_tickers {
+                    let key = (self.world.inv_gen(), self.tickers.len());
+                    if self.hot_tickers_key != Some(key) {
+                        self.hot_tickers.clear();
+                        let empty_jukebox = if matches!(self.data_version, Some(3953..)) {
+                            self.registry.get("minecraft:jukebox[has_record=false]")
+                        } else {
+                            None
+                        };
+                        for &p in &self.tickers {
+                            let st = self.world.get(p);
+                            if empty_jukebox == Some(st) {
+                                continue;
+                            }
+                            let is_hopper = self
+                                .behaviours
+                                .get(st)
+                                .is_some_and(|b| b.name() == "hopper");
+                            if !is_hopper {
+                                self.hot_tickers.push(p);
+                                continue;
+                            }
+                            let has_cd = self
+                                .hopper_state
+                                .get(&p)
+                                .is_some_and(|h| h.cooldown > 0);
+                            if has_cd
+                                || self.inventories.get(&p).is_some_and(|i| !i.is_empty())
+                                || crate::pos::UPDATE_ORDER.iter().any(|&d| {
+                                    self.inventories
+                                        .get(&p.offset(d))
+                                        .is_some_and(|i| !i.is_empty())
+                                })
+                            {
+                                self.hot_tickers.push(p);
+                            }
+                        }
+                        self.hot_tickers_key = Some(key);
+                    }
+                    None
+                } else if !self.tickers.is_empty()
                     && matches!(self.data_version, Some(3953..))
                 {
                     self.registry.get("minecraft:jukebox[has_record=false]").map(|empty| {
@@ -2382,15 +2440,12 @@ impl Simulation {
                 } else {
                     None
                 };
-                for index in 0..active.as_deref().unwrap_or(&self.tickers).len() {
-                    let pos = active.as_deref().unwrap_or(&self.tickers)[index];
-                    let state = self.world.get(pos);
-                    let Some(behaviour) = self.behaviours.get(state) else {
-                        if state != StateId::AIR {
-                            self.unknown_seen.push(state);
-                        }
-                        continue;
-                    };
+                let ticker_len = if use_hot_tickers {
+                    self.hot_tickers.len()
+                } else {
+                    active.as_deref().unwrap_or(&self.tickers).len()
+                };
+                if ticker_len > 0 {
                     let mut ctx = TickCtx {
                         drain: Some(crate::behaviour::Drain {
                             pending: &mut self.pending,
@@ -2421,8 +2476,30 @@ impl Simulation {
                         inv_log: self.inv_log.as_mut(),
                         log: self.log.as_mut(),
                     };
-                    behaviour.on_block_entity_tick(&mut ctx, pos);
-                    self.propagate();
+                    for index in 0..ticker_len {
+                        let pos = if use_hot_tickers {
+                            self.hot_tickers[index]
+                        } else if let Some(ref act) = active {
+                            act[index]
+                        } else {
+                            ctx.tickers[index]
+                        };
+                        let state = ctx.world.get(pos);
+                        let Some(behaviour) = self.behaviours.get(state) else {
+                            if state != StateId::AIR {
+                                if let Some(d) = ctx.drain.as_mut() {
+                                    d.unknown_seen.push(state);
+                                }
+                            }
+                            continue;
+                        };
+                        behaviour.on_block_entity_tick(&mut ctx, pos);
+                        if !ctx.updates.is_empty()
+                            || ctx.drain.as_ref().is_some_and(|d| !d.pending.is_empty())
+                        {
+                            ctx.drain();
+                        }
+                    }
                 }
                 if self.moves.is_empty()
                     && self.world.creaking_hearts.is_empty()
@@ -2567,8 +2644,10 @@ impl Simulation {
                                 & crate::behaviour::FLAG_INERT
                                 != 0;
                         if !post_is_inert {
-                            if let Some(behaviour) = self.behaviours.get(post_shape_state) {
-                                behaviour.on_placed(&mut ctx, pos);
+                            if self
+                                .behaviours
+                                .dispatch_on_placed(post_shape_state, &mut ctx, pos)
+                            {
                                 if !ctx.updates.is_empty() {
                                     ctx.drain();
                                 }
@@ -3254,20 +3333,50 @@ impl Simulation {
             // Each batch may enqueue the next, which is why this loops rather
             // than draining once — the game chains block events within a tick and
             // piston contraptions depend on it.
+            let mut ctx = TickCtx {
+                drain: Some(crate::behaviour::Drain {
+                    pending: &mut self.pending,
+                    unknown_seen: &mut self.unknown_seen,
+                    upd_log: self.upd_log.as_mut(),
+                    phase: self.phase,
+                }),
+                behaviours: Some(&self.behaviours),
+                world: &mut self.world,
+                ticks: &mut self.ticks,
+                fluids: &mut self.fluids,
+                events: &mut self.events,
+                states: &self.registry,
+                tick: self.tick,
+                boundary: false,
+                updates: &mut self.updates,
+                moves: &mut self.moves,
+                toggles: &mut self.toggles,
+                comparator_out: &mut self.comparator_out,
+                inventories: &mut self.inventories,
+                hopper_state: &mut self.hopper_state,
+                commands: &self.commands,
+                command_powered: &mut self.command_powered,
+                tickers: &mut self.tickers,
+                item_entities: &mut self.item_entities,
+                minecarts: &mut self.minecarts,
+                conductors: &self.conductors,
+                inv_log: self.inv_log.as_mut(),
+                log: self.log.as_mut(),
+            };
             for event in batch.drain(..) {
-                let state = self.world.get(event.pos);
+                let state = ctx.world.get(event.pos);
                 // `doBlockEvent`: an event whose position no longer holds the
                 // block it was queued for is refused and dropped. Properties may
                 // differ; only the block has to match.
-                if !self.registry.same_block(state, event.block) {
+                if !ctx.states.same_block(state, event.block) {
                     if trace_events {
                         eprintln!(
                             "[t{}] refuse(identity) {:?} id={} want={} have={}",
                             self.tick,
                             (event.pos.x, event.pos.y, event.pos.z),
                             event.id,
-                            self.registry.descriptor(event.block).unwrap_or("?"),
-                            self.registry.descriptor(state).unwrap_or("?")
+                            ctx.states.descriptor(event.block).unwrap_or("?"),
+                            ctx.states.descriptor(state).unwrap_or("?")
                         );
                     }
                     refused.push(event);
@@ -3277,8 +3386,8 @@ impl Simulation {
                     crate::timeline::piston_event(
                         self.tick,
                         event,
-                        self.registry.descriptor(state).unwrap_or_default(),
-                        self.log.as_ref().map_or(0, Vec::len),
+                        ctx.states.descriptor(state).unwrap_or_default(),
+                        ctx.log.as_ref().map_or(0, |l| l.len()),
                     )
                 });
                 if trace_events {
@@ -3287,39 +3396,9 @@ impl Simulation {
                         self.tick,
                         (event.pos.x, event.pos.y, event.pos.z),
                         event.id,
-                        self.registry.descriptor(state).unwrap_or("?")
+                        ctx.states.descriptor(state).unwrap_or("?")
                     );
                 }
-                let mut ctx = TickCtx {
-                    drain: Some(crate::behaviour::Drain {
-                        pending: &mut self.pending,
-                        unknown_seen: &mut self.unknown_seen,
-                        upd_log: self.upd_log.as_mut(),
-                        phase: self.phase,
-                    }),
-                    behaviours: Some(&self.behaviours),
-                    world: &mut self.world,
-                    ticks: &mut self.ticks,
-                    fluids: &mut self.fluids,
-                    events: &mut self.events,
-                    states: &self.registry,
-                    tick: self.tick,
-                    boundary: false,
-                    updates: &mut self.updates,
-                    moves: &mut self.moves,
-                    toggles: &mut self.toggles,
-                    comparator_out: &mut self.comparator_out,
-                    inventories: &mut self.inventories,
-                    hopper_state: &mut self.hopper_state,
-                    commands: &self.commands,
-                    command_powered: &mut self.command_powered,
-                    tickers: &mut self.tickers,
-                    item_entities: &mut self.item_entities,
-                    minecarts: &mut self.minecarts,
-                    conductors: &self.conductors,
-                    inv_log: self.inv_log.as_mut(),
-                    log: self.log.as_mut(),
-                };
                 let Some(handled) = self.behaviours.dispatch_block_event(
                     state,
                     &mut ctx,
@@ -3327,7 +3406,9 @@ impl Simulation {
                     event.id,
                     event.param,
                 ) else {
-                    self.unknown_seen.push(state);
+                    if let Some(d) = ctx.drain.as_mut() {
+                        d.unknown_seen.push(state);
+                    }
                     continue;
                 };
                 if trace_events && !handled {
@@ -3354,7 +3435,11 @@ impl Simulation {
                         timeline.pistons.push(piston);
                     }
                 }
-                self.propagate();
+                if !ctx.updates.is_empty()
+                    || ctx.drain.as_ref().is_some_and(|d| !d.pending.is_empty())
+                {
+                    ctx.drain();
+                }
             }
         }
         batch.clear();

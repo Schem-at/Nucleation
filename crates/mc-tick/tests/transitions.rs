@@ -93,3 +93,56 @@ fn edits_clear_history_and_tracing_and_entities_bypass() {
     t.advance(Some(SWITCH), 40);
     assert_eq!(t.stats().bypasses, 2);
 }
+
+#[test]
+fn place_block_and_dynamic_resume_after_transition_hit() {
+    use mc_tick::sim::TransitionAction;
+    let (mut a, mut b) = (door(false), door(false));
+    let rb = a.registry_mut().intern("minecraft:redstone_block").unwrap();
+    let _ = b.registry_mut().intern("minecraft:redstone_block").unwrap();
+    let air = mc_tick::StateId::AIR;
+    let trigger = Pos::new(SWITCH.x, SWITCH.y + 1, SWITCH.z);
+
+    {
+        let mut t = b.transitions();
+        for cycle in 0..4 {
+            a.place_block(trigger, rb);
+            a.run(2);
+            a.place_block(trigger, air);
+            a.run(38);
+
+            assert_eq!(
+                t.advance_action(TransitionAction::PlaceBlock(trigger, rb), 2),
+                StopReason::Completed
+            );
+            assert_eq!(
+                t.advance_action(TransitionAction::PlaceBlock(trigger, air), 38),
+                StopReason::Completed
+            );
+            assert!(
+                a.checkpoint() == t.simulation().checkpoint(),
+                "place_block cycle {cycle}"
+            );
+        }
+        assert!(t.stats().hits >= 4);
+    }
+
+    // Resume normal dynamic simulation AFTER TransitionRunner hits (which
+    // lazily invalidated power_chunks) and verify 100% bit-exact parity.
+    a.use_block(SWITCH);
+    b.use_block(SWITCH);
+    a.run(45);
+    b.run(45);
+    assert!(a.checkpoint() == b.checkpoint());
+}
+
+#[test]
+fn record_block_events_bypasses_transition_cache() {
+    let mut s = door(false);
+    s.set_record_block_events(true);
+    let mut t = s.transitions();
+    t.advance(Some(SWITCH), 30);
+    assert_eq!(t.stats().bypasses, 1);
+    assert_eq!(t.stats().hits, 0);
+    assert!(t.simulation_mut().drain_recorded_block_events().len() > 0);
+}

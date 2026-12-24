@@ -29,6 +29,12 @@ const NON_WIRE_GEN_MASK: u64 = 0x1F_FFFF;
 const IDX26_LIMIT: usize = 1usize << 26;
 const TAG47_MASK: u64 = 0x0000_7FFF_FFFF_FFFF;
 
+/// Bit 22 of `power_emit_mask`: set on any state that can alter `is_powered` /
+/// `piston_is_powered` (emitters, conductors, wires, top-sturdy wire-step blocks,
+/// wire-redirecting blocks, or unknown states). Clear on `air`, `moving_piston`,
+/// non-down `piston_head`, etc., allowing `bool_power_gen` to survive those writes.
+pub(crate) const POWER_AFFECTS_BIT: u32 = 1 << 22;
+
 #[cfg(feature = "live-wire-plans")]
 const HOOK_HYBRID: u8 = 1 << 0;
 const HOOK_DIRTY: u8 = 1 << 1;
@@ -796,22 +802,38 @@ impl World {
         pos: Pos,
         previous: StateId,
         state: StateId,
-    ) -> bool {
+    ) -> u8 {
+        // Bit 0: emitter count crossed (`was_p != is_p`, for wire `0 <-> >0`).
+        // Bit 1: either state can affect `is_powered` / `piston_is_powered`.
         if self.power_chunks.is_empty() {
-            return true;
+            return 3;
         }
         let was_packed = self
             .power_emit_mask
             .get(previous.raw() as usize)
             .copied()
-            .unwrap_or(if previous == StateId::AIR { 0 } else { 0x0007_0000 });
+            .unwrap_or(if previous == StateId::AIR {
+                0
+            } else {
+                0x0007_0000 | POWER_AFFECTS_BIT
+            });
         let is_packed = self
             .power_emit_mask
             .get(state.raw() as usize)
             .copied()
-            .unwrap_or(if state == StateId::AIR { 0 } else { 0x0007_0000 });
-        if (was_packed | is_packed) == 0 {
-            return false;
+            .unwrap_or(if state == StateId::AIR {
+                0
+            } else {
+                0x0007_0000 | POWER_AFFECTS_BIT
+            });
+        let or_packed = was_packed | is_packed;
+        let affects_bit = if (or_packed & POWER_AFFECTS_BIT) != 0 {
+            2u8
+        } else {
+            0u8
+        };
+        if (or_packed & !POWER_AFFECTS_BIT) == 0 {
+            return affects_bit;
         }
         let was_p = was_packed as u16;
         let is_p = is_packed as u16;
@@ -825,7 +847,7 @@ impl World {
         }
         let new_l = is_l & !was_l;
         if was_p == is_p && new_l == 0 {
-            return false;
+            return affects_bit;
         }
         let cx = ((pos.x - self.bounds.min.x) as usize) >> 2;
         let cy = ((pos.y - self.bounds.min.y) as usize) >> 2;
@@ -839,11 +861,11 @@ impl World {
             }
         }
         if was_p == is_p {
-            return false;
+            return affects_bit;
         }
         let delta = is_p.wrapping_sub(was_p);
         self.power_chunks[idx] = self.power_chunks[idx].wrapping_add(delta);
-        true
+        affects_bit | 1
     }
 
     /// Conservative union of `CHUNK_HAS_*` listener bits across the 1..=4
@@ -1176,6 +1198,62 @@ impl World {
         false
     }
 
+    /// Apply a sparse `(flat_idx, StateId)` delta directly to world storage,
+    /// maintaining `non_air_pages` and opt-in `dirty_pages` in a tight loop and
+    /// lazily invalidating `power_chunks` / `cell_active` (rebuilt automatically
+    /// on the next dynamic `ensure_power_chunks` call) instead of paying per-cell
+    /// 3D division and subchunk updates on every transition hit.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn apply_state_delta(&mut self, delta: &[(u32, StateId)]) {
+        if delta.is_empty() {
+            return;
+        }
+        if !self.power_chunks.is_empty() {
+            self.power_chunks.clear();
+            self.chunk_listener_bits.clear();
+            self.cell_active.clear();
+        }
+        let has_dirty = !self.dirty_pages.is_empty();
+        let states = &mut self.states;
+        let non_air = &mut self.non_air_pages;
+        let non_air_len = non_air.len();
+        if has_dirty {
+            let dirty = &mut self.dirty_pages;
+            let dirty_len = dirty.len();
+            for &(raw_idx, state) in delta {
+                let idx = raw_idx as usize;
+                states[idx] = state;
+                if state != StateId::AIR {
+                    let w = idx >> 12;
+                    if w < non_air_len {
+                        non_air[w] |= 1u64 << ((idx >> 6) & 63);
+                    }
+                }
+                let dw = idx >> 14;
+                if dw < dirty_len {
+                    dirty[dw] |= 1u64 << ((idx >> 8) & 63);
+                }
+            }
+        } else {
+            for &(raw_idx, state) in delta {
+                let idx = raw_idx as usize;
+                states[idx] = state;
+                if state != StateId::AIR {
+                    let w = idx >> 12;
+                    if w < non_air_len {
+                        non_air[w] |= 1u64 << ((idx >> 6) & 63);
+                    }
+                }
+            }
+        }
+        self.bump_gen();
+        self.bump_cell_active_gen();
+        self.move_pos_invalidate();
+        self.push_plan_cache.clear();
+        self.live.clear();
+        self.wire_nets.clear();
+    }
+
     /// Direct read-only view of the flat `StateId` buffer (`y * sx * sz + z * sx + x`
     /// relative to `bounds().min`).
     #[inline]
@@ -1307,11 +1385,32 @@ impl World {
         )
     }
 
+    #[cold]
+    #[inline(never)]
+    fn wrap_state_gen_cold(&mut self) {
+        self.wire_settled.fill(0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wrap_bool_power_gen_cold(&mut self) {
+        self.bool_power_gen = 1;
+        self.memo.clear_piston();
+        self.piston_noop.fill(0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wrap_non_wire_gen_cold(&mut self) {
+        self.non_wire_gen = 1;
+        self.memo.clear_block_signal();
+    }
+
     #[inline(always)]
     pub(crate) fn bump_state_gen(&mut self) {
         self.state_gen = self.state_gen.wrapping_add(1);
         if (self.state_gen & WIRE_SETTLED_GEN_MASK) == 0 {
-            self.wire_settled.fill(0);
+            self.wrap_state_gen_cold();
         }
     }
 
@@ -1319,9 +1418,7 @@ impl World {
     pub(crate) fn bump_bool_power_gen(&mut self) {
         self.bool_power_gen = self.bool_power_gen.wrapping_add(1);
         if (self.bool_power_gen & GEN_MASK) == 0 {
-            self.bool_power_gen = 1;
-            self.memo.clear_piston();
-            self.piston_noop.fill(0);
+            self.wrap_bool_power_gen_cold();
         }
     }
 
@@ -1335,8 +1432,7 @@ impl World {
     fn bump_non_wire_gen(&mut self) {
         self.non_wire_gen = self.non_wire_gen.wrapping_add(1);
         if (self.non_wire_gen & NON_WIRE_GEN_MASK) == 0 {
-            self.non_wire_gen = 1;
-            self.memo.clear_block_signal();
+            self.wrap_non_wire_gen_cold();
         }
     }
 
@@ -2034,11 +2130,15 @@ impl World {
             if previous == StateId::AIR && state != StateId::AIR {
                 self.mark_non_air_index(index);
             }
-            self.update_power_chunk(index, pos, previous, state);
+            let pc = self.update_power_chunk(index, pos, previous, state);
             if self.write_hooks != 0 {
                 self.run_write_hooks(index, pos, previous, state);
             }
-            self.bump_gen();
+            self.bump_state_gen();
+            self.bump_non_wire_gen();
+            if (pc & 2) != 0 {
+                self.bump_bool_power_gen();
+            }
             #[cfg(feature = "live-wire-plans")]
             {
                 self.live.changed(index, previous, state);
@@ -2066,11 +2166,15 @@ impl World {
         if previous == StateId::AIR && state != StateId::AIR {
             self.mark_non_air_index(index);
         }
-        self.update_power_chunk(index, pos, previous, state);
+        let pc = self.update_power_chunk(index, pos, previous, state);
         if self.write_hooks != 0 {
             self.run_write_hooks(index, pos, previous, state);
         }
-        self.bump_gen();
+        self.bump_state_gen();
+        self.bump_non_wire_gen();
+        if (pc & 2) != 0 {
+            self.bump_bool_power_gen();
+        }
         #[cfg(feature = "live-wire-plans")]
         {
             self.live.changed(index, previous, state);
@@ -2100,11 +2204,15 @@ impl World {
             if state != StateId::AIR {
                 self.mark_non_air_index(index);
             }
-            self.update_power_chunk(index, pos, previous, state);
+            let pc = self.update_power_chunk(index, pos, previous, state);
             if self.write_hooks != 0 {
                 self.run_write_hooks(index, pos, previous, state);
             }
-            self.bump_gen();
+            self.bump_state_gen();
+            self.bump_non_wire_gen();
+            if (pc & 2) != 0 {
+                self.bump_bool_power_gen();
+            }
             #[cfg(feature = "live-wire-plans")]
             {
                 self.live.changed(index, previous, state);
@@ -2134,11 +2242,15 @@ impl World {
         if previous == StateId::AIR && state != StateId::AIR {
             self.mark_non_air_index(index);
         }
-        self.update_power_chunk(index, pos, previous, state);
+        let pc = self.update_power_chunk(index, pos, previous, state);
         if self.write_hooks != 0 {
             self.run_write_hooks(index, pos, previous, state);
         }
-        self.bump_gen();
+        self.bump_state_gen();
+        self.bump_non_wire_gen();
+        if (pc & 2) != 0 {
+            self.bump_bool_power_gen();
+        }
         #[cfg(feature = "live-wire-plans")]
         {
             self.live.changed(index, previous, state);
@@ -2211,7 +2323,7 @@ impl World {
             return None;
         }
         self.states[index] = state;
-        let power_crossed = self.update_power_chunk(index, pos, previous, state);
+        let power_crossed = (self.update_power_chunk(index, pos, previous, state) & 1) != 0;
         if self.write_hooks != 0 {
             self.run_write_hooks(index, pos, previous, state);
         }
@@ -2399,6 +2511,7 @@ impl World {
     // integers isn't available. A reduction lets LLVM compare many IDs at
     // once. This checks every bit, without any probabilistic fingerprint.
     #[cfg(feature = "live-wire-plans")]
+    #[allow(dead_code)]
     pub(crate) fn matches_frame(&self, other: &Self) -> bool {
         self.bounds == other.bounds
             && self.growth_limit == other.growth_limit

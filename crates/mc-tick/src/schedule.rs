@@ -236,7 +236,7 @@ pub struct TickQueue {
     /// Collected for this tick and not yet run — vanilla's `toRunThisTickSet`.
     running: Vec<Pos>,
     /// O(1) mirror of `running` when `running.len() > RUNNING_SET_THRESHOLD`.
-    running_set: HashSet<Pos, PosBuildHasher>,
+    running_set: PendingPosSet,
     /// O(1) membership index mirroring all positions currently queued.
     pending_set: PendingPosSet,
 }
@@ -251,7 +251,7 @@ impl Default for TickQueue {
             overflow: BTreeMap::new(),
             next_sequence: 0,
             running: Vec::new(),
-            running_set: HashSet::with_hasher(PosBuildHasher),
+            running_set: PendingPosSet::default(),
             pending_set: PendingPosSet::default(),
         }
     }
@@ -315,7 +315,7 @@ impl PartialEq for TickQueue {
         if self.next_sequence != other.next_sequence
             || self.pending_set.len() != other.pending_set.len()
             || self.running != other.running
-            || self.running_set != other.running_set
+            || self.running_set.len() != other.running_set.len()
         {
             return false;
         }
@@ -355,10 +355,99 @@ impl TickQueue {
     }
 
     #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn is_running_empty(&self) -> bool {
+        self.running.is_empty() && self.running_set.is_empty()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn snapshot_relative(
+        &self,
+        base_tick: u64,
+        base_seq: u64,
+    ) -> Vec<(Pos, i64, TickPriority, i64)> {
+        if self.pending_set.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(Pos, i64, TickPriority, i64)> = self
+            .canonical_buckets()
+            .into_values()
+            .flatten()
+            .map(|e| {
+                (
+                    e.pos,
+                    (e.target as i128 - base_tick as i128) as i64,
+                    e.priority,
+                    (e.sequence as i128 - base_seq as i128) as i64,
+                )
+            })
+            .collect();
+        // Preserve exact insertion (`sequence`) order within each tick bucket
+        // so `ring[slot].1` matches `TickQueue::eq` byte-for-byte.
+        out.sort_unstable_by_key(|&(_, dt, _, ds)| (dt, ds));
+        out
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn install_relative(
+        &mut self,
+        rel: &[(Pos, i64, TickPriority, i64)],
+        base_tick: u64,
+        base_seq: u64,
+    ) -> Option<()> {
+        if rel.is_empty() {
+            if !self.pending_set.is_empty() || !self.running.is_empty() || !self.running_set.is_empty() {
+                self.clear_pending();
+            }
+            self.next_sequence = base_seq;
+            return Some(());
+        }
+        self.clear_pending();
+        self.next_sequence = base_seq;
+        for &(pos, dt, priority, ds) in rel {
+            let target = u64::try_from(base_tick as i128 + dt as i128).ok()?;
+            let sequence = u64::try_from(base_seq as i128 + ds as i128).ok()?;
+            let Some(handle) = self.pending_set.insert_handle(pos) else {
+                continue;
+            };
+            let entry = ScheduledTick {
+                pos,
+                target,
+                priority,
+                sequence,
+            };
+            let slot = (target & RING_MASK_BITS) as usize;
+            let bit = 1u64 << slot;
+            if self.ring_mask & bit == 0 {
+                self.ring[slot].0 = target;
+                self.ring[slot].1.push(entry);
+                self.ring_handles[slot].clear();
+                self.ring_handles[slot].push(handle);
+                self.ring_mask |= bit;
+                if priority != TickPriority::Normal {
+                    self.ring_needs_sort |= bit;
+                }
+            } else if self.ring[slot].0 == target {
+                if self.ring_handles[slot].len() == self.ring[slot].1.len() {
+                    self.ring_handles[slot].push(handle);
+                }
+                self.ring[slot].1.push(entry);
+                if priority != TickPriority::Normal {
+                    self.ring_needs_sort |= bit;
+                }
+            } else {
+                self.overflow.entry(target).or_default().push(entry);
+            }
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[allow(dead_code)]
     pub(crate) fn matches_offset(&self, now: &Self, time: u64, sequence: u64) -> bool {
         if self.pending_set.len() != now.pending_set.len()
             || self.running != now.running
-            || self.running_set != now.running_set
+            || self.running_set.len() != now.running_set.len()
         {
             return false;
         }
@@ -382,6 +471,7 @@ impl TickQueue {
     /// Translate a private copy of a schedule. Order and pending membership
     /// stay unchanged. On overflow the caller discards the copy.
     #[cfg(feature = "live-wire-plans")]
+    #[allow(dead_code)]
     pub(crate) fn translate(&mut self, time: u64, sequence: u64) -> Option<()> {
         self.next_sequence = self.next_sequence.checked_add(sequence)?;
         if self.pending_set.is_empty() {
@@ -483,7 +573,7 @@ impl TickQueue {
     #[inline]
     pub fn will_tick_this_tick(&self, pos: Pos) -> bool {
         if !self.running_set.is_empty() {
-            self.running_set.contains(&pos)
+            self.running_set.contains(pos)
         } else {
             !self.running.is_empty() && self.running.iter().any(|entry| *entry == pos)
         }
@@ -505,9 +595,8 @@ impl TickQueue {
         self.running_set.clear();
         if !out.is_empty() {
             if out.len() > RUNNING_SET_THRESHOLD {
-                self.running_set.reserve(out.len());
                 for entry in out.iter() {
-                    self.running_set.insert(entry.pos);
+                    let _ = self.running_set.insert_handle(entry.pos);
                 }
             } else {
                 self.running.extend(out.iter().map(|entry| entry.pos));
@@ -519,7 +608,7 @@ impl TickQueue {
     #[inline]
     pub fn finished(&mut self, pos: Pos) {
         if !self.running_set.is_empty() {
-            self.running_set.remove(&pos);
+            self.running_set.remove(pos);
         } else if let Some(index) = self.running.iter().position(|entry| *entry == pos) {
             self.running.swap_remove(index);
         }
@@ -774,7 +863,7 @@ const EVENT_SET_SPILL: usize = 16;
 #[derive(Debug, Clone)]
 pub struct EventQueue {
     events: Vec<BlockEvent>,
-    bloom: [u64; 4],
+    bloom: [u64; 8],
     seen: HashSet<BlockEvent, PosBuildHasher>,
 }
 
@@ -782,7 +871,7 @@ impl Default for EventQueue {
     fn default() -> Self {
         Self {
             events: Vec::new(),
-            bloom: [0; 4],
+            bloom: [0; 8],
             seen: HashSet::with_hasher(PosBuildHasher),
         }
     }
@@ -809,10 +898,10 @@ impl EventQueue {
             ^ (pos.y as u32).wrapping_mul(0x85EB_CA77)
             ^ (pos.z as u32).wrapping_mul(0xC2B2_AE3D);
         let mixed = h ^ (h >> 16);
-        (((mixed >> 6) & 3) as usize, 1u64 << (mixed & 63))
+        (((mixed >> 6) & 7) as usize, 1u64 << (mixed & 63))
     }
 
-    /// Whether an identical event is already queued (O(1) via 256-bit bloom
+    /// Whether an identical event is already queued (O(1) via 512-bit bloom
     /// filter and hash-set spill for large bursts).
     #[inline]
     pub fn contains(&self, event: &BlockEvent) -> bool {
@@ -873,7 +962,7 @@ impl EventQueue {
     /// Callers loop on this: handling a batch may enqueue the next batch, and
     /// the phase is over only when a drain comes back empty.
     pub fn take(&mut self) -> Vec<BlockEvent> {
-        self.bloom = [0; 4];
+        self.bloom = [0; 8];
         if !self.seen.is_empty() {
             self.seen.clear();
         }
@@ -883,7 +972,7 @@ impl EventQueue {
     /// Swap the queued events into `out`, reusing both buffers' allocations.
     #[inline]
     pub(crate) fn drain_into(&mut self, out: &mut Vec<BlockEvent>) {
-        self.bloom = [0; 4];
+        self.bloom = [0; 8];
         if !self.seen.is_empty() {
             self.seen.clear();
         }

@@ -127,6 +127,16 @@ pub struct StateRegistry {
     /// differ freely: a piston that became `extended=true` still passes).
     block_of: Vec<u16>,
     block_lookup: HashMap<Arc<str>, u16, StrBuildHasher>,
+    /// Precomputed per-StateId wetness (`water`, `bubble_column`, or `waterlogged=true`)
+    /// so `ConcretePowder::on_scheduled_tick` never parses strings on hot ticks.
+    wet: Vec<bool>,
+    any_wet: bool,
+}
+
+#[inline]
+fn descriptor_is_wet(descriptor: &str) -> bool {
+    matches!(block_name(descriptor), "minecraft:water" | "minecraft:bubble_column")
+        || prop(descriptor, "waterlogged") == Some("true")
 }
 
 impl StateRegistry {
@@ -142,6 +152,8 @@ impl StateRegistry {
             lookup,
             block_of: vec![0],
             block_lookup,
+            wet: vec![false],
+            any_wet: false,
         }
     }
 
@@ -150,6 +162,7 @@ impl StateRegistry {
         self.descriptors.reserve(additional);
         self.lookup.reserve(additional);
         self.block_of.reserve(additional);
+        self.wet.reserve(additional);
     }
 
     /// Intern (or look up) a block name without properties, returning its block ID.
@@ -175,9 +188,14 @@ impl StateRegistry {
         }
         let next = u16::try_from(self.descriptors.len()).map_err(|_| StateError::TooManyStates)?;
         let id = StateId(next);
+        let is_wet = descriptor_is_wet(descriptor.as_ref());
         self.descriptors.push(Arc::clone(&descriptor));
         self.lookup.insert(descriptor, id);
         self.block_of.push(block);
+        self.wet.push(is_wet);
+        if is_wet {
+            self.any_wet = true;
+        }
         Ok(id)
     }
 
@@ -208,7 +226,24 @@ impl StateRegistry {
             }
         };
         self.block_of.push(block);
+        let is_wet = descriptor_is_wet(descriptor);
+        self.wet.push(is_wet);
+        if is_wet {
+            self.any_wet = true;
+        }
         Ok(id)
+    }
+
+    /// Whether any interned state is water, bubble column, or `waterlogged=true`.
+    #[inline(always)]
+    pub(crate) fn has_any_wet(&self) -> bool {
+        self.any_wet
+    }
+
+    /// O(1) precomputed wetness check for `ConcretePowder`.
+    #[inline(always)]
+    pub(crate) fn is_wet(&self, state: StateId) -> bool {
+        self.wet.get(state.raw() as usize).copied().unwrap_or(false)
     }
 
     /// The block `state` belongs to, ignoring its properties.

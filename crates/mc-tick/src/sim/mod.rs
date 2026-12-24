@@ -18,7 +18,7 @@ mod loaded_tickers;
 #[path = "../transitions.rs"]
 mod transitions;
 #[cfg(feature = "live-wire-plans")]
-pub use transitions::{TransitionRunner, TransitionStats};
+pub use transitions::{TransitionAction, TransitionRunner, TransitionStats};
 
 mod checkpoint;
 mod entities;
@@ -601,6 +601,11 @@ pub struct Simulation {
     cart_physics_rest_gen: Option<(u64, u64)>,
     hopper_cart_rest_gen: Option<(u64, u64, u64)>,
     tickers_rest_gen: Option<(u64, u64, u64)>,
+    /// Cached subset of `tickers` that can actually do work when no entities,
+    /// minecarts, creaking hearts, or active jukeboxes exist. Rebuilt only when
+    /// `(inv_gen, tickers.len())` changes or a hopper cools down.
+    hot_tickers: Vec<Pos>,
+    hot_tickers_key: Option<(u64, usize)>,
     has_hopper_carts: bool,
     has_tnt_minecarts: bool,
     has_egg_layers: bool,
@@ -864,6 +869,8 @@ impl Simulation {
             cart_physics_rest_gen: None,
             hopper_cart_rest_gen: None,
             tickers_rest_gen: None,
+            hot_tickers: Vec::new(),
+            hot_tickers_key: None,
             has_hopper_carts: false,
             has_tnt_minecarts: false,
             has_egg_layers: false,
@@ -1144,6 +1151,7 @@ impl Simulation {
     pub fn add_block_entity_ticker(&mut self, pos: Pos) {
         if !self.tickers.contains(&pos) {
             self.tickers.push(pos);
+            self.hot_tickers_key = None;
         }
     }
 
@@ -1314,6 +1322,7 @@ impl Simulation {
         self.cart_physics_rest_gen = None;
         self.hopper_cart_rest_gen = None;
         self.tickers_rest_gen = None;
+        self.hot_tickers_key = None;
         &mut self.world
     }
 
@@ -1333,6 +1342,7 @@ impl Simulation {
         self.cart_physics_rest_gen = None;
         self.hopper_cart_rest_gen = None;
         self.tickers_rest_gen = None;
+        self.hot_tickers_key = None;
     }
 
     /// Populate `world.entity_watch` with the full collision + rail + hopper-cart

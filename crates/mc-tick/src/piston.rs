@@ -1338,6 +1338,98 @@ impl BlockBehaviour for PistonHead {
     }
 }
 
+/// Inline, allocation-free vanilla `PistonHead` for `BehaviourTable` fast dispatch.
+pub(crate) struct FastPistonHead {
+    pub(crate) bases: [StateId; 4],
+    pub(crate) len: u8,
+    pub(crate) facing: Dir,
+}
+
+impl FastPistonHead {
+    #[inline]
+    pub(crate) fn from_slice(bases: &[StateId], facing: Dir) -> Option<Self> {
+        if bases.len() > 4 {
+            return None;
+        }
+        let mut arr = [StateId::AIR; 4];
+        arr[..bases.len()].copy_from_slice(bases);
+        Some(Self {
+            bases: arr,
+            len: bases.len() as u8,
+            facing,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn matches_base(&self, state: StateId) -> bool {
+        let n = self.len as usize;
+        self.bases[..n].contains(&state)
+    }
+
+    #[inline]
+    pub(crate) fn on_neighbor_changed_fast(
+        &self,
+        ctx: &mut TickCtx<'_>,
+        table: &crate::behaviour::BehaviourTable,
+        pos: Pos,
+    ) {
+        let base_pos = pos.offset(self.facing.opposite());
+        let Some(base_idx) = ctx.world.index(base_pos) else {
+            return;
+        };
+        let base_state = ctx.world.raw_states()[base_idx];
+        if !self.matches_base(base_state) {
+            return;
+        }
+        // When no updates are queued and no update/notify observers or hybrid
+        // boundaries are active, forward directly without pushing an
+        // `UpdateEntry::Single` (avoiding `notify_batch_at` bailout).
+        #[cfg(feature = "live-wire-plans")]
+        let hybrid_tracking = ctx.world.is_hybrid_tracking();
+        #[cfg(not(feature = "live-wire-plans"))]
+        let hybrid_tracking = false;
+        let fast_forward = ctx.updates.is_empty()
+            && !crate::diagnostics::trace_updates_enabled()
+            && !crate::diagnostics::trace_notify_enabled()
+            && ctx.drain.as_ref().is_none_or(|d| d.upd_log.is_none())
+            && !hybrid_tracking;
+        if fast_forward {
+            if !ctx.world.in_sim_bounds(base_pos) {
+                return;
+            }
+            let nb_act = table
+                .nb_action_slice()
+                .get(base_state.raw() as usize)
+                .copied()
+                .unwrap_or(255);
+            // `moving_piston` is NB_ACT_SKIP (0): forwarding to it is a no-op!
+            if nb_act == 0 {
+                return;
+            }
+            if nb_act == 3 && ctx.world.is_piston_noop(base_idx) {
+                return;
+            }
+            table.dispatch_neighbor_at(base_state, ctx, base_pos, self.facing, base_idx);
+            return;
+        }
+        ctx.notify(base_pos, self.facing);
+    }
+}
+
+impl BlockBehaviour for FastPistonHead {
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        let base = pos.offset(self.facing.opposite());
+        if !self.matches_base(ctx.world.get(base)) {
+            return;
+        }
+        ctx.notify(base, self.facing);
+    }
+
+    fn name(&self) -> &'static str {
+        "piston_head"
+    }
+}
+
 /// The behaviour of a piston or sticky piston.
 pub struct Piston<P: PowerSource, M: Movability> {
     /// The direction the piston pushes.

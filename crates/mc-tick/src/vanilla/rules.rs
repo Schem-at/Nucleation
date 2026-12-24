@@ -1743,15 +1743,24 @@ impl crate::wall::WallWorld for Arc<VanillaRules> {
 
 impl VanillaRules {
     #[inline]
+    fn container_slots_fast(&self, state: StateId) -> Option<u32> {
+        let raw = state.raw() as usize;
+        if let Some(&s) = self.container_slots_table.get(raw) {
+            return (s > 0).then_some(u32::from(s));
+        }
+        self.containers.get(&state).copied()
+    }
+
+    #[inline]
     fn container_segments_inline(&self, world: &World, pos: Pos) -> Option<([(Pos, u32); 2], usize)> {
         let state = world.get(pos);
-        let slots = self.containers.get(&state).copied()?;
+        let slots = self.container_slots_fast(state)?;
         if let Some((first, dir)) = self.chest_halves.get(&state) {
             let partner = pos.offset(*dir);
             let partner_state = world.get(partner);
             if let Some((partner_first, partner_dir)) = self.chest_halves.get(&partner_state) {
                 if *partner_first != *first && partner.offset(*partner_dir) == pos {
-                    let partner_slots = self.containers.get(&partner_state).copied().unwrap_or(slots);
+                    let partner_slots = self.container_slots_fast(partner_state).unwrap_or(slots);
                     return Some(if *first {
                         ([(pos, slots), (partner, partner_slots)], 2)
                     } else {
@@ -2100,7 +2109,7 @@ impl PowerSource for VanillaRules {
     }
 
     fn container_slots_at(&self, world: &World, pos: Pos) -> Option<u32> {
-        self.containers.get(&world.get(pos)).copied()
+        self.container_slots_fast(world.get(pos))
     }
 
     fn container_segments(&self, world: &World, pos: Pos) -> Option<Vec<(Pos, u32)>> {
@@ -2237,19 +2246,6 @@ impl PowerSource for VanillaRules {
                 ];
                 let mut di = di_raw;
                 di[skip_idx] = 0;
-                let qi = [
-                    load_info(pinfo, states, up_base.wrapping_add_signed(layer)),
-                    load_info(pinfo, states, up_base.wrapping_add_signed(-row)),
-                    load_info(pinfo, states, up_base.wrapping_add_signed(row)),
-                    load_info(pinfo, states, up_base.wrapping_add_signed(-1)),
-                    load_info(pinfo, states, up_base.wrapping_add_signed(1)),
-                ];
-                let or_all = di[0] | di[1] | di[2] | di[3] | di[4] | di[5]
-                    | qi[0] | qi[1] | qi[2] | qi[3] | qi[4];
-                if or_all & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
-                    world.memo_piston_put(rules_ptr, base, facing, false);
-                    return false;
-                }
                 let steps: [(Dir, isize, Dir, u32); 6] = [
                     (Dir::Down, -layer, Dir::Up, 2),
                     (Dir::Up, layer, Dir::Down, 1),
@@ -2259,8 +2255,10 @@ impl PowerSource for VanillaRules {
                     (Dir::East, 1, Dir::West, 5),
                 ];
                 let mut saw_comparator = false;
-                let up_pos = Pos::new(pos.x, pos.y + 1, pos.z);
-                if or_all & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
+                let di_or = di[0] | di[1] | di[2] | di[3] | di[4] | di[5];
+                // Check direct emitters BEFORE loading the 5 QC neighbors (`qi`):
+                // an already-powered piston returns immediately, skipping 5 world loads.
+                if di_or & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
                     for (i, &info) in di.iter().enumerate() {
                         if info & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
                             let (dir, _, toward, toward_code) = steps[i];
@@ -2281,6 +2279,24 @@ impl PowerSource for VanillaRules {
                             }
                         }
                     }
+                }
+                let qi = [
+                    load_info(pinfo, states, up_base.wrapping_add_signed(layer)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(-row)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(row)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(-1)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(1)),
+                ];
+                let qi_or = qi[0] | qi[1] | qi[2] | qi[3] | qi[4];
+                let or_all = di_or | qi_or;
+                if or_all & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+                    if !saw_comparator {
+                        world.memo_piston_put(rules_ptr, base, facing, false);
+                    }
+                    return false;
+                }
+                let up_pos = Pos::new(pos.x, pos.y + 1, pos.z);
+                if qi_or & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
                     for (i, &info) in qi.iter().enumerate() {
                         if info & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
                             let (dir, _, toward, toward_code) = steps[i + 1];

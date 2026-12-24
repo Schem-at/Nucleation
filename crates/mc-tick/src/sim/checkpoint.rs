@@ -368,6 +368,8 @@ impl Simulation {
         self.timeline = None;
         self.tick = checkpoint.tick;
         self.tickers.clone_from(&checkpoint.tickers);
+        self.hot_tickers_key = None;
+        self.tickers_rest_gen = None;
         self.world = checkpoint.world.clone();
         self.world.recording_updates = self.upd_log.is_some();
         self.ticks = checkpoint.ticks.clone();

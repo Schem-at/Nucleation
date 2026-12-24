@@ -32,21 +32,18 @@ impl BlockBehaviour for ConcretePowder {
     }
 
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        let below = pos.offset(Dir::Down);
-        let wet = UPDATE_ORDER.iter().any(|&dir| {
-            ctx.states
-                .descriptor(ctx.get(pos.offset(dir)))
-                .is_some_and(|s| {
-                    matches!(crate::state::block_name(s), "minecraft:water" | "minecraft:bubble_column")
-                        || crate::state::prop(s, "waterlogged") == Some("true")
-                })
-        });
-        if wet {
-            ctx.item_entities
-                .refusal
-                .get_or_insert_with(|| format!("concrete powder at {pos:?} contacts water"));
-            return;
+        if ctx.states.has_any_wet() {
+            let wet = UPDATE_ORDER
+                .iter()
+                .any(|&dir| ctx.states.is_wet(ctx.get(pos.offset(dir))));
+            if wet {
+                ctx.item_entities
+                    .refusal
+                    .get_or_insert_with(|| format!("concrete powder at {pos:?} contacts water"));
+                return;
+            }
         }
+        let below = pos.offset(Dir::Down);
         if ctx.get(below) != StateId::AIR {
             return;
         }

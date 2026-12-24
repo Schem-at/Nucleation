@@ -3373,6 +3373,7 @@ enum RegisteredBehaviour {
             >,
         >,
     ),
+    VanillaPistonHead(crate::piston::FastPistonHead),
     Inert(Inert),
 }
 
@@ -3390,6 +3391,7 @@ impl RegisteredBehaviour {
             Self::VanillaLever(lever) => lever,
             Self::VanillaButton(button) => button,
             Self::VanillaPiston(piston) => piston.as_ref(),
+            Self::VanillaPistonHead(head) => head,
             Self::Inert(inert) => inert,
         }
     }
@@ -3549,8 +3551,14 @@ impl BehaviourTable {
             );
             let kind_bits = (u32::from(flags & FLAG_PISTON != 0) << 20)
                 | (u32::from(self.nb_action[index] == NB_ACT_WIRE) << 21);
+            let prev_affects = self.power_emit_mask[index] & crate::world::POWER_AFFECTS_BIT;
+            let affects = if prev_affects != 0 || (flags & FLAG_INERT == 0) {
+                crate::world::POWER_AFFECTS_BIT
+            } else {
+                0
+            };
             self.power_emit_mask[index] =
-                (self.power_emit_mask[index] & 0xFFFF) | (u32::from(lbits) << 16) | kind_bits;
+                (self.power_emit_mask[index] & 0xFFFF) | (u32::from(lbits) << 16) | kind_bits | affects;
         }
     }
 
@@ -3692,6 +3700,18 @@ impl BehaviourTable {
         );
     }
 
+    pub(crate) fn register_vanilla_piston_head(
+        &mut self,
+        state: StateId,
+        head: crate::piston::FastPistonHead,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaPistonHead(head),
+            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE,
+        );
+    }
+
     #[inline]
     pub(crate) fn flags_of(&self, state: StateId) -> u16 {
         self.flags.get(state.raw() as usize).copied().unwrap_or(0)
@@ -3712,12 +3732,16 @@ impl BehaviourTable {
         &self.shape_action
     }
 
-    pub(crate) fn set_power_emit_mask(&mut self, rules_ptr: usize, mask: Vec<u16>) {
+    pub(crate) fn set_power_emit_mask(&mut self, rules_ptr: usize, mask: Vec<u32>) {
         self.power_rules_ptr = rules_ptr;
         let len = mask.len().max(self.flags.len());
         let mut packed = Vec::with_capacity(len);
         for raw in 0..len {
-            let p = mask.get(raw).copied().unwrap_or(0);
+            let p = mask.get(raw).copied().unwrap_or(if raw == 0 {
+                0
+            } else {
+                crate::world::POWER_AFFECTS_BIT
+            });
             let fl = self.flags.get(raw).copied().unwrap_or(0);
             let nb_act = self.nb_action.get(raw).copied().unwrap_or(NB_ACT_UNKNOWN);
             let sh_act = self
@@ -3728,7 +3752,7 @@ impl BehaviourTable {
             let l = Self::listener_bits_for_entry(fl, nb_act, sh_act);
             let kind_bits = (u32::from(fl & FLAG_PISTON != 0) << 20)
                 | (u32::from(nb_act == NB_ACT_WIRE) << 21);
-            packed.push(u32::from(p) | (u32::from(l) << 16) | kind_bits);
+            packed.push((p & (0xFFFF | crate::world::POWER_AFFECTS_BIT)) | (u32::from(l) << 16) | kind_bits);
         }
         self.power_emit_mask = packed;
         self.chunk_meta_version = self.chunk_meta_version.wrapping_add(1);
@@ -3872,6 +3896,10 @@ impl BehaviourTable {
                 powered: o.powered,
                 states: o.states,
             },
+            RegisteredBehaviour::VanillaPistonHead(_) => CompiledCellKind::Boundary {
+                is_piston: false,
+                push_dir: None,
+            },
             RegisteredBehaviour::Dynamic(b) => {
                 if b.name() == "target" {
                     let power = self
@@ -3937,6 +3965,9 @@ impl BehaviourTable {
             RegisteredBehaviour::VanillaPiston(piston) => {
                 piston.on_neighbor_changed_at(ctx, pos, from, world_idx);
             }
+            RegisteredBehaviour::VanillaPistonHead(head) => {
+                head.on_neighbor_changed_fast(ctx, self, pos);
+            }
             RegisteredBehaviour::VanillaRepeater(repeater) => {
                 repeater.on_neighbor_changed(ctx, pos, from);
             }
@@ -3967,6 +3998,9 @@ impl BehaviourTable {
             }
             RegisteredBehaviour::VanillaPiston(piston) => {
                 piston.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaPistonHead(head) => {
+                head.on_neighbor_changed_fast(ctx, self, pos);
             }
             RegisteredBehaviour::VanillaRepeater(repeater) => {
                 repeater.on_neighbor_changed(ctx, pos, from);
@@ -4025,6 +4059,37 @@ impl BehaviourTable {
     }
 
     #[inline]
+    pub(crate) fn dispatch_on_placed(
+        &self,
+        state: StateId,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+    ) -> bool {
+        let Some(entry) = self.entries.get(state.raw() as usize).and_then(Option::as_ref) else {
+            return false;
+        };
+        match entry {
+            RegisteredBehaviour::VanillaPiston(p) => p.on_placed(ctx, pos),
+            RegisteredBehaviour::VanillaObserver(o) => {
+                if o.powered {
+                    o.on_placed(ctx, pos);
+                }
+            }
+            RegisteredBehaviour::VanillaWire(w) => w.on_placed(ctx, pos),
+            RegisteredBehaviour::VanillaRepeater(r) => r.on_placed(ctx, pos),
+            RegisteredBehaviour::VanillaComparator(c) => c.on_placed(ctx, pos),
+            RegisteredBehaviour::VanillaTorch(t) => t.on_placed(ctx, pos),
+            RegisteredBehaviour::Dynamic(b) => b.on_placed(ctx, pos),
+            RegisteredBehaviour::VanillaPistonHead(_)
+            | RegisteredBehaviour::VanillaLamp(_)
+            | RegisteredBehaviour::VanillaLever(_)
+            | RegisteredBehaviour::VanillaButton(_)
+            | RegisteredBehaviour::Inert(_) => {}
+        }
+        true
+    }
+
+    #[inline]
     pub(crate) fn dispatch_scheduled_tick(
         &self,
         state: StateId,
@@ -4044,7 +4109,9 @@ impl BehaviourTable {
             RegisteredBehaviour::VanillaPiston(p) => p.on_scheduled_tick(ctx, pos),
             RegisteredBehaviour::VanillaWire(w) => w.on_scheduled_tick(ctx, pos),
             RegisteredBehaviour::Dynamic(b) => b.on_scheduled_tick(ctx, pos),
-            RegisteredBehaviour::Inert(_) | RegisteredBehaviour::VanillaLever(_) => {}
+            RegisteredBehaviour::Inert(_)
+            | RegisteredBehaviour::VanillaLever(_)
+            | RegisteredBehaviour::VanillaPistonHead(_) => {}
         }
         true
     }

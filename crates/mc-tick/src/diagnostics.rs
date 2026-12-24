@@ -1,5 +1,6 @@
 //! Diagnostic options are sampled once per process, on first use.
 use std::ffi::{OsStr, OsString};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 macro_rules! diag_flag {
@@ -40,26 +41,37 @@ const BIT_UPDATES: u32 = 1 << 10;
 const BIT_WRITE: u32 = 1 << 11;
 const BIT_COMPARATOR: u32 = 1 << 12;
 
+const MASK_UNINIT: u32 = u32::MAX;
+static MASK_CACHE: AtomicU32 = AtomicU32::new(MASK_UNINIT);
+
+#[cold]
+#[inline(never)]
+fn init_mask_cold() -> u32 {
+    let mut m = 0u32;
+    if trace_events().is_some() { m |= BIT_EVENTS; }
+    if trace_line().is_some() { m |= BIT_LINE; }
+    if trace_notify().is_some() { m |= BIT_NOTIFY; }
+    if trace_power().is_some() { m |= BIT_POWER; }
+    if trace_reach().is_some() { m |= BIT_REACH; }
+    if trace_retract().is_some() { m |= BIT_RETRACT; }
+    if trace_sched().is_some() { m |= BIT_SCHED; }
+    if trace_schedule().is_some() { m |= BIT_SCHEDULE; }
+    if trace_shove().is_some() { m |= BIT_SHOVE; }
+    if trace_side().is_some() { m |= BIT_SIDE; }
+    if trace_updates().is_some() { m |= BIT_UPDATES; }
+    if trace_write().is_some() { m |= BIT_WRITE; }
+    if debug_comparator().is_some() { m |= BIT_COMPARATOR; }
+    MASK_CACHE.store(m, Ordering::Relaxed);
+    m
+}
+
 #[inline(always)]
 fn mask() -> u32 {
-    static MASK: OnceLock<u32> = OnceLock::new();
-    *MASK.get_or_init(|| {
-        let mut m = 0u32;
-        if trace_events().is_some() { m |= BIT_EVENTS; }
-        if trace_line().is_some() { m |= BIT_LINE; }
-        if trace_notify().is_some() { m |= BIT_NOTIFY; }
-        if trace_power().is_some() { m |= BIT_POWER; }
-        if trace_reach().is_some() { m |= BIT_REACH; }
-        if trace_retract().is_some() { m |= BIT_RETRACT; }
-        if trace_sched().is_some() { m |= BIT_SCHED; }
-        if trace_schedule().is_some() { m |= BIT_SCHEDULE; }
-        if trace_shove().is_some() { m |= BIT_SHOVE; }
-        if trace_side().is_some() { m |= BIT_SIDE; }
-        if trace_updates().is_some() { m |= BIT_UPDATES; }
-        if trace_write().is_some() { m |= BIT_WRITE; }
-        if debug_comparator().is_some() { m |= BIT_COMPARATOR; }
-        m
-    })
+    let m = MASK_CACHE.load(Ordering::Relaxed);
+    if m != MASK_UNINIT {
+        return m;
+    }
+    init_mask_cold()
 }
 
 #[inline(always)]
