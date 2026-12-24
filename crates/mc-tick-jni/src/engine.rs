@@ -2255,6 +2255,12 @@ impl FabricRegionEngine {
             self.has_deferred_visual_deltas = true;
             self.has_deferred_comp_deltas = true;
         }
+        // Entering VISUAL_MAP_ONLY from another mode: resync `column_top_y`
+        // against the current simulation world so columns whose surface height
+        // changed while VISUAL_MAP_ONLY was inactive are never skipped!
+        if (mask & VISUAL_MAP_ONLY) != 0 && (prev & VISUAL_MAP_ONLY) == 0 {
+            self.recompute_column_top_y();
+        }
     }
 
     /// Current visual skip mask.
@@ -2657,6 +2663,52 @@ impl FabricRegionEngine {
                     .unwrap_or("minecraft:air");
                 is_map_opaque_block(desc)
             })
+    }
+
+    /// Recompute `column_top_y` from the live simulation world for all `(x, z)`
+    /// columns inside `(0..sx, 0..sy, 0..sz)`.
+    fn recompute_column_top_y(&mut self) {
+        self.refresh_visual_classes();
+        self.column_top_y.fill(-1);
+        let (sx, sy, sz) = self.size;
+        if sx <= 0 || sy <= 0 || sz <= 0 {
+            return;
+        }
+        let world = self.sim.world();
+        let wb = world.bounds();
+        let states = world.states_slice();
+        let (wx, _, wz) = wb.size();
+        let w_row = wx as usize;
+        let w_layer = w_row * (wz as usize);
+        let row_len = sx as usize;
+        let y_lo = 0.max(wb.min.y);
+        let y_hi = (sy - 1).min(wb.max.y);
+        let z_lo = 0.max(wb.min.z);
+        let z_hi = (sz - 1).min(wb.max.z);
+        let x_lo = 0.max(wb.min.x);
+        let x_hi = (sx - 1).min(wb.max.x);
+        if y_lo > y_hi || z_lo > z_hi || x_lo > x_hi {
+            return;
+        }
+        let opaque = &self.state_map_opaque;
+        for y in (y_lo..=y_hi).rev() {
+            let y_base = ((y - wb.min.y) as usize) * w_layer;
+            for z in z_lo..=z_hi {
+                let src_row = y_base + ((z - wb.min.z) as usize) * w_row;
+                let dst_row = (z as usize) * row_len;
+                for x in x_lo..=x_hi {
+                    if self.column_top_y[dst_row + (x as usize)] >= 0 {
+                        continue;
+                    }
+                    let s = states[src_row + ((x - wb.min.x) as usize)];
+                    if s != StateId::AIR
+                        && opaque.get(s.raw() as usize).copied().unwrap_or(true)
+                    {
+                        self.column_top_y[dst_row + (x as usize)] = y;
+                    }
+                }
+            }
+        }
     }
 
     /// Update `column_top_y` for `(x, y, z) -> new_state`.
@@ -3680,7 +3732,8 @@ impl FabricRegionEngine {
                                         }
                                     }
                                 }
-                                let exposed = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                                let track_map_top = (self.visual_skip_mask & VISUAL_MAP_ONLY) != 0;
+                                let exposed = if track_map_top {
                                     self.update_column_top(cx, y, z, cur)
                                 } else {
                                     None
@@ -3700,10 +3753,12 @@ impl FabricRegionEngine {
                                     out.push(z);
                                     out.push(i32::from(cur.raw()));
                                 }
-                                if let Some((old_top, next_top)) = exposed {
-                                    self.emit_exposed_column_surface(
-                                        cx, z, old_top, next_top, out,
-                                    );
+                                if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                                    if let Some((old_top, next_top)) = exposed {
+                                        self.emit_exposed_column_surface(
+                                            cx, z, old_top, next_top, out,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3774,7 +3829,8 @@ impl FabricRegionEngine {
                                     }
                                 }
                             }
-                            let exposed = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                            let track_map_top = (self.visual_skip_mask & VISUAL_MAP_ONLY) != 0;
+                            let exposed = if track_map_top {
                                 self.update_column_top(x, y, z, cur)
                             } else {
                                 None
@@ -3799,10 +3855,12 @@ impl FabricRegionEngine {
                                 out.push(z);
                                 out.push(i32::from(cur.raw()));
                             }
-                            if let Some((old_top, next_top)) = exposed {
-                                self.emit_exposed_column_surface(x, z, old_top, next_top, out);
-                                cached_key = (i32::MIN, i32::MIN, i32::MIN);
-                                cached_sec = None;
+                            if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                                if let Some((old_top, next_top)) = exposed {
+                                    self.emit_exposed_column_surface(x, z, old_top, next_top, out);
+                                    cached_key = (i32::MIN, i32::MIN, i32::MIN);
+                                    cached_sec = None;
+                                }
                             }
                         }
                     }
@@ -6541,6 +6599,74 @@ mod tests {
         assert_eq!(engine.flushed_states.get(1, 5, 1), StateId::AIR);
         assert_eq!(engine.flushed_states.get(1, 3, 1), StateId::AIR);
         assert_eq!(engine.flushed_states.get(1, 1, 1), red_id);
+    }
+
+    #[test]
+    fn visual_map_only_keeps_column_top_y_in_sync_after_rewind_and_mode_switch() {
+        // Reproduces the Rubik's Cube Orange (2,2) bug:
+        // 1. Initial top surface is orange_wool at y=4. Checkpoint saved.
+        // 2. Under VISUAL_MAP_ONLY, a higher layer blue_wool appears at y=5 -> column_top_y = 5.
+        // 3. Rewind restores y=5 -> AIR, y=4 -> orange_wool (full sync sets effective_mask=0).
+        //    column_top_y MUST drop back from 5 to 4!
+        // 4. Subsequent move drops y=4 -> AIR and exposes lime_wool at y=2: MUST NOT be skipped!
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (3, 7, 3),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:orange_wool".into(),
+                "minecraft:blue_wool".into(),
+                "minecraft:lime_wool".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 2, 1), 3), // lime_wool
+                (Pos::new(1, 4, 1), 1), // orange_wool (initial top)
+            ],
+            block_entities: Vec::new(),
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine.set_visual_skip_mask(VISUAL_MAP_ONLY);
+        engine.save_checkpoint();
+        assert_eq!(engine.column_top_y[4], 4);
+
+        // Raise surface to y=5 (blue_wool) and drain.
+        let blue_id = engine.sim.registry().get("minecraft:blue_wool").unwrap();
+        engine.sim.world_mut().set(Pos::new(1, 5, 1), blue_id);
+        let _ = engine.drain_block_deltas();
+        assert_eq!(engine.column_top_y[4], 5);
+
+        // Rewind checkpoint (sets force_full_block_sync = true -> effective_mask = 0).
+        engine.restore_checkpoint().expect("rewind");
+        let _ = engine.drain_block_deltas();
+        assert_eq!(
+            engine.column_top_y[4], 4,
+            "column_top_y must drop back to 4 after checkpoint rewind"
+        );
+
+        // Now clear y=4 to AIR so lime_wool at y=2 is exposed: must flush!
+        engine.sim.world_mut().set(Pos::new(1, 4, 1), StateId::AIR);
+        let deltas = engine.drain_block_deltas();
+        let chunks = deltas.as_chunks::<4>().0;
+        assert!(
+            chunks.iter().any(|c| c[0] == 1 && c[1] == 4 && c[2] == 1 && c[3] == 0),
+            "y=4 -> AIR must not be skipped after rewind: {deltas:?}"
+        );
+        assert_eq!(engine.column_top_y[4], 2);
+
+        // Also test switching ALL -> MAP_ONLY after raising surface while in ALL mode.
+        engine.set_visual_skip_mask(0);
+        engine.sim.world_mut().set(Pos::new(1, 5, 1), blue_id);
+        let _ = engine.drain_block_deltas();
+        engine.set_visual_skip_mask(VISUAL_MAP_ONLY);
+        assert_eq!(
+            engine.column_top_y[4], 5,
+            "switching ALL -> MAP_ONLY must recompute column_top_y"
+        );
     }
 
     #[test]
