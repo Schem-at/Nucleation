@@ -37,7 +37,12 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             "bind", "rebind", "unbind", "status", "list", "regions", "tps", "rate", "warp", "stop", "step",
             "pause", "resume", "save", "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub", "use",
             "visual", "sync", "flush", "budget", "shader", "probe", "scope", "break", "fuzz", "evolve",
-            "hud", "update", "jit", "fastwire", "stretch", "autocompile", "keeploaded", "help"
+            "hud", "update", "jit", "fastwire", "stretch", "autocompile", "keeploaded",
+            "load", "paste", "normalize", "sdf", "shape", "voxelize", "export",
+            "palette", "recolor", "blockinfo", "autostack", "stack", "diff", "inspect",
+            "drc", "route", "autobus", "bus",
+            "rotate", "nudge", "lock", "confirm", "cancel", "undo",
+            "help"
     );
 
     private final NucleationSpigotPlugin plugin;
@@ -76,7 +81,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "stop" -> cmdStopWarp(sender, arg(args, 1));
                 case "pause" -> cmdPaused(sender, true, arg(args, 1));
                 case "resume" -> cmdPaused(sender, false, arg(args, 1));
-                case "save", "checkpoint" -> cmdCheckpoint(sender, arg(args, 1));
+                case "save" -> cmdSaveOrCheckpoint(sender, args);
+                case "checkpoint" -> cmdCheckpoint(sender, arg(args, 1));
                 case "rewind", "reset" -> cmdRewind(sender, arg(args, 1));
                 case "record" -> cmdRecord(sender, args);
                 case "back" -> cmdBack(sender, args);
@@ -100,6 +106,26 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "stretch" -> cmdBoolFlag(sender, "Boundary pulse-stretching", args, (r, v) -> r.setPulseStretch(v));
                 case "autocompile" -> cmdBoolFlag(sender, "Auto-optimize", args, (r, v) -> r.setAutocompile(v));
                 case "keeploaded" -> cmdBoolFlag(sender, "Chunk keep-loaded", args, (r, v) -> r.setKeepLoaded(v));
+                case "load", "paste" -> SpigotCoreCommands.cmdLoad(plugin, sender, args);
+                case "normalize" -> SpigotCoreCommands.cmdNormalize(plugin, sender, args);
+                case "sdf" -> SpigotCoreCommands.cmdSdf(plugin, sender, args);
+                case "shape" -> SpigotCoreCommands.cmdShape(plugin, sender, args);
+                case "voxelize" -> SpigotCoreCommands.cmdVoxelize(plugin, sender, args);
+                case "export" -> SpigotCoreCommands.cmdExport(plugin, sender, args);
+                case "palette" -> SpigotCoreCommands.cmdPalette(plugin, sender, args);
+                case "recolor" -> SpigotCoreCommands.cmdRecolor(plugin, sender, args);
+                case "blockinfo" -> SpigotCoreCommands.cmdBlockInfo(plugin, sender, args);
+                case "autostack", "stack" -> SpigotCoreCommands.cmdAutoStack(plugin, sender, args);
+                case "diff" -> SpigotCoreCommands.cmdDiff(plugin, sender, args);
+                case "inspect" -> SpigotCoreCommands.cmdInspect(plugin, sender, args);
+                case "drc" -> SpigotCoreCommands.cmdDrc(plugin, sender, args);
+                case "route", "autobus", "bus" -> SpigotCoreCommands.cmdRoute(plugin, sender, args);
+                case "rotate" -> SpigotCoreCommands.cmdRotate(sender, args);
+                case "nudge" -> SpigotCoreCommands.cmdNudge(sender, args);
+                case "lock" -> SpigotCoreCommands.cmdLock(sender);
+                case "confirm" -> SpigotCoreCommands.cmdConfirm(sender, args);
+                case "cancel" -> SpigotCoreCommands.cmdCancel(sender);
+                case "undo" -> SpigotCoreCommands.cmdUndo(sender);
                 default -> {
                     sender.sendMessage(ChatColor.RED + "[Nucleation] Unknown subcommand '" + sub + "'. Run /nuc help.");
                     yield true;
@@ -121,12 +147,16 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
 
     private static String requiredPermissionFor(String sub) {
         return switch (sub) {
-            case "help", "status", "list", "regions", "hud" -> NucleationPermissions.USE;
+            case "help", "status", "list", "regions", "hud", "blockinfo", "palette" -> NucleationPermissions.USE;
             case "bind", "rebind", "unbind" -> NucleationPermissions.BIND;
             case "tps", "rate", "step", "warp", "stop", "pause", "resume", "use" -> NucleationPermissions.SPEED;
-            case "save", "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub",
+            case "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub",
                  "visual", "sync", "flush", "budget", "shader", "probe", "scope", "break",
-                 "jit", "fastwire", "stretch", "autocompile" -> NucleationPermissions.DEBUG;
+                 "jit", "fastwire", "stretch", "autocompile",
+                 "export", "diff", "inspect", "drc" -> NucleationPermissions.DEBUG;
+            case "load", "paste", "save", "normalize", "sdf", "shape", "voxelize", "recolor",
+                 "autostack", "stack", "route", "autobus", "bus",
+                 "rotate", "nudge", "lock", "confirm", "cancel", "undo" -> NucleationPermissions.PASTE;
             case "fuzz", "evolve" -> NucleationPermissions.LAB;
             case "update" -> NucleationPermissions.UPDATE;
             case "keeploaded" -> NucleationPermissions.ADMIN;
@@ -172,6 +202,18 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]");
         s.sendMessage(ChatColor.GRAY + "  /nuc evolve [gens] [pop] [fast|door|storage|shulker|repair] / apply [region] - Genetic optimizer");
         s.sendMessage(ChatColor.GRAY + "  /nuc stretch [true|false] [region]     - Stretch fast (>20 TPS) boundary pulses onto vanilla buses");
+        s.sendMessage(ChatColor.GRAY + "  /nuc load|paste <file>                 - Load schematic into 3D hologram ghost");
+        s.sendMessage(ChatColor.GRAY + "  /nuc save <file> [fmt] [region]        - Save schematic (or /nuc checkpoint [region])");
+        s.sendMessage(ChatColor.GRAY + "  /nuc sdf <list|preset|expr> [r] [mat]  - Procedural SDF hologram preview");
+        s.sendMessage(ChatColor.GRAY + "  /nuc shape <type> <r> [h] [hollow] [m] - Parametric shape hologram preview");
+        s.sendMessage(ChatColor.GRAY + "  /nuc voxelize <file> [sz] [pal] [sh]   - Voxelize .glb/.obj 3D model");
+        s.sendMessage(ChatColor.GRAY + "  /nuc export <file> [glb|usdz|schem..]  - Export region/selection mesh or schematic");
+        s.sendMessage(ChatColor.GRAY + "  /nuc palette <from> <to> [n] [pal]     - OKLab block gradient + [Apply Recolor]");
+        s.sendMessage(ChatColor.GRAY + "  /nuc recolor <pal> [mode] / normalize  - Recolor or canonicalize in-place");
+        s.sendMessage(ChatColor.GRAY + "  /nuc autostack [detect|resize]         - Auto-detect & resize repeating structures");
+        s.sendMessage(ChatColor.GRAY + "  /nuc route <wand|go|clear|undo|swap>   - Auto-Bus pin wand & delay-equalized router");
+        s.sendMessage(ChatColor.GRAY + "  /nuc diff|inspect|drc|blockinfo        - Diff overlay, stats, DRC & blockpedia");
+        s.sendMessage(ChatColor.GRAY + "  /nuc rotate|nudge|lock|confirm|cancel|undo - Control ghost preview & 10-deep undo");
         s.sendMessage(ChatColor.GRAY + "  /nuc hud                               - Toggle live ActionBar status");
         return true;
     }
@@ -632,6 +674,17 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         SpigotRegionManager.saveRegions(plugin);
         s.sendMessage(ChatColor.YELLOW + "[Nucleation] Region '" + r.getName() + "' " + (paused ? "paused." : "resumed."));
         return true;
+    }
+
+    private boolean cmdSaveOrCheckpoint(CommandSender s, String[] args) {
+        if (args.length == 1 || (args.length == 2 && SpigotRegionManager.get(args[1]) != null && !args[1].contains("."))) {
+            if (!hasPerm(s, NucleationPermissions.DEBUG)) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] You lack permission (" + NucleationPermissions.DEBUG + ").");
+                return true;
+            }
+            return cmdCheckpoint(s, arg(args, 1));
+        }
+        return SpigotCoreCommands.cmdSave(plugin, s, args);
     }
 
     private boolean cmdCheckpoint(CommandSender s, String name) {
@@ -1891,6 +1944,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return prefixFilter(ROOT_SUBS, args[0]);
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
+        List<String> coreTabs = SpigotCoreCommands.tabComplete(plugin, sub, args);
+        if (!coreTabs.isEmpty()) {
+            return prefixFilter(coreTabs, args[args.length - 1]);
+        }
         if (args.length == 2) {
             return switch (sub) {
                 case "visual" -> prefixFilter(List.of("all", "nodust", "display", "map"), args[1]);

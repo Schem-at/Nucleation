@@ -16,6 +16,7 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
     private SpigotConfig pluginConfig;
     private BukkitTask tickTask;
     private NamespacedKey probeWandKey;
+    private NamespacedKey autoBusWandKey;
 
     public SpigotConfig getPluginConfig() {
         return pluginConfig;
@@ -25,11 +26,16 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
         return probeWandKey;
     }
 
+    public NamespacedKey getAutoBusWandKey() {
+        return autoBusWandKey;
+    }
+
     @Override
     public void onEnable() {
         saveDefaultConfig();
         this.pluginConfig = new SpigotConfig(getConfig());
         this.probeWandKey = new NamespacedKey(this, "probe_wand");
+        this.autoBusWandKey = new NamespacedKey(this, "autobus_wand");
         NativeTickBridge.setPluginDataDir(getDataFolder().toPath());
 
         try {
@@ -41,6 +47,8 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
             return;
         }
 
+        SpigotPlacementManager.init(this);
+        SpigotAutoBusWand.init(this);
         SpigotPackServer.start(this, pluginConfig);
         getServer().getPluginManager().registerEvents(new RegionListener(this), this);
         if (Bukkit.getPluginManager().getPlugin("WorldEdit") != null
@@ -73,6 +81,9 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
             tickTask = null;
         }
         SpigotHudManager.clearAll();
+        SpigotAutoBusWand.shutdownAll();
+        SpigotCoreCommands.shutdownAll();
+        SpigotPlacementManager.shutdownAll();
         SpigotRegionManager.shutdownAll();
         SpigotPackServer.stop();
     }

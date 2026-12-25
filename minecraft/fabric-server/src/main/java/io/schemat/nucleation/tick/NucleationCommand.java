@@ -140,7 +140,7 @@ public final class NucleationCommand {
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildRoot(String literal) {
-        return Commands.literal(literal)
+        LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal(literal)
                 .requires(src -> FabricPermissions.has(src, NucleationPermissions.USE))
                 .executes(NucleationCommand::openMenu)
                 .then(Commands.literal("list")
@@ -759,9 +759,29 @@ public final class NucleationCommand {
                                                 StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("save")
                         .executes(ctx -> saveCheckpoint(ctx, null))
-                        .then(Commands.argument("name", StringArgumentType.word())
-                                .suggests(REGION_SUGGESTIONS)
-                                .executes(ctx -> saveCheckpoint(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.argument("name", StringArgumentType.string())
+                                .suggests(NucleationCoreCommands.saveArgSuggestions())
+                                .executes(ctx -> {
+                                    String arg = StringArgumentType.getString(ctx, "name");
+                                    if (!arg.contains(".") && NucleationRegionManager.get(arg) != null) {
+                                        return saveCheckpoint(ctx, arg);
+                                    }
+                                    return NucleationCoreCommands.saveSchematicCommand(ctx, arg, null, null);
+                                })
+                                .then(Commands.argument("format", StringArgumentType.word())
+                                        .suggests(NucleationCoreCommands.exportFormatSuggestions())
+                                        .executes(ctx -> NucleationCoreCommands.saveSchematicCommand(
+                                                ctx,
+                                                StringArgumentType.getString(ctx, "name"),
+                                                StringArgumentType.getString(ctx, "format"),
+                                                null))
+                                        .then(Commands.argument("region", StringArgumentType.word())
+                                                .suggests(NucleationCoreCommands.regionSuggestions())
+                                                .executes(ctx -> NucleationCoreCommands.saveSchematicCommand(
+                                                        ctx,
+                                                        StringArgumentType.getString(ctx, "name"),
+                                                        StringArgumentType.getString(ctx, "format"),
+                                                        StringArgumentType.getString(ctx, "region")))))))
                 .then(Commands.literal("rewind")
                         .executes(ctx -> rewindCheckpoint(ctx, null))
                         .then(Commands.argument("name", StringArgumentType.word())
@@ -987,6 +1007,8 @@ public final class NucleationCommand {
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
                                                 .executes(ctx -> outline(ctx, IntegerArgumentType.getInteger(ctx, "seconds"), StringArgumentType.getString(ctx, "name")))))));
+        NucleationCoreCommands.attach(root);
+        return root;
     }
 
     private static RegionEngine resolve(CommandContext<CommandSourceStack> ctx, String name) {
@@ -1084,15 +1106,23 @@ public final class NucleationCommand {
         if (player == null) {
             return 0;
         }
+        if (!PlacementGhostManager.hasActiveGhost(player.getUUID())) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] No active placement ghost. Run /nuc load <file> first."));
+            return 0;
+        }
         try {
             long t0 = System.nanoTime();
             RegionEngine engine = PlacementGhostManager.confirmGhost(player);
-            if (engine == null) {
-                ctx.getSource().sendFailure(Component.literal(
-                        "[Nucleation] No active placement ghost. Run /nuc load <file> first."));
-                return 0;
-            }
             double ms = (System.nanoTime() - t0) / 1e6;
+            if (engine == null) {
+                ctx.getSource().sendSuccess(() -> NucleationUi.brand()
+                        .append(Component.literal(String.format(Locale.ROOT, "Applied overlay in %.1f ms  ", ms))
+                                .withStyle(ChatFormatting.GREEN))
+                        .append(NucleationUi.pill("↩ Undo", "/nuc undo",
+                                "Restore every original block", ChatFormatting.GOLD)), false);
+                return 1;
+            }
             sendPasteSuccess(ctx.getSource(), engine, ms);
             return 1;
         } catch (Exception ex) {

@@ -3404,6 +3404,7 @@ dependencies = [
  "mc-lab",
  "mc-tick",
  "mc-tick-jit",
+ "nucleation",
  "serde",
  "serde_json",
 ]

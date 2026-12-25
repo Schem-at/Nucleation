@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 mc-tick = { path = "../mc-tick", features = ["live-wire-plans"] }
 mc-tick-jit = { path = "../mc-tick-jit", features = ["native"] }
 mc-lab = { path = "../mc-lab" }
+nucleation = { path = "../nucleation", default-features = false, features = ["store-fs", "legacy-upgrade", "autostack", "voxelize", "meshing", "routing"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 jni = "0.21.1"

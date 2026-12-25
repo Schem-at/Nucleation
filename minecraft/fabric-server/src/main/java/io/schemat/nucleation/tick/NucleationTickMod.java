@@ -4,6 +4,7 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.ChatFormatting;
@@ -57,9 +58,23 @@ public final class NucleationTickMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register(
                 (dispatcher, registryAccess, environment) -> NucleationCommand.register(dispatcher)
         );
+        AttackBlockCallback.EVENT.register((player, world, hand, pos, direction) -> {
+            if (world.isClientSide() || hand != InteractionHand.MAIN_HAND || !(player instanceof ServerPlayer sp)) {
+                return InteractionResult.PASS;
+            }
+            if (!AutoBusWandManager.isAutoBusWand(sp.getMainHandItem())) {
+                return InteractionResult.PASS;
+            }
+            AutoBusWandManager.handleLeftClick(sp, (ServerLevel) world, pos);
+            return InteractionResult.SUCCESS;
+        });
         UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
             if (world.isClientSide() || hand != InteractionHand.MAIN_HAND || !(player instanceof ServerPlayer sp)) {
                 return InteractionResult.PASS;
+            }
+            if (AutoBusWandManager.isAutoBusWand(sp.getMainHandItem())) {
+                AutoBusWandManager.handleRightClick(sp, (ServerLevel) world, hitResult.getBlockPos());
+                return InteractionResult.SUCCESS;
             }
             if (!isProbeWand(sp.getMainHandItem())) {
                 return InteractionResult.PASS;
@@ -142,6 +157,8 @@ public final class NucleationTickMod implements ModInitializer {
             G4mespeedBridge.onPlayerDisconnect(handler.player.getUUID());
             NucleationClientSync.onPlayerDisconnect(handler.player.getUUID());
             PlacementGhostManager.onPlayerDisconnect(handler.player.getUUID());
+            AutoBusWandManager.onPlayerDisconnect(handler.player.getUUID());
+            NucleationCoreCommands.onPlayerDisconnect(handler.player.getUUID());
             NucleationHudManager.onPlayerDisconnect(handler.player.getUUID());
         });
     }

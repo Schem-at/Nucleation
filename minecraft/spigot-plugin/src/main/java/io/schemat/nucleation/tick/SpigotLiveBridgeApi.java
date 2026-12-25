@@ -3,30 +3,38 @@ package io.schemat.nucleation.tick;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
+import org.bukkit.entity.Player;
 
 /**
- * HTTP/JSON live server bridge mounted on {@link SpigotPackServer} under
- * {@code /api/v1/*}, matching the Fabric mod schema 1:1 for Nucleation Studio
- * and {@code nucleation-mcp}.
+ * HTTP/JSON live server bridge &amp; Web Workbench mounted on {@link SpigotPackServer}
+ * under {@code /}, {@code /workbench}, and {@code /api/v1/*} (including all 9
+ * {@code /api/v1/core/*} endpoints), matching the Fabric mod schema 1:1.
  */
 final class SpigotLiveBridgeApi {
     private static final Gson GSON = new GsonBuilder().create();
     private static final int MAX_BODY_BYTES = 65_536;
+    private static final int MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+    private static final String WORKBENCH_RESOURCE = "/nucleation/workbench/index.html";
 
     private SpigotLiveBridgeApi() {}
 
@@ -45,6 +53,8 @@ final class SpigotLiveBridgeApi {
                 ? "true".equalsIgnoreCase(allowRemoteProp)
                 : cfg.apiAllowRemote;
 
+        mountWorkbenchRoot(http, plugin);
+
         http.createContext("/api/v1/", exchange -> {
             try {
                 addCorsHeaders(exchange);
@@ -62,6 +72,11 @@ final class SpigotLiveBridgeApi {
                 String sub = rawPath.startsWith("/api/v1/") ? rawPath.substring("/api/v1/".length()) : "";
                 while (sub.endsWith("/")) {
                     sub = sub.substring(0, sub.length() - 1);
+                }
+
+                if (sub.startsWith("core/")) {
+                    handleCoreEndpoint(exchange, plugin, method, sub.substring("core/".length()));
+                    return;
                 }
 
                 if ("GET".equals(method) && "health".equals(sub)) {
@@ -171,8 +186,436 @@ final class SpigotLiveBridgeApi {
                 exchange.close();
             }
         });
-        plugin.getLogger().info("Live bridge API mounted at /api/v1/* (auth="
+        plugin.getLogger().info("Live bridge API & Web Workbench mounted at /, /workbench, /api/v1/* (auth="
                 + (token.isEmpty() ? (allowRemote ? "open" : "loopback-only") : "bearer-token") + ")");
+    }
+
+    /**
+     * Mounts the shared Web Workbench HTML on {@code /}, {@code /workbench}, {@code /workbench/},
+     * and {@code /index.html} while preserving shader pack {@code .zip} downloads served by
+     * {@link SpigotPackServer}.
+     */
+    private static void mountWorkbenchRoot(HttpServer http, NucleationSpigotPlugin plugin) {
+        final byte[] workbenchHtml = loadWorkbenchHtml();
+        final byte[] shaderPackBytes = readPackBytesReflective();
+        try {
+            http.removeContext("/");
+        } catch (IllegalArgumentException ignored) {
+        }
+        http.createContext("/", exchange -> {
+            try {
+                String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+                String rawPath = exchange.getRequestURI().getRawPath();
+                if ("/favicon.ico".equals(rawPath)) {
+                    exchange.sendResponseHeaders(204, -1);
+                    return;
+                }
+                if (rawPath != null && rawPath.endsWith(".zip") && shaderPackBytes != null) {
+                    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                        exchange.sendResponseHeaders(405, -1);
+                        return;
+                    }
+                    exchange.getResponseHeaders().set("Content-Type", "application/zip");
+                    exchange.getResponseHeaders().set("Cache-Control", "public, max-age=86400, immutable");
+                    if ("HEAD".equals(method)) {
+                        exchange.sendResponseHeaders(200, -1);
+                    } else {
+                        exchange.sendResponseHeaders(200, shaderPackBytes.length);
+                        try (OutputStream os = exchange.getResponseBody()) {
+                            os.write(shaderPackBytes);
+                        }
+                    }
+                    return;
+                }
+                if (!"/".equals(rawPath)
+                        && !"/workbench".equals(rawPath)
+                        && !"/workbench/".equals(rawPath)
+                        && !"/index.html".equals(rawPath)) {
+                    sendText(exchange, 404, "text/plain; charset=utf-8", "Not found: " + rawPath);
+                    return;
+                }
+                if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    return;
+                }
+                byte[] html = workbenchHtml != null ? workbenchHtml : loadWorkbenchHtml();
+                if (html == null) {
+                    sendText(exchange, 500, "text/plain; charset=utf-8",
+                            "Nucleation Web Workbench resource missing: " + WORKBENCH_RESOURCE);
+                    return;
+                }
+                exchange.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if ("HEAD".equals(method)) {
+                    exchange.sendResponseHeaders(200, -1);
+                    return;
+                }
+                exchange.sendResponseHeaders(200, html.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(html);
+                }
+            } catch (Exception e) {
+                plugin.getLogger().warning("Workbench HTTP handler error: " + e.getMessage());
+            } finally {
+                exchange.close();
+            }
+        });
+    }
+
+    private static byte[] loadWorkbenchHtml() {
+        try (InputStream is = SpigotLiveBridgeApi.class.getResourceAsStream(WORKBENCH_RESOURCE)) {
+            return is != null ? is.readAllBytes() : null;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] readPackBytesReflective() {
+        try {
+            Field f = SpigotPackServer.class.getDeclaredField("packBytes");
+            f.setAccessible(true);
+            Object v = f.get(null);
+            return v instanceof byte[] b ? b : null;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // /api/v1/core/* Endpoints (1:1 parity with Web Workbench index.html)
+    // -------------------------------------------------------------------------
+
+    private static void handleCoreEndpoint(HttpExchange exchange, NucleationSpigotPlugin plugin,
+                                           String method, String corePath) throws Exception {
+        if ("GET".equals(method) && "capabilities".equals(corePath)) {
+            String json = NucleationPresets.capabilitiesJson(NucleationCoreBridge.isAvailable());
+            sendText(exchange, 200, "application/json; charset=utf-8", json);
+            return;
+        }
+
+        if (!NucleationCoreBridge.isAvailable()) {
+            sendJson(exchange, 503, errorObj("Nucleation core native library is unavailable on this server"));
+            return;
+        }
+
+        if ("POST".equals(method) && "sdf".equals(corePath)) {
+            JsonObject req = parseJsonObject(readBody(exchange));
+            String expr = strField(req, "expr", "");
+            String presetName = strField(req, "preset", "");
+            if (expr.isBlank() && !presetName.isBlank()) {
+                var opt = NucleationPresets.findSdfPreset(presetName);
+                if (opt.isPresent()) expr = opt.get().expr();
+            }
+            if (expr.isBlank()) {
+                sendJson(exchange, 400, errorObj("missing 'expr' or valid 'preset'"));
+                return;
+            }
+            int radius = Math.max(2, Math.min(64, intField(req, "radius", 16)));
+            String material = NucleationPresets.resolveMaterialJson(strField(req, "material", "minecraft:stone"));
+            String playerName = strField(req, "player", "");
+            boolean ghost = boolField(req, "ghost", true);
+            String label = !presetName.isBlank() ? "sdf:" + presetName : "sdf:web";
+
+            long t0 = System.nanoTime();
+            byte[] out = NucleationCoreBridge.nativeGenerateSdf(
+                    expr, new int[]{-radius, -radius, -radius, radius, radius, radius}, material);
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(out);
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            boolean spawned = ghost && !playerName.isBlank() && trySpawnGhost(plugin, playerName, label, grid, false);
+            sendJson(exchange, 200, gridSummaryJson(grid, label, spawned, elapsedMs));
+            return;
+        }
+
+        if ("POST".equals(method) && "shape".equals(corePath)) {
+            JsonObject req = parseJsonObject(readBody(exchange));
+            String shape = strField(req, "shape", "sphere").toLowerCase(Locale.ROOT);
+            double radius = Math.max(1.0, Math.min(64.0, doubleField(req, "radius", 12.0)));
+            double height = Math.max(1.0, Math.min(128.0, doubleField(req, "height", 16.0)));
+            boolean hollow = boolField(req, "hollow", false);
+            String material = strField(req, "material", "minecraft:stone");
+            String playerName = strField(req, "player", "");
+            boolean ghost = boolField(req, "ghost", true);
+            String specJson = SpigotCoreCommands.buildShapeSpecJson(shape, radius, height, hollow, material);
+            String label = "shape:" + shape;
+
+            long t0 = System.nanoTime();
+            byte[] out = NucleationCoreBridge.nativeGenerateShape(specJson);
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(out);
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            boolean spawned = ghost && !playerName.isBlank() && trySpawnGhost(plugin, playerName, label, grid, false);
+            sendJson(exchange, 200, gridSummaryJson(grid, label, spawned, elapsedMs));
+            return;
+        }
+
+        if ("POST".equals(method) && "voxelize".equals(corePath)) {
+            Map<String, String> qs = parseQuery(exchange.getRequestURI().getRawQuery());
+            String ext = qs.getOrDefault("ext", "glb").toLowerCase(Locale.ROOT);
+            float size = (float) Math.max(4.0, Math.min(160.0, parseDoubleSafe(qs.get("size"), 48.0)));
+            String palette = qs.getOrDefault("palette", "solid");
+            float shell = (float) Math.max(0.0, parseDoubleSafe(qs.get("shell"), 0.0));
+            String playerName = qs.getOrDefault("player", "").trim();
+
+            byte[] meshBytes = readBodyLimited(exchange, MAX_UPLOAD_BYTES);
+            if (meshBytes == null) {
+                sendJson(exchange, 413, errorObj("upload exceeds 20 MB limit"));
+                return;
+            }
+            if (meshBytes.length == 0) {
+                sendJson(exchange, 400, errorObj("empty mesh upload"));
+                return;
+            }
+            long t0 = System.nanoTime();
+            byte[] out = NucleationCoreBridge.nativeVoxelizeMeshBytes(meshBytes, ext, size, palette, "", shell);
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(out);
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            String label = "vox:upload." + ext;
+            boolean spawned = !playerName.isBlank() && trySpawnGhost(plugin, playerName, label, grid, false);
+            sendJson(exchange, 200, gridSummaryJson(grid, label, spawned, elapsedMs));
+            return;
+        }
+
+        if ("GET".equals(method) && "export".equals(corePath)) {
+            Map<String, String> qs = parseQuery(exchange.getRequestURI().getRawQuery());
+            String regionName = qs.getOrDefault("region", "").trim();
+            String format = qs.getOrDefault("format", "schem").trim().toLowerCase(Locale.ROOT);
+            if (regionName.isEmpty()) {
+                sendJson(exchange, 400, errorObj("missing query param 'region'"));
+                return;
+            }
+            if (!NucleationPresets.listExportFormats().contains(format)) {
+                sendJson(exchange, 400, errorObj("unsupported export format '" + format + "'"));
+                return;
+            }
+            SpigotPlacementManager.CapturedGrid cap = runOnMain(plugin, () -> {
+                SpigotRegionEngine r = SpigotRegionManager.get(regionName);
+                return r == null ? null : SpigotPlacementManager.captureRegion(r);
+            });
+            if (cap == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            byte[] gridBytes = cap.grid().encode();
+            boolean isMesh = "glb".equals(format) || "usdz".equals(format);
+            byte[] data = isMesh
+                    ? NucleationCoreBridge.nativeExportMeshBytes(gridBytes, format, "{}")
+                    : NucleationCoreBridge.nativeExportSchematicBytes(gridBytes, format);
+            String contentType = switch (format) {
+                case "glb" -> "model/gltf-binary";
+                case "usdz" -> "model/vnd.usdz+zip";
+                case "snbt" -> "text/plain; charset=utf-8";
+                default -> "application/octet-stream";
+            };
+            String safeFile = regionName.replaceAll("[^a-zA-Z0-9._-]", "_") + "." + format;
+            exchange.getResponseHeaders().set("Content-Type", contentType);
+            exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + safeFile + "\"");
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            exchange.sendResponseHeaders(200, data.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(data);
+            }
+            return;
+        }
+
+        if ("POST".equals(method) && "palette".equals(corePath)) {
+            JsonObject req = parseJsonObject(readBody(exchange));
+            String from = strField(req, "from", "#1a2a6c");
+            String to = strField(req, "to", "#26ebff");
+            int steps = Math.max(2, Math.min(24, intField(req, "steps", 7)));
+            String palette = strField(req, "palette", "solid");
+            boolean distinct = boolField(req, "distinct", false);
+            String json = NucleationCoreBridge.nativePaletteGradient(from, to, steps, palette, distinct);
+            sendText(exchange, 200, "application/json; charset=utf-8", json);
+            return;
+        }
+
+        if ("POST".equals(method) && "autostack/detect".equals(corePath)) {
+            JsonObject req = parseJsonObject(readBody(exchange));
+            String regionName = strField(req, "region", "");
+            SpigotPlacementManager.CapturedGrid cap = runOnMain(plugin, () -> {
+                SpigotRegionEngine r = SpigotRegionManager.get(regionName);
+                return r == null ? null : SpigotPlacementManager.captureRegion(r);
+            });
+            if (cap == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            String json = NucleationCoreBridge.nativeDetectAutoStack(cap.grid().encode());
+            sendText(exchange, 200, "application/json; charset=utf-8", json);
+            return;
+        }
+
+        if ("POST".equals(method) && "autostack/resize".equals(corePath)) {
+            JsonObject req = parseJsonObject(readBody(exchange));
+            String regionName = strField(req, "region", "");
+            String playerName = strField(req, "player", "");
+            boolean ghost = boolField(req, "ghost", true);
+            int[] units = parseUnitsArray(req);
+            if (units.length == 0) {
+                sendJson(exchange, 400, errorObj("missing positive 'units' array"));
+                return;
+            }
+            String structureJson = extractStructureJson(req);
+            SpigotPlacementManager.CapturedGrid cap = runOnMain(plugin, () -> {
+                SpigotRegionEngine r = SpigotRegionManager.get(regionName);
+                return r == null ? null : SpigotPlacementManager.captureRegion(r);
+            });
+            if (cap == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            long t0 = System.nanoTime();
+            byte[] out = NucleationCoreBridge.nativeResizeAutoStack(cap.grid().encode(), structureJson, units);
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(out);
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            String label = "autostack:" + NucleationPresets.formatUnits(units) + "u";
+            boolean spawned = ghost && !playerName.isBlank()
+                    && trySpawnGhostAt(plugin, playerName, label, grid, cap.world());
+            sendJson(exchange, 200, gridSummaryJson(grid, label, spawned, elapsedMs));
+            return;
+        }
+
+        if ("POST".equals(method) && "drc".equals(corePath)) {
+            JsonObject req = parseJsonObject(readBody(exchange));
+            String regionName = strField(req, "region", "");
+            SpigotPlacementManager.CapturedGrid cap = runOnMain(plugin, () -> {
+                SpigotRegionEngine r = SpigotRegionManager.get(regionName);
+                return r == null ? null : SpigotPlacementManager.captureRegion(r);
+            });
+            if (cap == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            String json = NucleationCoreBridge.nativeRunDrc(cap.grid().encode());
+            sendText(exchange, 200, "application/json; charset=utf-8", json);
+            return;
+        }
+
+        sendJson(exchange, 404, errorObj("unknown core endpoint: " + method + " /api/v1/core/" + corePath));
+    }
+
+    private static boolean trySpawnGhost(NucleationSpigotPlugin plugin, String playerName,
+                                         String label, NucleationBlockGrid grid, boolean overlay) {
+        try {
+            return runOnMain(plugin, () -> {
+                Player p = Bukkit.getPlayerExact(playerName);
+                if (p == null || !p.isOnline()) return false;
+                SpigotPlacementManager.startGhost(p, label, grid);
+                return true;
+            });
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean trySpawnGhostAt(NucleationSpigotPlugin plugin, String playerName,
+                                           String label, NucleationBlockGrid grid, World world) {
+        try {
+            return runOnMain(plugin, () -> {
+                Player p = Bukkit.getPlayerExact(playerName);
+                if (p == null || !p.isOnline()) return false;
+                SpigotPlacementManager.startGhostAt(
+                        p, label, grid, world, grid.originX(), grid.originY(), grid.originZ(), false);
+                SpigotPlacementManager.sendConfirmBar(
+                        p, "§b⚡ " + label + " (" + grid.blockCount() + " blks)", false);
+                return true;
+            });
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static JsonObject gridSummaryJson(NucleationBlockGrid grid, String label,
+                                              boolean ghostSpawned, long elapsedMs) {
+        JsonObject o = new JsonObject();
+        o.addProperty("ok", true);
+        o.addProperty("label", label);
+        o.addProperty("blocks", grid.blockCount());
+        o.addProperty("paletteCount", grid.paletteSize());
+        JsonArray size = new JsonArray();
+        size.add(grid.sizeX());
+        size.add(grid.sizeY());
+        size.add(grid.sizeZ());
+        o.add("size", size);
+        o.addProperty("ghostSpawned", ghostSpawned);
+        o.addProperty("elapsedMs", elapsedMs);
+        return o;
+    }
+
+    private static JsonObject parseJsonObject(String body) {
+        if (body == null || body.isBlank()) return new JsonObject();
+        JsonElement el = JsonParser.parseString(body);
+        return el.isJsonObject() ? el.getAsJsonObject() : new JsonObject();
+    }
+
+    private static String strField(JsonObject obj, String key, String def) {
+        return obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsString() : def;
+    }
+
+    private static int intField(JsonObject obj, String key, int def) {
+        if (!obj.has(key) || obj.get(key).isJsonNull()) return def;
+        try { return obj.get(key).getAsInt(); } catch (RuntimeException e) { return def; }
+    }
+
+    private static double doubleField(JsonObject obj, String key, double def) {
+        if (!obj.has(key) || obj.get(key).isJsonNull()) return def;
+        try { return obj.get(key).getAsDouble(); } catch (RuntimeException e) { return def; }
+    }
+
+    private static boolean boolField(JsonObject obj, String key, boolean def) {
+        if (!obj.has(key) || obj.get(key).isJsonNull()) return def;
+        try { return obj.get(key).getAsBoolean(); } catch (RuntimeException e) { return def; }
+    }
+
+    private static double parseDoubleSafe(String raw, double def) {
+        if (raw == null || raw.isBlank()) return def;
+        try { return Double.parseDouble(raw.trim()); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static int[] parseUnitsArray(JsonObject req) {
+        if (!req.has("units") || !req.get("units").isJsonArray()) return new int[0];
+        JsonArray arr = req.getAsJsonArray("units");
+        int[] out = new int[arr.size()];
+        for (int i = 0; i < arr.size(); i++) {
+            int v = arr.get(i).getAsInt();
+            if (v <= 0) return new int[0];
+            out[i] = v;
+        }
+        return out;
+    }
+
+    private static String extractStructureJson(JsonObject req) {
+        if (req.has("candidate") && req.get("candidate").isJsonObject()) {
+            JsonObject cand = req.getAsJsonObject("candidate");
+            if (cand.has("structureJson") && cand.get("structureJson").isJsonPrimitive()) {
+                return cand.get("structureJson").getAsString();
+            }
+            return GSON.toJson(cand);
+        }
+        if (req.has("structureJson") && req.get("structureJson").isJsonPrimitive()) {
+            return req.get("structureJson").getAsString();
+        }
+        return "";
+    }
+
+    private static Map<String, String> parseQuery(String rawQuery) {
+        Map<String, String> map = new HashMap<>();
+        if (rawQuery == null || rawQuery.isBlank()) return map;
+        for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                String k = decodePart(pair.substring(0, eq));
+                String v = decodePart(pair.substring(eq + 1));
+                map.put(k, v);
+            } else if (!pair.isEmpty()) {
+                map.put(decodePart(pair), "");
+            }
+        }
+        return map;
+    }
+
+    private static byte[] readBodyLimited(HttpExchange exchange, int maxBytes) throws IOException {
+        byte[] raw = exchange.getRequestBody().readNBytes(maxBytes + 1);
+        return raw.length > maxBytes ? null : raw;
     }
 
     private static JsonObject regionSummary(SpigotRegionEngine r) {

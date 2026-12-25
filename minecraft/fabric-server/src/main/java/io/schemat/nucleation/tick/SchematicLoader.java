@@ -5,6 +5,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.DoubleTag;
@@ -46,7 +47,9 @@ import java.util.stream.Stream;
  * rotation ({@link BlockState#rotate(Rotation)}) and preview block sampling.
  */
 public final class SchematicLoader {
-    private static final String[] SUPPORTED_EXTS = { ".snbt", ".schem", ".litematic", ".nbt" };
+    private static final String[] SUPPORTED_EXTS = {
+            ".snbt", ".schem", ".schematic", ".litematic", ".nbt", ".mcstructure"
+    };
 
     private SchematicLoader() {}
 
@@ -213,9 +216,11 @@ public final class SchematicLoader {
 
     public static List<Path> searchDirectories() {
         Path cfg = FabricLoader.getInstance().getConfigDir();
+        Path game = FabricLoader.getInstance().getGameDir();
         return List.of(
                 cfg.resolve("nucleation").resolve("structures"),
-                cfg.resolve("worldedit").resolve("schematics")
+                cfg.resolve("worldedit").resolve("schematics"),
+                game.resolve("schematics")
         );
     }
 
@@ -296,31 +301,149 @@ public final class SchematicLoader {
         return out.isEmpty() ? "paste" : out;
     }
 
+    /**
+     * Converts a packed Rust {@link NucleationBlockGrid} directly into a {@link LoadedSchematic},
+     * caching block-state parsing per palette entry. Callers retain the grid's world origin via
+     * {@link NucleationBlockGrid#originX()}, {@link NucleationBlockGrid#originY()}, and
+     * {@link NucleationBlockGrid#originZ()}.
+     */
+    public static LoadedSchematic fromCoreGrid(String name, NucleationBlockGrid grid) {
+        return fromCoreGrid(BuiltInRegistries.BLOCK, name, grid);
+    }
+
+    public static LoadedSchematic fromCoreGrid(ServerLevel level, String name, NucleationBlockGrid grid) {
+        return fromCoreGrid(level.holderLookup(Registries.BLOCK), name, grid);
+    }
+
+    public static LoadedSchematic fromCoreGrid(
+            HolderLookup<Block> blockLookup,
+            String name,
+            NucleationBlockGrid grid
+    ) {
+        int count = grid.blockCount();
+        int sx = grid.sizeX();
+        int sy = grid.sizeY();
+        int sz = grid.sizeZ();
+        if (count <= 0) {
+            BlockState[] empty = new BlockState[]{ Blocks.AIR.defaultBlockState() };
+            return new LoadedSchematic(name, null, false, 1, 1, 1, empty, 0, List.of(), List.of());
+        }
+        if (sx <= 0 || sy <= 0 || sz <= 0) {
+            int maxDx = 0, maxDy = 0, maxDz = 0;
+            for (int i = 0; i < count; i++) {
+                maxDx = Math.max(maxDx, grid.dxAt(i));
+                maxDy = Math.max(maxDy, grid.dyAt(i));
+                maxDz = Math.max(maxDz, grid.dzAt(i));
+            }
+            sx = Math.max(1, maxDx + 1);
+            sy = Math.max(1, maxDy + 1);
+            sz = Math.max(1, maxDz + 1);
+        }
+        long total = (long) sx * (long) sy * (long) sz;
+        if (total > 64_000_000L) {
+            throw new IllegalArgumentException(
+                    "Core grid dimensions exceed 64M-block safety limit (" + sx + "x" + sy + "x" + sz + ")");
+        }
+
+        BlockState[] parsedPalette = new BlockState[grid.paletteSize()];
+        for (int i = 0; i < parsedPalette.length; i++) {
+            parsedPalette[i] = parseStateDescriptor(grid.paletteEntry(i), blockLookup);
+        }
+
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState[] states = new BlockState[(int) total];
+        java.util.Arrays.fill(states, air);
+        int nonAir = 0;
+        for (int i = 0; i < count; i++) {
+            int dx = grid.dxAt(i);
+            int dy = grid.dyAt(i);
+            int dz = grid.dzAt(i);
+            if (dx < 0 || dx >= sx || dy < 0 || dy >= sy || dz < 0 || dz >= sz) {
+                continue;
+            }
+            BlockState st = parsedPalette[grid.paletteIndexAt(i)];
+            int idx = (dy * sz + dz) * sx + dx;
+            if (states[idx].isAir() && !st.isAir()) {
+                nonAir++;
+            } else if (!states[idx].isAir() && st.isAir()) {
+                nonAir--;
+            }
+            states[idx] = st;
+        }
+        return new LoadedSchematic(name, null, false, sx, sy, sz, states, nonAir, List.of(), List.of());
+    }
+
     public static LoadedSchematic load(ServerLevel level, Path file) throws IOException {
         HolderLookup<Block> blockLookup = level.holderLookup(Registries.BLOCK);
         String fn = file.getFileName().toString();
         String lower = fn.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".snbt")) {
-            String text = Files.readString(file, StandardCharsets.UTF_8);
-            CompoundTag root;
-            try {
-                root = TagParser.parseCompoundFully(text);
-            } catch (CommandSyntaxException e) {
-                throw new IOException("Invalid SNBT in " + fn + ": " + e.getMessage(), e);
+        if (lower.endsWith(".schematic") || lower.endsWith(".mcstructure")) {
+            return loadViaCore(blockLookup, fn, file, null);
+        }
+        try {
+            if (lower.endsWith(".snbt")) {
+                String text = Files.readString(file, StandardCharsets.UTF_8);
+                CompoundTag root;
+                try {
+                    root = TagParser.parseCompoundFully(text);
+                } catch (CommandSyntaxException e) {
+                    throw new IOException("Invalid SNBT in " + fn + ": " + e.getMessage(), e);
+                }
+                return parseStructureNbt(fn, file, true, root, blockLookup);
             }
-            return parseStructureNbt(fn, file, true, root, blockLookup);
+            CompoundTag root = NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap());
+            if (lower.endsWith(".litematic") || root.contains("Regions")) {
+                return parseLitematic(fn, file, root, blockLookup);
+            }
+            if (lower.endsWith(".schem")
+                    || root.contains("Schematic")
+                    || root.contains("BlockData")
+                    || root.contains("Width")) {
+                return parseSpongeSchem(fn, file, root, blockLookup);
+            }
+            return parseStructureNbt(fn, file, false, root, blockLookup);
+        } catch (IOException | RuntimeException primaryErr) {
+            if (NucleationCoreBridge.isAvailable()) {
+                return loadViaCore(blockLookup, fn, file, primaryErr);
+            }
+            if (primaryErr instanceof IOException io) {
+                throw io;
+            }
+            throw new IOException("Failed to load " + fn + ": " + primaryErr.getMessage(), primaryErr);
         }
-        CompoundTag root = NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap());
-        if (lower.endsWith(".litematic") || root.contains("Regions")) {
-            return parseLitematic(fn, file, root, blockLookup);
+    }
+
+    private static LoadedSchematic loadViaCore(
+            HolderLookup<Block> blockLookup,
+            String fn,
+            Path file,
+            Throwable primaryErr
+    ) throws IOException {
+        if (!NucleationCoreBridge.isAvailable()) {
+            throw new IOException("Native Nucleation Core library required to load " + fn);
         }
-        if (lower.endsWith(".schem")
-                || root.contains("Schematic")
-                || root.contains("BlockData")
-                || root.contains("Width")) {
-            return parseSpongeSchem(fn, file, root, blockLookup);
+        try {
+            byte[] gridBytes = NucleationCoreBridge.nativeLoadSchematic(file.toAbsolutePath().toString());
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(gridBytes);
+            LoadedSchematic loaded = fromCoreGrid(blockLookup, fn, grid);
+            return new LoadedSchematic(
+                    fn,
+                    file,
+                    false,
+                    loaded.sizeX(),
+                    loaded.sizeY(),
+                    loaded.sizeZ(),
+                    loaded.states(),
+                    loaded.nonAirCount(),
+                    loaded.blockEntities(),
+                    loaded.entities()
+            );
+        } catch (Throwable coreErr) {
+            String msg = primaryErr != null
+                    ? "Java loader failed (" + primaryErr.getMessage() + ") and Rust fallback failed (" + coreErr.getMessage() + ")"
+                    : "Rust loader failed for " + fn + ": " + coreErr.getMessage();
+            throw new IOException(msg, primaryErr != null ? primaryErr : coreErr);
         }
-        return parseStructureNbt(fn, file, false, root, blockLookup);
     }
 
     // -------------------------------------------------------------------------

@@ -12,3 +12,24 @@ java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21
 }
+
+tasks.register('runCommonPresetsTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs NucleationPresetsTest.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.schemat.nucleation.tick.NucleationPresetsTest'
+}
+
+tasks.register('runCommonGridTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs NucleationBlockGridTest.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.schemat.nucleation.tick.NucleationBlockGridTest'
+}
+
+tasks.named('test') {
+    failOnNoDiscoveredTests = false
+    dependsOn tasks.named('runCommonPresetsTest'), tasks.named('runCommonGridTest')
+}

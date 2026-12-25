@@ -744,6 +744,365 @@
   .toast.err { border-color: rgba(255,92,108,0.6); color: var(--red); }
   .toast.warn { border-color: rgba(255,184,41,0.6); color: var(--amber); }
   @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Workspace Navigation Strip */
+  .ws-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 6px 16px;
+    background: rgba(9, 14, 21, 0.96);
+    border-bottom: 1px solid var(--border);
+  }
+  .ws-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .ws-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-2);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+    white-space: nowrap;
+  }
+  .ws-tab:hover { color: var(--text-0); background: var(--bg-2); }
+  .ws-tab.active {
+    background: var(--cyan-dim);
+    border-color: rgba(38, 235, 255, 0.55);
+    color: var(--cyan);
+    box-shadow: 0 0 12px rgba(38, 235, 255, 0.12);
+  }
+  .ws-tab .ws-badge {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--bg-3);
+    color: var(--text-1);
+    border: 1px solid var(--border);
+  }
+  .ws-tab.active .ws-badge {
+    background: rgba(38, 235, 255, 0.18);
+    border-color: rgba(38, 235, 255, 0.45);
+    color: var(--cyan);
+  }
+  .ws-player-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-2);
+  }
+
+  /* Studio Workspace Views */
+  .studio-page {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 16px 18px 40px;
+    display: none;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .studio-page.active { display: flex; }
+  .shell { min-height: calc(100vh - 93px); }
+  .studio-2col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 1020px) { .studio-2col { grid-template-columns: 1fr; } }
+  .studio-3col {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 980px) { .studio-3col { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .studio-3col { grid-template-columns: 1fr; } }
+
+  .textarea {
+    width: 100%;
+    min-height: 158px;
+    resize: vertical;
+    background: #060a0f;
+    color: var(--cyan);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    outline: none;
+    tab-size: 2;
+  }
+  .textarea:focus { border-color: var(--cyan); }
+
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-2);
+  }
+  .form-field .input, .form-field .select {
+    text-transform: none;
+    letter-spacing: 0;
+    width: 100%;
+  }
+  .checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-1);
+    cursor: pointer;
+    user-select: none;
+  }
+  .checkbox-row input { accent-color: var(--cyan); }
+
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+    gap: 8px;
+  }
+  .preset-card {
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 9px 10px;
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s, transform 0.08s;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .preset-card:hover {
+    background: var(--bg-3);
+    border-color: var(--border-strong);
+    transform: translateY(-1px);
+  }
+  .preset-card.selected {
+    border-color: var(--cyan);
+    background: linear-gradient(180deg, rgba(38,235,255,0.11) 0%, rgba(18,26,39,0.96) 100%);
+    box-shadow: inset 3px 0 0 var(--cyan);
+  }
+  .preset-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-family: var(--mono);
+    font-weight: 700;
+    font-size: 12.5px;
+    color: var(--text-0);
+  }
+  .preset-desc {
+    font-size: 11px;
+    color: var(--text-1);
+    line-height: 1.35;
+  }
+  .cat-bar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+
+  .dropzone {
+    border: 2px dashed var(--border-strong);
+    border-radius: 10px;
+    padding: 32px 20px;
+    text-align: center;
+    background: linear-gradient(180deg, rgba(18,26,39,0.55) 0%, rgba(7,11,17,0.75) 100%);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  .dropzone:hover, .dropzone.dragover {
+    border-color: var(--cyan);
+    background: rgba(38, 235, 255, 0.08);
+  }
+  .dropzone-icon {
+    font-family: var(--mono);
+    font-size: 28px;
+    color: var(--cyan);
+    line-height: 1;
+  }
+  .dropzone-title {
+    font-family: var(--mono);
+    font-weight: 700;
+    font-size: 13px;
+    color: var(--text-0);
+  }
+  .dropzone-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-2);
+  }
+
+  .format-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(125px, 1fr));
+    gap: 8px;
+  }
+  .format-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 10px 11px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-2);
+    color: var(--text-0);
+    font-family: var(--mono);
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s;
+  }
+  .format-btn:hover:not(:disabled) {
+    border-color: var(--cyan);
+    background: var(--cyan-dim);
+  }
+  .format-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .format-ext { font-weight: 800; font-size: 13px; color: var(--cyan); }
+  .format-hint { font-size: 10px; color: var(--text-2); }
+
+  .swatch-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .swatch-card {
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 0.14s;
+  }
+  .swatch-card:hover { border-color: var(--cyan); }
+  .swatch-color {
+    height: 46px;
+    width: 100%;
+    border-bottom: 1px solid rgba(0,0,0,0.28);
+  }
+  .swatch-meta {
+    padding: 6px 8px;
+    font-family: var(--mono);
+  }
+  .swatch-hex { font-size: 11px; font-weight: 700; color: var(--text-0); }
+  .swatch-block {
+    font-size: 10px;
+    color: var(--text-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: #060a0f;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 11px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--cyan);
+    overflow-x: auto;
+  }
+  .code-bar code { white-space: nowrap; }
+
+  .stack-card {
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 11px 12px;
+    margin-bottom: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .stack-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+  }
+  .stack-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .stack-controls input[type="range"] {
+    flex: 1;
+    min-width: 140px;
+    accent-color: var(--cyan);
+  }
+
+  .result-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: #060a0f;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-1);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .result-box.ok { border-color: rgba(56,232,130,0.45); color: var(--green); }
+  .result-box.err { border-color: rgba(255,92,108,0.5); color: var(--red); }
+
+  .color-picker {
+    width: 40px;
+    height: 29px;
+    padding: 1px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--bg-2);
+    cursor: pointer;
+  }
+  .color-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
 </style>
 </head>
 <body>
@@ -772,7 +1131,23 @@
   </div>
 </header>
 
-<div class="shell">
+<nav class="ws-nav" aria-label="Workspace Tabs">
+  <div class="ws-tabs" id="wsTabs">
+    <button class="ws-tab active" data-ws="sim" type="button">◈ Simulation</button>
+    <button class="ws-tab" data-ws="sdf" type="button">∿ SDF &amp; Shapes <span class="ws-badge" id="wsPresetBadge">12</span></button>
+    <button class="ws-tab" data-ws="voxelize" type="button">⬢ 3D Voxelizer &amp; Export</button>
+    <button class="ws-tab" data-ws="palette" type="button">◩ Palette &amp; Auto-Stack</button>
+    <button class="ws-tab" data-ws="drc" type="button">⚡ Auto-Bus &amp; DRC</button>
+  </div>
+  <div class="ws-player-bar">
+    <span class="pill" id="coreStatusPill">core: checking…</span>
+    <label class="field" title="Player username to receive live 3D ghost previews">Target Player
+      <input id="corePlayerInput" class="input" style="width:140px;padding:3px 8px;font-size:11px;" type="text" placeholder="in-game name" spellcheck="false">
+    </label>
+  </div>
+</nav>
+
+<div class="shell" id="wsSim">
   <aside class="sidebar">
     <div class="sidebar-head">
       <span>Bound Regions</span>
@@ -1072,6 +1447,287 @@
   </main>
 </div>
 
+<!-- ======================================================================= -->
+<!-- WORKSPACE: SDF & SHAPES STUDIO                                          -->
+<!-- ======================================================================= -->
+<section class="studio-page" id="wsSdf">
+  <div class="banner warn" id="coreOfflineBannerSdf" style="display:none;">
+    <div>
+      <strong style="font-family:var(--mono);color:var(--amber);">Native Nucleation Core Unavailable</strong>
+      <div style="color:var(--text-1);margin-top:2px;"><code>GET /api/v1/core/capabilities</code> reported unavailable. Live simulation remains active; load the native core library to generate SDFs and shapes.</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title"><span class="accent">∿</span> Curated SDF Presets</div>
+      <div class="btn-row">
+        <span class="pill cyan" id="sdfSelectedPresetPill">preset: gyroid</span>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="cat-bar" id="sdfCategoryBar"></div>
+      <div class="preset-grid" id="sdfPresetGrid"></div>
+    </div>
+  </div>
+
+  <div class="studio-2col">
+    <!-- Custom SDF Generator -->
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="accent">ƒ</span> Infix SDF Generator</div>
+        <div class="btn-row">
+          <button class="btn xs" id="btnLoadPresetExpr" type="button">Reset to Preset</button>
+          <button class="btn xs" id="btnCopySdfCmd" type="button">Copy /nuc sdf</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="form-field" style="margin-bottom:10px;">
+          <label for="sdfExprInput">SDF Expression (<code>x, y, z, p</code> &le; 0 is solid)</label>
+          <textarea id="sdfExprInput" class="textarea" spellcheck="false"></textarea>
+        </div>
+        <div class="form-grid">
+          <label class="form-field">Radius (blocks)
+            <div class="color-row">
+              <input id="sdfRadiusRange" type="range" min="4" max="64" value="16" style="flex:1;accent-color:var(--cyan);">
+              <input id="sdfRadiusInput" class="input num-sm" type="number" min="1" max="128" value="16">
+            </div>
+          </label>
+          <label class="form-field">Material (block, ramp, weighted, or JSON)
+            <input id="sdfMaterialInput" class="input" type="text" placeholder="stone,deepslate,prismarine" spellcheck="false">
+          </label>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <label class="checkbox-row"><input id="sdfGhostCheck" type="checkbox" checked> Spawn 3D Ghost Preview for Target Player</label>
+          <button class="btn primary" id="btnGenerateSdf" type="button">▶ Generate SDF</button>
+        </div>
+        <div id="sdfResultBox" class="result-box" style="display:none;"></div>
+      </div>
+    </section>
+
+    <!-- Parametric Shape Generator -->
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="accent">◇</span> Parametric Shape Builder</div>
+        <div class="btn-row">
+          <button class="btn xs" id="btnCopyShapeCmd" type="button">Copy /nuc shape</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="form-grid">
+          <label class="form-field">Shape
+            <select id="shapeSelect" class="select"></select>
+          </label>
+          <label class="form-field">Radius / Half-Width
+            <input id="shapeRadiusInput" class="input" type="number" min="1" max="128" value="12">
+          </label>
+          <label class="form-field">Height / Length
+            <input id="shapeHeightInput" class="input" type="number" min="1" max="128" value="16">
+          </label>
+          <label class="form-field">Material
+            <input id="shapeMaterialInput" class="input" type="text" value="quartz_block,smooth_stone,deepslate" spellcheck="false">
+          </label>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <label class="checkbox-row"><input id="shapeHollowCheck" type="checkbox"> Hollow shell</label>
+          <label class="checkbox-row"><input id="shapeGhostCheck" type="checkbox" checked> Spawn 3D Ghost Preview</label>
+        </div>
+        <button class="btn violet" id="btnGenerateShape" type="button">◇ Generate Shape</button>
+        <div id="shapeResultBox" class="result-box" style="display:none;"></div>
+        <div class="code-bar" style="margin-top:12px;">
+          <code id="sdfQuickHint">/nuc sdf gyroid 16</code>
+          <span style="color:var(--text-2);font-size:10px;">Supports block, ramp (a,b,c), weighted (a:3,b:1), #hex, or JSON</span>
+        </div>
+      </div>
+    </section>
+  </div>
+</section>
+
+<!-- ======================================================================= -->
+<!-- WORKSPACE: 3D VOXELIZER & EXPORT                                        -->
+<!-- ======================================================================= -->
+<section class="studio-page" id="wsVoxelize">
+  <div class="studio-2col">
+    <!-- 3D Model Voxelizer -->
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="accent">⬢</span> 3D Model Voxelizer (.GLB / .OBJ)</div>
+        <span class="pill cyan" id="voxFilePill">No file</span>
+      </div>
+      <div class="panel-body">
+        <div class="dropzone" id="voxDropzone" tabindex="0" role="button" aria-label="Drop a GLB or OBJ file here">
+          <div class="dropzone-icon">⬢</div>
+          <div class="dropzone-title" id="voxDropTitle">Drag &amp; drop a .glb or .obj model here</div>
+          <div class="dropzone-sub">or click to browse · sent as raw bytes to <code>POST /api/v1/core/voxelize</code></div>
+          <input id="voxFileInput" type="file" accept=".glb,.obj" style="display:none;">
+        </div>
+        <div class="form-grid" style="margin-top:12px;">
+          <label class="form-field">Max Dimension (blocks)
+            <div class="color-row">
+              <input id="voxSizeRange" type="range" min="8" max="128" value="48" style="flex:1;accent-color:var(--cyan);">
+              <input id="voxSizeInput" class="input num-sm" type="number" min="4" max="256" value="48">
+            </div>
+          </label>
+          <label class="form-field">Block Palette
+            <select id="voxPaletteSelect" class="select"></select>
+          </label>
+          <label class="form-field">Shell Thickness (0 = solid)
+            <input id="voxShellInput" class="input" type="number" min="0" max="16" value="0">
+          </label>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span class="rh-meta" id="voxUploadStatus">Target player receives a live 3D ghost preview in-game.</span>
+          <button class="btn primary" id="btnVoxelizeUpload" type="button" disabled>⬢ Voxelize &amp; Spawn Ghost</button>
+        </div>
+        <div id="voxResultBox" class="result-box" style="display:none;"></div>
+      </div>
+    </section>
+
+    <!-- Region Export Studio -->
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="accent">⇩</span> Universal Region Exporter</div>
+        <span class="pill" id="exportRegionPill">No region</span>
+      </div>
+      <div class="panel-body">
+        <div class="form-grid">
+          <label class="form-field">Source Bound Region
+            <select id="exportRegionSelect" class="select"></select>
+          </label>
+        </div>
+        <div class="ctrl-label" style="margin-bottom:8px;">Click a format to trigger instant browser download</div>
+        <div class="format-grid" id="exportFormatGrid"></div>
+        <div id="exportResultBox" class="result-box" style="display:none;"></div>
+      </div>
+    </section>
+  </div>
+</section>
+
+<!-- ======================================================================= -->
+<!-- WORKSPACE: PALETTE & AUTO-STACK                                         -->
+<!-- ======================================================================= -->
+<section class="studio-page" id="wsPalette">
+  <div class="studio-2col">
+    <!-- Hex-to-Minecraft Palette Gradient Generator -->
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="accent">◩</span> Color Gradient Palette Generator</div>
+        <button class="btn xs" id="btnSwapPaletteColors" type="button">⇄ Swap</button>
+      </div>
+      <div class="panel-body">
+        <div class="form-grid">
+          <label class="form-field">From Color
+            <div class="color-row">
+              <input id="palFromPicker" class="color-picker" type="color" value="#1a2a6c">
+              <input id="palFromHex" class="input" type="text" value="#1a2a6c" maxlength="7" spellcheck="false">
+            </div>
+          </label>
+          <label class="form-field">To Color
+            <div class="color-row">
+              <input id="palToPicker" class="color-picker" type="color" value="#26ebff">
+              <input id="palToHex" class="input" type="text" value="#26ebff" maxlength="7" spellcheck="false">
+            </div>
+          </label>
+          <label class="form-field">Steps
+            <input id="palStepsInput" class="input" type="number" min="2" max="24" value="7">
+          </label>
+          <label class="form-field">Palette
+            <select id="palNameSelect" class="select"></select>
+          </label>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+          <label class="checkbox-row"><input id="palDistinctCheck" type="checkbox" checked> Distinct blocks only</label>
+          <button class="btn primary" id="btnGenPalette" type="button">◩ Generate Gradient</button>
+        </div>
+        <div class="swatch-strip" id="palSwatchStrip"></div>
+        <div class="code-bar" id="palCmdBar" style="display:none;">
+          <code id="palRecolorCmd"></code>
+          <button class="btn xs primary" id="btnCopyRecolorCmd" type="button">Copy</button>
+        </div>
+        <div id="palResultBox" class="result-box" style="display:none;"></div>
+      </div>
+    </section>
+
+    <!-- Auto-Stack Detector & Resizer -->
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="accent">⊞</span> Auto-Stack Detector &amp; Resizer</div>
+        <span class="pill" id="stackStatusPill">Idle</span>
+      </div>
+      <div class="panel-body">
+        <div class="studio-form" style="margin-bottom:10px;">
+          <label class="field">Region
+            <select id="stackRegionSelect" class="select"></select>
+          </label>
+          <button class="btn primary" id="btnDetectStack" type="button">⌕ Detect Repeating Structures</button>
+        </div>
+        <div id="stackCandidatesBox">
+          <div class="empty-state">Select a bound region and click <strong>Detect Repeating Structures</strong> to find 1D/2D tileable arrays and preview resized ghosts.</div>
+        </div>
+      </div>
+    </section>
+  </div>
+</section>
+
+<!-- ======================================================================= -->
+<!-- WORKSPACE: AUTO-BUS & DRC                                               -->
+<!-- ======================================================================= -->
+<section class="studio-page" id="wsDrc">
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title"><span class="accent">⚠</span> Redstone Design Rule Check (DRC)</div>
+      <div class="btn-row">
+        <span class="pill" id="drcSummaryPill">Idle</span>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="studio-form">
+        <label class="field">Region
+          <select id="drcRegionSelect" class="select"></select>
+        </label>
+        <button class="btn primary" id="btnRunDrc" type="button">▶ Run DRC</button>
+        <span class="rh-meta" id="drcMeta">Checks repeater cycles, signal decay, unsupported dust, and crossing interference.</span>
+      </div>
+      <div id="drcResultBox">
+        <div class="empty-state">Select a bound region and click <strong>Run DRC</strong> to list violations with one-click <code>/tp</code> copy.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title"><span class="accent">⚡</span> Auto-Bus Quick Reference</div>
+      <span class="pill cyan">Equalized Routing</span>
+    </div>
+    <div class="panel-body">
+      <div class="ctrl-grid">
+        <div class="ctrl-group">
+          <div class="ctrl-label">In-Game Multi-Bit Bus Routing</div>
+          <div class="code-bar">
+            <code>/nuc bus &lt;bits&gt; [equalize]</code>
+            <button class="btn xs" data-copy-text="/nuc bus 8 equalize" type="button">Copy 8b</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-1);line-height:1.45;">
+            Select source &amp; destination port anchors in-game, then route equalized parallel redstone lanes with automated repeater delay matching and inline DRC checks.
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <div class="ctrl-label">Companion Core Commands</div>
+          <div class="btn-row">
+            <button class="btn xs" data-copy-text="/nuc sdf gyroid 16" type="button">/nuc sdf gyroid 16</button>
+            <button class="btn xs" data-copy-text="/nuc autostack detect" type="button">/nuc autostack detect</button>
+            <button class="btn xs" data-copy-text="/nuc drc" type="button">/nuc drc</button>
+            <button class="btn xs" data-copy-text="/nuc inspect" type="button">/nuc inspect</button>
+            <button class="btn xs" data-copy-text="/nuc diff" type="button">/nuc diff</button>
+            <button class="btn xs" data-copy-text="/nuc normalize" type="button">/nuc normalize</button>
+          </div>
+          <div style="font-size:11px;color:var(--text-2);">Click any chip to copy the command straight to your clipboard.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
 <div class="toast-rail" id="toastRail"></div>
 
 <script>
@@ -1107,8 +1763,40 @@
     scrubDragging: false,
     scopeHoverCol: -1,
     wasFuzzRunning: {},
-    wasEvolveRunning: {}
+    wasEvolveRunning: {},
+    activeWorkspace: 'sim',
+    coreCaps: null,
+    coreLoaded: false,
+    sdfCategory: 'all',
+    selectedPreset: null,
+    voxFile: null,
+    stackCandidates: [],
+    lastRecolorCmd: ''
   };
+
+  const DEFAULT_CORE_CAPS = {
+    available: false,
+    presets: [
+      { name: 'gyroid', category: 'organic', defaultRadius: 16, description: 'Minimal triply-periodic gyroid shell clipped to a sphere', expr: 'let g = sin(x * 0.28) * cos(y * 0.28) + sin(y * 0.28) * cos(z * 0.28) + sin(z * 0.28) * cos(x * 0.28);\nlet shell = abs(g) - 0.38;\nmax(shell * 3.0, sphere(p, 15.0))', defaultMaterial: 'deepslate,stone,prismarine_bricks,prismarine' },
+      { name: 'torus', category: 'geometry', defaultRadius: 18, description: 'Smooth tilted torus with aging copper gradient', expr: 'let q = rot_x(rot_z(p, 0.35), 0.55);\ntorus(q, 11.0, 4.0)', defaultMaterial: 'copper_block,exposed_copper,weathered_copper,oxidized_copper' },
+      { name: 'terrain', category: 'landscape', defaultRadius: 24, description: 'Rolling FBM & ridged mountain island', expr: 'let base = fbm(vec3(x, 0.0, z), 0.055, 42.0, 4.0) * 9.0;\nlet peaks = ridged(vec3(x, 0.0, z), 0.045, 7.0, 3.0) * 10.0 - 2.0;\nlet m = smoothstep(0.0, 1.0, length(vec3(x, 0.0, z)) / 24.0);\nlet h = mix(peaks + base * 0.5, -10.0, m * m);\nmax(y - h, max(-y - 12.0, cylinder(p, 23.0, 22.0)))', defaultMaterial: 'deepslate,stone,dirt,grass_block,snow_block' }
+    ],
+    palettes: ['solid', 'all', 'concrete', 'wool', 'terracotta', 'wood', 'grayscale', 'structural', 'decorative'],
+    shapes: ['sphere', 'ellipsoid', 'cylinder', 'cone', 'torus', 'pyramid', 'disk', 'box', 'line', 'bezier'],
+    formats: ['schem', 'litematic', 'nbt', 'snbt', 'mcstructure', 'glb', 'usdz']
+  };
+
+  const FORMAT_HINTS = {
+    schem: 'Sponge v2/v3',
+    litematic: 'Litematica',
+    nbt: 'Vanilla structure',
+    snbt: 'Text NBT',
+    mcstructure: 'Bedrock',
+    glb: 'glTF Binary 3D',
+    usdz: 'Apple AR / USDZ'
+  };
+
+  const STORAGE_PLAYER_KEY = 'nucleation.workbench.player';
 
   // DOM helpers
   const $ = (id) => document.getElementById(id);
@@ -1315,6 +2003,7 @@
       }
 
       renderSidebar();
+      syncCoreRegionSelects();
 
       if (state.selectedRegion) {
         const cur = state.regions.find((r) => r.name === state.selectedRegion);
@@ -2470,6 +3159,638 @@
         renderProbes();
       }
     });
+
+    bindCoreStudioEvents();
+  }
+
+  // =========================================================================
+  // Core Studio Controller (/api/v1/core/*)
+  // =========================================================================
+
+  function copyText(text, label) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => toast('Copied ' + (label || text), 'ok'),
+        () => fallbackCopy(text, label)
+      );
+    } else {
+      fallbackCopy(text, label);
+    }
+  }
+
+  function fallbackCopy(text, label) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); toast('Copied ' + (label || text), 'ok'); }
+    catch (_) { toast('Copy failed — select manually', 'warn'); }
+    ta.remove();
+  }
+
+  function getTargetPlayer() {
+    return ($('corePlayerInput').value || '').trim();
+  }
+
+  function showResult(elId, text, ok) {
+    const el = $(elId);
+    if (!el) return;
+    el.style.display = 'block';
+    el.className = 'result-box ' + (ok === true ? 'ok' : (ok === false ? 'err' : ''));
+    el.textContent = text;
+  }
+
+  function switchWorkspace(ws) {
+    state.activeWorkspace = ws;
+    document.querySelectorAll('#wsTabs .ws-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-ws') === ws);
+    });
+    $('wsSim').style.display = ws === 'sim' ? 'grid' : 'none';
+    ['sdf', 'voxelize', 'palette', 'drc'].forEach((id) => {
+      const cap = id.charAt(0).toUpperCase() + id.slice(1);
+      const page = $('ws' + cap);
+      if (page) page.classList.toggle('active', ws === id);
+    });
+    if (ws === 'sim') {
+      const r = getSelectedRegionObj();
+      if (r) {
+        setTimeout(() => { drawSparkline(r.name); renderProbes(); }, 20);
+      }
+    } else if (!state.coreLoaded) {
+      loadCoreCapabilities();
+    }
+    syncCoreRegionSelects();
+  }
+
+  async function loadCoreCapabilities() {
+    const pill = $('coreStatusPill');
+    try {
+      const caps = await apiFetch('/api/v1/core/capabilities');
+      state.coreCaps = Object.assign({}, DEFAULT_CORE_CAPS, caps || {});
+      state.coreLoaded = true;
+      const avail = !!state.coreCaps.available;
+      pill.className = 'pill ' + (avail ? 'ok' : 'warn');
+      pill.textContent = avail ? 'core: ready' : 'core: unavailable';
+      $('coreOfflineBannerSdf').style.display = avail ? 'none' : 'flex';
+    } catch (_) {
+      state.coreCaps = DEFAULT_CORE_CAPS;
+      state.coreLoaded = true;
+      pill.className = 'pill warn';
+      pill.textContent = 'core: offline';
+      $('coreOfflineBannerSdf').style.display = 'flex';
+    }
+    renderCoreCapabilities();
+  }
+
+  function renderCoreCapabilities() {
+    const caps = state.coreCaps || DEFAULT_CORE_CAPS;
+    const presets = Array.isArray(caps.presets) && caps.presets.length ? caps.presets : DEFAULT_CORE_CAPS.presets;
+    const palettes = Array.isArray(caps.palettes) && caps.palettes.length ? caps.palettes : DEFAULT_CORE_CAPS.palettes;
+    const shapes = Array.isArray(caps.shapes) && caps.shapes.length ? caps.shapes : DEFAULT_CORE_CAPS.shapes;
+    const formats = Array.isArray(caps.formats) && caps.formats.length ? caps.formats : DEFAULT_CORE_CAPS.formats;
+
+    $('wsPresetBadge').textContent = String(presets.length);
+
+    // Categories
+    const cats = ['all'];
+    presets.forEach((p) => {
+      const c = (p.category || 'other').toLowerCase();
+      if (!cats.includes(c)) cats.push(c);
+    });
+    const catBar = $('sdfCategoryBar');
+    catBar.innerHTML = cats.map((c) =>
+      '<button class="btn xs' + (state.sdfCategory === c ? ' active' : '') + '" data-sdf-cat="' + esc(c) + '" type="button">' + esc(c) + '</button>'
+    ).join('');
+    catBar.querySelectorAll('[data-sdf-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.sdfCategory = btn.getAttribute('data-sdf-cat');
+        renderCoreCapabilities();
+      });
+    });
+
+    if (!state.selectedPreset || !presets.some((p) => p.name === state.selectedPreset)) {
+      selectSdfPreset(presets[0], false);
+    }
+
+    // Preset Cards
+    const filtered = state.sdfCategory === 'all'
+      ? presets
+      : presets.filter((p) => (p.category || 'other').toLowerCase() === state.sdfCategory);
+    const grid = $('sdfPresetGrid');
+    grid.innerHTML = filtered.map((p) =>
+      '<div class="preset-card' + (p.name === state.selectedPreset ? ' selected' : '') + '" data-preset="' + esc(p.name) + '">' +
+        '<div class="preset-head"><span>' + esc(p.name) + '</span><span class="tag">' + esc(p.category || 'sdf') + '</span></div>' +
+        '<div class="preset-desc">' + esc(p.description || '') + '</div>' +
+        '<div class="rh-meta" style="font-size:10px;">r=' + esc(p.defaultRadius || 16) + '</div>' +
+      '</div>'
+    ).join('');
+    grid.querySelectorAll('[data-preset]').forEach((card) => {
+      card.addEventListener('click', () => {
+        const name = card.getAttribute('data-preset');
+        const found = presets.find((p) => p.name === name);
+        if (found) selectSdfPreset(found, true);
+      });
+    });
+
+    // Populate selects (preserve current value when possible)
+    fillSelect('shapeSelect', shapes);
+    fillSelect('voxPaletteSelect', palettes, 'solid');
+    fillSelect('palNameSelect', palettes, 'solid');
+
+    // Export format buttons
+    const expGrid = $('exportFormatGrid');
+    expGrid.innerHTML = formats.map((fmt) =>
+      '<button class="format-btn" data-export-fmt="' + esc(fmt) + '" type="button">' +
+        '<span class="format-ext">.' + esc(fmt) + '</span>' +
+        '<span class="format-hint">' + esc(FORMAT_HINTS[fmt] || 'Export') + '</span>' +
+      '</button>'
+    ).join('');
+    expGrid.querySelectorAll('[data-export-fmt]').forEach((btn) => {
+      btn.addEventListener('click', () => triggerCoreExport(btn.getAttribute('data-export-fmt')));
+    });
+    syncCoreRegionSelects();
+  }
+
+  function fillSelect(id, items, preferred) {
+    const sel = $(id);
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = items.map((x) => '<option value="' + esc(x) + '">' + esc(x) + '</option>').join('');
+    if (prev && items.includes(prev)) sel.value = prev;
+    else if (preferred && items.includes(preferred)) sel.value = preferred;
+  }
+
+  function selectSdfPreset(preset, reRenderCards) {
+    state.selectedPreset = preset.name;
+    $('sdfSelectedPresetPill').textContent = 'preset: ' + preset.name;
+    $('sdfExprInput').value = preset.expr || '';
+    const rad = preset.defaultRadius || 16;
+    $('sdfRadiusInput').value = String(rad);
+    $('sdfRadiusRange').value = String(Math.min(64, Math.max(4, rad)));
+    $('sdfMaterialInput').value = preset.defaultMaterial || 'minecraft:stone';
+    $('sdfQuickHint').textContent = '/nuc sdf ' + preset.name + ' ' + rad;
+    if (reRenderCards) {
+      document.querySelectorAll('#sdfPresetGrid .preset-card').forEach((c) => {
+        c.classList.toggle('selected', c.getAttribute('data-preset') === preset.name);
+      });
+    }
+  }
+
+  function syncCoreRegionSelects() {
+    const names = state.regions.map((r) => r.name);
+    ['exportRegionSelect', 'stackRegionSelect', 'drcRegionSelect'].forEach((id) => {
+      const sel = $(id);
+      if (!sel) return;
+      const prev = sel.value || state.selectedRegion || '';
+      if (names.length === 0) {
+        sel.innerHTML = '<option value="">(no bound regions)</option>';
+        sel.disabled = true;
+      } else {
+        sel.disabled = false;
+        sel.innerHTML = names.map((n) => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
+        sel.value = names.includes(prev) ? prev : names[0];
+      }
+    });
+    const expReg = $('exportRegionSelect').value;
+    $('exportRegionPill').textContent = expReg ? ('region: ' + expReg) : 'No region';
+    document.querySelectorAll('#exportFormatGrid .format-btn').forEach((btn) => {
+      btn.disabled = !expReg;
+    });
+  }
+
+  async function submitSdf() {
+    const expr = $('sdfExprInput').value.trim();
+    const radius = Math.max(1, parseInt($('sdfRadiusInput').value, 10) || 16);
+    const material = $('sdfMaterialInput').value.trim() || 'minecraft:stone';
+    const player = getTargetPlayer();
+    const ghost = $('sdfGhostCheck').checked;
+    const btn = $('btnGenerateSdf');
+    btn.disabled = true;
+    try {
+      const res = await apiFetch('/api/v1/core/sdf', {
+        method: 'POST',
+        body: JSON.stringify({ expr, preset: state.selectedPreset || '', radius, material, player, ghost })
+      });
+      showResult('sdfResultBox', JSON.stringify(res, null, 2), true);
+      toast('SDF generated' + (ghost && player ? (' → ghost spawned for ' + player) : ''), 'ok');
+    } catch (e) {
+      showResult('sdfResultBox', e.message, false);
+      toast('SDF error: ' + e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function submitShape() {
+    const shape = $('shapeSelect').value || 'sphere';
+    const radius = Math.max(1, parseInt($('shapeRadiusInput').value, 10) || 12);
+    const height = Math.max(1, parseInt($('shapeHeightInput').value, 10) || 16);
+    const hollow = $('shapeHollowCheck').checked;
+    const material = $('shapeMaterialInput').value.trim() || 'minecraft:stone';
+    const player = getTargetPlayer();
+    const ghost = $('shapeGhostCheck').checked;
+    const btn = $('btnGenerateShape');
+    btn.disabled = true;
+    try {
+      const res = await apiFetch('/api/v1/core/shape', {
+        method: 'POST',
+        body: JSON.stringify({ shape, radius, height, hollow, material, player, ghost })
+      });
+      showResult('shapeResultBox', JSON.stringify(res, null, 2), true);
+      toast('Shape ' + shape + ' generated', 'ok');
+    } catch (e) {
+      showResult('shapeResultBox', e.message, false);
+      toast('Shape error: ' + e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function handleVoxFile(file) {
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.glb') && !lower.endsWith('.obj')) {
+      toast('Please select a .glb or .obj 3D model file', 'warn');
+      return;
+    }
+    state.voxFile = file;
+    $('voxFilePill').textContent = file.name + ' (' + formatBytes(file.size) + ')';
+    $('voxFilePill').className = 'pill ok';
+    $('voxDropTitle').textContent = 'Ready: ' + file.name;
+    $('btnVoxelizeUpload').disabled = false;
+  }
+
+  function formatBytes(b) {
+    if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return b + ' B';
+  }
+
+  async function submitVoxelize() {
+    if (!state.voxFile) return;
+    const ext = state.voxFile.name.toLowerCase().endsWith('.obj') ? 'obj' : 'glb';
+    const size = Math.max(4, parseInt($('voxSizeInput').value, 10) || 48);
+    const palette = $('voxPaletteSelect').value || 'solid';
+    const shell = Math.max(0, parseInt($('voxShellInput').value, 10) || 0);
+    const player = getTargetPlayer();
+    const qs = new URLSearchParams({ ext, size: String(size), palette, shell: String(shell) });
+    if (player) qs.set('player', player);
+
+    const btn = $('btnVoxelizeUpload');
+    btn.disabled = true;
+    $('voxUploadStatus').textContent = 'Uploading & voxelizing ' + state.voxFile.name + '…';
+    try {
+      const buf = await state.voxFile.arrayBuffer();
+      const headers = { 'Content-Type': 'application/octet-stream' };
+      if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+      const res = await fetch('/api/v1/core/voxelize?' + qs.toString(), {
+        method: 'POST',
+        headers,
+        body: buf,
+        cache: 'no-store'
+      });
+      const ct = res.headers.get('content-type') || '';
+      const payload = ct.includes('application/json') ? await res.json() : await res.text();
+      if (!res.ok) {
+        const msg = (payload && typeof payload === 'object' && payload.error) ? payload.error : ('HTTP ' + res.status);
+        throw new Error(msg);
+      }
+      showResult('voxResultBox', typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2), true);
+      $('voxUploadStatus').textContent = 'Voxelized ' + state.voxFile.name + ' successfully.';
+      toast('3D model voxelized' + (player ? (' → ghost spawned for ' + player) : ''), 'ok');
+    } catch (e) {
+      showResult('voxResultBox', e.message, false);
+      $('voxUploadStatus').textContent = 'Voxelization failed.';
+      toast('Voxelize error: ' + e.message, 'err');
+    } finally {
+      btn.disabled = !state.voxFile;
+    }
+  }
+
+  async function triggerCoreExport(format) {
+    const region = $('exportRegionSelect').value;
+    if (!region) {
+      toast('Bind and select a region first', 'warn');
+      return;
+    }
+    const qs = new URLSearchParams({ region, format });
+    try {
+      const headers = {};
+      if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+      const res = await fetch('/api/v1/core/export?' + qs.toString(), { headers, cache: 'no-store' });
+      if (!res.ok) {
+        const text = await res.text();
+        let msg = 'HTTP ' + res.status;
+        try { const j = JSON.parse(text); if (j.error) msg = j.error; } catch (_) { if (text) msg = text; }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = region + '.' + format;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      showResult('exportResultBox', 'Downloaded ' + region + '.' + format + ' (' + formatBytes(blob.size) + ')', true);
+      toast('Exported ' + region + '.' + format, 'ok');
+    } catch (e) {
+      showResult('exportResultBox', e.message, false);
+      toast('Export failed: ' + e.message, 'err');
+    }
+  }
+
+  async function submitPalette() {
+    const from = $('palFromHex').value.trim() || '#1a2a6c';
+    const to = $('palToHex').value.trim() || '#26ebff';
+    const steps = Math.max(2, Math.min(24, parseInt($('palStepsInput').value, 10) || 7));
+    const palette = $('palNameSelect').value || 'solid';
+    const distinct = $('palDistinctCheck').checked;
+    const btn = $('btnGenPalette');
+    btn.disabled = true;
+    try {
+      const res = await apiFetch('/api/v1/core/palette', {
+        method: 'POST',
+        body: JSON.stringify({ from, to, steps, palette, distinct })
+      });
+      const entries = (res && (res.entries || res.stops || res.blocks || res.gradient)) || [];
+      const strip = $('palSwatchStrip');
+      const blockIds = [];
+      strip.innerHTML = entries.map((e) => {
+        const block = typeof e === 'string' ? e : (e.block || e.id || e.name || 'minecraft:stone');
+        const shortB = shortBlock(block);
+        blockIds.push(shortB);
+        const hex = (typeof e === 'object' && e) ? (e.hex || e.color || rgbArrToHex(e.rgb || [e.r, e.g, e.b])) : '#6a7f9c';
+        return '<div class="swatch-card" data-copy-block="' + esc(block) + '" title="Click to copy ' + esc(block) + '">' +
+          '<div class="swatch-color" style="background:' + esc(hex) + ';"></div>' +
+          '<div class="swatch-meta">' +
+            '<div class="swatch-hex">' + esc(hex) + '</div>' +
+            '<div class="swatch-block">' + esc(shortB) + '</div>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+      strip.querySelectorAll('[data-copy-block]').forEach((card) => {
+        card.addEventListener('click', () => copyText(card.getAttribute('data-copy-block')));
+      });
+      if (blockIds.length > 0) {
+        state.lastRecolorCmd = '/nuc recolor ' + blockIds.join(',');
+        $('palRecolorCmd').textContent = state.lastRecolorCmd;
+        $('palCmdBar').style.display = 'flex';
+        $('palResultBox').style.display = 'none';
+      } else {
+        $('palCmdBar').style.display = 'none';
+        showResult('palResultBox', JSON.stringify(res, null, 2), true);
+      }
+    } catch (e) {
+      $('palCmdBar').style.display = 'none';
+      showResult('palResultBox', e.message, false);
+      toast('Palette error: ' + e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function rgbArrToHex(arr) {
+    if (!Array.isArray(arr) || arr.length < 3 || arr.some((v) => v == null)) return '#6a7f9c';
+    return '#' + arr.slice(0, 3).map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))).toString(16).padStart(2, '0')).join('');
+  }
+
+  async function detectAutoStack() {
+    const region = $('stackRegionSelect').value;
+    if (!region) { toast('Select a bound region first', 'warn'); return; }
+    const pill = $('stackStatusPill');
+    pill.className = 'pill cyan';
+    pill.textContent = 'Scanning…';
+    try {
+      const res = await apiFetch('/api/v1/core/autostack/detect', {
+        method: 'POST',
+        body: JSON.stringify({ region })
+      });
+      const list = Array.isArray(res) ? res : (res.candidates || res.structures || res.items || []);
+      state.stackCandidates = list;
+      pill.className = 'pill ' + (list.length > 0 ? 'ok' : 'warn');
+      pill.textContent = list.length + ' match' + (list.length === 1 ? '' : 'es');
+      renderAutoStackCandidates(region, list);
+    } catch (e) {
+      pill.className = 'pill err';
+      pill.textContent = 'Error';
+      $('stackCandidatesBox').innerHTML = '<div class="result-box err">' + esc(e.message) + '</div>';
+      toast('Auto-Stack error: ' + e.message, 'err');
+    }
+  }
+
+  function renderAutoStackCandidates(region, list) {
+    const box = $('stackCandidatesBox');
+    if (!list.length) {
+      box.innerHTML = '<div class="empty-state">No repeating lattice structures detected in <strong>' + esc(region) + '</strong>.</div>';
+      return;
+    }
+    box.innerHTML = list.map((c, idx) => {
+      const mode = String(c.mode || '1d').toLowerCase();
+      const is2d = mode === '2d' || (Array.isArray(c.vectors) && c.vectors.length >= 2);
+      const cov = c.coveragePct != null ? Number(c.coveragePct) : (Number(c.coverage || 0) <= 1 ? Number(c.coverage || 0) * 100 : Number(c.coverage || 0));
+      const curUnits = Array.isArray(c.currentUnits) ? c.currentUnits : (Array.isArray(c.current_units) ? c.current_units : []);
+      const u0 = Number(curUnits[0]) || 8;
+      const u1 = Number(curUnits[1]) || 4;
+      const vecText = Array.isArray(c.vectors) ? c.vectors.map((v) => '[' + v.join(',') + ']').join(' ') : '—';
+      const label = c.label || (mode.toUpperCase() + ' repeat · ' + cov.toFixed(0) + '%');
+      return '<div class="stack-card" data-stack-idx="' + idx + '">' +
+        '<div class="stack-card-head">' +
+          '<div><span class="tag t2" style="margin-right:6px;">#' + idx + ' ' + esc(mode.toUpperCase()) + '</span><strong>' + esc(label) + '</strong></div>' +
+          '<span class="tag ok">' + cov.toFixed(0) + '%</span>' +
+        '</div>' +
+        '<div class="holdup-track" style="margin:0;"><div class="holdup-fill" style="width:' + Math.max(0, Math.min(100, cov)).toFixed(1) + '%;background:var(--cyan);"></div></div>' +
+        '<div class="rh-meta" style="font-size:11px;">vectors: ' + esc(vecText) + (curUnits.length ? (' · current: ' + esc(curUnits.join('×'))) : '') + '</div>' +
+        '<div class="stack-controls">' +
+          '<input type="range" min="1" max="64" value="' + Math.min(64, u0) + '" data-stack-slider="' + idx + '">' +
+          '<input class="input num-sm" type="number" min="1" max="256" value="' + u0 + '" data-stack-u0="' + idx + '" title="Units along primary axis">' +
+          (is2d ? '<span style="color:var(--text-2);">×</span><input class="input num-sm" type="number" min="1" max="256" value="' + u1 + '" data-stack-u1="' + idx + '" title="Units along secondary axis">' : '') +
+          '<button class="btn primary xs" data-stack-preview="' + idx + '" type="button">Preview Ghost</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    box.querySelectorAll('[data-stack-slider]').forEach((sl) => {
+      const idx = sl.getAttribute('data-stack-slider');
+      const u0El = box.querySelector('[data-stack-u0="' + idx + '"]');
+      sl.addEventListener('input', () => { if (u0El) u0El.value = sl.value; });
+    });
+    box.querySelectorAll('[data-stack-u0]').forEach((inp) => {
+      const idx = inp.getAttribute('data-stack-u0');
+      const sl = box.querySelector('[data-stack-slider="' + idx + '"]');
+      inp.addEventListener('input', () => { if (sl) sl.value = String(Math.min(64, Math.max(1, parseInt(inp.value, 10) || 1))); });
+    });
+    box.querySelectorAll('[data-stack-preview]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.getAttribute('data-stack-preview'), 10);
+        const u0 = Math.max(1, parseInt(box.querySelector('[data-stack-u0="' + idx + '"]').value, 10) || 1);
+        const u1El = box.querySelector('[data-stack-u1="' + idx + '"]');
+        const units = u1El ? [u0, Math.max(1, parseInt(u1El.value, 10) || 1)] : [u0];
+        previewAutoStackResize(region, idx, units);
+      });
+    });
+  }
+
+  async function previewAutoStackResize(region, index, units) {
+    const candidate = state.stackCandidates[index];
+    const player = getTargetPlayer();
+    try {
+      const res = await apiFetch('/api/v1/core/autostack/resize', {
+        method: 'POST',
+        body: JSON.stringify({ region, index, candidate, units, player, ghost: true })
+      });
+      toast('Auto-Stack ghost preview (' + units.join('×') + 'u)' + (player ? (' sent to ' + player) : ''), 'ok');
+      if (res && res.error) toast(res.error, 'err');
+    } catch (e) {
+      toast('Resize preview failed: ' + e.message, 'err');
+    }
+  }
+
+  async function runCoreDrc() {
+    const region = $('drcRegionSelect').value;
+    if (!region) { toast('Select a bound region first', 'warn'); return; }
+    const pill = $('drcSummaryPill');
+    pill.className = 'pill cyan';
+    pill.textContent = 'Checking…';
+    try {
+      const res = await apiFetch('/api/v1/core/drc', {
+        method: 'POST',
+        body: JSON.stringify({ region })
+      });
+      const issues = Array.isArray(res) ? res : (res.issues || res.violations || res.items || []);
+      const count = (res && typeof res.count === 'number') ? res.count : issues.length;
+      const elapsed = (res && (res.elapsedMs != null ? res.elapsedMs : res.elapsed_ms)) || 0;
+      $('drcMeta').textContent = 'Last scan on ' + region + (elapsed ? (' · ' + elapsed + 'ms') : '');
+      if (count === 0 && issues.length === 0) {
+        pill.className = 'pill ok';
+        pill.textContent = '0 issues · CLEAN';
+        $('drcResultBox').innerHTML = '<div class="result-box ok">✓ DRC clean on ' + esc(region) + ' — 0 violations detected.</div>';
+        return;
+      }
+      pill.className = 'pill err';
+      pill.textContent = count + ' issue' + (count === 1 ? '' : 's');
+      let html = '<div class="tbl-wrap"><table><thead><tr><th>Rule</th><th>Pos (x, y, z)</th><th>Detail</th><th>Teleport</th></tr></thead><tbody>';
+      for (const iss of issues) {
+        const kind = iss.kind || iss.rule || iss.code || iss.type || 'violation';
+        const pos = Array.isArray(iss.pos) ? iss.pos : [iss.x || 0, iss.y || 0, iss.z || 0];
+        const detail = iss.detail || iss.message || iss.msg || iss.description || '';
+        const tp = '/tp @s ' + pos[0] + ' ' + pos[1] + ' ' + pos[2];
+        html += '<tr>' +
+          '<td><span class="tag err">' + esc(kind) + '</span></td>' +
+          '<td>' + pos[0] + ', ' + pos[1] + ', ' + pos[2] + '</td>' +
+          '<td style="white-space:normal;color:var(--text-1);">' + esc(detail) + '</td>' +
+          '<td><button class="btn xs" data-copy-tp="' + esc(tp) + '" type="button">Copy /tp</button></td>' +
+        '</tr>';
+      }
+      html += '</tbody></table></div>';
+      $('drcResultBox').innerHTML = html;
+      $('drcResultBox').querySelectorAll('[data-copy-tp]').forEach((btn) => {
+        btn.addEventListener('click', () => copyText(btn.getAttribute('data-copy-tp'), btn.getAttribute('data-copy-tp')));
+      });
+    } catch (e) {
+      pill.className = 'pill err';
+      pill.textContent = 'Error';
+      $('drcResultBox').innerHTML = '<div class="result-box err">' + esc(e.message) + '</div>';
+      toast('DRC error: ' + e.message, 'err');
+    }
+  }
+
+  function bindCoreStudioEvents() {
+    // Load saved player name
+    try { $('corePlayerInput').value = localStorage.getItem(STORAGE_PLAYER_KEY) || ''; } catch (_) {}
+    $('corePlayerInput').addEventListener('input', () => {
+      try { localStorage.setItem(STORAGE_PLAYER_KEY, $('corePlayerInput').value.trim()); } catch (_) {}
+    });
+
+    // Workspace tabs
+    document.querySelectorAll('#wsTabs .ws-tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchWorkspace(btn.getAttribute('data-ws')));
+    });
+
+    // SDF sync & actions
+    $('sdfRadiusRange').addEventListener('input', () => {
+      $('sdfRadiusInput').value = $('sdfRadiusRange').value;
+    });
+    $('sdfRadiusInput').addEventListener('input', () => {
+      const v = Math.min(64, Math.max(4, parseInt($('sdfRadiusInput').value, 10) || 16));
+      $('sdfRadiusRange').value = String(v);
+    });
+    $('btnLoadPresetExpr').addEventListener('click', () => {
+      const caps = state.coreCaps || DEFAULT_CORE_CAPS;
+      const found = (caps.presets || []).find((p) => p.name === state.selectedPreset);
+      if (found) selectSdfPreset(found, false);
+    });
+    $('btnCopySdfCmd').addEventListener('click', () => {
+      const name = state.selectedPreset || 'custom';
+      const rad = parseInt($('sdfRadiusInput').value, 10) || 16;
+      copyText('/nuc sdf ' + name + ' ' + rad);
+    });
+    $('btnCopyShapeCmd').addEventListener('click', () => {
+      const sh = $('shapeSelect').value || 'sphere';
+      const rad = parseInt($('shapeRadiusInput').value, 10) || 12;
+      copyText('/nuc shape ' + sh + ' ' + rad);
+    });
+    $('btnGenerateSdf').addEventListener('click', submitSdf);
+    $('btnGenerateShape').addEventListener('click', submitShape);
+
+    // Voxelizer dropzone & sliders
+    const dz = $('voxDropzone');
+    const fi = $('voxFileInput');
+    dz.addEventListener('click', () => fi.click());
+    dz.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fi.click(); } });
+    fi.addEventListener('change', () => { if (fi.files && fi.files[0]) handleVoxFile(fi.files[0]); });
+    ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('dragover'); }));
+    ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('dragover'); }));
+    dz.addEventListener('drop', (e) => {
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) handleVoxFile(file);
+    });
+    $('voxSizeRange').addEventListener('input', () => { $('voxSizeInput').value = $('voxSizeRange').value; });
+    $('voxSizeInput').addEventListener('input', () => {
+      $('voxSizeRange').value = String(Math.min(128, Math.max(8, parseInt($('voxSizeInput').value, 10) || 48)));
+    });
+    $('btnVoxelizeUpload').addEventListener('click', submitVoxelize);
+
+    // Export region select
+    $('exportRegionSelect').addEventListener('change', syncCoreRegionSelects);
+
+    // Palette color pickers
+    const syncColorPair = (pickerId, hexId) => {
+      $(pickerId).addEventListener('input', () => { $(hexId).value = $(pickerId).value; });
+      $(hexId).addEventListener('input', () => {
+        const v = $(hexId).value.trim();
+        if (/^#[0-9a-fA-F]{6}$/.test(v)) $(pickerId).value = v;
+      });
+    };
+    syncColorPair('palFromPicker', 'palFromHex');
+    syncColorPair('palToPicker', 'palToHex');
+    $('btnSwapPaletteColors').addEventListener('click', () => {
+      const f = $('palFromHex').value;
+      const t = $('palToHex').value;
+      $('palFromHex').value = t;
+      $('palToHex').value = f;
+      if (/^#[0-9a-fA-F]{6}$/.test(t)) $('palFromPicker').value = t;
+      if (/^#[0-9a-fA-F]{6}$/.test(f)) $('palToPicker').value = f;
+    });
+    $('btnGenPalette').addEventListener('click', submitPalette);
+    $('btnCopyRecolorCmd').addEventListener('click', () => copyText(state.lastRecolorCmd, '/nuc recolor'));
+
+    // Auto-Stack & DRC
+    $('btnDetectStack').addEventListener('click', detectAutoStack);
+    $('btnRunDrc').addEventListener('click', runCoreDrc);
+
+    // Generic copy chips
+    document.querySelectorAll('[data-copy-text]').forEach((btn) => {
+      btn.addEventListener('click', () => copyText(btn.getAttribute('data-copy-text')));
+    });
+
+    // Seed Studio defaults immediately and fetch live capabilities
+    renderCoreCapabilities();
+    loadCoreCapabilities();
   }
 
   initAuthAndSettings();

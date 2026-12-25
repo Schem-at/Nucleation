@@ -364,6 +364,7 @@ final class RegionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPlayerInteract(PlayerInteractEvent e) {
+        if (SpigotAutoBusWand.handleInteract(e)) return;
         if (e.getAction() != Action.RIGHT_CLICK_BLOCK || e.getHand() != EquipmentSlot.HAND) return;
         Block b = e.getClickedBlock();
         if (b == null) return;
@@ -498,8 +499,12 @@ final class RegionListener implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent e) {
-        SpigotPackServer.onPlayerDisconnect(e.getPlayer().getUniqueId());
-        SpigotHudManager.onPlayerDisconnect(e.getPlayer().getUniqueId());
+        java.util.UUID pid = e.getPlayer().getUniqueId();
+        SpigotPackServer.onPlayerDisconnect(pid);
+        SpigotHudManager.onPlayerDisconnect(pid);
+        SpigotAutoBusWand.onPlayerQuit(pid);
+        SpigotCoreCommands.onPlayerQuit(pid);
+        SpigotPlacementManager.onPlayerQuit(pid);
     }
 
     @EventHandler

@@ -17,13 +17,16 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
 /**
@@ -37,6 +40,7 @@ import net.minecraft.world.level.levelgen.structure.BoundingBox;
 final class LiveBridgeApi {
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
     private static final int MAX_BODY_BYTES = 65_536;
+    private static final int MAX_VOXELIZE_BYTES = 20 * 1024 * 1024;
     private static final String WORKBENCH_RESOURCE = "/nucleation/workbench/index.html";
 
     private LiveBridgeApi() {}
@@ -124,6 +128,11 @@ final class LiveBridgeApi {
                 String sub = rawPath.startsWith("/api/v1/") ? rawPath.substring("/api/v1/".length()) : "";
                 while (sub.endsWith("/")) {
                     sub = sub.substring(0, sub.length() - 1);
+                }
+
+                if (sub.startsWith("core/")) {
+                    handleCoreRoute(exchange, mcServer, method, sub.substring("core/".length()));
+                    return;
                 }
 
                 if ("GET".equals(method) && "health".equals(sub)) {
@@ -956,10 +965,364 @@ final class LiveBridgeApi {
         return addr != null && addr.isLoopbackAddress();
     }
 
+    // -------------------------------------------------------------------------
+    // Core Studio Endpoints (/api/v1/core/*)
+    // -------------------------------------------------------------------------
+
+    private static void handleCoreRoute(
+            HttpExchange exchange,
+            MinecraftServer mcServer,
+            String method,
+            String coreSub
+    ) throws Exception {
+        if ("GET".equals(method) && "capabilities".equals(coreSub)) {
+            sendText(exchange, 200, "application/json; charset=utf-8",
+                    NucleationPresets.capabilitiesJson(NucleationCoreBridge.isAvailable()));
+            return;
+        }
+        if (!NucleationCoreBridge.isAvailable()) {
+            sendJson(exchange, 503, errorObj("Nucleation Core native library (libmc_tick_jni) is not loaded"));
+            return;
+        }
+
+        if ("POST".equals(method) && "sdf".equals(coreSub)) {
+            JsonObject req = parseJsonBody(exchange);
+            String presetName = optStr(req, "preset", "");
+            String expr = optStr(req, "expr", "");
+            int radius = Math.max(2, Math.min(96, optInt(req, "radius", 16)));
+            String matRaw = optStr(req, "material", "minecraft:stone");
+            if (expr.isBlank() && !presetName.isBlank()) {
+                var preset = NucleationPresets.findSdfPreset(presetName);
+                if (preset.isEmpty()) {
+                    sendJson(exchange, 400, errorObj("unknown SDF preset: " + presetName));
+                    return;
+                }
+                expr = preset.get().expr();
+                if (!req.has("material")) matRaw = preset.get().defaultMaterialJson();
+                if (!req.has("radius")) radius = preset.get().defaultRadius();
+            }
+            if (expr.isBlank()) {
+                sendJson(exchange, 400, errorObj("missing `expr` or `preset`"));
+                return;
+            }
+            String materialJson = NucleationPresets.resolveMaterialJson(matRaw);
+            String label = !presetName.isBlank() ? ("sdf_" + presetName.toLowerCase(Locale.ROOT)) : "sdf_custom";
+            int[] bounds = { -radius, -radius, -radius, radius, radius, radius };
+            byte[] gridBytes = NucleationCoreBridge.nativeGenerateSdf(expr, bounds, materialJson);
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(gridBytes);
+            boolean ghostStarted = maybeStartGhost(mcServer, grid, label,
+                    optStr(req, "player", ""), optBool(req, "ghost", true), null);
+            sendJson(exchange, 200, gridResultJson(label, grid, ghostStarted, optStr(req, "player", "")));
+            return;
+        }
+
+        if ("POST".equals(method) && "shape".equals(coreSub)) {
+            JsonObject req = parseJsonBody(exchange);
+            String shape = optStr(req, "shape", "sphere");
+            float radius = Math.max(1.0f, Math.min(96.0f, optFloat(req, "radius", 12.0f)));
+            float height = optFloat(req, "height", -1.0f);
+            boolean hollow = optBool(req, "hollow", false);
+            String material = optStr(req, "material", "minecraft:stone");
+            String specJson = NucleationCoreCommands.buildShapeSpecJson(shape, radius, height, hollow, material);
+            byte[] gridBytes = NucleationCoreBridge.nativeGenerateShape(specJson);
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(gridBytes);
+            String label = "shape_" + shape.toLowerCase(Locale.ROOT);
+            boolean ghostStarted = maybeStartGhost(mcServer, grid, label,
+                    optStr(req, "player", ""), optBool(req, "ghost", true), null);
+            JsonObject out = gridResultJson(label, grid, ghostStarted, optStr(req, "player", ""));
+            out.addProperty("shape", shape);
+            sendJson(exchange, 200, out);
+            return;
+        }
+
+        if ("POST".equals(method) && "voxelize".equals(coreSub)) {
+            Map<String, String> qs = parseQuery(exchange.getRequestURI().getRawQuery());
+            String ext = qs.getOrDefault("ext", "glb").toLowerCase(Locale.ROOT);
+            float size = parseFloatOr(qs.get("size"), 32.0f, 4.0f, 192.0f);
+            String palette = qs.getOrDefault("palette", "solid");
+            float shell = parseFloatOr(qs.get("shell"), 0.0f, 0.0f, 16.0f);
+            String playerName = qs.getOrDefault("player", "");
+            byte[] meshBytes = readBinaryBodyLimited(exchange, MAX_VOXELIZE_BYTES);
+            if (meshBytes == null) {
+                sendJson(exchange, 413, errorObj("mesh upload exceeds 20 MB limit"));
+                return;
+            }
+            if (meshBytes.length == 0) {
+                sendJson(exchange, 400, errorObj("empty mesh upload body"));
+                return;
+            }
+            byte[] gridBytes = NucleationCoreBridge.nativeVoxelizeMeshBytes(
+                    meshBytes, ext, size, palette, "", shell);
+            NucleationBlockGrid grid = NucleationBlockGrid.decode(gridBytes);
+            String label = "vox_" + ext;
+            boolean ghostStarted = maybeStartGhost(mcServer, grid, label, playerName, !playerName.isBlank(), null);
+            JsonObject out = gridResultJson(label, grid, ghostStarted, playerName);
+            out.addProperty("ext", ext);
+            sendJson(exchange, 200, out);
+            return;
+        }
+
+        if ("GET".equals(method) && "export".equals(coreSub)) {
+            Map<String, String> qs = parseQuery(exchange.getRequestURI().getRawQuery());
+            String regionName = qs.getOrDefault("region", "").trim();
+            String fmt = qs.getOrDefault("format", "schem").trim().toLowerCase(Locale.ROOT);
+            if (regionName.isEmpty()) {
+                sendJson(exchange, 400, errorObj("missing `region` query parameter"));
+                return;
+            }
+            NucleationBlockGrid grid = captureRegionOnServer(mcServer, regionName);
+            if (grid == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            byte[] gridBytes = grid.encode();
+            byte[] payload;
+            String contentType;
+            if ("glb".equals(fmt) || "gltf".equals(fmt)) {
+                fmt = "glb";
+                payload = NucleationCoreBridge.nativeExportMeshBytes(gridBytes, "glb", "{}");
+                contentType = "model/gltf-binary";
+            } else if ("usdz".equals(fmt)) {
+                payload = NucleationCoreBridge.nativeExportMeshBytes(gridBytes, "usdz", "{}");
+                contentType = "model/vnd.usdz+zip";
+            } else {
+                payload = NucleationCoreBridge.nativeExportSchematicBytes(gridBytes, fmt);
+                contentType = "application/octet-stream";
+            }
+            String safeName = regionName.replaceAll("[^a-zA-Z0-9._-]", "_") + "." + fmt;
+            exchange.getResponseHeaders().set("Content-Type", contentType);
+            exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + safeName + "\"");
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+            return;
+        }
+
+        if ("POST".equals(method) && "palette".equals(coreSub)) {
+            JsonObject req = parseJsonBody(exchange);
+            String from = optStr(req, "from", "#1a2a6c");
+            String to = optStr(req, "to", "#26ebff");
+            int steps = Math.max(2, Math.min(24, optInt(req, "steps", 7)));
+            String palette = optStr(req, "palette", "solid");
+            boolean distinct = optBool(req, "distinct", false);
+            String json = NucleationCoreBridge.nativePaletteGradient(from, to, steps, palette, distinct);
+            JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
+            obj.addProperty("ok", true);
+            sendJson(exchange, 200, obj);
+            return;
+        }
+
+        if ("POST".equals(method) && "autostack/detect".equals(coreSub)) {
+            JsonObject req = parseJsonBody(exchange);
+            String regionName = optStr(req, "region", "");
+            if (regionName.isEmpty()) {
+                sendJson(exchange, 400, errorObj("missing `region`"));
+                return;
+            }
+            NucleationBlockGrid grid = captureRegionOnServer(mcServer, regionName);
+            if (grid == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            String json = NucleationCoreBridge.nativeDetectAutoStack(grid.encode());
+            JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
+            obj.addProperty("ok", true);
+            sendJson(exchange, 200, obj);
+            return;
+        }
+
+        if ("POST".equals(method) && "autostack/resize".equals(coreSub)) {
+            JsonObject req = parseJsonBody(exchange);
+            String regionName = optStr(req, "region", "");
+            if (regionName.isEmpty()) {
+                sendJson(exchange, 400, errorObj("missing `region`"));
+                return;
+            }
+            if (!req.has("units") || !req.get("units").isJsonArray() || req.getAsJsonArray("units").isEmpty()) {
+                sendJson(exchange, 400, errorObj("missing non-empty `units` array"));
+                return;
+            }
+            JsonArray unitsArr = req.getAsJsonArray("units");
+            int[] units = new int[unitsArr.size()];
+            for (int i = 0; i < units.length; i++) {
+                units[i] = Math.max(1, unitsArr.get(i).getAsInt());
+            }
+            String structureJson = "";
+            if (req.has("candidate") && req.get("candidate").isJsonObject()) {
+                JsonObject cand = req.getAsJsonObject("candidate");
+                if (cand.has("structureJson") && cand.get("structureJson").isJsonPrimitive()) {
+                    structureJson = cand.get("structureJson").getAsString();
+                } else {
+                    structureJson = GSON.toJson(cand);
+                }
+            } else if (req.has("structureJson") && req.get("structureJson").isJsonPrimitive()) {
+                structureJson = req.get("structureJson").getAsString();
+            }
+            NucleationBlockGrid grid = captureRegionOnServer(mcServer, regionName);
+            if (grid == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            byte[] outBytes = NucleationCoreBridge.nativeResizeAutoStack(grid.encode(), structureJson, units);
+            NucleationBlockGrid outGrid = NucleationBlockGrid.decode(outBytes);
+            String label = "stack_" + regionName;
+            BlockPos pinnedOrigin = new BlockPos(outGrid.originX(), outGrid.originY(), outGrid.originZ());
+            boolean ghostStarted = maybeStartGhost(mcServer, outGrid, label,
+                    optStr(req, "player", ""), optBool(req, "ghost", true), pinnedOrigin);
+            JsonObject out = gridResultJson(label, outGrid, ghostStarted, optStr(req, "player", ""));
+            JsonArray outUnits = new JsonArray();
+            for (int u : units) outUnits.add(u);
+            out.add("units", outUnits);
+            sendJson(exchange, 200, out);
+            return;
+        }
+
+        if ("POST".equals(method) && "drc".equals(coreSub)) {
+            JsonObject req = parseJsonBody(exchange);
+            String regionName = optStr(req, "region", "");
+            if (regionName.isEmpty()) {
+                sendJson(exchange, 400, errorObj("missing `region`"));
+                return;
+            }
+            NucleationBlockGrid grid = captureRegionOnServer(mcServer, regionName);
+            if (grid == null) {
+                sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                return;
+            }
+            String json = NucleationCoreBridge.nativeRunDrc(grid.encode());
+            JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
+            obj.addProperty("ok", true);
+            sendJson(exchange, 200, obj);
+            return;
+        }
+
+        sendJson(exchange, 404, errorObj("unknown core endpoint: " + method + " /api/v1/core/" + coreSub));
+    }
+
+    private static NucleationBlockGrid captureRegionOnServer(MinecraftServer mcServer, String regionName)
+            throws Exception {
+        return runOnServer(mcServer, () -> {
+            RegionEngine r = NucleationRegionManager.get(regionName);
+            if (r == null) return null;
+            ServerLevel level = mcServer.getLevel(r.getDimension());
+            if (level == null) return null;
+            return NucleationCoreCommands.captureBox(level, r.getBox());
+        });
+    }
+
+    private static boolean maybeStartGhost(
+            MinecraftServer mcServer,
+            NucleationBlockGrid grid,
+            String label,
+            String playerName,
+            boolean wantGhost,
+            BlockPos fixedOrigin
+    ) throws Exception {
+        if (!wantGhost || playerName == null || playerName.isBlank() || grid.blockCount() <= 0) {
+            return false;
+        }
+        return runOnServer(mcServer, () -> {
+            ServerPlayer sp = mcServer.getPlayerList().getPlayerByName(playerName.trim());
+            if (sp == null) return false;
+            SchematicLoader.LoadedSchematic schem = SchematicLoader.fromCoreGrid(sp.level(), label, grid);
+            if (fixedOrigin != null) {
+                PlacementGhostManager.startGhostAt(sp, schem, label, fixedOrigin, false, true);
+            } else {
+                PlacementGhostManager.startGhost(sp, schem, label);
+            }
+            return true;
+        });
+    }
+
+    private static JsonObject gridResultJson(
+            String label,
+            NucleationBlockGrid grid,
+            boolean ghostStarted,
+            String playerName
+    ) {
+        JsonObject out = new JsonObject();
+        out.addProperty("ok", true);
+        out.addProperty("label", label);
+        out.addProperty("blocks", grid.blockCount());
+        out.addProperty("paletteCount", grid.paletteSize());
+        JsonArray size = new JsonArray();
+        size.add(grid.sizeX());
+        size.add(grid.sizeY());
+        size.add(grid.sizeZ());
+        out.add("size", size);
+        try {
+            JsonObject meta = JsonParser.parseString(grid.metaJson()).getAsJsonObject();
+            if (meta.has("elapsedMs")) {
+                out.add("elapsedMs", meta.get("elapsedMs"));
+            }
+            out.add("meta", meta);
+        } catch (RuntimeException ignored) {}
+        out.addProperty("ghostStarted", ghostStarted);
+        if (playerName != null && !playerName.isBlank()) {
+            out.addProperty("player", playerName.trim());
+        }
+        return out;
+    }
+
+    private static Map<String, String> parseQuery(String rawQuery) {
+        Map<String, String> map = new HashMap<>();
+        if (rawQuery == null || rawQuery.isBlank()) return map;
+        for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                String k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8);
+                String v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                map.put(k, v);
+            } else if (!pair.isEmpty()) {
+                map.put(URLDecoder.decode(pair, StandardCharsets.UTF_8), "");
+            }
+        }
+        return map;
+    }
+
+    private static byte[] readBinaryBodyLimited(HttpExchange exchange, int maxBytes) throws IOException {
+        try (InputStream in = exchange.getRequestBody()) {
+            byte[] buf = in.readNBytes(maxBytes + 1);
+            if (buf.length > maxBytes) {
+                return null;
+            }
+            return buf;
+        }
+    }
+
+    private static String optStr(JsonObject o, String key, String def) {
+        return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString().trim() : def;
+    }
+
+    private static int optInt(JsonObject o, String key, int def) {
+        return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsInt() : def;
+    }
+
+    private static float optFloat(JsonObject o, String key, float def) {
+        return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsFloat() : def;
+    }
+
+    private static boolean optBool(JsonObject o, String key, boolean def) {
+        return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsBoolean() : def;
+    }
+
+    private static float parseFloatOr(String s, float def, float min, float max) {
+        if (s == null || s.isBlank()) return def;
+        try {
+            float v = Float.parseFloat(s.trim());
+            return Float.isFinite(v) ? Math.max(min, Math.min(max, v)) : def;
+        } catch (NumberFormatException ignored) {
+            return def;
+        }
+    }
+
     private static void addCorsHeaders(HttpExchange exchange) {
         exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Nucleation-Token");
+        exchange.getResponseHeaders().set("Access-Control-Expose-Headers", "Content-Disposition");
     }
 
     private static JsonObject parseJsonBody(HttpExchange exchange) throws IOException {

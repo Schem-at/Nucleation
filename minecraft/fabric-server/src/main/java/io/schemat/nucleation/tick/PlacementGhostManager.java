@@ -100,6 +100,8 @@ public final class PlacementGhostManager {
         List<SchematicLoader.PreviewBlock> previewBlocks;
         BlockPos origin;
         boolean locked = false;
+        boolean skipAir = false;
+        boolean bindRegion = true;
 
         // Packet-only display entities (visible only to placing player, zero chunk NBT)
         Display.ItemDisplay boxEntity;
@@ -154,6 +156,44 @@ public final class PlacementGhostManager {
         BlockPos initialOrigin = computeTargetOrigin(player, schematic);
         ActiveGhost ghost = new ActiveGhost(
                 player.getUUID(), level.dimension(), schematic, regionName, initialOrigin);
+        ACTIVE_GHOSTS.put(player.getUUID(), ghost);
+        spawnGhostEntities(player, level, ghost);
+
+        player.level().playSound(null, player.blockPosition(),
+                SoundEvents.AMETHYST_BLOCK_CHIME, SoundSource.PLAYERS, 0.5f, 1.3f);
+        sendControlBar(player, ghost);
+    }
+
+    /**
+     * Starts a 3D ghost preview locked/pinned directly at {@code fixedOrigin} so in-place
+     * transforms (Auto-Stack, Normalize, Recolor, Diff, Auto-Bus) line up pixel-for-pixel
+     * over the player's selection or circuit.
+     */
+    public static void startGhostAt(
+            ServerPlayer player,
+            SchematicLoader.LoadedSchematic schematic,
+            String regionName,
+            BlockPos fixedOrigin
+    ) {
+        startGhostAt(player, schematic, regionName, fixedOrigin, false, true);
+    }
+
+    public static void startGhostAt(
+            ServerPlayer player,
+            SchematicLoader.LoadedSchematic schematic,
+            String regionName,
+            BlockPos fixedOrigin,
+            boolean skipAir,
+            boolean bindRegion
+    ) {
+        ServerLevel level = player.level();
+        cancelGhost(player, false);
+
+        ActiveGhost ghost = new ActiveGhost(
+                player.getUUID(), level.dimension(), schematic, regionName, fixedOrigin);
+        ghost.locked = true;
+        ghost.skipAir = skipAir;
+        ghost.bindRegion = bindRegion;
         ACTIVE_GHOSTS.put(player.getUUID(), ghost);
         spawnGhostEntities(player, level, ghost);
 
@@ -234,7 +274,9 @@ public final class PlacementGhostManager {
                 ghost.baseSchematic,
                 ghost.regionName,
                 ghost.origin,
-                ghost.rotationSteps
+                ghost.rotationSteps,
+                ghost.skipAir,
+                ghost.bindRegion
         );
     }
 
@@ -295,6 +337,19 @@ public final class PlacementGhostManager {
             BlockPos origin,
             int rotationSteps
     ) throws Exception {
+        return pasteAndBind(level, initiator, baseSchematic, regionName, origin, rotationSteps, false, true);
+    }
+
+    public static RegionEngine pasteAndBind(
+            ServerLevel level,
+            ServerPlayer initiator,
+            SchematicLoader.LoadedSchematic baseSchematic,
+            String regionName,
+            BlockPos origin,
+            int rotationSteps,
+            boolean skipAir,
+            boolean bindRegion
+    ) throws Exception {
         int q = Math.floorMod(rotationSteps, 4);
         SchematicLoader.LoadedSchematic rotated = q == 0 ? baseSchematic : baseSchematic.rotated(q);
 
@@ -309,34 +364,37 @@ public final class PlacementGhostManager {
 
         // 1. Capture pre-paste terrain snapshot for instant /nuc undo (skip for console or >8M mega-builds).
         long volume = (long) box.getXSpan() * (long) box.getYSpan() * (long) box.getZSpan();
+        String undoLabel = bindRegion ? regionName : null;
         PasteUndoEntry undoSnapshot = (initiator != null && volume <= 8_000_000L)
-                ? captureTerrainSnapshot(level, regionName, box)
+                ? captureTerrainSnapshot(level, undoLabel, box)
                 : null;
 
-        // 2. Unbind any existing region with the same name cleanly.
-        if (NucleationRegionManager.get(regionName) != null) {
+        // 2. Unbind any existing region with the same name cleanly when binding.
+        if (bindRegion && NucleationRegionManager.get(regionName) != null) {
             NucleationRegionManager.unbind(regionName, level.getServer());
         }
 
-        // 3. Place blocks losslessly with zero neighbor updates + bind!
-        RegionEngine engine;
+        // 3. Place blocks losslessly with zero neighbor updates (+ bind when requested)!
+        RegionEngine engine = null;
         List<UUID> spawnedUuids = new ArrayList<>();
-        if (q == 0 && baseSchematic.isSnbt() && baseSchematic.sourcePath() != null) {
+        if (bindRegion && !skipAir && q == 0 && baseSchematic.isSnbt() && baseSchematic.sourcePath() != null) {
             // Unrotated SNBT uses native lossless SNBT loader (preserves exact entity physics too!).
             engine = NucleationRegionManager.loadFromSnbt(regionName, level, origin, baseSchematic.sourcePath());
             engine.saveCheckpoint();
         } else {
-            placeSchematicSilently(level, rotated, origin, spawnedUuids);
-            engine = NucleationRegionManager.bind(regionName, level, box);
-            engine.saveCheckpoint();
-            NucleationRegionManager.saveRegions(level.getServer());
+            placeSchematicSilently(level, rotated, origin, spawnedUuids, skipAir);
+            if (bindRegion) {
+                engine = NucleationRegionManager.bind(regionName, level, box);
+                engine.saveCheckpoint();
+                NucleationRegionManager.saveRegions(level.getServer());
+            }
         }
 
         if (initiator != null) {
             if (undoSnapshot != null) {
                 PasteUndoEntry finalEntry = new PasteUndoEntry(
                         undoSnapshot.dimension(),
-                        regionName,
+                        undoLabel,
                         undoSnapshot.box(),
                         undoSnapshot.previousStates(),
                         undoSnapshot.previousBlockEntities(),
@@ -377,9 +435,11 @@ public final class PlacementGhostManager {
         }
 
         // 1. Unbind the pasted region if still bound.
-        RegionEngine active = NucleationRegionManager.get(entry.regionName());
-        if (active != null && active.getDimension().equals(entry.dimension())) {
-            NucleationRegionManager.unbind(entry.regionName(), level.getServer());
+        if (entry.regionName() != null) {
+            RegionEngine active = NucleationRegionManager.get(entry.regionName());
+            if (active != null && active.getDimension().equals(entry.dimension())) {
+                NucleationRegionManager.unbind(entry.regionName(), level.getServer());
+            }
         }
 
         // 2. Discard any entities spawned by the paste.
@@ -442,11 +502,14 @@ public final class PlacementGhostManager {
         level.playSound(null, player.blockPosition(),
                 SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.5f, 0.85f);
         final int restoredCount = restored;
-        player.sendSystemMessage(Component.literal(String.format(
-                Locale.ROOT,
-                "↩ Undid paste of '%s' (unbound region & restored %,d block%s).",
-                entry.regionName(), restoredCount, restoredCount == 1 ? "" : "s"
-        )).withStyle(ChatFormatting.GREEN));
+        String msg = entry.regionName() != null
+                ? String.format(Locale.ROOT,
+                        "↩ Undid paste of '%s' (unbound region & restored %,d block%s).",
+                        entry.regionName(), restoredCount, restoredCount == 1 ? "" : "s")
+                : String.format(Locale.ROOT,
+                        "↩ Undid overlay paste (restored %,d block%s).",
+                        restoredCount, restoredCount == 1 ? "" : "s");
+        player.sendSystemMessage(Component.literal(msg).withStyle(ChatFormatting.GREEN));
         return 1;
     }
 
@@ -489,7 +552,8 @@ public final class PlacementGhostManager {
             ServerLevel level,
             SchematicLoader.LoadedSchematic schem,
             BlockPos origin,
-            List<UUID> spawnedEntityUuids
+            List<UUID> spawnedEntityUuids,
+            boolean skipAir
     ) {
         int ox = origin.getX();
         int oy = origin.getY();
@@ -507,9 +571,12 @@ public final class PlacementGhostManager {
                 for (int z = 0; z < sz; z++) {
                     int wz = oz + z;
                     for (int x = 0; x < sx; x++) {
+                        BlockState want = schem.stateAt(x, y, z);
+                        if (skipAir && want.isAir()) {
+                            continue;
+                        }
                         int wx = ox + x;
                         wp.set(wx, wy, wz);
-                        BlockState want = schem.stateAt(x, y, z);
                         LevelChunk chunk = level.getChunk(wx >> 4, wz >> 4);
                         BlockState cur = chunk.getBlockState(wp);
                         if (cur != want) {

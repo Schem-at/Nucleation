@@ -3,6 +3,7 @@
 //! Hot per-tick transfers use a single zero-copy `DirectByteBuffer` call
 //! (`nativeStepIntoBuffer`) to eliminate per-tick JNI array/String allocations.
 
+pub mod core_jni;
 pub mod engine;
 pub mod evolve_jni;
 pub mod fuzz;
