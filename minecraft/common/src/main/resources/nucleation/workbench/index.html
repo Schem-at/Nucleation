@@ -141,8 +141,9 @@
     transition: border-color 0.15s;
   }
   .input:focus, .select:focus { border-color: var(--cyan); }
-  .input.token-in { width: 190px; }
+  .input.token-in { width: 176px; }
   .input.num-sm { width: 74px; text-align: right; }
+  .input.num-custom { width: 96px; text-align: left; }
 
   .btn {
     display: inline-flex;
@@ -721,16 +722,21 @@
   /* Toast */
   .toast-rail {
     position: fixed;
-    bottom: 16px;
+    top: 56px;
     right: 16px;
-    z-index: 100;
+    z-index: 200;
     display: flex;
     flex-direction: column;
     gap: 6px;
-    max-width: 380px;
+    max-width: 360px;
+    pointer-events: none;
   }
   .toast {
-    padding: 9px 13px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
     border-radius: 6px;
     border: 1px solid var(--border-strong);
     background: rgba(14, 21, 32, 0.96);
@@ -739,11 +745,26 @@
     font-size: 11.5px;
     box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     animation: fadeIn 0.16s ease-out;
+    pointer-events: auto;
   }
+  .toast-text { flex: 1; min-width: 0; word-break: break-word; }
+  .toast-close {
+    flex-shrink: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1;
+    padding: 1px 3px;
+    cursor: pointer;
+    border-radius: 3px;
+  }
+  .toast-close:hover { color: var(--text-0); background: rgba(255,255,255,0.08); }
   .toast.ok { border-color: rgba(56,232,130,0.55); color: var(--green); }
   .toast.err { border-color: rgba(255,92,108,0.6); color: var(--red); }
   .toast.warn { border-color: rgba(255,184,41,0.6); color: var(--amber); }
-  @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
 
   /* Workspace Navigation Strip */
   .ws-nav {
@@ -775,9 +796,18 @@
     font-size: 11.5px;
     font-weight: 700;
     letter-spacing: 0.03em;
+    line-height: 1;
     cursor: pointer;
     transition: background 0.14s, color 0.14s, border-color 0.14s;
     white-space: nowrap;
+  }
+  .ws-tab .ws-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+    height: 1em;
+    font-size: 13px;
   }
   .ws-tab:hover { color: var(--text-0); background: var(--bg-2); }
   .ws-tab.active {
@@ -807,6 +837,23 @@
     font-family: var(--mono);
     font-size: 11px;
     color: var(--text-2);
+  }
+  @media (max-width: 1120px) {
+    .topbar { padding: 6px 12px; gap: 6px 10px; }
+    .brand { gap: 7px; }
+    .brand-mark { width: 23px; height: 23px; font-size: 12px; }
+    .brand-title { font-size: 12.5px; }
+    .health-strip { gap: 5px; }
+    .pill { padding: 2px 7px; font-size: 10.5px; gap: 5px; }
+    .conn-controls { gap: 5px; }
+    .input.token-in { width: 136px; padding: 4px 7px; font-size: 11.5px; }
+    .ws-nav { padding: 4px 12px; gap: 6px; }
+    .ws-tabs { gap: 3px; }
+    .ws-tab { padding: 4px 8px; font-size: 11px; gap: 4px; }
+    .ws-player-bar { gap: 6px; font-size: 10.5px; }
+    #corePlayerInput { width: 118px !important; }
+    .shell { min-height: calc(100vh - 76px); }
+    .toast-rail { top: 48px; right: 12px; max-width: 320px; }
   }
 
   /* Studio Workspace Views */
@@ -997,9 +1044,27 @@
 
   .swatch-strip {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
     gap: 8px;
     margin: 12px 0;
+  }
+  .swatch-strip[data-count="6"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  @media (min-width: 1580px) {
+    .swatch-strip[data-count="6"] {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 1020px) and (min-width: 780px) {
+    .swatch-strip[data-count="6"] {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 420px) {
+    .swatch-strip[data-count="6"] {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
   .swatch-card {
     background: var(--bg-2);
@@ -1032,7 +1097,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     background: #060a0f;
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -1040,9 +1105,17 @@
     font-family: var(--mono);
     font-size: 11.5px;
     color: var(--cyan);
-    overflow-x: auto;
+    overflow: hidden;
   }
-  .code-bar code { white-space: nowrap; }
+  .code-bar code {
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .code-bar button {
+    flex-shrink: 0;
+  }
 
   .stack-card {
     background: var(--bg-2);
@@ -1088,6 +1161,76 @@
   }
   .result-box.ok { border-color: rgba(56,232,130,0.45); color: var(--green); }
   .result-box.err { border-color: rgba(255,92,108,0.5); color: var(--red); }
+  .result-box.card {
+    white-space: normal;
+    color: var(--text-0);
+    padding: 10px 12px;
+  }
+  .result-metrics {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 7px;
+  }
+  @media (max-width: 600px) {
+    .result-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .rm-tile {
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 6px 8px;
+  }
+  .rm-label {
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-2);
+  }
+  .rm-val {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-0);
+    margin-top: 1px;
+  }
+  .rm-ghost {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+  }
+  .raw-json {
+    margin-top: 7px;
+  }
+  .raw-json summary {
+    cursor: pointer;
+    color: var(--text-2);
+    font-size: 10.5px;
+    user-select: none;
+  }
+  .raw-json summary:hover { color: var(--text-1); }
+  .raw-json pre {
+    margin: 6px 0 0;
+    padding: 8px 9px;
+    background: #04070b;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    color: var(--text-1);
+    font-size: 10.5px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .inline-hint {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--amber);
+  }
+  .banner.info { border-color: rgba(38,235,255,0.35); background: rgba(38,235,255,0.06); }
 
   .color-picker {
     width: 40px;
@@ -1114,12 +1257,12 @@
     <div class="health-strip" id="healthStrip">
       <span class="pill warn" id="connPill"><span class="dot"></span>Connecting…</span>
       <span class="pill" id="verPill">v—</span>
-      <span class="pill" id="nativePill">native: —</span>
+      <span class="pill" id="coreStatusPill">core: checking…</span>
       <span class="pill" id="regionCountPill">0 regions</span>
     </div>
   </div>
   <div class="conn-controls">
-    <input id="tokenInput" class="input token-in" type="password" placeholder="Bearer token (optional on localhost)" autocomplete="off" spellcheck="false">
+    <input id="tokenInput" class="input token-in" type="password" placeholder="Bearer token" autocomplete="off" spellcheck="false">
     <button id="tokenToggleBtn" class="btn xs" type="button" title="Show/Hide token">Show</button>
     <button id="connectBtn" class="btn primary" type="button">Connect</button>
     <select id="pollSelect" class="select" title="Live polling interval">
@@ -1133,14 +1276,13 @@
 
 <nav class="ws-nav" aria-label="Workspace Tabs">
   <div class="ws-tabs" id="wsTabs">
-    <button class="ws-tab active" data-ws="sim" type="button">◈ Simulation</button>
-    <button class="ws-tab" data-ws="sdf" type="button">∿ SDF &amp; Shapes <span class="ws-badge" id="wsPresetBadge">12</span></button>
-    <button class="ws-tab" data-ws="voxelize" type="button">⬢ 3D Voxelizer &amp; Export</button>
-    <button class="ws-tab" data-ws="palette" type="button">◩ Palette &amp; Auto-Stack</button>
-    <button class="ws-tab" data-ws="drc" type="button">⚡ Auto-Bus &amp; DRC</button>
+    <button class="ws-tab active" data-ws="sim" type="button"><span class="ws-ico">◈</span>Simulation</button>
+    <button class="ws-tab" data-ws="sdf" type="button"><span class="ws-ico">∿</span>SDF &amp; Shapes <span class="ws-badge" id="wsPresetBadge">12</span></button>
+    <button class="ws-tab" data-ws="voxelize" type="button"><span class="ws-ico">⬢</span>3D Voxelizer &amp; Export</button>
+    <button class="ws-tab" data-ws="palette" type="button"><span class="ws-ico">◩</span>Palette &amp; Auto-Stack</button>
+    <button class="ws-tab" data-ws="drc" type="button"><span class="ws-ico">⚡</span>Auto-Bus &amp; DRC</button>
   </div>
   <div class="ws-player-bar">
-    <span class="pill" id="coreStatusPill">core: checking…</span>
     <label class="field" title="Player username to receive live 3D ghost previews">Target Player
       <input id="corePlayerInput" class="input" style="width:140px;padding:3px 8px;font-size:11px;" type="text" placeholder="in-game name" spellcheck="false">
     </label>
@@ -1161,7 +1303,7 @@
   <main class="main" id="mainArea">
     <div id="authBanner" class="banner warn" style="display:none;">
       <div>
-        <strong style="font-family:var(--mono);color:var(--amber);">Authentication Required (403)</strong>
+        <strong style="font-family:var(--mono);color:var(--amber);">Authentication Required (401/403)</strong>
         <div style="color:var(--text-1);margin-top:2px;">Enter your server's <code>apiToken</code> in the Bearer token box above (or open with <code>?token=YOUR_TOKEN</code>).</div>
       </div>
       <button class="btn warn" type="button" onclick="document.getElementById('tokenInput').focus()">Enter Token</button>
@@ -1262,7 +1404,7 @@
                 <button class="btn xs" data-rate="50" type="button">50×</button>
                 <button class="btn xs" data-rate="200" type="button">200×</button>
                 <button class="btn xs" data-rate="1000" type="button">1000×</button>
-                <input id="customRateInput" class="input num-sm" type="number" step="any" min="0" max="100000" placeholder="Custom">
+                <input id="customRateInput" class="input num-custom" type="number" step="any" min="0" max="100000" placeholder="Custom">
                 <button class="btn xs primary" id="btnSetCustomRate" type="button">Set</button>
               </div>
             </div>
@@ -1451,6 +1593,14 @@
 <!-- WORKSPACE: SDF & SHAPES STUDIO                                          -->
 <!-- ======================================================================= -->
 <section class="studio-page" id="wsSdf">
+  <div class="banner info" id="coreAuthBannerSdf" style="display:none;">
+    <div>
+      <strong style="font-family:var(--mono);color:var(--cyan);">Authentication Needed</strong>
+      <div style="color:var(--text-1);margin-top:2px;">Enter your Bearer token above and click <strong>Connect</strong> to load all 12 SDF presets, palettes, shapes, and live core tools.</div>
+    </div>
+    <button class="btn primary" type="button" onclick="document.getElementById('tokenInput').focus()">Enter Token</button>
+  </div>
+
   <div class="banner warn" id="coreOfflineBannerSdf" style="display:none;">
     <div>
       <strong style="font-family:var(--mono);color:var(--amber);">Native Nucleation Core Unavailable</strong>
@@ -1499,9 +1649,17 @@
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <label class="checkbox-row"><input id="sdfGhostCheck" type="checkbox" checked> Spawn 3D Ghost Preview for Target Player</label>
-          <button class="btn primary" id="btnGenerateSdf" type="button">▶ Generate SDF</button>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="sdfGhostHint" class="inline-hint" style="display:none;"></span>
+            <button class="btn primary" id="btnGenerateSdf" type="button">▶ Generate SDF</button>
+          </div>
         </div>
         <div id="sdfResultBox" class="result-box" style="display:none;"></div>
+        <div class="code-bar" style="margin-top:12px;">
+          <code id="sdfQuickHint">/nuc sdf gyroid 16</code>
+          <button class="btn xs" id="btnCopySdfQuickHint" type="button">Copy</button>
+        </div>
+        <div class="rh-meta" style="font-size:10.5px;margin-top:5px;">Supports block, ramp (a,b,c), weighted (a:3,b:1), #hex, or JSON</div>
       </div>
     </section>
 
@@ -1532,12 +1690,11 @@
           <label class="checkbox-row"><input id="shapeHollowCheck" type="checkbox"> Hollow shell</label>
           <label class="checkbox-row"><input id="shapeGhostCheck" type="checkbox" checked> Spawn 3D Ghost Preview</label>
         </div>
-        <button class="btn violet" id="btnGenerateShape" type="button">◇ Generate Shape</button>
-        <div id="shapeResultBox" class="result-box" style="display:none;"></div>
-        <div class="code-bar" style="margin-top:12px;">
-          <code id="sdfQuickHint">/nuc sdf gyroid 16</code>
-          <span style="color:var(--text-2);font-size:10px;">Supports block, ramp (a,b,c), weighted (a:3,b:1), #hex, or JSON</span>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button class="btn violet" id="btnGenerateShape" type="button">◇ Generate Shape</button>
+          <span id="shapeGhostHint" class="inline-hint" style="display:none;"></span>
         </div>
+        <div id="shapeResultBox" class="result-box" style="display:none;"></div>
       </div>
     </section>
   </div>
@@ -1704,8 +1861,12 @@
         <div class="ctrl-group">
           <div class="ctrl-label">In-Game Multi-Bit Bus Routing</div>
           <div class="code-bar">
-            <code>/nuc bus &lt;bits&gt; [equalize]</code>
-            <button class="btn xs" data-copy-text="/nuc bus 8 equalize" type="button">Copy 8b</button>
+            <code>/nuc bus wand</code>
+            <button class="btn xs" data-copy-text="/nuc bus wand" type="button">Copy</button>
+          </div>
+          <div class="code-bar">
+            <code>/nuc bus go</code>
+            <button class="btn xs" data-copy-text="/nuc bus go" type="button">Copy</button>
           </div>
           <div style="font-size:11.5px;color:var(--text-1);line-height:1.45;">
             Select source &amp; destination port anchors in-game, then route equalized parallel redstone lanes with automated repeater delay matching and inline DRC checks.
@@ -1767,6 +1928,11 @@
     activeWorkspace: 'sim',
     coreCaps: null,
     coreLoaded: false,
+    coreLoading: false,
+    coreError: false,
+    fuzzSupported: null,
+    evolveSupported: null,
+    sdfExprDirty: false,
     sdfCategory: 'all',
     selectedPreset: null,
     voxFile: null,
@@ -1812,13 +1978,30 @@
     const rail = $('toastRail');
     const el = document.createElement('div');
     el.className = 'toast' + (kind ? ' ' + kind : '');
-    el.textContent = msg;
-    rail.appendChild(el);
-    setTimeout(() => {
+    if (kind) el.dataset.kind = kind;
+    const textSpan = document.createElement('span');
+    textSpan.className = 'toast-text';
+    textSpan.textContent = msg;
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'toast-close';
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Dismiss notification');
+    closeBtn.textContent = '×';
+    const dismiss = () => {
+      if (!el.parentNode) return;
       el.style.opacity = '0';
-      el.style.transition = 'opacity 0.2s';
-      setTimeout(() => el.remove(), 220);
-    }, 3200);
+      el.style.transition = 'opacity 0.16s';
+      setTimeout(() => el.remove(), 180);
+    };
+    closeBtn.addEventListener('click', dismiss);
+    el.appendChild(textSpan);
+    el.appendChild(closeBtn);
+    rail.appendChild(el);
+    setTimeout(dismiss, 3600);
+  }
+
+  function clearErrorToasts() {
+    document.querySelectorAll('#toastRail .toast.err').forEach((el) => el.remove());
   }
 
   function formatNum(n) {
@@ -1873,17 +2056,22 @@
       headers['Content-Type'] = 'application/json';
     }
     const res = await fetch(path, Object.assign({}, opts || {}, { headers, cache: 'no-store' }));
-    if (res.status === 403) {
+    if (res.status === 401 || res.status === 403) {
       state.authFailed = true;
       updateConnectionUi();
-      throw new Error('HTTP 403 Forbidden — enter Bearer token');
+      updateCoreStatusPill();
+      const err = new Error('HTTP ' + res.status + ' — enter Bearer token');
+      err.status = res.status;
+      throw err;
     }
     state.authFailed = false;
     const ct = res.headers.get('content-type') || '';
     const payload = ct.includes('application/json') ? await res.json() : await res.text();
     if (!res.ok) {
       const msg = (payload && typeof payload === 'object' && payload.error) ? payload.error : ('HTTP ' + res.status);
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
     }
     return payload;
   }
@@ -1920,6 +2108,41 @@
     } catch (_) {}
   }
 
+  function updateCoreStatusPill() {
+    const pill = $('coreStatusPill');
+    const authBannerSdf = $('coreAuthBannerSdf');
+    const offlineBannerSdf = $('coreOfflineBannerSdf');
+    if (!pill) return;
+
+    if (state.authFailed) {
+      pill.className = 'pill warn';
+      pill.textContent = 'auth needed';
+      if (authBannerSdf) authBannerSdf.style.display = 'flex';
+      if (offlineBannerSdf) offlineBannerSdf.style.display = 'none';
+      return;
+    }
+    if (authBannerSdf) authBannerSdf.style.display = 'none';
+
+    if (state.coreLoaded && state.coreCaps) {
+      const avail = !!state.coreCaps.available;
+      pill.className = 'pill ' + (avail ? 'ok' : 'warn');
+      pill.textContent = avail ? 'core: ready' : 'core: unavailable';
+      if (offlineBannerSdf) offlineBannerSdf.style.display = avail ? 'none' : 'flex';
+    } else if (state.coreError) {
+      pill.className = 'pill warn';
+      pill.textContent = 'core: offline';
+      if (offlineBannerSdf) offlineBannerSdf.style.display = 'flex';
+    } else if (state.health && state.health.nativeLoaded === false) {
+      pill.className = 'pill warn';
+      pill.textContent = 'core: unloaded';
+      if (offlineBannerSdf) offlineBannerSdf.style.display = 'flex';
+    } else {
+      pill.className = 'pill';
+      pill.textContent = 'core: checking…';
+      if (offlineBannerSdf) offlineBannerSdf.style.display = 'none';
+    }
+  }
+
   function updateConnectionUi(errMsg) {
     const connPill = $('connPill');
     const authBanner = $('authBanner');
@@ -1930,6 +2153,7 @@
       connPill.innerHTML = '<span class="dot"></span>Auth Required';
       authBanner.style.display = 'flex';
       errBanner.style.display = 'none';
+      updateCoreStatusPill();
       return;
     }
     authBanner.style.display = 'none';
@@ -1938,11 +2162,9 @@
       connPill.className = 'pill ok';
       connPill.innerHTML = '<span class="dot pulse"></span>LIVE';
       $('verPill').textContent = 'v' + (state.health.version || '?');
-      const nat = $('nativePill');
-      nat.textContent = state.health.nativeLoaded ? 'native: loaded' : 'native: unloaded';
-      nat.className = 'pill ' + (state.health.nativeLoaded ? 'cyan' : 'warn');
       $('regionCountPill').textContent = state.regions.length + ' region' + (state.regions.length === 1 ? '' : 's');
       errBanner.style.display = 'none';
+      updateCoreStatusPill();
     } else {
       connPill.className = 'pill err';
       connPill.innerHTML = '<span class="dot"></span>Offline';
@@ -1950,6 +2172,7 @@
         $('errBannerMsg').textContent = errMsg;
         errBanner.style.display = 'flex';
       }
+      updateCoreStatusPill();
     }
   }
 
@@ -1971,6 +2194,7 @@
     }
     state.inFlight = true;
     state.pollTick++;
+    const wasAuthFailed = state.authFailed;
     try {
       const [health, regionsRes] = await Promise.all([
         apiFetch('/api/v1/health'),
@@ -1980,6 +2204,13 @@
       state.regions = Array.isArray(regionsRes.regions) ? regionsRes.regions : [];
       state.connected = true;
       updateConnectionUi();
+
+      if (wasAuthFailed || !state.coreLoaded) {
+        if (!state.coreLoading) {
+          state.coreLoaded = false;
+          loadCoreCapabilities();
+        }
+      }
 
       // Record rolling telemetry history for every region
       for (const r of state.regions) {
@@ -2007,12 +2238,18 @@
 
       if (state.selectedRegion) {
         const cur = state.regions.find((r) => r.name === state.selectedRegion);
-        const needFuzz = forceReports || (cur && cur.fuzzRunning)
-          || (state.wasFuzzRunning[state.selectedRegion] && cur && !cur.fuzzRunning)
-          || (state.pollTick % 4 === 0);
-        const needEvolve = forceReports || (cur && cur.evolveRunning)
-          || (state.wasEvolveRunning[state.selectedRegion] && cur && !cur.evolveRunning)
-          || (state.pollTick % 4 === 0);
+        const regionHasFuzz = !!(cur && cur.fuzzRunning !== undefined);
+        const regionHasEvolve = !!(cur && cur.evolveRunning !== undefined);
+        const needFuzz = regionHasFuzz && state.fuzzSupported !== false && (
+          forceReports || cur.fuzzRunning
+          || (state.wasFuzzRunning[state.selectedRegion] && !cur.fuzzRunning)
+          || (state.pollTick % 4 === 0)
+        );
+        const needEvolve = regionHasEvolve && state.evolveSupported !== false && (
+          forceReports || cur.evolveRunning
+          || (state.wasEvolveRunning[state.selectedRegion] && !cur.evolveRunning)
+          || (state.pollTick % 4 === 0)
+        );
 
         if (cur) {
           state.wasFuzzRunning[cur.name] = !!cur.fuzzRunning;
@@ -2025,15 +2262,21 @@
         if (needFuzz) {
           tasks.push(
             apiFetch(regionUrl(state.selectedRegion, 'fuzz')).then((f) => {
+              state.fuzzSupported = true;
               state.fuzzByRegion[state.selectedRegion] = f;
-            }).catch(() => {})
+            }).catch((e) => {
+              if (e && e.status === 404) state.fuzzSupported = false;
+            })
           );
         }
         if (needEvolve) {
           tasks.push(
             apiFetch(regionUrl(state.selectedRegion, 'evolve')).then((ev) => {
+              state.evolveSupported = true;
               state.evolveByRegion[state.selectedRegion] = ev;
-            }).catch(() => {})
+            }).catch((e) => {
+              if (e && e.status === 404) state.evolveSupported = false;
+            })
           );
         }
         await Promise.all(tasks);
@@ -2973,7 +3216,13 @@
       state.token = $('tokenInput').value.trim();
       try { localStorage.setItem(STORAGE_TOKEN_KEY, state.token); } catch (_) {}
       state.authFailed = false;
+      state.coreLoaded = false;
+      state.coreError = false;
+      state.fuzzSupported = null;
+      state.evolveSupported = null;
+      updateCoreStatusPill();
       pollOnce(true);
+      loadCoreCapabilities();
     });
     $('tokenInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') $('connectBtn').click();
@@ -3203,8 +3452,86 @@
     el.textContent = text;
   }
 
+  function formatElapsedMs(raw) {
+    if (raw == null || raw === '') return '—';
+    const n = Number(raw);
+    if (!isFinite(n)) return '—';
+    return n.toFixed(1) + ' ms';
+  }
+
+  function renderGridResult(elId, data, opts) {
+    const el = $(elId);
+    if (!el) return;
+    if (!data || typeof data !== 'object') {
+      showResult(elId, String(data || 'Done'), true);
+      return;
+    }
+    const o = opts || {};
+    const blocks = data.blocks != null ? Number(data.blocks)
+      : (data.nonAirBlocks != null ? Number(data.nonAirBlocks) : null);
+    const dims = Array.isArray(data.size) && data.size.length >= 3
+      ? (data.size[0] + '×' + data.size[1] + '×' + data.size[2])
+      : '—';
+    const palette = data.paletteCount != null ? data.paletteCount
+      : (data.paletteSize != null ? data.paletteSize : null);
+    const elapsedRaw = data.elapsedMs != null ? data.elapsedMs
+      : (data.elapsed_ms != null ? data.elapsed_ms : (data.meta && data.meta.elapsedMs));
+    const elapsedStr = formatElapsedMs(elapsedRaw);
+    const ghostOn = Boolean(data.ghostStarted || data.ghostSpawned);
+    const targetPlayer = String(data.player || o.player || '').trim();
+    const ghostRequested = o.ghostRequested !== false;
+
+    let ghostCls = '';
+    let ghostText = '';
+    if (ghostOn) {
+      ghostCls = 'ok';
+      ghostText = 'Spawned' + (targetPlayer ? (' for ' + targetPlayer) : '');
+    } else if (ghostRequested && !targetPlayer) {
+      ghostCls = 'warn';
+      ghostText = 'Preview skipped — enter Target Player above to spawn in-game';
+    } else if (!ghostRequested) {
+      ghostCls = '';
+      ghostText = 'Preview disabled';
+    } else {
+      ghostCls = 'warn';
+      ghostText = 'Not spawned' + (targetPlayer ? (' (' + targetPlayer + ' offline?)') : '');
+    }
+
+    el.style.display = 'block';
+    el.className = 'result-box card ok';
+    el.innerHTML =
+      '<div class="result-metrics">' +
+        '<div class="rm-tile"><div class="rm-label">Blocks</div><div class="rm-val">' + esc(blocks != null && isFinite(blocks) ? formatNum(blocks) : '—') + '</div></div>' +
+        '<div class="rm-tile"><div class="rm-label">Dimensions</div><div class="rm-val">' + esc(dims) + '</div></div>' +
+        '<div class="rm-tile"><div class="rm-label">Palette</div><div class="rm-val">' + esc(palette != null ? String(palette) : '—') + '</div></div>' +
+        '<div class="rm-tile"><div class="rm-label">Time</div><div class="rm-val">' + esc(elapsedStr) + '</div></div>' +
+      '</div>' +
+      '<div class="rm-ghost">' +
+        '<span style="color:var(--text-2);">Ghost Status</span>' +
+        '<span class="pill ' + ghostCls + '">' + esc(ghostText) + '</span>' +
+      '</div>' +
+      '<details class="raw-json"><summary>Raw JSON</summary><pre>' + esc(JSON.stringify(data, null, 2)) + '</pre></details>';
+  }
+
+  function updateGhostHints() {
+    const hasPlayer = !!getTargetPlayer();
+    const sdfHint = $('sdfGhostHint');
+    if (sdfHint) {
+      const show = $('sdfGhostCheck').checked && !hasPlayer;
+      sdfHint.style.display = show ? 'inline' : 'none';
+      sdfHint.textContent = show ? 'Enter Target Player above to spawn in-game' : '';
+    }
+    const shapeHint = $('shapeGhostHint');
+    if (shapeHint) {
+      const show = $('shapeGhostCheck').checked && !hasPlayer;
+      shapeHint.style.display = show ? 'inline' : 'none';
+      shapeHint.textContent = show ? 'Enter Target Player above to spawn in-game' : '';
+    }
+  }
+
   function switchWorkspace(ws) {
     state.activeWorkspace = ws;
+    clearErrorToasts();
     document.querySelectorAll('#wsTabs .ws-tab').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-ws') === ws);
     });
@@ -3219,33 +3546,39 @@
       if (r) {
         setTimeout(() => { drawSparkline(r.name); renderProbes(); }, 20);
       }
-    } else if (!state.coreLoaded) {
+    } else if (!state.coreLoaded && !state.coreLoading) {
       loadCoreCapabilities();
     }
     syncCoreRegionSelects();
   }
 
   async function loadCoreCapabilities() {
-    const pill = $('coreStatusPill');
+    if (state.coreLoading) return;
+    state.coreLoading = true;
     try {
       const caps = await apiFetch('/api/v1/core/capabilities');
       state.coreCaps = Object.assign({}, DEFAULT_CORE_CAPS, caps || {});
       state.coreLoaded = true;
-      const avail = !!state.coreCaps.available;
-      pill.className = 'pill ' + (avail ? 'ok' : 'warn');
-      pill.textContent = avail ? 'core: ready' : 'core: unavailable';
-      $('coreOfflineBannerSdf').style.display = avail ? 'none' : 'flex';
-    } catch (_) {
-      state.coreCaps = DEFAULT_CORE_CAPS;
-      state.coreLoaded = true;
-      pill.className = 'pill warn';
-      pill.textContent = 'core: offline';
-      $('coreOfflineBannerSdf').style.display = 'flex';
+      state.coreError = false;
+      updateCoreStatusPill();
+      renderCoreCapabilities(true);
+    } catch (err) {
+      state.coreLoaded = false;
+      if (err && (err.status === 401 || err.status === 403)) {
+        state.authFailed = true;
+        state.coreError = false;
+      } else {
+        state.coreError = true;
+      }
+      if (!state.coreCaps) state.coreCaps = DEFAULT_CORE_CAPS;
+      updateCoreStatusPill();
+      renderCoreCapabilities(false);
+    } finally {
+      state.coreLoading = false;
     }
-    renderCoreCapabilities();
   }
 
-  function renderCoreCapabilities() {
+  function renderCoreCapabilities(fromServer) {
     const caps = state.coreCaps || DEFAULT_CORE_CAPS;
     const presets = Array.isArray(caps.presets) && caps.presets.length ? caps.presets : DEFAULT_CORE_CAPS.presets;
     const palettes = Array.isArray(caps.palettes) && caps.palettes.length ? caps.palettes : DEFAULT_CORE_CAPS.palettes;
@@ -3267,12 +3600,15 @@
     catBar.querySelectorAll('[data-sdf-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.sdfCategory = btn.getAttribute('data-sdf-cat');
-        renderCoreCapabilities();
+        renderCoreCapabilities(false);
       });
     });
 
-    if (!state.selectedPreset || !presets.some((p) => p.name === state.selectedPreset)) {
+    const curPresetObj = presets.find((p) => p.name === state.selectedPreset);
+    if (!curPresetObj) {
       selectSdfPreset(presets[0], false);
+    } else if (fromServer && !state.sdfExprDirty) {
+      selectSdfPreset(curPresetObj, false);
     }
 
     // Preset Cards
@@ -3325,6 +3661,7 @@
 
   function selectSdfPreset(preset, reRenderCards) {
     state.selectedPreset = preset.name;
+    state.sdfExprDirty = false;
     $('sdfSelectedPresetPill').textContent = 'preset: ' + preset.name;
     $('sdfExprInput').value = preset.expr || '';
     const rad = preset.defaultRadius || 16;
@@ -3374,8 +3711,9 @@
         method: 'POST',
         body: JSON.stringify({ expr, preset: state.selectedPreset || '', radius, material, player, ghost })
       });
-      showResult('sdfResultBox', JSON.stringify(res, null, 2), true);
-      toast('SDF generated' + (ghost && player ? (' → ghost spawned for ' + player) : ''), 'ok');
+      renderGridResult('sdfResultBox', res, { ghostRequested: ghost, player });
+      const ghostOn = Boolean(res && (res.ghostStarted || res.ghostSpawned));
+      toast('SDF generated' + (ghostOn && player ? (' → ghost spawned for ' + player) : ''), 'ok');
     } catch (e) {
       showResult('sdfResultBox', e.message, false);
       toast('SDF error: ' + e.message, 'err');
@@ -3399,8 +3737,9 @@
         method: 'POST',
         body: JSON.stringify({ shape, radius, height, hollow, material, player, ghost })
       });
-      showResult('shapeResultBox', JSON.stringify(res, null, 2), true);
-      toast('Shape ' + shape + ' generated', 'ok');
+      renderGridResult('shapeResultBox', res, { ghostRequested: ghost, player });
+      const ghostOn = Boolean(res && (res.ghostStarted || res.ghostSpawned));
+      toast('Shape ' + shape + ' generated' + (ghostOn && player ? (' → ghost spawned for ' + player) : ''), 'ok');
     } catch (e) {
       showResult('shapeResultBox', e.message, false);
       toast('Shape error: ' + e.message, 'err');
@@ -3458,9 +3797,14 @@
         const msg = (payload && typeof payload === 'object' && payload.error) ? payload.error : ('HTTP ' + res.status);
         throw new Error(msg);
       }
-      showResult('voxResultBox', typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2), true);
+      if (typeof payload === 'string') {
+        showResult('voxResultBox', payload, true);
+      } else {
+        renderGridResult('voxResultBox', payload, { ghostRequested: !!player, player });
+      }
+      const ghostOn = typeof payload === 'object' && payload && Boolean(payload.ghostStarted || payload.ghostSpawned);
       $('voxUploadStatus').textContent = 'Voxelized ' + state.voxFile.name + ' successfully.';
-      toast('3D model voxelized' + (player ? (' → ghost spawned for ' + player) : ''), 'ok');
+      toast('3D model voxelized' + (ghostOn && player ? (' → ghost spawned for ' + player) : ''), 'ok');
     } catch (e) {
       showResult('voxResultBox', e.message, false);
       $('voxUploadStatus').textContent = 'Voxelization failed.';
@@ -3519,6 +3863,7 @@
       });
       const entries = (res && (res.entries || res.stops || res.blocks || res.gradient)) || [];
       const strip = $('palSwatchStrip');
+      strip.dataset.count = String(entries.length);
       const blockIds = [];
       strip.innerHTML = entries.map((e) => {
         const block = typeof e === 'string' ? e : (e.block || e.id || e.name || 'minecraft:stone');
@@ -3593,17 +3938,20 @@
       const mode = String(c.mode || '1d').toLowerCase();
       const is2d = mode === '2d' || (Array.isArray(c.vectors) && c.vectors.length >= 2);
       const cov = c.coveragePct != null ? Number(c.coveragePct) : (Number(c.coverage || 0) <= 1 ? Number(c.coverage || 0) * 100 : Number(c.coverage || 0));
+      const covPct = Math.round(cov);
       const curUnits = Array.isArray(c.currentUnits) ? c.currentUnits : (Array.isArray(c.current_units) ? c.current_units : []);
       const u0 = Number(curUnits[0]) || 8;
       const u1 = Number(curUnits[1]) || 4;
       const vecText = Array.isArray(c.vectors) ? c.vectors.map((v) => '[' + v.join(',') + ']').join(' ') : '—';
-      const label = c.label || (mode.toUpperCase() + ' repeat · ' + cov.toFixed(0) + '%');
+      const label = c.label
+        ? String(c.label).replace(/\d+(?:\.\d+)?%/, covPct + '%')
+        : (mode.toUpperCase() + ' repeat · ' + covPct + '%');
       return '<div class="stack-card" data-stack-idx="' + idx + '">' +
         '<div class="stack-card-head">' +
           '<div><span class="tag t2" style="margin-right:6px;">#' + idx + ' ' + esc(mode.toUpperCase()) + '</span><strong>' + esc(label) + '</strong></div>' +
-          '<span class="tag ok">' + cov.toFixed(0) + '%</span>' +
+          '<span class="tag ok">' + covPct + '%</span>' +
         '</div>' +
-        '<div class="holdup-track" style="margin:0;"><div class="holdup-fill" style="width:' + Math.max(0, Math.min(100, cov)).toFixed(1) + '%;background:var(--cyan);"></div></div>' +
+        '<div class="holdup-track" style="margin:0;"><div class="holdup-fill" style="width:' + Math.max(0, Math.min(100, covPct)) + '%;background:var(--cyan);"></div></div>' +
         '<div class="rh-meta" style="font-size:11px;">vectors: ' + esc(vecText) + (curUnits.length ? (' · current: ' + esc(curUnits.join('×'))) : '') + '</div>' +
         '<div class="stack-controls">' +
           '<input type="range" min="1" max="64" value="' + Math.min(64, u0) + '" data-stack-slider="' + idx + '">' +
@@ -3650,6 +3998,30 @@
     }
   }
 
+  function extractDrcPos(iss) {
+    if (!iss || typeof iss !== 'object') return [0, 0, 0];
+    if (Array.isArray(iss.at) && iss.at.length >= 3) return [iss.at[0], iss.at[1], iss.at[2]];
+    if (Array.isArray(iss.pos) && iss.pos.length >= 3) return [iss.pos[0], iss.pos[1], iss.pos[2]];
+    if (Array.isArray(iss.position) && iss.position.length >= 3) return [iss.position[0], iss.position[1], iss.position[2]];
+    if (Array.isArray(iss.diodes) && iss.diodes.length > 0 && Array.isArray(iss.diodes[0]) && iss.diodes[0].length >= 3) {
+      return [iss.diodes[0][0], iss.diodes[0][1], iss.diodes[0][2]];
+    }
+    return [iss.x || 0, iss.y || 0, iss.z || 0];
+  }
+
+  function formatDrcDetail(iss, kind) {
+    if (!iss || typeof iss !== 'object') return String(kind || 'violation').replace(/_/g, ' ');
+    const explicit = iss.detail || iss.message || iss.msg || iss.description;
+    if (explicit) return String(explicit);
+    const parts = [];
+    if (iss.block) parts.push(shortBlock(iss.block));
+    if (iss.distance != null && iss.distance !== '') parts.push('signal distance ' + iss.distance);
+    if (Array.isArray(iss.diodes) && iss.diodes.length > 0) {
+      parts.push(iss.diodes.length + ' diode' + (iss.diodes.length === 1 ? '' : 's') + ' in cycle');
+    }
+    return parts.length > 0 ? parts.join(' · ') : String(kind || 'violation').replace(/_/g, ' ');
+  }
+
   async function runCoreDrc() {
     const region = $('drcRegionSelect').value;
     if (!region) { toast('Select a bound region first', 'warn'); return; }
@@ -3663,8 +4035,9 @@
       });
       const issues = Array.isArray(res) ? res : (res.issues || res.violations || res.items || []);
       const count = (res && typeof res.count === 'number') ? res.count : issues.length;
-      const elapsed = (res && (res.elapsedMs != null ? res.elapsedMs : res.elapsed_ms)) || 0;
-      $('drcMeta').textContent = 'Last scan on ' + region + (elapsed ? (' · ' + elapsed + 'ms') : '');
+      const elapsed = res ? (res.elapsedMs != null ? res.elapsedMs : res.elapsed_ms) : null;
+      const elapsedLabel = formatElapsedMs(elapsed);
+      $('drcMeta').textContent = 'Last scan on ' + region + (elapsedLabel !== '—' ? (' · ' + elapsedLabel) : '');
       if (count === 0 && issues.length === 0) {
         pill.className = 'pill ok';
         pill.textContent = '0 issues · CLEAN';
@@ -3676,12 +4049,12 @@
       let html = '<div class="tbl-wrap"><table><thead><tr><th>Rule</th><th>Pos (x, y, z)</th><th>Detail</th><th>Teleport</th></tr></thead><tbody>';
       for (const iss of issues) {
         const kind = iss.kind || iss.rule || iss.code || iss.type || 'violation';
-        const pos = Array.isArray(iss.pos) ? iss.pos : [iss.x || 0, iss.y || 0, iss.z || 0];
-        const detail = iss.detail || iss.message || iss.msg || iss.description || '';
+        const pos = extractDrcPos(iss);
+        const detail = formatDrcDetail(iss, kind);
         const tp = '/tp @s ' + pos[0] + ' ' + pos[1] + ' ' + pos[2];
         html += '<tr>' +
           '<td><span class="tag err">' + esc(kind) + '</span></td>' +
-          '<td>' + pos[0] + ', ' + pos[1] + ', ' + pos[2] + '</td>' +
+          '<td>' + esc(pos[0]) + ', ' + esc(pos[1]) + ', ' + esc(pos[2]) + '</td>' +
           '<td style="white-space:normal;color:var(--text-1);">' + esc(detail) + '</td>' +
           '<td><button class="btn xs" data-copy-tp="' + esc(tp) + '" type="button">Copy /tp</button></td>' +
         '</tr>';
@@ -3704,7 +4077,14 @@
     try { $('corePlayerInput').value = localStorage.getItem(STORAGE_PLAYER_KEY) || ''; } catch (_) {}
     $('corePlayerInput').addEventListener('input', () => {
       try { localStorage.setItem(STORAGE_PLAYER_KEY, $('corePlayerInput').value.trim()); } catch (_) {}
+      updateGhostHints();
     });
+    $('sdfGhostCheck').addEventListener('change', updateGhostHints);
+    $('shapeGhostCheck').addEventListener('change', updateGhostHints);
+    $('sdfExprInput').addEventListener('input', () => { state.sdfExprDirty = true; });
+    $('sdfMaterialInput').addEventListener('input', () => { state.sdfExprDirty = true; });
+    $('btnCopySdfQuickHint').addEventListener('click', () => copyText($('sdfQuickHint').textContent));
+    updateGhostHints();
 
     // Workspace tabs
     document.querySelectorAll('#wsTabs .ws-tab').forEach((btn) => {
@@ -3789,7 +4169,7 @@
     });
 
     // Seed Studio defaults immediately and fetch live capabilities
-    renderCoreCapabilities();
+    renderCoreCapabilities(false);
     loadCoreCapabilities();
   }
 

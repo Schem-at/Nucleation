@@ -264,6 +264,16 @@ public final class NucleationHudManager {
         player.sendOverlayMessage(dock.build(NucleationPackServer.hasPackLoaded(player.getUUID())));
     }
 
+    private static final int REGION_NAME_MAX_CHARS = 14;
+    private static final int REGION_NAME_MAX_PX = 105;
+
+    private static String clampRegionName(String name) {
+        if (name == null || name.length() <= REGION_NAME_MAX_CHARS) {
+            return name == null ? "" : name;
+        }
+        return name.substring(0, REGION_NAME_MAX_CHARS - 1) + "…";
+    }
+
     /** Shows a sleek cyan speed-gauge glass toast (G4mespeed hotkeys / `/nuc tps`). */
     public static void showSpeedToast(ServerPlayer player, String regionName, double tps, double rate, boolean paused) {
         int accent = paused ? HudKit.AMBER : (rate < 1.0 ? HudKit.CYAN : (rate > 1.0 ? HudKit.VIOLET : HudKit.EMERALD));
@@ -278,7 +288,7 @@ public final class NucleationHudManager {
                 .pill(accent)
                     .icon(icon, accent, "⚡")
                     .gap(3)
-                    .truncatedText(regionName, 44, HudKit.WHITE, true)
+                    .truncatedText(clampRegionName(regionName), REGION_NAME_MAX_PX, HudKit.WHITE, true)
                     .gap(5)
                     .text(RegionEngine.formatTps(tps), accent, true)
                     .text(" TPS", HudKit.MUTED, false)
@@ -314,7 +324,7 @@ public final class NucleationHudManager {
                 .pill(rgb)
                     .icon(NucleationHudAssets.ICON_SAVE, rgb, rewound ? "↩" : "💾")
                     .gap(3)
-                    .truncatedText(regionName, 44, HudKit.WHITE, true)
+                    .truncatedText(clampRegionName(regionName), REGION_NAME_MAX_PX, HudKit.WHITE, true)
                     .gap(5)
                     .text(rewound ? "Rewound" : "Saved", rgb, true)
                     .text(" #" + formatCount(tick), HudKit.MUTED, false)
@@ -341,7 +351,7 @@ public final class NucleationHudManager {
                 .pill(rim)
                     .icon(NucleationHudAssets.ICON_CUBE, rim, "▣")
                     .gap(3)
-                    .truncatedText(regionName, 56, HudKit.WHITE, true)
+                    .truncatedText(clampRegionName(regionName), REGION_NAME_MAX_PX, HudKit.WHITE, true)
                     .gap(5)
                     .text(sx + "x" + sy + "x" + sz, HudKit.MUTED, false)
                 .done()
@@ -587,7 +597,7 @@ public final class NucleationHudManager {
             var core = dock.pill(rimRgb)
                     .icon(iconGlyph, iconRgb, iconPlain)
                     .gap(3)
-                    .truncatedText(r.getName(), 48, HudKit.WHITE, true)
+                    .truncatedText(clampRegionName(r.getName()), REGION_NAME_MAX_PX, HudKit.WHITE, true)
                     .gap(5)
                     .text(valText, valRgb, true)
                     .text(subText, HudKit.MUTED, false);
@@ -877,7 +887,7 @@ public final class NucleationHudManager {
             var p1 = row1.pill(rimRgb)
                     .icon(iconGlyph, iconRgb, iconPlain)
                     .gap(3)
-                    .truncatedText(r.getName(), 56, HudKit.WHITE, true)
+                    .truncatedText(clampRegionName(r.getName()), REGION_NAME_MAX_PX, HudKit.WHITE, true)
                     .gap(5)
                     .text(valText, valRgb, true)
                     .text(subText, HudKit.MUTED, false);
@@ -1127,15 +1137,15 @@ public final class NucleationHudManager {
                     .append(Component.literal("  ·  t#" + formatCount(stats.totalTicks())).withStyle(ChatFormatting.GRAY));
         } else if (r.isPaused()) {
             progress = 1.0f;
-            barColor = BossEvent.BossBarColor.WHITE;
+            barColor = BossEvent.BossBarColor.YELLOW;
             title.append(Component.literal("⏸ Paused").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
-                    .append(Component.literal("  ·  t#" + formatCount(stats.totalTicks())).withStyle(ChatFormatting.GRAY));
+                    .append(Component.literal("  │  t#" + formatCount(stats.totalTicks())).withStyle(ChatFormatting.WHITE));
             if (r.isBreakpointArmed()) {
-                title.append(Component.literal("  ·  🎯 " + r.getBreakpointSummary())
-                        .withStyle(ChatFormatting.GOLD));
+                title.append(Component.literal("  │  🎯 " + r.getBreakpointSummary())
+                        .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
             } else if (r.isCachedHistoryRecording()) {
-                title.append(Component.literal("  ·  ● Rec " + r.getCachedHistoryFrames())
-                        .withStyle(ChatFormatting.RED));
+                title.append(Component.literal("  │  ● Rec " + r.getCachedHistoryFrames())
+                        .withStyle(ChatFormatting.RED, ChatFormatting.BOLD));
             }
         } else {
             double target = r.getTargetTps();
@@ -1157,30 +1167,31 @@ public final class NucleationHudManager {
                 title.append(Component.literal(RegionEngine.formatTps(actual) + " TPS").withStyle(hc, ChatFormatting.BOLD));
                 if (Math.abs(r.getRate() - 1.0) > 1e-3) {
                     title.append(Component.literal(" (" + RegionEngine.formatRate(r.getRate()) + ")")
-                            .withStyle(ChatFormatting.GRAY));
+                            .withStyle(ChatFormatting.WHITE));
                 }
-                title.append(Component.literal("  ·  t#" + formatCount(stats.totalTicks())).withStyle(ChatFormatting.GRAY));
+                title.append(Component.literal("  │  t#" + formatCount(stats.totalTicks())).withStyle(ChatFormatting.WHITE));
             } else {
                 title.append(Component.literal(String.format(
                         Locale.ROOT, "%s / %s TPS (%.0f%%)",
                         RegionEngine.formatTps(actual), RegionEngine.formatTps(target), pct))
                         .withStyle(hc, ChatFormatting.BOLD))
                         .append(Component.literal(String.format(
-                                Locale.ROOT, "  ·  sim %.1fms · flush %.1fms",
-                                r.getAvgSimMs(), r.getAvgFlushMs())).withStyle(ChatFormatting.YELLOW));
+                                Locale.ROOT, "  │  sim %.1fms · flush %.1fms",
+                                r.getAvgSimMs(), r.getAvgFlushMs())).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
             }
             if (r.isBreakpointArmed()) {
-                title.append(Component.literal("  ·  🎯 " + r.getBreakpointSummary())
-                        .withStyle(ChatFormatting.GOLD));
+                title.append(Component.literal("  │  🎯 " + r.getBreakpointSummary())
+                        .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
             } else if (r.isCachedHistoryRecording()) {
-                title.append(Component.literal("  ·  ● Rec " + r.getCachedHistoryFrames())
-                        .withStyle(ChatFormatting.RED));
+                title.append(Component.literal("  │  ● Rec " + r.getCachedHistoryFrames())
+                        .withStyle(ChatFormatting.RED, ChatFormatting.BOLD));
             }
         }
 
         if (st.bossBar == null) {
             st.bossBar = new ServerBossEvent(
                     UUID.randomUUID(), title, barColor, BossEvent.BossBarOverlay.PROGRESS);
+            st.bossBar.setDarkenScreen(false);
             st.bossBar.setProgress(progress);
             st.bossBar.setVisible(true);
             st.bossBar.addPlayer(player);

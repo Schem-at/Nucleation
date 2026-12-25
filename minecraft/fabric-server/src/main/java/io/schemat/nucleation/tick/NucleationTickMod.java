@@ -65,7 +65,7 @@ public final class NucleationTickMod implements ModInitializer {
             if (!AutoBusWandManager.isAutoBusWand(sp.getMainHandItem())) {
                 return InteractionResult.PASS;
             }
-            AutoBusWandManager.handleLeftClick(sp, (ServerLevel) world, pos);
+            AutoBusWandManager.handleLeftClick(sp, (ServerLevel) world, pos, direction);
             return InteractionResult.SUCCESS;
         });
         UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
@@ -73,7 +73,7 @@ public final class NucleationTickMod implements ModInitializer {
                 return InteractionResult.PASS;
             }
             if (AutoBusWandManager.isAutoBusWand(sp.getMainHandItem())) {
-                AutoBusWandManager.handleRightClick(sp, (ServerLevel) world, hitResult.getBlockPos());
+                AutoBusWandManager.handleRightClick(sp, (ServerLevel) world, hitResult.getBlockPos(), hitResult.getDirection());
                 return InteractionResult.SUCCESS;
             }
             if (!isProbeWand(sp.getMainHandItem())) {

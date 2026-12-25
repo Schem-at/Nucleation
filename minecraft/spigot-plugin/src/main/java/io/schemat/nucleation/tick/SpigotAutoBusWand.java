@@ -8,6 +8,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import net.md_5.bungee.api.ChatColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
@@ -47,6 +49,13 @@ final class SpigotAutoBusWand {
     private static final BlockFace[] HORIZ_FACES = {
             BlockFace.EAST, BlockFace.WEST, BlockFace.SOUTH, BlockFace.NORTH
     };
+    private static final Pattern NO_PATH_PATTERN = Pattern.compile(
+            "NoPath\\s*\\{[^}]*?src:\\s*Pos\\s*\\{\\s*x:\\s*(-?\\d+),\\s*y:\\s*(-?\\d+),\\s*z:\\s*(-?\\d+)\\s*\\}"
+                    + "[^}]*?dst:\\s*Pos\\s*\\{\\s*x:\\s*(-?\\d+),\\s*y:\\s*(-?\\d+),\\s*z:\\s*(-?\\d+)\\s*\\}"
+    );
+    private static final Pattern OUT_OF_BOUNDS_PATTERN = Pattern.compile(
+            "OutOfBounds|outside.*bounds", Pattern.CASE_INSENSITIVE
+    );
 
     private static final class PinEntry {
         final int x;
@@ -119,7 +128,7 @@ final class SpigotAutoBusWand {
     }
 
     static void giveWand(Player player) {
-        ItemStack wand = new ItemStack(Material.BLAZE_ROD);
+        ItemStack wand = new ItemStack(Material.AMETHYST_SHARD);
         ItemMeta meta = wand.getItemMeta();
         if (meta != null) {
             meta.setDisplayName(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Auto-Bus Wand");
@@ -163,6 +172,8 @@ final class SpigotAutoBusWand {
 
         boolean isSource = (action == Action.LEFT_CLICK_BLOCK);
         boolean autoScan = p.isSneaking();
+        boolean snapUp = e.getBlockFace() == BlockFace.UP && !isRedstoneComponent(clicked.getType());
+        Block targetBlock = snapUp ? clicked.getRelative(BlockFace.UP) : clicked;
         World world = clicked.getWorld();
 
         BusSession sess = SESSIONS.computeIfAbsent(p.getUniqueId(), k -> new BusSession());
@@ -177,10 +188,10 @@ final class SpigotAutoBusWand {
         ChatColor color = isSource ? ChatColor.AQUA : ChatColor.GOLD;
 
         if (!autoScan) {
-            if (containsPin(list, clicked.getX(), clicked.getY(), clicked.getZ())) {
+            if (containsPin(list, targetBlock.getX(), targetBlock.getY(), targetBlock.getZ())) {
                 SpigotPlacementManager.sendActionBar(p,
                         ChatColor.YELLOW + prefix + " pin already exists at ("
-                                + clicked.getX() + "," + clicked.getY() + "," + clicked.getZ() + ")");
+                                + targetBlock.getX() + "," + targetBlock.getY() + "," + targetBlock.getZ() + ")");
                 return true;
             }
             if (list.size() >= MAX_BUS_PINS) {
@@ -189,16 +200,17 @@ final class SpigotAutoBusWand {
                 return true;
             }
             int idx = list.size();
-            TextDisplay td = spawnMarker(p, world, clicked.getX(), clicked.getY(), clicked.getZ(), prefix + idx, isSource);
-            list.add(new PinEntry(clicked.getX(), clicked.getY(), clicked.getZ(), td));
+            TextDisplay td = spawnMarker(p, world, targetBlock.getX(), targetBlock.getY(), targetBlock.getZ(), prefix + idx, isSource);
+            list.add(new PinEntry(targetBlock.getX(), targetBlock.getY(), targetBlock.getZ(), td));
             sess.undoStack.push(new PinAction(isSource, 1));
             world.spawnParticle(Particle.DUST,
-                    clicked.getX() + 0.5, clicked.getY() + 1.05, clicked.getZ() + 0.5,
+                    targetBlock.getX() + 0.5, targetBlock.getY() + 0.35, targetBlock.getZ() + 0.5,
                     6, 0.12, 0.12, 0.12, 0.0, isSource ? SRC_DUST : DST_DUST);
             float pitch = Math.min(2.0f, 0.8f + idx * 0.06f);
             SpigotPlacementManager.playSound(p, Sound.BLOCK_NOTE_BLOCK_PLING, 0.6f, pitch);
             SpigotPlacementManager.sendActionBar(p, color + "⚡ " + prefix + idx + ChatColor.GRAY
-                    + " (" + clicked.getX() + "," + clicked.getY() + "," + clicked.getZ() + ")"
+                    + " (" + targetBlock.getX() + "," + targetBlock.getY() + "," + targetBlock.getZ() + ")"
+                    + (snapUp ? " [above floor]" : "")
                     + ChatColor.DARK_GRAY + " · S:" + sess.sources.size() + " D:" + sess.dests.size());
         } else {
             ScanResult scan = autoScanBus(p, clicked);
@@ -206,12 +218,13 @@ final class SpigotAutoBusWand {
             int firstIdx = list.size();
             for (Block b : scan.blocks()) {
                 if (list.size() >= MAX_BUS_PINS) break;
-                if (containsPin(list, b.getX(), b.getY(), b.getZ())) continue;
+                Block pinBlk = snapUp ? b.getRelative(BlockFace.UP) : b;
+                if (containsPin(list, pinBlk.getX(), pinBlk.getY(), pinBlk.getZ())) continue;
                 int idx = list.size();
-                TextDisplay td = spawnMarker(p, world, b.getX(), b.getY(), b.getZ(), prefix + idx, isSource);
-                list.add(new PinEntry(b.getX(), b.getY(), b.getZ(), td));
+                TextDisplay td = spawnMarker(p, world, pinBlk.getX(), pinBlk.getY(), pinBlk.getZ(), prefix + idx, isSource);
+                list.add(new PinEntry(pinBlk.getX(), pinBlk.getY(), pinBlk.getZ(), td));
                 world.spawnParticle(Particle.DUST,
-                        b.getX() + 0.5, b.getY() + 1.05, b.getZ() + 0.5,
+                        pinBlk.getX() + 0.5, pinBlk.getY() + 0.35, pinBlk.getZ() + 0.5,
                         4, 0.1, 0.1, 0.1, 0.0, isSource ? SRC_DUST : DST_DUST);
                 added++;
             }
@@ -326,9 +339,82 @@ final class SpigotAutoBusWand {
         }
     }
 
+    private static boolean isRedstoneComponent(Material m) {
+        if (m == null) return false;
+        return switch (m) {
+            case REDSTONE_WIRE, REPEATER, COMPARATOR, REDSTONE_TORCH, REDSTONE_WALL_TORCH,
+                 LEVER, REDSTONE_LAMP, REDSTONE_BLOCK, TARGET, OBSERVER, DAYLIGHT_DETECTOR,
+                 TRIPWIRE_HOOK, POWERED_RAIL, DETECTOR_RAIL, ACTIVATOR_RAIL,
+                 SCULK_SENSOR, CALIBRATED_SCULK_SENSOR -> true;
+            default -> {
+                String n = m.name();
+                yield n.endsWith("_BUTTON") || n.endsWith("_PRESSURE_PLATE");
+            }
+        };
+    }
+
+    static String formatFriendlyRouteError(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "Could not find a valid redstone wire path between pins — ensure pins are in open air above solid blocks or increase margin.";
+        }
+        Matcher m = NO_PATH_PATTERN.matcher(raw);
+        if (m.find()) {
+            return String.format(Locale.ROOT,
+                    "Could not route wire from (%s,%s,%s) to (%s,%s,%s) — ensure pins are in open air above solid blocks or increase margin (e.g. /nuc route go 16).",
+                    m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6));
+        }
+        if (raw.contains("NoPath")) {
+            return "Could not route wire between pins — ensure pins are in open air above solid blocks or increase margin (e.g. /nuc route go 16).";
+        }
+        if (OUT_OF_BOUNDS_PATTERN.matcher(raw).find()) {
+            return "Pin coordinates fall outside the routing margin — try /nuc route go 16 or move pins closer together.";
+        }
+        if (raw.contains("Blocked") || raw.contains("Occupied")) {
+            return "One or more pins are inside a solid block — place pins in open air directly above solid floor blocks.";
+        }
+        return raw;
+    }
+
     // -------------------------------------------------------------------------
-    // /nuc route <wand|go|clear|undo|list|swap>
+    // /nuc route <wand|pin|go|clear|undo|list|swap>
     // -------------------------------------------------------------------------
+
+    static void cmdPin(Player player, boolean isSource, int x, int y, int z) {
+        World world = player.getWorld();
+        BusSession sess = SESSIONS.computeIfAbsent(player.getUniqueId(), k -> new BusSession());
+        if (sess.worldName != null && !sess.worldName.equals(world.getName())) {
+            sess.clearAll();
+            player.sendMessage(ChatColor.YELLOW + "[Nucleation] Switched worlds — cleared previous Auto-Bus pins.");
+        }
+        sess.worldName = world.getName();
+
+        List<PinEntry> list = isSource ? sess.sources : sess.dests;
+        String prefix = isSource ? "S" : "D";
+        ChatColor color = isSource ? ChatColor.AQUA : ChatColor.GOLD;
+
+        if (containsPin(list, x, y, z)) {
+            player.sendMessage(ChatColor.YELLOW + "[Nucleation] " + prefix + " pin already exists at ("
+                    + x + "," + y + "," + z + ").");
+            return;
+        }
+        if (list.size() >= MAX_BUS_PINS) {
+            player.sendMessage(ChatColor.RED + "[Nucleation] Max " + MAX_BUS_PINS + " " + prefix + " pins reached.");
+            return;
+        }
+        int idx = list.size();
+        TextDisplay td = spawnMarker(player, world, x, y, z, prefix + idx, isSource);
+        list.add(new PinEntry(x, y, z, td));
+        sess.undoStack.push(new PinAction(isSource, 1));
+        world.spawnParticle(Particle.DUST,
+                x + 0.5, y + 0.35, z + 0.5,
+                6, 0.12, 0.12, 0.12, 0.0, isSource ? SRC_DUST : DST_DUST);
+        float pitch = Math.min(2.0f, 0.8f + idx * 0.06f);
+        SpigotPlacementManager.playSound(player, Sound.BLOCK_NOTE_BLOCK_PLING, 0.6f, pitch);
+        String msg = color + "⚡ " + prefix + idx + ChatColor.GRAY + " (" + x + "," + y + "," + z + ")"
+                + ChatColor.DARK_GRAY + " · S:" + sess.sources.size() + " D:" + sess.dests.size();
+        SpigotPlacementManager.sendActionBar(player, msg);
+        player.sendMessage(ChatColor.AQUA + "[Nucleation] " + msg);
+    }
 
     static void cmdClear(Player player) {
         BusSession sess = SESSIONS.remove(player.getUniqueId());
@@ -472,8 +558,9 @@ final class SpigotAutoBusWand {
                 SpigotPlacementManager.runOnMain(() -> {
                     if (!player.isOnline()) return;
                     if (!report.ok()) {
-                        SpigotPlacementManager.sendActionBar(player, ChatColor.RED + report.actionBar());
-                        player.sendMessage(ChatColor.RED + "[Nucleation] " + report.error());
+                        String friendly = formatFriendlyRouteError(report.error());
+                        SpigotPlacementManager.sendActionBar(player, ChatColor.RED + "Auto-Bus could not find a path");
+                        player.sendMessage(ChatColor.RED + "[Nucleation] " + friendly);
                         SpigotPlacementManager.playSound(player, Sound.ENTITY_VILLAGER_NO, 0.5f, 1.0f);
                         return;
                     }
@@ -491,7 +578,7 @@ final class SpigotAutoBusWand {
                         SpigotPlacementManager.sendActionBar(player,
                                 (report.failedBits() == 0 ? ChatColor.GREEN : ChatColor.YELLOW) + report.actionBar());
                         for (String line : report.chatLines()) {
-                            player.sendMessage(ChatColor.GRAY + line);
+                            player.sendMessage(ChatColor.GRAY + formatFriendlyRouteError(line));
                         }
                         SpigotPlacementManager.sendConfirmBar(
                                 player,
@@ -503,7 +590,7 @@ final class SpigotAutoBusWand {
                     } else {
                         SpigotPlacementManager.sendActionBar(player, ChatColor.YELLOW + report.actionBar());
                         for (String line : report.chatLines()) {
-                            player.sendMessage(ChatColor.YELLOW + line);
+                            player.sendMessage(ChatColor.YELLOW + formatFriendlyRouteError(line));
                         }
                         SpigotPlacementManager.playSound(player, Sound.ENTITY_VILLAGER_NO, 0.5f, 1.0f);
                     }
@@ -511,9 +598,9 @@ final class SpigotAutoBusWand {
             } catch (Throwable t) {
                 SpigotPlacementManager.runOnMain(() -> {
                     if (!player.isOnline()) return;
-                    String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+                    String msg = formatFriendlyRouteError(t.getMessage() != null ? t.getMessage() : t.toString());
                     SpigotPlacementManager.sendActionBar(player, ChatColor.RED + "Auto-Bus error");
-                    player.sendMessage(ChatColor.RED + "[Nucleation] Auto-Bus failed: " + msg);
+                    player.sendMessage(ChatColor.RED + "[Nucleation] " + msg);
                     SpigotPlacementManager.playSound(player, Sound.ENTITY_VILLAGER_NO, 0.5f, 1.0f);
                 });
             }
@@ -574,7 +661,10 @@ final class SpigotAutoBusWand {
 
     static List<String> tabComplete(String[] args) {
         if (args.length == 2) {
-            return List.of("wand", "go", "clear", "undo", "list", "swap");
+            return List.of("wand", "pin", "go", "clear", "undo", "list", "swap");
+        }
+        if (args.length == 3 && "pin".equalsIgnoreCase(args[1])) {
+            return List.of("src", "dst");
         }
         if (args.length == 3 && "go".equalsIgnoreCase(args[1])) {
             return List.of("4", "8", "12", "16", "24");

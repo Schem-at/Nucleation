@@ -1151,6 +1151,8 @@ public final class NucleationUi {
                 .append(sp())
                 .append(helpTab("Visuals", "visuals", t))
                 .append(sp())
+                .append(helpTab("Debug", "debug", t))
+                .append(sp())
                 .append(helpTab("Tools", "tools", t))
                 .append(sp())
                 .append(helpTab("Config", "config", t));
@@ -1172,18 +1174,28 @@ public final class NucleationUi {
                 helpLine(src, "/nuc back|fwd [n]  ·  /nuc scrub <frame>", "Step backward or forward through recorded ticks");
             }
             case "visuals" -> {
-                helpLine(src, "/nuc shader <field|frame|grid|corners|wavefront|heatmap|off>", "3D shader containment overlay");
+                helpLine(src, "/nuc shader [style] [region]", "3D shader containment overlay (run bare to list styles)");
                 helpLine(src, "/nuc visual <all|nodust|display|map>", "Skip heavy visual block updates (simulation stays exact)");
                 helpLine(src, "/nuc sync", "Force-flush all visually skipped blocks & maps");
                 helpLine(src, "/nuc hud [compact|cockpit|perf|debug|minimal|sidebar|boss|off]", "Switch composable HUD preset (or /nuc hud widget <w> on|off)");
                 helpLine(src, "/nuc hud pin [here|face <dir>|preset <p>|cycle|scale <x>]  ·  /nuc hud pins", "Pin & manage 3D glass HUD panels on region surfaces");
             }
-            case "tools", "debug" -> {
+            case "debug" -> {
                 helpLine(src, "/nuc debug [region]", "Unified debugger dashboard (probes, scope, breakpoints, tick scrubber)");
                 helpLine(src, "/nuc probe [wand|add <lbl>|bus <lbl> [bits]|rename <ch> <lbl>|list]", "Redstone probes (Wand: Sneak+click = breakpoint)");
                 helpLine(src, "/nuc break [here|<ch|label> [rising|falling|gt|lt|eq]|arm|clear]", "Hardware breakpoint: auto-records & pauses on hit");
                 helpLine(src, "/nuc scope [off|arm|export|trigger <free|ch|label> ...]", "Floating 3D 64-tick logic analyzer & VCD export");
                 helpLine(src, "/nuc scrub [frame]  ·  /nuc back|fwd [n]  ·  /nuc fuzz|evolve", "Time-travel scrubber, multi-core fuzzer & timing optimizer");
+            }
+            case "tools", "build", "core" -> {
+                helpLine(src, "/nuc sdf [list|preset|expr] [r] [mat]  ·  /nuc shape <type> <r> [h] [hollow] [mat]", "Generate procedural SDF & geometric builds");
+                helpLine(src, "/nuc voxelize <file> [size] [palette] [shell]", "Voxelize 3D .glb/.gltf/.obj meshes into blocks");
+                helpLine(src, "/nuc export <file> [fmt] [region]  ·  /nuc save <file> [fmt] [region]", "Export schematics (.schem/.litematic/.nbt/.glb/.usdz)");
+                helpLine(src, "/nuc palette <from> <to> [steps] [pal] [distinct]  ·  /nuc recolor <pal> [mode] [region]", "OKLab gradients (#hex unquoted) & in-place recoloring");
+                helpLine(src, "/nuc autostack [detect] <region>  ·  /nuc autostack resize [idx] <units>", "Detect repeating cells & resize structures in-place");
+                helpLine(src, "/nuc route|autobus [wand|pin <src|dst> <pos>|go [margin] [eq]|swap|undo|clear]", "Multi-bit redstone bus auto-router");
+                helpLine(src, "/nuc drc [region]  ·  /nuc inspect [region]  ·  /nuc diff <a> [b] [preset]", "Redstone DRC, stats & structural diff overlay");
+                helpLine(src, "/nuc blockinfo [blockId]  ·  /nuc normalize [preset] [region]", "Block properties/color lookup & canonicalization");
             }
             case "config" -> {
                 helpLine(src, "/nuc set <jit|autocompile|fastwire> <bool>", "Toggle Cranelift JIT, auto-optimization, or fast wire");

@@ -45,7 +45,9 @@ public final class PinnedHudOverlay {
     private static final Brightness FULL_BRIGHT = new Brightness(15, 15);
     private static final Quaternionf IDENTITY_ROT = new Quaternionf();
     private static final double VIEW_DISTANCE_SQ = 112.0 * 112.0;
-    private static final float SURFACE_OFFSET = 0.14f;
+    private static final float SURFACE_OFFSET = 0.65f;
+    private static final float TOP_SURFACE_OFFSET = 0.85f;
+    private static final float MIN_SIDE_HEIGHT_ABOVE_MAX_Y = 0.35f;
     private static final float LAYER_RIM_Z = 0.005f;
     private static final float LAYER_FG_Z = 0.010f;
     private static final int PLAIN_BG_COLOR = 0xB80A101B;
@@ -529,13 +531,14 @@ public final class PinnedHudOverlay {
         double sy = maxY - minY;
         double sz = maxZ - minZ;
 
+        double safeSideY = Math.max(minY + sy * spec.relV, maxY + MIN_SIDE_HEIGHT_ABOVE_MAX_Y);
         return switch (dir) {
-            case SOUTH -> new Pose(minX + sx * spec.relU, minY + sy * spec.relV, maxZ + SURFACE_OFFSET, 0.0f, 0.0f, false);
-            case NORTH -> new Pose(minX + sx * spec.relU, minY + sy * spec.relV, minZ - SURFACE_OFFSET, 180.0f, 0.0f, false);
-            case WEST -> new Pose(minX - SURFACE_OFFSET, minY + sy * spec.relV, minZ + sz * spec.relU, 90.0f, 0.0f, false);
-            case EAST -> new Pose(maxX + SURFACE_OFFSET, minY + sy * spec.relV, minZ + sz * spec.relU, -90.0f, 0.0f, false);
-            case UP -> new Pose(minX + sx * spec.relU, maxY + SURFACE_OFFSET, minZ + sz * spec.relV, spec.yaw, -90.0f, false);
-            default -> new Pose(minX + sx * 0.5, minY + sy * 0.5, minZ - SURFACE_OFFSET, 180.0f, 0.0f, false);
+            case SOUTH -> new Pose(minX + sx * spec.relU, safeSideY, maxZ + SURFACE_OFFSET, 0.0f, 0.0f, false);
+            case NORTH -> new Pose(minX + sx * spec.relU, safeSideY, minZ - SURFACE_OFFSET, 180.0f, 0.0f, false);
+            case WEST -> new Pose(minX - SURFACE_OFFSET, safeSideY, minZ + sz * spec.relU, 90.0f, 0.0f, false);
+            case EAST -> new Pose(maxX + SURFACE_OFFSET, safeSideY, minZ + sz * spec.relU, -90.0f, 0.0f, false);
+            case UP -> new Pose(minX + sx * spec.relU, maxY + TOP_SURFACE_OFFSET, minZ + sz * spec.relV, spec.yaw, -90.0f, false);
+            default -> new Pose(minX + sx * 0.5, safeSideY, minZ - SURFACE_OFFSET, 180.0f, 0.0f, false);
         };
     }
 

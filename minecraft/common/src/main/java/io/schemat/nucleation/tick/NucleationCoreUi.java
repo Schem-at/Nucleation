@@ -430,11 +430,30 @@ public final class NucleationCoreUi {
             for (Object item : arr) {
                 if (!(item instanceof Map<?, ?> im)) continue;
                 String kind = getString(im, "violation", "kind", "rule", "code", "type");
-                int[] pos = getVec3(im, "pos", "position", "at");
+                int[] pos = getVec3(im, "at", "pos", "position");
+                List<?> diodes = im.get("diodes") instanceof List<?> dl ? dl : null;
+                if (pos == null && diodes != null && !diodes.isEmpty() && diodes.get(0) instanceof List<?> d0 && d0.size() >= 3) {
+                    pos = new int[]{asInt(d0.get(0), 0), asInt(d0.get(1), 0), asInt(d0.get(2), 0)};
+                }
                 int x = pos != null ? pos[0] : getInt(im, 0, "x");
                 int y = pos != null ? pos[1] : getInt(im, 0, "y");
                 int z = pos != null ? pos[2] : getInt(im, 0, "z");
                 String detail = getString(im, "", "detail", "message", "msg", "description");
+                if (detail == null || detail.isBlank()) {
+                    List<String> parts = new ArrayList<>();
+                    if (hasKey(im, "block")) {
+                        String blk = shortBlock(getString(im, "", "block"));
+                        if (!blk.isEmpty() && !"—".equals(blk)) parts.add(blk);
+                    }
+                    if (hasKey(im, "distance")) {
+                        String dist = getString(im, "", "distance");
+                        if (!dist.isEmpty()) parts.add("signal distance " + dist);
+                    }
+                    if (diodes != null && !diodes.isEmpty()) {
+                        parts.add(diodes.size() + " diode" + (diodes.size() == 1 ? "" : "s") + " in cycle");
+                    }
+                    detail = parts.isEmpty() ? kind.replace('_', ' ') : String.join(" · ", parts);
+                }
                 issues.add(new DrcIssue(kind, x, y, z, detail));
             }
             int count = explicitCount >= 0 ? explicitCount : issues.size();
@@ -611,6 +630,10 @@ public final class NucleationCoreUi {
     }
 
     public static InspectReport parseInspect(String json) {
+        return parseInspect(json, "region");
+    }
+
+    public static InspectReport parseInspect(String json, String fallbackSource) {
         if (json == null || json.isBlank()) {
             return new InspectReport("", 0, 0, 0, 0L, 0, 0, 0, List.of(), 0L, "empty response");
         }
@@ -621,7 +644,11 @@ public final class NucleationCoreUi {
             }
             String error = getString(m, null, "error");
             long elapsedMs = getLong(m, 0L, "elapsedMs", "elapsed_ms");
-            String source = getString(m, "region", "source", "name", "file");
+            String fallback = (fallbackSource == null || fallbackSource.isBlank()) ? "region" : fallbackSource;
+            String source = getString(m, null, "source", "name", "file");
+            if (source == null || source.isBlank() || "region".equals(source)) {
+                source = fallback;
+            }
             int[] size = getVec3(m, "size", "dimensions", "dims");
             int w = size != null ? size[0] : getInt(m, 0, "width", "w");
             int h = size != null ? size[1] : getInt(m, 0, "height", "h");

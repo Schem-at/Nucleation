@@ -68,7 +68,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         }
         try {
             return switch (sub) {
-                case "help" -> cmdHelp(sender);
+                case "help" -> cmdHelp(sender, args);
                 case "status" -> cmdStatus(sender, arg(args, 1));
                 case "list", "regions" -> cmdList(sender);
                 case "bind" -> cmdBind(sender, args);
@@ -185,36 +185,81 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         return idx < args.length ? args[idx] : null;
     }
 
-    private boolean cmdHelp(CommandSender s) {
-        s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Quick Guide (Spigot/Paper)");
-        s.sendMessage(ChatColor.GRAY + "  /nuc bind <name> [x1 y1 z1 x2 y2 z2]  - Accelerate WorldEdit selection or box");
-        s.sendMessage(ChatColor.GRAY + "  /nuc rate <0.05..100000> [region]      - Set speed (e.g. 0.25 = slow-mo, 10 = 10×)");
-        s.sendMessage(ChatColor.GRAY + "  /nuc list                              - Compact 1-line index of all bound regions");
-        s.sendMessage(ChatColor.GRAY + "  /nuc warp <ticks|idle> [region]        - Fast-forward in background");
-        s.sendMessage(ChatColor.GRAY + "  /nuc step [ticks] [region]             - Single-step while paused");
-        s.sendMessage(ChatColor.GRAY + "  /nuc save / rewind [region]            - Instant state snapshot & restore");
-        s.sendMessage(ChatColor.GRAY + "  /nuc record [on|off|clear] [region]    - Record tick history for time-travel scrubbing");
-        s.sendMessage(ChatColor.GRAY + "  /nuc back|fwd [ticks] / scrub <frame>  - Step backward/forward through recorded ticks");
-        s.sendMessage(ChatColor.GRAY + "  /nuc visual <all|nodust|display|map>   - Visual filter (sim stays 100% exact)");
-        s.sendMessage(ChatColor.GRAY + "  /nuc shader <field|frame|grid|corners|wavefront|heatmap|activity|off|pack>");
-        s.sendMessage(ChatColor.GRAY + "  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes");
-        s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm]");
-        s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]");
-        s.sendMessage(ChatColor.GRAY + "  /nuc evolve [gens] [pop] [fast|door|storage|shulker|repair] / apply [region] - Genetic optimizer");
-        s.sendMessage(ChatColor.GRAY + "  /nuc stretch [true|false] [region]     - Stretch fast (>20 TPS) boundary pulses onto vanilla buses");
-        s.sendMessage(ChatColor.GRAY + "  /nuc load|paste <file>                 - Load schematic into 3D hologram ghost");
-        s.sendMessage(ChatColor.GRAY + "  /nuc save <file> [fmt] [region]        - Save schematic (or /nuc checkpoint [region])");
-        s.sendMessage(ChatColor.GRAY + "  /nuc sdf <list|preset|expr> [r] [mat]  - Procedural SDF hologram preview");
-        s.sendMessage(ChatColor.GRAY + "  /nuc shape <type> <r> [h] [hollow] [m] - Parametric shape hologram preview");
-        s.sendMessage(ChatColor.GRAY + "  /nuc voxelize <file> [sz] [pal] [sh]   - Voxelize .glb/.obj 3D model");
-        s.sendMessage(ChatColor.GRAY + "  /nuc export <file> [glb|usdz|schem..]  - Export region/selection mesh or schematic");
-        s.sendMessage(ChatColor.GRAY + "  /nuc palette <from> <to> [n] [pal]     - OKLab block gradient + [Apply Recolor]");
-        s.sendMessage(ChatColor.GRAY + "  /nuc recolor <pal> [mode] / normalize  - Recolor or canonicalize in-place");
-        s.sendMessage(ChatColor.GRAY + "  /nuc autostack [detect|resize]         - Auto-detect & resize repeating structures");
-        s.sendMessage(ChatColor.GRAY + "  /nuc route <wand|go|clear|undo|swap>   - Auto-Bus pin wand & delay-equalized router");
-        s.sendMessage(ChatColor.GRAY + "  /nuc diff|inspect|drc|blockinfo        - Diff overlay, stats, DRC & blockpedia");
-        s.sendMessage(ChatColor.GRAY + "  /nuc rotate|nudge|lock|confirm|cancel|undo - Control ghost preview & 10-deep undo");
-        s.sendMessage(ChatColor.GRAY + "  /nuc hud                               - Toggle live ActionBar status");
+    private boolean cmdHelp(CommandSender s, String[] args) {
+        String rawPage = args.length >= 2 ? args[1].toLowerCase(Locale.ROOT) : "sim";
+        String page = switch (rawPage) {
+            case "sim", "1" -> "sim";
+            case "build", "2" -> "build";
+            case "route", "bus", "3" -> "route";
+            case "debug", "4" -> "debug";
+            default -> "sim";
+        };
+        if (s instanceof Player p) {
+            ComponentBuilder tabs = new ComponentBuilder("⚡ Nucleation Help  ").color(ChatColor.AQUA).bold(true);
+            String[][] defs = {
+                    {"sim", "Sim"},
+                    {"build", "Build"},
+                    {"route", "Route"},
+                    {"debug", "Debug"}
+            };
+            for (int i = 0; i < defs.length; i++) {
+                if (i > 0) tabs.append(" | ").color(ChatColor.DARK_GRAY).bold(false);
+                boolean active = page.equals(defs[i][0]);
+                TextComponent tab = new TextComponent("[" + defs[i][1] + "]");
+                tab.setColor(active ? ChatColor.AQUA : ChatColor.GRAY);
+                tab.setBold(active);
+                tab.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/nuc help " + defs[i][0]));
+                tab.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                        new Text("Show " + defs[i][1] + " commands")));
+                tabs.append(tab);
+            }
+            p.spigot().sendMessage(tabs.create());
+        } else {
+            s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Help (" + page + ")"
+                    + ChatColor.GRAY + " — pages: sim | build | route | debug");
+        }
+        switch (page) {
+            case "build" -> {
+                s.sendMessage(ChatColor.GRAY + "  /nuc load <file> | paste <file> - Load schematic ghost");
+                s.sendMessage(ChatColor.GRAY + "  /nuc export <file> [fmt] [reg]  - Export mesh/schematic");
+                s.sendMessage(ChatColor.GRAY + "  /nuc sdf <list|preset|expr> [r] - SDF hologram preview");
+                s.sendMessage(ChatColor.GRAY + "  /nuc shape <type> <r> [h] [hol] - Parametric shape ghost");
+                s.sendMessage(ChatColor.GRAY + "  /nuc voxelize <file> [sz] [pal] - Voxelize .glb/.obj");
+                s.sendMessage(ChatColor.GRAY + "  /nuc palette <a b> [n] | recolor <pal> - OKLab color");
+                s.sendMessage(ChatColor.GRAY + "  /nuc autostack [detect|resize]  - Resize repeats");
+                s.sendMessage(ChatColor.GRAY + "  /nuc rotate|nudge|lock|confirm|cancel|undo - Ghost ctrl");
+            }
+            case "route" -> {
+                s.sendMessage(ChatColor.GRAY + "  /nuc route wand                 - Get Auto-Bus wand");
+                s.sendMessage(ChatColor.GRAY + "  /nuc route pin <src|dst> x y z  - Add pin by coords");
+                s.sendMessage(ChatColor.GRAY + "  /nuc route go [margin] [eq:t|f] - Route & equalize bus");
+                s.sendMessage(ChatColor.GRAY + "  /nuc route list | undo | swap | clear - Manage pins");
+                s.sendMessage(ChatColor.GRAY + "  /nuc drc [region]               - Design-rule check");
+                s.sendMessage(ChatColor.GRAY + "  /nuc diff <A> [B] [preset]      - Stained-glass diff");
+                s.sendMessage(ChatColor.GRAY + "  /nuc inspect [region]           - Stats & redstone count");
+                s.sendMessage(ChatColor.GRAY + "  /nuc blockinfo [blockId]        - Blockpedia lookup");
+            }
+            case "debug" -> {
+                s.sendMessage(ChatColor.GRAY + "  /nuc shader <style> [region]    - Visual overlay / off");
+                s.sendMessage(ChatColor.GRAY + "  /nuc probe [wand|add|list|bus]  - Signal multimeter");
+                s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|trigger|export] - 64t logic analyzer");
+                s.sendMessage(ChatColor.GRAY + "  /nuc break [here|ch|arm|clear]  - Hardware breakpoint");
+                s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <quick|seeds|replay>  - Multi-core fuzzer");
+                s.sendMessage(ChatColor.GRAY + "  /nuc evolve [gens] [pop] [mode] - Timing optimizer");
+                s.sendMessage(ChatColor.GRAY + "  /nuc stretch [true|false] [reg] - Fast pulse stretch");
+                s.sendMessage(ChatColor.GRAY + "  /nuc checkpoint [reg] (snapshot) | /nuc export (file)");
+            }
+            default -> {
+                s.sendMessage(ChatColor.GRAY + "  /nuc bind <name> [x1 y1 z1 x2 y2 z2] - Bind region");
+                s.sendMessage(ChatColor.GRAY + "  /nuc list | status [region]     - Bound region controls");
+                s.sendMessage(ChatColor.GRAY + "  /nuc rate <0.05..100000> [reg]  - Speed multiplier");
+                s.sendMessage(ChatColor.GRAY + "  /nuc warp <ticks|idle> [reg]    - Async fast-forward");
+                s.sendMessage(ChatColor.GRAY + "  /nuc pause | resume | step [n]  - Playback controls");
+                s.sendMessage(ChatColor.GRAY + "  /nuc checkpoint | save [reg]    - Snapshot (rewindable)");
+                s.sendMessage(ChatColor.GRAY + "  /nuc record [on|off] | back|fwd - Time-travel scrub");
+                s.sendMessage(ChatColor.GRAY + "  /nuc visual <mode> | /nuc hud   - Filter & HUD modes");
+            }
+        }
         return true;
     }
 
@@ -298,8 +343,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         double ms = (System.nanoTime() - t0) / 1e6;
         sender.sendMessage(ChatColor.GREEN + String.format(
                 Locale.ROOT,
-                "[Nucleation] Bound '%s' (%dx%dx%d = %,d blocks) in %.1f ms (Native: %s).",
-                r.getName(), box.spanX(), box.spanY(), box.spanZ(), box.volume(), ms, NativeTickBridge.getLoadedFrom()
+                "[Nucleation] Bound '%s' (%dx%dx%d = %,d blocks) in %.1f ms.",
+                r.getName(), box.spanX(), box.spanY(), box.spanZ(), box.volume(), ms
         ));
         sendStatusLine(sender, r);
         return true;
@@ -929,11 +974,20 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     }
 
     private boolean cmdShader(CommandSender s, String[] args) {
+        final String validStyles = "field, frame, grid, corners, wavefront, heatmap, optics, plasma, crystal, singularity, mandelbulb, activity, off, pack";
         if (args.length < 2) {
-            s.sendMessage(ChatColor.RED + "Usage: /nuc shader <field|frame|grid|corners|wavefront|heatmap|activity|off|pack> [region]");
+            s.sendMessage(ChatColor.RED + "Usage: /nuc shader <style> [region] (or [region] <style>)");
+            s.sendMessage(ChatColor.GRAY + "Valid styles: " + validStyles);
             return true;
         }
         String mode = args[1].toLowerCase(Locale.ROOT);
+        String regArg = arg(args, 2);
+        String extraArg = arg(args, 3);
+        if (args.length >= 3 && !isShaderToken(mode) && SpigotRegionManager.get(args[1]) != null) {
+            regArg = args[1];
+            mode = args[2].toLowerCase(Locale.ROOT);
+            extraArg = arg(args, 3);
+        }
         if ("pack".equals(mode)) {
             Player p = asPlayer(s);
             if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
@@ -944,10 +998,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         }
         if ("activity".equals(mode)) {
             Boolean explicit = null;
-            String regName = arg(args, 2);
+            String regName = regArg;
             if ("true".equalsIgnoreCase(regName) || "false".equalsIgnoreCase(regName)) {
                 explicit = Boolean.parseBoolean(regName);
-                regName = arg(args, 3);
+                regName = extraArg;
             }
             SpigotRegionEngine r = resolve(s, regName);
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
@@ -957,7 +1011,21 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             s.sendMessage(ChatColor.AQUA + "[Nucleation] Activity highlight on '" + r.getName() + "' " + (next ? "enabled." : "disabled."));
             return true;
         }
-        int style = switch (mode) {
+        int style = shaderStyleCode(mode);
+        if (style < 0) {
+            s.sendMessage(ChatColor.RED + "[Nucleation] Unknown shader style '" + mode + "'. Valid: " + validStyles);
+            return true;
+        }
+        SpigotRegionEngine r = resolve(s, regArg);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        r.setShaderStyle(style);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.AQUA + "[Nucleation] Shader on '" + r.getName() + "' set to '" + r.getShaderStyleName() + "'.");
+        return true;
+    }
+
+    private static int shaderStyleCode(String mode) {
+        return switch (mode) {
             case "field" -> SpigotPackServer.STYLE_FIELD;
             case "frame" -> SpigotPackServer.STYLE_FRAME;
             case "grid" -> SpigotPackServer.STYLE_GRID;
@@ -972,13 +1040,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             case "off" -> SpigotPackServer.STYLE_OFF;
             default -> -1;
         };
-        if (style < 0) { s.sendMessage(ChatColor.RED + "[Nucleation] Unknown shader style '" + mode + "'."); return true; }
-        SpigotRegionEngine r = resolve(s, arg(args, 2));
-        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
-        r.setShaderStyle(style);
-        SpigotRegionManager.saveRegions(plugin);
-        s.sendMessage(ChatColor.AQUA + "[Nucleation] Shader on '" + r.getName() + "' set to '" + r.getShaderStyleName() + "'.");
-        return true;
+    }
+
+    private static boolean isShaderToken(String mode) {
+        return "pack".equals(mode) || "activity".equals(mode) || shaderStyleCode(mode) >= 0;
     }
 
     private boolean cmdProbe(CommandSender s, String[] args) {
@@ -1950,6 +2015,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length == 2) {
             return switch (sub) {
+                case "help" -> prefixFilter(List.of("sim", "build", "route", "debug"), args[1]);
                 case "visual" -> prefixFilter(List.of("all", "nodust", "display", "map"), args[1]);
                 case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "wavefront", "heatmap", "optics", "plasma", "crystal", "singularity", "mandelbulb", "activity", "off", "pack"), args[1]);
                 case "probe" -> prefixFilter(List.of("wand", "add", "bus", "rename", "list", "remove", "clear"), args[1]);

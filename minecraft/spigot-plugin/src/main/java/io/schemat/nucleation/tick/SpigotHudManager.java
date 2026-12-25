@@ -179,8 +179,15 @@ public final class SpigotHudManager {
             renderBossBar(player, st, r);
         }
         if (st.mode.usesActionBar() && tickCounter >= st.deferUntilTick) {
-            String bar = formatActionBar(r, st.widgetMask, tickCounter);
-            player.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(bar));
+            int mask = st.mode == HudMode.DEBUG
+                    ? (st.widgetMask & ~(HudProfile.WIDGET_SPEED | HudProfile.WIDGET_SCOPE))
+                    : st.widgetMask;
+            if (mask != 0) {
+                String bar = formatActionBar(r, mask, tickCounter);
+                if (!bar.isEmpty()) {
+                    player.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(bar));
+                }
+            }
         }
     }
 
@@ -241,7 +248,7 @@ public final class SpigotHudManager {
         }
 
         if (showScope && !paused) {
-            sb.append(ChatColor.DARK_GRAY).append(" │ ");
+            if (sb.length() > 0) sb.append(ChatColor.DARK_GRAY).append(" │ ");
             if (warping) {
                 long req = Math.max(1L, r.getWarpRequestedTicks());
                 long done = Math.min(req, r.getWarpExecutedTicks());
@@ -252,24 +259,24 @@ public final class SpigotHudManager {
         }
 
         if (showTiming) {
-            sb.append(ChatColor.DARK_GRAY).append(" │ ")
-              .append(ChatColor.WHITE).append('#').append(formatCount(st.totalTicks())).append(' ')
+            if (sb.length() > 0) sb.append(ChatColor.DARK_GRAY).append(" │ ");
+            sb.append(ChatColor.WHITE).append('#').append(formatCount(st.totalTicks())).append(' ')
               .append(ChatColor.GRAY).append(String.format(Locale.ROOT, "%.1f/%.1fms", r.getAvgSimMs(), r.getAvgFlushMs()));
         }
 
         if (showProbes && r.getProbeCount() > 0 && !warping) {
-            sb.append(ChatColor.DARK_GRAY).append(" │ ")
-              .append(ChatColor.AQUA).append("◈ ").append(r.getProbeCount()).append('p');
+            if (sb.length() > 0) sb.append(ChatColor.DARK_GRAY).append(" │ ");
+            sb.append(ChatColor.AQUA).append("◈ ").append(r.getProbeCount()).append('p');
         }
 
         if (showStatus) {
             if (r.isBreakpointArmed()) {
-                sb.append(ChatColor.DARK_GRAY).append(" │ ")
-                  .append(ChatColor.GOLD).append(ChatColor.BOLD).append("🎯 CH").append(r.getBreakpointChannel());
+                if (sb.length() > 0) sb.append(ChatColor.DARK_GRAY).append(" │ ");
+                sb.append(ChatColor.GOLD).append(ChatColor.BOLD).append("🎯 CH").append(r.getBreakpointChannel());
             } else if (r.isHistoryRecording()) {
                 boolean blink = ((frameTick >> 2) & 1L) == 0L;
-                sb.append(ChatColor.DARK_GRAY).append(" │ ")
-                  .append(blink ? ChatColor.RED : ChatColor.DARK_RED).append("● ")
+                if (sb.length() > 0) sb.append(ChatColor.DARK_GRAY).append(" │ ");
+                sb.append(blink ? ChatColor.RED : ChatColor.DARK_RED).append("● ")
                   .append(ChatColor.WHITE).append(r.getHistoryFrameCount());
             }
         }

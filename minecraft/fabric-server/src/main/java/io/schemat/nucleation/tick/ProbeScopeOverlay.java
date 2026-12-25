@@ -611,17 +611,26 @@ final class ProbeScopeOverlay {
                     .append(Component.literal(String.format(Locale.ROOT, "%2d ", ch.current()))
                             .withStyle(s -> s.withColor(sigCol).withBold(true)));
 
-            // 32-column high-contrast view of the full 64-tick capture (dim baseline, bright active pulses, gold trigger cursor)
+            // 32-column uniform-width waveform (pure ascii.png glyphs: ░ baseline/pad, ▄ mid, █ high, ▓ trigger)
+            // so every row has identical pixel width and the Δt / status column lines up razor-straight!
             List<ProbeScopeModel.WaveRun> runs = ProbeScopeModel.buildWaveRuns(
                     packed, ch.sampleBase(), frame.triggerCol(), 0, ProbeScopeModel.SCOPE_COLUMNS, true);
+            int colsRendered = 0;
             for (ProbeScopeModel.WaveRun run : runs) {
+                String normalized = normalizeWaveformGlyphs(run.glyphs(), run.kind());
+                colsRendered += normalized.length();
                 if (run.kind() == 2) {
-                    out.append(Component.literal(run.glyphs()).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
+                    out.append(Component.literal(normalized).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
                 } else if (run.kind() == 1) {
-                    out.append(Component.literal(run.glyphs()).withStyle(s -> s.withColor(tc)));
+                    out.append(Component.literal(normalized).withStyle(s -> s.withColor(tc)));
                 } else {
-                    out.append(Component.literal(run.glyphs()).withStyle(ChatFormatting.DARK_GRAY));
+                    out.append(Component.literal(normalized).withStyle(ChatFormatting.DARK_GRAY));
                 }
+            }
+            int expectedCols = ProbeScopeModel.SCOPE_COLUMNS / 2;
+            if (colsRendered < expectedCols) {
+                out.append(Component.literal("░".repeat(expectedCols - colsRendered))
+                        .withStyle(ChatFormatting.DARK_GRAY));
             }
 
             ChatFormatting deltaCol = switch (ch.deltaKind()) {
@@ -635,9 +644,29 @@ final class ProbeScopeOverlay {
                     .append(Component.literal(ch.metricLabel()).withStyle(ChatFormatting.GRAY));
         }
 
-        out.append(Component.literal("\n64t (2t/col) · /nuc debug · /nuc scope arm|live|export · /nuc break")
+        out.append(Component.literal("\n64t (2t/col) · /nuc debug · /nuc scope arm | live | export · /nuc break")
                 .withStyle(ChatFormatting.DARK_GRAY));
         return out;
+    }
+
+    private static String normalizeWaveformGlyphs(String raw, int kind) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (kind == 2 || c == '┃') {
+                sb.append('▓');
+            } else if (kind == 0 || c == '▁') {
+                sb.append('░');
+            } else if (c == '▂' || c == '▃' || c == '▄') {
+                sb.append('▄');
+            } else {
+                sb.append('█');
+            }
+        }
+        return sb.toString();
     }
 
     // ---- Entity builders ----

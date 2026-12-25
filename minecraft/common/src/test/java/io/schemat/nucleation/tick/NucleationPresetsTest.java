@@ -183,6 +183,29 @@ public final class NucleationPresetsTest {
         assertEquals(1, r.count());
         assertEquals("/tp @s 10 64 -5", r.issues().get(0).tpCommand());
         assertTrue(r.actionBar().contains("1 issue"), "bad actionBar: " + r.actionBar());
+
+        // Live Rust nativeRunDrc schema (at / block / distance / diodes without explicit detail)
+        String rustJson = "{\"count\":3,\"elapsedMs\":0.306675,\"issues\":["
+                + "{\"at\":[-3,-60,14],\"block\":\"minecraft:redstone_wire\",\"kind\":\"floating\"},"
+                + "{\"at\":[544,108,586],\"distance\":16,\"kind\":\"power_starved\"},"
+                + "{\"diodes\":[[0,-59,12],[1,-59,12],[2,-59,12]],\"kind\":\"repeater_cycle\"}]}";
+        NucleationCoreUi.DrcReport rr = NucleationCoreUi.parseDrc(rustJson);
+        assertEquals(3, rr.issues().size());
+        NucleationCoreUi.DrcIssue i0 = rr.issues().get(0);
+        assertEquals(-3, i0.x());
+        assertEquals(-60, i0.y());
+        assertEquals(14, i0.z());
+        assertEquals("redstone_wire", i0.detail());
+        NucleationCoreUi.DrcIssue i1 = rr.issues().get(1);
+        assertEquals(544, i1.x());
+        assertEquals(108, i1.y());
+        assertEquals(586, i1.z());
+        assertEquals("signal distance 16", i1.detail());
+        NucleationCoreUi.DrcIssue i2 = rr.issues().get(2);
+        assertEquals(0, i2.x());
+        assertEquals(-59, i2.y());
+        assertEquals(12, i2.z());
+        assertEquals("3 diodes in cycle", i2.detail());
         passed++;
     }
 
@@ -201,6 +224,23 @@ public final class NucleationPresetsTest {
                         + "\"topBlocks\":[{\"block\":\"minecraft:stone\",\"count\":200}]}"
         );
         assertTrue(insp.actionBar().contains("16×8×12"), "bad inspect actionbar: " + insp.actionBar());
+        assertEquals("cpu.schem", insp.source());
+
+        NucleationCoreUi.InspectReport inspDefaultOverride = NucleationCoreUi.parseInspect(
+                "{\"source\":\"region\",\"size\":[4,4,4],\"nonAirBlocks\":8,\"paletteSize\":2}",
+                "alu_v2"
+        );
+        assertEquals("alu_v2", inspDefaultOverride.source());
+        NucleationCoreUi.InspectReport inspMissingOverride = NucleationCoreUi.parseInspect(
+                "{\"size\":[4,4,4],\"nonAirBlocks\":8,\"paletteSize\":2}",
+                "alu_v3"
+        );
+        assertEquals("alu_v3", inspMissingOverride.source());
+        NucleationCoreUi.InspectReport inspExplicitKept = NucleationCoreUi.parseInspect(
+                "{\"source\":\"my.schem\",\"size\":[4,4,4],\"nonAirBlocks\":8,\"paletteSize\":2}",
+                "alu_v4"
+        );
+        assertEquals("my.schem", inspExplicitKept.source());
 
         NucleationCoreUi.DiffReport diff = NucleationCoreUi.parseDiff(
                 "{\"added\":4,\"removed\":2,\"replaced\":1,\"unchanged\":100,\"elapsedMs\":5,"

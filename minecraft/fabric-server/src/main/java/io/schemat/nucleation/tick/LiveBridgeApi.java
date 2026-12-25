@@ -1008,7 +1008,13 @@ final class LiveBridgeApi {
             String materialJson = NucleationPresets.resolveMaterialJson(matRaw);
             String label = !presetName.isBlank() ? ("sdf_" + presetName.toLowerCase(Locale.ROOT)) : "sdf_custom";
             int[] bounds = { -radius, -radius, -radius, radius, radius, radius };
-            byte[] gridBytes = NucleationCoreBridge.nativeGenerateSdf(expr, bounds, materialJson);
+            byte[] gridBytes;
+            try {
+                gridBytes = NucleationCoreBridge.nativeGenerateSdf(expr, bounds, materialJson);
+            } catch (RuntimeException e) {
+                sendJson(exchange, 400, errorObj("invalid SDF expression or material: " + e.getMessage()));
+                return;
+            }
             NucleationBlockGrid grid = NucleationBlockGrid.decode(gridBytes);
             boolean ghostStarted = maybeStartGhost(mcServer, grid, label,
                     optStr(req, "player", ""), optBool(req, "ghost", true), null);
@@ -1018,13 +1024,24 @@ final class LiveBridgeApi {
 
         if ("POST".equals(method) && "shape".equals(coreSub)) {
             JsonObject req = parseJsonBody(exchange);
-            String shape = optStr(req, "shape", "sphere");
+            String shape = optStr(req, "shape", "sphere").toLowerCase(Locale.ROOT);
+            if (!NucleationPresets.listShapeNames().contains(shape) && !"cuboid".equals(shape)) {
+                sendJson(exchange, 400, errorObj("unknown shape '" + shape + "'; valid: "
+                        + String.join(", ", NucleationPresets.listShapeNames())));
+                return;
+            }
             float radius = Math.max(1.0f, Math.min(96.0f, optFloat(req, "radius", 12.0f)));
             float height = optFloat(req, "height", -1.0f);
             boolean hollow = optBool(req, "hollow", false);
             String material = optStr(req, "material", "minecraft:stone");
             String specJson = NucleationCoreCommands.buildShapeSpecJson(shape, radius, height, hollow, material);
-            byte[] gridBytes = NucleationCoreBridge.nativeGenerateShape(specJson);
+            byte[] gridBytes;
+            try {
+                gridBytes = NucleationCoreBridge.nativeGenerateShape(specJson);
+            } catch (RuntimeException e) {
+                sendJson(exchange, 400, errorObj("invalid shape parameters: " + e.getMessage()));
+                return;
+            }
             NucleationBlockGrid grid = NucleationBlockGrid.decode(gridBytes);
             String label = "shape_" + shape.toLowerCase(Locale.ROOT);
             boolean ghostStarted = maybeStartGhost(mcServer, grid, label,
@@ -1038,9 +1055,13 @@ final class LiveBridgeApi {
         if ("POST".equals(method) && "voxelize".equals(coreSub)) {
             Map<String, String> qs = parseQuery(exchange.getRequestURI().getRawQuery());
             String ext = qs.getOrDefault("ext", "glb").toLowerCase(Locale.ROOT);
-            float size = parseFloatOr(qs.get("size"), 32.0f, 4.0f, 192.0f);
+            if (!"glb".equals(ext) && !"gltf".equals(ext) && !"obj".equals(ext)) {
+                sendJson(exchange, 400, errorObj("unsupported mesh format '" + ext + "'; valid: glb, gltf, obj"));
+                return;
+            }
+            float size = parseFloatStrict(qs.get("size"), "size", 32.0f, 4.0f, 192.0f);
             String palette = qs.getOrDefault("palette", "solid");
-            float shell = parseFloatOr(qs.get("shell"), 0.0f, 0.0f, 16.0f);
+            float shell = parseFloatStrict(qs.get("shell"), "shell", 0.0f, 0.0f, 16.0f);
             String playerName = qs.getOrDefault("player", "");
             byte[] meshBytes = readBinaryBodyLimited(exchange, MAX_VOXELIZE_BYTES);
             if (meshBytes == null) {
@@ -1051,8 +1072,14 @@ final class LiveBridgeApi {
                 sendJson(exchange, 400, errorObj("empty mesh upload body"));
                 return;
             }
-            byte[] gridBytes = NucleationCoreBridge.nativeVoxelizeMeshBytes(
-                    meshBytes, ext, size, palette, "", shell);
+            byte[] gridBytes;
+            try {
+                gridBytes = NucleationCoreBridge.nativeVoxelizeMeshBytes(
+                        meshBytes, ext, size, palette, "", shell);
+            } catch (RuntimeException e) {
+                sendJson(exchange, 400, errorObj("invalid mesh or voxelize params: " + e.getMessage()));
+                return;
+            }
             NucleationBlockGrid grid = NucleationBlockGrid.decode(gridBytes);
             String label = "vox_" + ext;
             boolean ghostStarted = maybeStartGhost(mcServer, grid, label, playerName, !playerName.isBlank(), null);
@@ -1228,7 +1255,7 @@ final class LiveBridgeApi {
             if (sp == null) return false;
             SchematicLoader.LoadedSchematic schem = SchematicLoader.fromCoreGrid(sp.level(), label, grid);
             if (fixedOrigin != null) {
-                PlacementGhostManager.startGhostAt(sp, schem, label, fixedOrigin, false, true);
+                PlacementGhostManager.startGhostAt(sp, schem, label, fixedOrigin, false, false);
             } else {
                 PlacementGhostManager.startGhost(sp, schem, label);
             }
@@ -1308,14 +1335,19 @@ final class LiveBridgeApi {
         return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsBoolean() : def;
     }
 
-    private static float parseFloatOr(String s, float def, float min, float max) {
+    private static float parseFloatStrict(String s, String name, float def, float min, float max) {
         if (s == null || s.isBlank()) return def;
+        final float v;
         try {
-            float v = Float.parseFloat(s.trim());
-            return Float.isFinite(v) ? Math.max(min, Math.min(max, v)) : def;
+            v = Float.parseFloat(s.trim());
         } catch (NumberFormatException ignored) {
-            return def;
+            throw new IllegalArgumentException("invalid '" + name + "' value: " + s);
         }
+        if (!Float.isFinite(v) || v < min || v > max) {
+            throw new IllegalArgumentException(String.format(
+                    Locale.ROOT, "'%s' must be between %.0f and %.0f (got %s)", name, min, max, s));
+        }
+        return v;
     }
 
     private static void addCorsHeaders(HttpExchange exchange) {

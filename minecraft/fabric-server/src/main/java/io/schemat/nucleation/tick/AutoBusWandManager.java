@@ -28,6 +28,8 @@ import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.PressurePlateBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Quaternionf;
@@ -110,7 +112,7 @@ public final class AutoBusWandManager {
     }
 
     public static ItemStack createWand() {
-        ItemStack wand = new ItemStack(Items.BLAZE_ROD);
+        ItemStack wand = new ItemStack(Items.AMETHYST_SHARD);
         CompoundTag tag = new CompoundTag();
         tag.putBoolean(AUTOBUS_WAND_TAG, true);
         wand.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
@@ -145,14 +147,59 @@ public final class AutoBusWandManager {
     }
 
     public static void handleLeftClick(ServerPlayer player, ServerLevel level, BlockPos pos) {
-        handleClick(player, level, pos, true);
+        handleClick(player, level, pos, null, true);
+    }
+
+    public static void handleLeftClick(ServerPlayer player, ServerLevel level, BlockPos pos, Direction face) {
+        handleClick(player, level, pos, face, true);
     }
 
     public static void handleRightClick(ServerPlayer player, ServerLevel level, BlockPos pos) {
-        handleClick(player, level, pos, false);
+        handleClick(player, level, pos, null, false);
     }
 
-    private static void handleClick(ServerPlayer player, ServerLevel level, BlockPos pos, boolean isSource) {
+    public static void handleRightClick(ServerPlayer player, ServerLevel level, BlockPos pos, Direction face) {
+        handleClick(player, level, pos, face, false);
+    }
+
+    public static boolean addPinAt(CommandSourceStack src, ServerPlayer player, boolean isSource, BlockPos pos) {
+        ServerLevel level = player.level();
+        PinState st = stateFor(player, level);
+        addSinglePin(player, level, st, pos, isSource);
+        List<BlockPos> target = isSource ? st.srcPins : st.dstPins;
+        int idx = target.indexOf(pos);
+        if (idx >= 0) {
+            String prefix = isSource ? "S" : "D";
+            NucleationUi.ok(src, String.format(
+                    Locale.ROOT, "Pinned %s%d at (%s) · %dS / %dD",
+                    prefix, idx, pos.toShortString(), st.srcPins.size(), st.dstPins.size()));
+            return true;
+        }
+        return false;
+    }
+
+    private static BlockPos resolvePinPos(ServerLevel level, BlockPos clickedPos, Direction face) {
+        if (face != Direction.UP) {
+            return clickedPos;
+        }
+        BlockState state = level.getBlockState(clickedPos);
+        Block block = state.getBlock();
+        boolean isRedstoneComponent = PIN_BLOCKS.contains(block)
+                || block instanceof ButtonBlock
+                || block instanceof PressurePlateBlock;
+        if (!isRedstoneComponent && !state.isAir()) {
+            return clickedPos.above();
+        }
+        return clickedPos;
+    }
+
+    private static void handleClick(
+            ServerPlayer player,
+            ServerLevel level,
+            BlockPos pos,
+            Direction face,
+            boolean isSource
+    ) {
         PinState st = stateFor(player, level);
         long now = System.currentTimeMillis();
         if (isSource) {
@@ -163,10 +210,11 @@ public final class AutoBusWandManager {
             st.lastRightClickMs = now;
         }
 
+        BlockPos effectivePos = resolvePinPos(level, pos, face);
         if (player.isShiftKeyDown()) {
-            autoScanAndAdd(player, level, st, pos, isSource);
+            autoScanAndAdd(player, level, st, effectivePos, isSource);
         } else {
-            addSinglePin(player, level, st, pos, isSource);
+            addSinglePin(player, level, st, effectivePos, isSource);
         }
     }
 

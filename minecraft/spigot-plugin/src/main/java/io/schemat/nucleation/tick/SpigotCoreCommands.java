@@ -14,6 +14,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 import net.md_5.bungee.api.ChatColor;
 import net.md_5.bungee.api.chat.ComponentBuilder;
+import net.md_5.bungee.api.chat.HoverEvent;
+import net.md_5.bungee.api.chat.TextComponent;
+import net.md_5.bungee.api.chat.hover.content.Text;
 import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.block.Block;
@@ -384,6 +387,14 @@ final class SpigotCoreCommands {
             return true;
         }
         String shape = args[1].toLowerCase(Locale.ROOT);
+        if (!NucleationPresets.listShapeNames().contains(shape)) {
+            String hint = NucleationPresets.findSdfPreset(shape).isPresent()
+                    ? " Try /nuc sdf " + shape + "!"
+                    : "";
+            p.sendMessage(ChatColor.RED + "[Nucleation] Unknown shape '" + shape + "'. Valid: "
+                    + String.join(", ", NucleationPresets.listShapeNames()) + "." + hint);
+            return true;
+        }
         double radius;
         try {
             radius = Math.max(1.0, Math.min(64.0, Double.parseDouble(args[2])));
@@ -391,7 +402,7 @@ final class SpigotCoreCommands {
             p.sendMessage(ChatColor.RED + "[Nucleation] Invalid radius '" + args[2] + "'.");
             return true;
         }
-        double height = args.length >= 4 ? tryParseDouble(args[3], radius * 1.5) : radius * 1.5;
+        double height = args.length >= 4 ? tryParseDouble(args[3], -1.0) : -1.0;
         boolean hollow = args.length >= 5 && ("true".equalsIgnoreCase(args[4])
                 || "hollow".equalsIgnoreCase(args[4]) || "1".equals(args[4]));
         String matRaw = args.length >= 6
@@ -413,30 +424,39 @@ final class SpigotCoreCommands {
         return true;
     }
 
-    static String buildShapeSpecJson(String shape, double radius, double height, boolean hollow, String material) {
-        int r = Math.max(1, (int) Math.round(radius));
-        int h = Math.max(1, (int) Math.round(height));
+    static String buildShapeSpecJson(String shape, double radius, double heightArg, boolean hollow, String material) {
+        double r = Math.max(1.0, radius);
+        double h = heightArg > 0.0 ? heightArg : Math.max(2.0, r * 1.5);
+        int ri = Math.max(1, (int) Math.round(r));
+        int hi = Math.max(1, (int) Math.round(h));
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\"shape\":\"").append(NucleationPresets.jsonEscape(shape)).append('"');
         switch (shape) {
-            case "sphere" -> sb.append(",\"radius\":").append(radius);
-            case "cuboid", "box" -> sb.append(",\"min\":[").append(-r).append(",0,").append(-r)
-                    .append("],\"max\":[").append(r).append(',').append(h).append(',').append(r).append(']');
-            case "ellipsoid" -> sb.append(",\"radii\":[").append(radius).append(',')
-                    .append(Math.max(1.0, height * 0.5)).append(',').append(radius).append(']');
-            case "cylinder", "cone" -> sb.append(",\"radius\":").append(radius)
-                    .append(",\"height\":").append(height);
-            case "torus" -> sb.append(",\"major_radius\":").append(radius)
-                    .append(",\"minor_radius\":").append(Math.max(1.0, radius * 0.3));
-            case "pyramid" -> sb.append(",\"half_size\":").append(radius)
-                    .append(",\"height\":").append(height);
-            case "disk" -> sb.append(",\"radius\":").append(radius)
-                    .append(",\"thickness\":").append(Math.max(1.0, Math.min(8.0, height)));
-            case "line" -> sb.append(",\"start\":[").append(-r).append(",0,0],\"end\":[")
-                    .append(r).append(',').append(h).append(",0],\"thickness\":1.2");
-            case "bezier" -> sb.append(",\"points\":[[").append(-r).append(",0,0],[0,")
-                    .append(h).append(',').append(r / 2).append("],[").append(r).append(",0,0]],\"thickness\":1.5");
-            default -> sb.append(",\"radius\":").append(radius);
+            case "sphere" -> sb.append(",\"center\":[0,0,0],\"radius\":").append(r);
+            case "cuboid", "box" -> sb.append(",\"min\":[").append(-ri).append(",0,").append(-ri)
+                    .append("],\"max\":[").append(ri).append(',').append(hi - 1).append(',').append(ri).append(']');
+            case "ellipsoid" -> sb.append(",\"center\":[0,0,0],\"radii\":[").append(r).append(',')
+                    .append(Math.max(1.0, h * 0.5)).append(',').append(r).append(']');
+            case "cylinder" -> sb.append(",\"center\":[0,0,0],\"radius\":").append(r)
+                    .append(",\"height\":").append(h);
+            case "cone" -> sb.append(",\"center\":[0,").append(h).append(",0],\"radius\":").append(r)
+                    .append(",\"height\":").append(h);
+            case "torus" -> {
+                double minor = heightArg > 0.0
+                        ? Math.max(1.0, Math.min(r * 0.8, heightArg * 0.5))
+                        : Math.max(1.0, r * 0.3);
+                sb.append(",\"center\":[0,0,0],\"major_radius\":").append(r)
+                        .append(",\"minor_radius\":").append(minor);
+            }
+            case "pyramid" -> sb.append(",\"center\":[0,0,0],\"half_size\":").append(r)
+                    .append(",\"height\":").append(h);
+            case "disk" -> sb.append(",\"center\":[0,0,0],\"radius\":").append(r)
+                    .append(",\"thickness\":").append(heightArg > 0.0 ? Math.min(8.0, heightArg) : 1.0);
+            case "line" -> sb.append(",\"start\":[0,0,0],\"end\":[").append(ri).append(',').append(hi)
+                    .append(",0],\"thickness\":1.5");
+            case "bezier" -> sb.append(",\"points\":[[0,0,0],[").append(r * 0.5).append(',').append(h)
+                    .append(",0],[").append(r).append(",0,").append(r).append("]],\"thickness\":1.5");
+            default -> sb.append(",\"center\":[0,0,0],\"radius\":").append(r);
         }
         if (hollow) sb.append(",\"hollow\":true");
         String normMat = material == null || material.isBlank() ? "minecraft:stone" : material.trim();
@@ -770,10 +790,13 @@ final class SpigotCoreCommands {
                         String cur = (c.currentUnits() != null && c.currentUnits().length > 0)
                                 ? " cur=" + NucleationPresets.formatUnits(c.currentUnits())
                                 : "";
+                        String dir = formatVectorDir(c.vectors());
+                        String dirTag = dir.isEmpty() ? "" : " " + dir;
+                        String cov = Math.round(c.coveragePct()) + "%";
                         ComponentBuilder cb = new ComponentBuilder("  #" + c.index() + " ").color(ChatColor.DARK_GRAY)
                                 .append("[" + c.mode().toUpperCase(Locale.ROOT) + "] ").color(ChatColor.AQUA).bold(true)
-                                .append(c.label()).bold(false).color(ChatColor.WHITE)
-                                .append(" (" + String.format(Locale.ROOT, "%.0f%%", c.coveragePct()) + cur + ") ").color(ChatColor.GRAY);
+                                .append("repeat" + dirTag).bold(false).color(ChatColor.WHITE)
+                                .append(" (" + cov + cur + ") ").color(ChatColor.GRAY);
                         int shown = 0;
                         for (String t : c.suggestedTargets()) {
                             if (shown++ >= 5) break;
@@ -880,7 +903,11 @@ final class SpigotCoreCommands {
         SpigotPlacementManager.runAsync(() -> {
             try {
                 String json = NucleationCoreBridge.nativeInspectGrid(gridBytes);
-                NucleationCoreUi.InspectReport rep = NucleationCoreUi.parseInspect(json);
+                NucleationCoreUi.InspectReport parsed = NucleationCoreUi.parseInspect(json);
+                NucleationCoreUi.InspectReport rep = new NucleationCoreUi.InspectReport(
+                        cap.sourceLabel(), parsed.width(), parsed.height(), parsed.length(),
+                        parsed.nonAirBlocks(), parsed.paletteSize(), parsed.tileEntities(),
+                        parsed.entities(), parsed.topBlocks(), parsed.elapsedMs(), parsed.error());
                 SpigotPlacementManager.runOnMain(() -> {
                     SpigotPlacementManager.sendActionBar(p, ChatColor.AQUA + rep.actionBar());
                     for (String line : rep.chatLines()) {
@@ -889,8 +916,16 @@ final class SpigotCoreCommands {
                     try {
                         if (NucleationCoreUi.parseJson(json) instanceof Map<?, ?> m) {
                             if (m.get("fingerprint") != null) {
-                                p.sendMessage(ChatColor.DARK_GRAY + "  fp: " + m.get("fingerprint")
-                                        + " · components: " + m.get("connectedComponents"));
+                                String fullFp = String.valueOf(m.get("fingerprint"));
+                                String shortFp = "#" + (fullFp.length() > 8 ? fullFp.substring(0, 8) : fullFp);
+                                TextComponent fpTag = new TextComponent(shortFp);
+                                fpTag.setColor(ChatColor.DARK_GRAY);
+                                fpTag.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                                        new Text("Fingerprint: " + fullFp)));
+                                ComponentBuilder fpLine = new ComponentBuilder("  ").color(ChatColor.DARK_GRAY)
+                                        .append(fpTag)
+                                        .append(" · components: " + m.get("connectedComponents")).color(ChatColor.DARK_GRAY);
+                                p.spigot().sendMessage(fpLine.create());
                             }
                             if (m.get("redstone") instanceof Map<?, ?> rs) {
                                 p.sendMessage(ChatColor.RED + "  redstone: " + ChatColor.GRAY
@@ -969,6 +1004,30 @@ final class SpigotCoreCommands {
         String action = args.length >= 2 ? args[1].toLowerCase(Locale.ROOT) : "wand";
         switch (action) {
             case "wand" -> SpigotAutoBusWand.giveWand(p);
+            case "pin" -> {
+                if (args.length < 6) {
+                    p.sendMessage(ChatColor.RED + "Usage: /nuc route pin <src|dst> <x> <y> <z>");
+                    return true;
+                }
+                String kind = args[2].toLowerCase(Locale.ROOT);
+                boolean isSource;
+                if ("src".equals(kind) || "source".equals(kind) || "s".equals(kind)) {
+                    isSource = true;
+                } else if ("dst".equals(kind) || "dest".equals(kind) || "d".equals(kind)) {
+                    isSource = false;
+                } else {
+                    p.sendMessage(ChatColor.RED + "Usage: /nuc route pin <src|dst> <x> <y> <z>");
+                    return true;
+                }
+                try {
+                    int x = Integer.parseInt(args[3]);
+                    int y = Integer.parseInt(args[4]);
+                    int z = Integer.parseInt(args[5]);
+                    SpigotAutoBusWand.cmdPin(p, isSource, x, y, z);
+                } catch (NumberFormatException e) {
+                    p.sendMessage(ChatColor.RED + "[Nucleation] Pin coordinates must be integers: /nuc route pin " + kind + " <x> <y> <z>");
+                }
+            }
             case "clear" -> SpigotAutoBusWand.cmdClear(p);
             case "undo" -> SpigotAutoBusWand.cmdUndo(p);
             case "list" -> SpigotAutoBusWand.cmdList(p);
@@ -991,7 +1050,7 @@ final class SpigotCoreCommands {
                 }
                 SpigotAutoBusWand.cmdGo(p, margin, equalize);
             }
-            default -> p.sendMessage(ChatColor.RED + "Usage: /nuc route <wand|go [margin] [equalize:true|false]|clear|undo|list|swap>");
+            default -> p.sendMessage(ChatColor.RED + "Usage: /nuc route <wand|pin <src|dst> <x> <y> <z>|go [margin] [equalize:true|false]|clear|undo|list|swap>");
         }
         return true;
     }
@@ -1003,7 +1062,15 @@ final class SpigotCoreCommands {
     static boolean cmdRotate(CommandSender s, String[] args) {
         Player p = requirePlayer(s);
         if (p == null) return true;
-        int deg = args.length >= 2 ? (int) tryParseDouble(args[1], 90) : 90;
+        int deg = 90;
+        if (args.length >= 2) {
+            try {
+                deg = Integer.parseInt(args[1]);
+            } catch (NumberFormatException e) {
+                p.sendMessage(ChatColor.RED + "Usage: /nuc rotate <90|180|270|-90>");
+                return true;
+            }
+        }
         SpigotPlacementManager.rotate(p, deg);
         return true;
     }
@@ -1124,6 +1191,21 @@ final class SpigotCoreCommands {
             case "inspect", "drc" -> SpigotRegionManager.names();
             default -> List.of();
         };
+    }
+
+    private static String formatVectorDir(int[][] vectors) {
+        if (vectors == null || vectors.length == 0) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < vectors.length; i++) {
+            int[] v = vectors[i];
+            if (v == null || v.length < 3) continue;
+            if (sb.length() > 0) sb.append(',');
+            int ax = Math.abs(v[0]), ay = Math.abs(v[1]), az = Math.abs(v[2]);
+            if (ax >= ay && ax >= az && ax > 0) sb.append(v[0] > 0 ? "+X" : "-X");
+            else if (ay >= ax && ay >= az && ay > 0) sb.append(v[1] > 0 ? "+Y" : "-Y");
+            else if (az > 0) sb.append(v[2] > 0 ? "+Z" : "-Z");
+        }
+        return sb.toString();
     }
 
     private static boolean isBoolToken(String s) {

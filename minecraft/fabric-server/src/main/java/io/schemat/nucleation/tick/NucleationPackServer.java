@@ -231,7 +231,7 @@ public final class NucleationPackServer {
     private static byte[] buildResourcePackZip() throws IOException {
         String baseVsh = readResource("/nucleation/base_shaders/item.vsh");
         String baseFsh = readResource("/nucleation/base_shaders/item.fsh");
-        String patchedVsh = NucleationShaderSource.patchVertexShader(baseVsh);
+        String patchedVsh = ensureVaryingsInitialized(NucleationShaderSource.patchVertexShader(baseVsh));
         String patchedFsh = NucleationShaderSource.patchFragmentShader(baseFsh);
 
         Map<String, byte[]> files = new LinkedHashMap<>();
@@ -239,15 +239,29 @@ public final class NucleationPackServer {
                 {
                   "pack": {
                     "pack_format": 97,
-                    "min_format": 1,
+                    "min_format": 46,
                     "max_format": 97,
-                    "supported_formats": {"min_inclusive": 1, "max_inclusive": 97},
-                    "description": "Nucleation Region Containment Shader"
+                    "supported_formats": {"min_inclusive": 46, "max_inclusive": 97},
+                    "description": "Nucleation Region & Debugger Shader (MC 1.21.4 - 26.x)"
+                  },
+                  "overlays": {
+                    "entries": [
+                      {
+                        "directory": "mc121",
+                        "formats": {"min_inclusive": 46, "max_inclusive": 75},
+                        "min_format": 46,
+                        "max_format": 75
+                      }
+                    ]
                   }
                 }
                 """).getBytes(StandardCharsets.UTF_8));
         files.put("assets/minecraft/shaders/core/item.vsh", patchedVsh.getBytes(StandardCharsets.UTF_8));
         files.put("assets/minecraft/shaders/core/item.fsh", patchedFsh.getBytes(StandardCharsets.UTF_8));
+        files.put("mc121/assets/minecraft/shaders/core/entity.vsh",
+                NucleationShaderSource.buildMc121EntityVsh().getBytes(StandardCharsets.UTF_8));
+        files.put("mc121/assets/minecraft/shaders/core/entity.fsh",
+                NucleationShaderSource.buildMc121EntityFsh().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/models/region_field.json",
                 NucleationShaderSource.buildRegionModelJson().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/items/region_field.json",
@@ -272,6 +286,29 @@ public final class NucleationPackServer {
             }
         }
         return baos.toByteArray();
+    }
+
+    /**
+     * Explicitly initializes all custom Nucleation vertex-shader {@code out} varyings at
+     * the very start of {@code main()} before any helper call or branch so NVIDIA GLSL
+     * linkers never emit {@code warning C7050: "_interface_variable_07.xz" might be used
+     * before being initialized}.
+     */
+    private static String ensureVaryingsInitialized(String patchedVsh) {
+        String init = """
+                void main() {
+                    nucInfo = vec4(0.0);
+                    nucMeta = vec3(8.0, 8.0, 0.0);
+                    nucViewPos = vec3(0.0);
+                    nucViewNormal = vec3(0.0, 1.0, 0.0);
+                    nucObjNormal = vec3(0.0, 1.0, 0.0);
+                    nucViewTangent = vec3(1.0, 0.0, 0.0);
+                    nucDims = vec3(1.0);""";
+        int idx = patchedVsh.indexOf("void main() {");
+        if (idx >= 0) {
+            return patchedVsh.substring(0, idx) + init + patchedVsh.substring(idx + "void main() {".length());
+        }
+        return patchedVsh;
     }
 
     private static String readResource(String path) throws IOException {

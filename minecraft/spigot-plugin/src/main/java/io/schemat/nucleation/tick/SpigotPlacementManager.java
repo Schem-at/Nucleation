@@ -410,7 +410,7 @@ final class SpigotPlacementManager {
                 playSound(player, Sound.ENTITY_VILLAGER_NO, 0.5f, 1.0f);
                 return;
             }
-            Location anchor = computeFollowAnchor(player, grid.sizeX(), grid.sizeZ());
+            Location anchor = computeFollowAnchor(player, grid.sizeX(), grid.sizeY(), grid.sizeZ());
             spawnGhostInternal(player, label, grid, player.getWorld(),
                     anchor.getBlockX(), anchor.getBlockY(), anchor.getBlockZ(),
                     false, false);
@@ -599,7 +599,7 @@ final class SpigotPlacementManager {
                 g.locked = true;
                 continue;
             }
-            Location anchor = computeFollowAnchor(p, g.rotatedSizeX(), g.rotatedSizeZ());
+            Location anchor = computeFollowAnchor(p, g.rotatedSizeX(), g.grid.sizeY(), g.rotatedSizeZ());
             int ax = anchor.getBlockX();
             int ay = anchor.getBlockY();
             int az = anchor.getBlockZ();
@@ -615,7 +615,7 @@ final class SpigotPlacementManager {
         }
     }
 
-    private static Location computeFollowAnchor(Player player, int sizeX, int sizeZ) {
+    private static Location computeFollowAnchor(Player player, int sizeX, int sizeY, int sizeZ) {
         Location eye = player.getEyeLocation();
         Vector dir = eye.getDirection().setY(0);
         if (dir.lengthSquared() < 1e-4) {
@@ -623,7 +623,8 @@ final class SpigotPlacementManager {
         } else {
             dir.normalize();
         }
-        double dist = Math.max(4.0, Math.min(20.0, Math.max(sizeX, sizeZ) * 0.5 + 3.5));
+        int maxHoriz = Math.max(sizeX, sizeZ);
+        double dist = Math.max(4.5, Math.min(48.0, maxHoriz * 0.5 + sizeY * 0.7 + 3.5));
         int cx = (int) Math.floor(eye.getX() + dir.getX() * dist);
         int cz = (int) Math.floor(eye.getZ() + dir.getZ() * dist);
         int oy = player.getLocation().getBlockY();
@@ -637,16 +638,39 @@ final class SpigotPlacementManager {
     static void rotate(Player player, int degrees) {
         ActiveGhost g = ACTIVE_GHOSTS.get(player.getUniqueId());
         if (g == null) {
+            String msg = "No active ghost preview to rotate. Spawn one with /nuc sdf, /nuc shape, or /nuc load.";
             sendActionBar(player, ChatColor.YELLOW + "No active ghost preview");
+            player.sendMessage(ChatColor.YELLOW + "[Nucleation] " + msg);
+            playSound(player, Sound.ENTITY_VILLAGER_NO, 0.45f, 1.0f);
             return;
         }
         int norm = ((degrees % 360) + 360) % 360;
+        if (norm == 0) {
+            int curDeg = g.rotationSteps * 90;
+            sendActionBar(player, ChatColor.AQUA + "↻ Preview '" + g.label + "' is at " + curDeg + "°");
+            player.sendMessage(ChatColor.AQUA + "[Nucleation] Preview '" + g.label + "' is already at " + curDeg
+                    + "°. Pass 90, 180, or 270 to rotate.");
+            return;
+        }
         int steps = Math.round(norm / 90.0f) & 3;
         if (steps == 0) steps = 1;
         g.rotationSteps = (g.rotationSteps + steps) & 3;
+        if (!g.locked) {
+            Location anchor = computeFollowAnchor(player, g.rotatedSizeX(), g.grid.sizeY(), g.rotatedSizeZ());
+            g.originX = anchor.getBlockX();
+            g.originY = anchor.getBlockY();
+            g.originZ = anchor.getBlockZ();
+            g.lastAnchorX = g.originX;
+            g.lastAnchorY = g.originY;
+            g.lastAnchorZ = g.originZ;
+        }
         rebuildDisplays(player, g);
+        int deg = g.rotationSteps * 90;
         playSound(player, Sound.UI_BUTTON_CLICK, 0.55f, 1.25f);
-        sendActionBar(player, ChatColor.AQUA + "↻ Rotated '" + g.label + "' → " + (g.rotationSteps * 90) + "°");
+        sendActionBar(player, ChatColor.AQUA + "↻ Rotated preview to " + deg + "°");
+        player.sendMessage(ChatColor.AQUA + "↻ Rotated preview to " + deg + "°"
+                + ChatColor.GRAY + " (" + g.label + ", "
+                + g.rotatedSizeX() + "×" + g.grid.sizeY() + "×" + g.rotatedSizeZ() + ")");
     }
 
     static void nudge(Player player, int dx, int dy, int dz) {
@@ -911,14 +935,14 @@ final class SpigotPlacementManager {
                                String extraLabel, String extraCmd) {
         ComponentBuilder cb = new ComponentBuilder(summaryPrefix + "  ");
         if (isOverlay) {
-            cb.append(clickBtn("✕ Dismiss", "/nuc cancel", "Clear diff overlay", ChatColor.AQUA));
-            cb.append(" ").append(clickBtn("Place Glass", "/nuc confirm force",
+            cb.append(clickBtn("✕\u00A0Dismiss", "/nuc cancel", "Clear diff overlay", ChatColor.AQUA));
+            cb.append(" ").append(clickBtn("Place\u00A0Glass", "/nuc confirm force",
                     "Overwrite world blocks with diff glass", ChatColor.GOLD));
         } else {
-            cb.append(clickBtn("✓ Confirm", "/nuc confirm", "Commit preview to world (undoable!)", ChatColor.GREEN));
-            cb.append(" ").append(clickBtn("↻ 90°", "/nuc rotate 90", "Rotate 90° clockwise", ChatColor.AQUA));
+            cb.append(clickBtn("✓\u00A0Confirm", "/nuc confirm", "Commit preview to world (undoable!)", ChatColor.GREEN));
+            cb.append(" ").append(clickBtn("↻\u00A090°", "/nuc rotate 90", "Rotate 90° clockwise", ChatColor.AQUA));
             cb.append(" ").append(clickBtn("Lock", "/nuc lock", "Toggle follow vs locked", ChatColor.YELLOW));
-            cb.append(" ").append(clickBtn("✕ Cancel", "/nuc cancel", "Remove ghost preview", ChatColor.RED));
+            cb.append(" ").append(clickBtn("✕\u00A0Cancel", "/nuc cancel", "Remove ghost preview", ChatColor.RED));
         }
         if (extraLabel != null && extraCmd != null) {
             cb.append(" ").append(clickBtn(extraLabel, extraCmd, extraLabel, ChatColor.LIGHT_PURPLE));

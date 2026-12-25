@@ -12,6 +12,7 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.ClickEvent;
@@ -278,61 +279,14 @@ final class NucleationCoreCommands {
                                                 StringArgumentType.getString(ctx, "region")))))));
 
         root.then(Commands.literal("palette")
-                .then(Commands.argument("from", StringArgumentType.string())
-                        .then(Commands.argument("to", StringArgumentType.string())
-                                .executes(ctx -> paletteCommand(
-                                        ctx,
-                                        StringArgumentType.getString(ctx, "from"),
-                                        StringArgumentType.getString(ctx, "to"),
-                                        7, "solid", false))
-                                .then(Commands.argument("steps", IntegerArgumentType.integer(2, 24))
-                                        .executes(ctx -> paletteCommand(
-                                                ctx,
-                                                StringArgumentType.getString(ctx, "from"),
-                                                StringArgumentType.getString(ctx, "to"),
-                                                IntegerArgumentType.getInteger(ctx, "steps"),
-                                                "solid", false))
-                                        .then(Commands.argument("palette", StringArgumentType.word())
-                                                .suggests(PALETTE_SUGGESTIONS)
-                                                .executes(ctx -> paletteCommand(
-                                                        ctx,
-                                                        StringArgumentType.getString(ctx, "from"),
-                                                        StringArgumentType.getString(ctx, "to"),
-                                                        IntegerArgumentType.getInteger(ctx, "steps"),
-                                                        StringArgumentType.getString(ctx, "palette"),
-                                                        false))
-                                                .then(Commands.argument("distinct", BoolArgumentType.bool())
-                                                        .executes(ctx -> paletteCommand(
-                                                                ctx,
-                                                                StringArgumentType.getString(ctx, "from"),
-                                                                StringArgumentType.getString(ctx, "to"),
-                                                                IntegerArgumentType.getInteger(ctx, "steps"),
-                                                                StringArgumentType.getString(ctx, "palette"),
-                                                                BoolArgumentType.getBool(ctx, "distinct")))))))));
+                .then(Commands.argument("args", StringArgumentType.greedyString())
+                        .executes(ctx -> paletteGreedyCommand(ctx, StringArgumentType.getString(ctx, "args")))));
 
         root.then(Commands.literal("recolor")
                 .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
-                .then(Commands.argument("paletteOrBlocks", StringArgumentType.string())
+                .then(Commands.argument("args", StringArgumentType.greedyString())
                         .suggests(PALETTE_SUGGESTIONS)
-                        .executes(ctx -> recolorCommand(
-                                ctx,
-                                StringArgumentType.getString(ctx, "paletteOrBlocks"),
-                                "structures",
-                                null))
-                        .then(Commands.argument("mode", StringArgumentType.string())
-                                .suggests(RECOLOR_MODE_SUGGESTIONS)
-                                .executes(ctx -> recolorCommand(
-                                        ctx,
-                                        StringArgumentType.getString(ctx, "paletteOrBlocks"),
-                                        StringArgumentType.getString(ctx, "mode"),
-                                        null))
-                                .then(Commands.argument("region", StringArgumentType.word())
-                                        .suggests(REGION_SUGGESTIONS)
-                                        .executes(ctx -> recolorCommand(
-                                                ctx,
-                                                StringArgumentType.getString(ctx, "paletteOrBlocks"),
-                                                StringArgumentType.getString(ctx, "mode"),
-                                                StringArgumentType.getString(ctx, "region")))))));
+                        .executes(ctx -> recolorGreedyCommand(ctx, StringArgumentType.getString(ctx, "args")))));
 
         root.then(Commands.literal("blockinfo")
                 .executes(ctx -> blockInfoCommand(ctx, null))
@@ -390,7 +344,11 @@ final class NucleationCoreCommands {
                                         .executes(ctx -> autoStackResizeCommand(
                                                 ctx,
                                                 StringArgumentType.getString(ctx, "indexOrUnits"),
-                                                StringArgumentType.getString(ctx, "units"))))));
+                                                StringArgumentType.getString(ctx, "units"))))))
+                .then(Commands.argument("region", StringArgumentType.word())
+                        .suggests(REGION_SUGGESTIONS)
+                        .executes(ctx -> autoStackDetectCommand(
+                                ctx, StringArgumentType.getString(ctx, "region"))));
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildRouteSubcommand(String literal) {
@@ -444,6 +402,13 @@ final class NucleationCoreCommands {
                             AutoBusWandManager.listPins(ctx.getSource(), sp);
                             return 1;
                         }))
+                .then(Commands.literal("pin")
+                        .then(Commands.literal("src")
+                                .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                        .executes(ctx -> routePinCommand(ctx, true, BlockPosArgument.getBlockPos(ctx, "pos")))))
+                        .then(Commands.literal("dst")
+                                .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                        .executes(ctx -> routePinCommand(ctx, false, BlockPosArgument.getBlockPos(ctx, "pos"))))))
                 .then(Commands.literal("swap")
                         .executes(ctx -> {
                             ServerPlayer sp = ctx.getSource().getPlayer();
@@ -508,8 +473,8 @@ final class NucleationCoreCommands {
                 server.execute(() -> {
                     playSuccess(player);
                     sendActionBar(player, "✓ Saved " + outName + " · " + blocks + " blks · " + formatBytes(bytes), ChatFormatting.GREEN);
-                    NucleationUi.ok(ctx.getSource(), String.format(
-                            Locale.ROOT, "Saved %s (%s, %,d blocks, %s) → schematics/%s",
+                    okToCaller(ctx.getSource(), String.format(
+                            Locale.ROOT, "Saved %s (%s, %,d non-air blocks, %s) → schematics/%s",
                             outName, fmt, blocks, formatBytes(bytes), outName));
                 });
             } catch (Throwable t) {
@@ -570,13 +535,13 @@ final class NucleationCoreCommands {
                 server.execute(() -> {
                     playSuccess(player);
                     sendActionBar(player, "✓ Exported " + outName + " · " + formatBytes(finalBytes), ChatFormatting.GREEN);
-                    NucleationUi.ok(ctx.getSource(), String.format(
-                            Locale.ROOT, "Exported %s (%s, %,d blocks, %s) → schematics/%s",
+                    okToCaller(ctx.getSource(), String.format(
+                            Locale.ROOT, "Exported %s (%s, %,d non-air blocks, %s) → schematics/%s",
                             outName, fmt.toUpperCase(Locale.ROOT), grid.blockCount(), formatBytes(finalBytes), outName));
                     if (dlHint != null) {
-                        ctx.getSource().sendSuccess(() -> Component.literal("  Web download: ")
+                        sendToCaller(ctx.getSource(), Component.literal("  Web download: ")
                                 .withStyle(ChatFormatting.DARK_GRAY)
-                                .append(Component.literal(dlHint).withStyle(ChatFormatting.AQUA)), false);
+                                .append(Component.literal(dlHint).withStyle(ChatFormatting.AQUA)));
                     }
                 });
             } catch (Throwable t) {
@@ -615,8 +580,8 @@ final class NucleationCoreCommands {
                     playSuccess(player);
                     sendActionBar(player, report.actionBar(), ChatFormatting.GREEN);
                     for (String line : report.chatLines()) {
-                        ctx.getSource().sendSuccess(() -> NucleationUi.brand()
-                                .append(Component.literal(line).withStyle(ChatFormatting.GRAY)), false);
+                        sendToCaller(ctx.getSource(), NucleationUi.brand()
+                                .append(Component.literal(line).withStyle(ChatFormatting.GRAY)));
                     }
                     PlacementGhostManager.startGhostAt(player, schem, "norm_" + sanitizeLabel(target.label()), origin, false, false);
                 });
@@ -789,7 +754,9 @@ final class NucleationCoreCommands {
             case "cylinder" -> sb.append(",\"center\":[0,0,0],\"radius\":").append(r).append(",\"height\":").append(h);
             case "cone" -> sb.append(",\"center\":[0,").append(h).append(",0],\"radius\":").append(r).append(",\"height\":").append(h);
             case "torus" -> {
-                float minor = heightArg > 0.0f ? Math.max(1.0f, Math.min(r * 0.8f, heightArg * 0.5f)) : Math.max(1.0f, r * 0.3f);
+                float minor = heightArg > 0.0f
+                        ? Math.max(1.0f, Math.min(r * 0.8f, heightArg * 0.5f))
+                        : Math.max(1.5f, r * 0.3f);
                 sb.append(",\"center\":[0,0,0],\"major_radius\":").append(r).append(",\"minor_radius\":").append(minor);
             }
             case "pyramid" -> sb.append(",\"center\":[0,0,0],\"half_size\":").append(r).append(",\"height\":").append(h);
@@ -875,6 +842,56 @@ final class NucleationCoreCommands {
     // Pillar 4: Blockpedia, OKLab Palettes & Recolor
     // -------------------------------------------------------------------------
 
+    private static int paletteGreedyCommand(CommandContext<CommandSourceStack> ctx, String rawArgs) {
+        List<String> tokens = splitArgs(rawArgs);
+        if (tokens.size() < 2) {
+            NucleationUi.fail(ctx.getSource(),
+                    "Usage: /nuc palette <from> <to> [steps=7] [palette=solid] [distinct=false] (e.g. /nuc palette #2b5876 #ff9a44 6 solid true)");
+            return 0;
+        }
+        String fromSpec = tokens.get(0);
+        String toSpec = tokens.get(1);
+        int steps = 7;
+        String paletteName = "solid";
+        boolean distinct = false;
+        if (tokens.size() >= 3) {
+            Integer parsedSteps = tryParseInt(tokens.get(2));
+            if (parsedSteps == null || parsedSteps < 2 || parsedSteps > 24) {
+                NucleationUi.fail(ctx.getSource(),
+                        "Invalid steps '" + tokens.get(2) + "' (expected integer 2..24).");
+                return 0;
+            }
+            steps = parsedSteps;
+        }
+        if (tokens.size() >= 4) {
+            paletteName = tokens.get(3);
+        }
+        if (tokens.size() >= 5) {
+            String d = tokens.get(4).toLowerCase(Locale.ROOT);
+            if ("true".equals(d) || "false".equals(d)) {
+                distinct = Boolean.parseBoolean(d);
+            } else {
+                NucleationUi.fail(ctx.getSource(),
+                        "Invalid distinct flag '" + tokens.get(4) + "' (expected true or false).");
+                return 0;
+            }
+        }
+        return paletteCommand(ctx, fromSpec, toSpec, steps, paletteName, distinct);
+    }
+
+    private static int recolorGreedyCommand(CommandContext<CommandSourceStack> ctx, String rawArgs) {
+        List<String> tokens = splitArgs(rawArgs);
+        if (tokens.isEmpty()) {
+            NucleationUi.fail(ctx.getSource(),
+                    "Usage: /nuc recolor <palette|blocks> [mode=structures] [region]");
+            return 0;
+        }
+        String paletteOrBlocks = tokens.get(0);
+        String mode = tokens.size() >= 2 ? tokens.get(1) : "structures";
+        String regionName = tokens.size() >= 3 ? tokens.get(2) : null;
+        return recolorCommand(ctx, paletteOrBlocks, mode, regionName);
+    }
+
     private static int paletteCommand(
             CommandContext<CommandSourceStack> ctx,
             String fromSpec,
@@ -909,7 +926,7 @@ final class NucleationCoreCommands {
                         head.append(NucleationUi.primaryPill("Apply Recolor", recolorCmd,
                                 "Recolor your selection with this gradient", ChatFormatting.GREEN));
                     }
-                    ctx.getSource().sendSuccess(() -> head, false);
+                    sendToCaller(ctx.getSource(), head);
 
                     MutableComponent swatches = Component.literal("  ");
                     for (NucleationCoreUi.PaletteEntry e : report.entries()) {
@@ -921,14 +938,14 @@ final class NucleationCoreCommands {
                                 .withClickEvent(new ClickEvent.SuggestCommand(shortName))))
                                 .append(Component.literal(" "));
                     }
-                    ctx.getSource().sendSuccess(() -> swatches, false);
+                    sendToCaller(ctx.getSource(), swatches);
 
                     for (NucleationCoreUi.PaletteEntry e : report.entries()) {
                         int rgb = (e.r() << 16) | (e.g() << 8) | e.b();
-                        ctx.getSource().sendSuccess(() -> Component.literal("  ")
+                        sendToCaller(ctx.getSource(), Component.literal("  ")
                                 .append(Component.literal("■ ").withStyle(s -> s.withColor(TextColor.fromRgb(rgb))))
                                 .append(Component.literal(e.hex() + " ").withStyle(ChatFormatting.DARK_GRAY))
-                                .append(Component.literal(NucleationCoreUi.shortBlock(e.block())).withStyle(ChatFormatting.WHITE)), false);
+                                .append(Component.literal(NucleationCoreUi.shortBlock(e.block())).withStyle(ChatFormatting.WHITE)));
                     }
                 });
             } catch (Throwable t) {
@@ -976,7 +993,7 @@ final class NucleationCoreCommands {
                     sendActionBar(player, String.format(
                             Locale.ROOT, "✓ Recolored %,d blks (%d swaps) · %.0fms",
                             remapped, unique, elapsedMs), ChatFormatting.AQUA);
-                    NucleationUi.ok(ctx.getSource(), String.format(
+                    okToCaller(ctx.getSource(), String.format(
                             Locale.ROOT, "Recolor preview ready: %,d block%s changed (%d material swaps, %.0fms). Confirm to apply in-place.",
                             remapped, remapped == 1 ? "" : "s", unique, elapsedMs));
                     PlacementGhostManager.startGhostAt(
@@ -1033,15 +1050,15 @@ final class NucleationCoreCommands {
                     if (hex != null) {
                         head.append(Component.literal("  " + hex).withStyle(ChatFormatting.GRAY));
                     }
-                    ctx.getSource().sendSuccess(() -> head, false);
-                    ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                    sendToCaller(ctx.getSource(), head);
+                    sendToCaller(ctx.getSource(), Component.literal(String.format(
                             Locale.ROOT, "  kind=%s · cube=%s · transparent=%s · conductor=%s · support=%s · light=%d",
                             kind, fullCube, transparent, conductor, support, light))
-                            .withStyle(ChatFormatting.GRAY), false);
+                            .withStyle(ChatFormatting.GRAY));
                     if (m.get("properties") instanceof Map<?, ?> props && !props.isEmpty()) {
-                        ctx.getSource().sendSuccess(() -> Component.literal("  props: " + String.join(", ",
+                        sendToCaller(ctx.getSource(), Component.literal("  props: " + String.join(", ",
                                 props.keySet().stream().map(String::valueOf).toList()))
-                                .withStyle(ChatFormatting.DARK_GRAY), false);
+                                .withStyle(ChatFormatting.DARK_GRAY));
                     }
                     playSuccess(player);
                 });
@@ -1088,28 +1105,28 @@ final class NucleationCoreCommands {
                     sendActionBar(player, summary.actionBar(),
                             summary.candidates().isEmpty() ? ChatFormatting.YELLOW : ChatFormatting.AQUA);
                     if (summary.candidates().isEmpty()) {
-                        NucleationUi.ok(ctx.getSource(), "Auto-Stack found no repeating lattice structures in " + target.label() + ".");
+                        okToCaller(ctx.getSource(), "Auto-Stack found no repeating lattice structures in " + target.label() + ".");
                         return;
                     }
-                    ctx.getSource().sendSuccess(() -> NucleationUi.brand()
+                    sendToCaller(ctx.getSource(), NucleationUi.brand()
                             .append(Component.literal("Auto-Stack ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(summary.candidates().size() + " match"
                                     + (summary.candidates().size() == 1 ? "" : "es")
                                     + " in " + target.label()
                                     + (summary.elapsedMs() > 0 ? " (" + summary.elapsedMs() + "ms)" : ""))
-                                    .withStyle(ChatFormatting.GRAY)), false);
+                                    .withStyle(ChatFormatting.GRAY)));
 
                     for (NucleationCoreUi.AutoStackCandidate c : summary.candidates()) {
                         String cur = (c.currentUnits() != null && c.currentUnits().length > 0)
                                 ? NucleationPresets.formatUnits(c.currentUnits()) + "u"
                                 : "?";
-                        ctx.getSource().sendSuccess(() -> Component.literal("  #" + c.index() + " ")
+                        sendToCaller(ctx.getSource(), Component.literal("  #" + c.index() + " ")
                                 .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
                                 .append(Component.literal("[" + c.mode().toUpperCase(Locale.ROOT) + "] ")
                                         .withStyle(ChatFormatting.GOLD))
                                 .append(Component.literal(c.label()).withStyle(ChatFormatting.WHITE))
                                 .append(Component.literal(" · cur=" + cur + " · vec=" + c.vectorsDisplay())
-                                        .withStyle(ChatFormatting.DARK_GRAY)), false);
+                                        .withStyle(ChatFormatting.DARK_GRAY)));
 
                         MutableComponent pills = Component.literal("     resize → ").withStyle(ChatFormatting.DARK_GRAY);
                         List<String> targets = new ArrayList<>(c.suggestedTargets());
@@ -1127,7 +1144,7 @@ final class NucleationCoreCommands {
                                     "Preview " + c.label() + " resized to " + t + " units",
                                     ChatFormatting.GREEN));
                         }
-                        ctx.getSource().sendSuccess(() -> pills, false);
+                        sendToCaller(ctx.getSource(), pills);
                     }
                 });
             } catch (Throwable t) {
@@ -1208,13 +1225,13 @@ final class NucleationCoreCommands {
                             Locale.ROOT, "✓ Auto-Stack %su · %,d→%,d blks · %.0fms",
                             unitsLabel, oldBlocks, newBlocks, elapsedMs);
                     sendActionBar(player, bar, ChatFormatting.GREEN);
-                    PlacementGhostManager.startGhostAt(player, schem, ghostName, pinnedOrigin, false, true);
-                    ctx.getSource().sendSuccess(() -> Component.literal("  ")
+                    PlacementGhostManager.startGhostAt(player, schem, ghostName, pinnedOrigin, false, false);
+                    sendToCaller(ctx.getSource(), Component.literal("  ")
                             .append(NucleationUi.primaryPill("✓ Confirm", "/nuc confirm",
                                     "Apply resized structure in-place (with /nuc undo)", ChatFormatting.GREEN))
                             .append(NucleationUi.sp())
                             .append(NucleationUi.pill("✕ Cancel", "/nuc cancel",
-                                    "Dismiss preview", ChatFormatting.RED)), false);
+                                    "Dismiss preview", ChatFormatting.RED)));
                 });
             } catch (Throwable t) {
                 server.execute(() -> failWithSound(ctx.getSource(), player, "Auto-Stack resize failed: " + errMsg(t)));
@@ -1282,7 +1299,7 @@ final class NucleationCoreCommands {
                     playSuccess(player);
                     if (total == 0L) {
                         sendActionBar(player, "✓ Diff: identical · " + Math.round(elapsedMs) + "ms", ChatFormatting.GREEN);
-                        NucleationUi.ok(ctx.getSource(), String.format(
+                        okToCaller(ctx.getSource(), String.format(
                                 Locale.ROOT, "Diff (%s): %s and %s are identical (%.0fms).",
                                 effPreset, labelA, labelB, elapsedMs));
                         return;
@@ -1290,7 +1307,7 @@ final class NucleationCoreCommands {
                     sendActionBar(player, String.format(
                             Locale.ROOT, "Diff: %d Δ (+%d -%d ~%d) · %.0fms",
                             total, added, removed, changed, elapsedMs), ChatFormatting.GOLD);
-                    ctx.getSource().sendSuccess(() -> NucleationUi.brand()
+                    sendToCaller(ctx.getSource(), NucleationUi.brand()
                             .append(Component.literal("Diff (" + effPreset + ") ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal("+" + added + " ").withStyle(ChatFormatting.GREEN))
                             .append(Component.literal("-" + removed + " ").withStyle(ChatFormatting.RED))
@@ -1299,7 +1316,7 @@ final class NucleationCoreCommands {
                                     ? Component.literal("⇄" + swapped + " ").withStyle(ChatFormatting.AQUA)
                                     : Component.empty())
                             .append(Component.literal(String.format(Locale.ROOT, "(%.0fms)", elapsedMs))
-                                    .withStyle(ChatFormatting.DARK_GRAY)), false);
+                                    .withStyle(ChatFormatting.DARK_GRAY)));
 
                     if (meta.get("sampleChanges") instanceof List<?> samples) {
                         int limit = Math.min(samples.size(), 10);
@@ -1314,10 +1331,10 @@ final class NucleationCoreCommands {
                                 case "removed" -> ChatFormatting.RED;
                                 default -> ChatFormatting.GOLD;
                             };
-                            ctx.getSource().sendSuccess(() -> Component.literal("  [" + kind + "] ")
+                            sendToCaller(ctx.getSource(), Component.literal("  [" + kind + "] ")
                                     .withStyle(kc)
                                     .append(Component.literal(posStr + " ").withStyle(ChatFormatting.GRAY))
-                                    .append(Component.literal(from + " → " + to).withStyle(ChatFormatting.WHITE)), false);
+                                    .append(Component.literal(from + " → " + to).withStyle(ChatFormatting.WHITE)));
                         }
                     }
                     if (schem != null) {
@@ -1364,17 +1381,17 @@ final class NucleationCoreCommands {
                             Locale.ROOT, "Inspect %dx%dx%d · %,d blks · %d types · %d comp",
                             grid.sizeX(), grid.sizeY(), grid.sizeZ(), blocks, palCount, components),
                             ChatFormatting.AQUA);
-                    ctx.getSource().sendSuccess(() -> NucleationUi.brand()
+                    sendToCaller(ctx.getSource(), NucleationUi.brand()
                             .append(Component.literal("Inspect '" + target.label() + "' ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(String.format(
-                                    Locale.ROOT, "%dx%dx%d · %,d blks · %d types · %d comp · %.0fms",
+                                    Locale.ROOT, "%dx%dx%d · %,d non-air blks · %d types · %d comp · %.0fms",
                                     grid.sizeX(), grid.sizeY(), grid.sizeZ(), blocks, palCount, components, elapsedMs))
-                                    .withStyle(ChatFormatting.GRAY)), false);
-                    ctx.getSource().sendSuccess(() -> Component.literal("  fp=" + fpShort)
-                            .withStyle(ChatFormatting.DARK_GRAY), false);
+                                    .withStyle(ChatFormatting.GRAY)));
+                    sendToCaller(ctx.getSource(), Component.literal("  fp=" + fpShort)
+                            .withStyle(ChatFormatting.DARK_GRAY));
 
                     if (m.get("redstone") instanceof Map<?, ?> rs) {
-                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                        sendToCaller(ctx.getSource(), Component.literal(String.format(
                                 Locale.ROOT, "  redstone: %d wire · %d rep · %d cmp · %d torch · %d piston · %d obs · %d lamp",
                                 getInt(rs, 0, "wires"),
                                 getInt(rs, 0, "repeaters"),
@@ -1383,7 +1400,7 @@ final class NucleationCoreCommands {
                                 getInt(rs, 0, "pistons"),
                                 getInt(rs, 0, "observers"),
                                 getInt(rs, 0, "lamps")))
-                                .withStyle(ChatFormatting.GOLD), false);
+                                .withStyle(ChatFormatting.GOLD));
                     }
                     if (m.get("topBlocks") instanceof List<?> top && !top.isEmpty()) {
                         List<String> parts = new ArrayList<>();
@@ -1391,8 +1408,8 @@ final class NucleationCoreCommands {
                             Map<String, Object> tm = asMap(top.get(i));
                             parts.add(NucleationCoreUi.shortBlock(getString(tm, "?", "id")) + "(" + getInt(tm, 0, "count") + ")");
                         }
-                        ctx.getSource().sendSuccess(() -> Component.literal("  top: " + String.join(", ", parts))
-                                .withStyle(ChatFormatting.GRAY), false);
+                        sendToCaller(ctx.getSource(), Component.literal("  top: " + String.join(", ", parts))
+                                .withStyle(ChatFormatting.GRAY));
                     }
                 });
             } catch (Throwable t) {
@@ -1405,6 +1422,12 @@ final class NucleationCoreCommands {
     // -------------------------------------------------------------------------
     // Pillar 6: Auto-Bus Router & DRC
     // -------------------------------------------------------------------------
+
+    private static int routePinCommand(CommandContext<CommandSourceStack> ctx, boolean isSource, BlockPos pos) {
+        ServerPlayer player = requirePlayer(ctx.getSource());
+        if (player == null) return 0;
+        return AutoBusWandManager.addPinAt(ctx.getSource(), player, isSource, pos) ? 1 : 0;
+    }
 
     private static int routeGoCommand(CommandContext<CommandSourceStack> ctx, int margin, boolean equalize) {
         ServerPlayer player = requirePlayer(ctx.getSource());
@@ -1464,23 +1487,23 @@ final class NucleationCoreCommands {
                         playError(player);
                         sendActionBar(player, report.actionBar(), ChatFormatting.RED);
                         for (String line : report.chatLines()) {
-                            ctx.getSource().sendSuccess(() -> Component.literal("  " + line).withStyle(ChatFormatting.RED), false);
+                            sendToCaller(ctx.getSource(), Component.literal("  " + line).withStyle(ChatFormatting.RED));
                         }
-                        ctx.getSource().sendSuccess(() -> Component.literal("  ")
+                        sendToCaller(ctx.getSource(), Component.literal("  ")
                                 .append(NucleationUi.pill("⇄ Swap D", "/nuc route swap", "Try untwisting pin order", ChatFormatting.YELLOW))
                                 .append(NucleationUi.sp())
-                                .append(NucleationUi.pill("Clear Pins", "/nuc route clear", "Clear all pins", ChatFormatting.RED)), false);
+                                .append(NucleationUi.pill("Clear Pins", "/nuc route clear", "Clear all pins", ChatFormatting.RED)));
                         return;
                     }
                     playSuccess(player);
                     sendActionBar(player, report.actionBar(),
                             report.failedBits() > 0 || report.drcCount() > 0 ? ChatFormatting.GOLD : ChatFormatting.GREEN);
                     for (String line : report.chatLines()) {
-                        ctx.getSource().sendSuccess(() -> NucleationUi.brand()
-                                .append(Component.literal(line).withStyle(ChatFormatting.GRAY)), false);
+                        sendToCaller(ctx.getSource(), NucleationUi.brand()
+                                .append(Component.literal(line).withStyle(ChatFormatting.GRAY)));
                     }
                     PlacementGhostManager.startGhostAt(player, schem, "autobus_" + bits + "b", pinnedOrigin, true, false);
-                    ctx.getSource().sendSuccess(() -> Component.literal("  ")
+                    sendToCaller(ctx.getSource(), Component.literal("  ")
                             .append(NucleationUi.primaryPill("✓ Confirm", "/nuc confirm",
                                     "Place routed bus (keeps existing blocks & supports /nuc undo)", ChatFormatting.GREEN))
                             .append(NucleationUi.sp())
@@ -1488,10 +1511,10 @@ final class NucleationCoreCommands {
                                     "Dismiss preview", ChatFormatting.RED))
                             .append(NucleationUi.sp())
                             .append(NucleationUi.pill("Clear Pins", "/nuc route clear",
-                                    "Remove floating S/D pin markers", ChatFormatting.GRAY)), false);
+                                    "Remove floating S/D pin markers", ChatFormatting.GRAY)));
                 });
             } catch (Throwable t) {
-                server.execute(() -> failWithSound(ctx.getSource(), player, "Auto-Bus failed: " + errMsg(t)));
+                server.execute(() -> failWithSound(ctx.getSource(), player, "Auto-Bus failed: " + formatRouteError(errMsg(t))));
             }
         });
         return 1;
@@ -1525,32 +1548,32 @@ final class NucleationCoreCommands {
                     if (report.clean()) {
                         playSuccess(player);
                         sendActionBar(player, report.actionBar(), ChatFormatting.GREEN);
-                        NucleationUi.ok(ctx.getSource(), "DRC clean on '" + target.label() + "' — 0 violations ("
+                        okToCaller(ctx.getSource(), "DRC clean on '" + target.label() + "' — 0 violations ("
                                 + report.elapsedMs() + "ms).");
                         return;
                     }
                     playError(player);
                     sendActionBar(player, report.actionBar(), ChatFormatting.GOLD);
-                    ctx.getSource().sendSuccess(() -> NucleationUi.brand()
+                    sendToCaller(ctx.getSource(), NucleationUi.brand()
                             .append(Component.literal("DRC '" + target.label() + "' ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(report.count() + " violation" + (report.count() == 1 ? "" : "s")
                                     + (report.elapsedMs() > 0 ? " (" + report.elapsedMs() + "ms)" : ""))
-                                    .withStyle(ChatFormatting.GOLD)), false);
+                                    .withStyle(ChatFormatting.GOLD)));
 
                     int limit = Math.min(report.issues().size(), 15);
                     for (int i = 0; i < limit; i++) {
                         NucleationCoreUi.DrcIssue iss = report.issues().get(i);
-                        ctx.getSource().sendSuccess(() -> Component.literal("  ")
+                        sendToCaller(ctx.getSource(), Component.literal("  ")
                                 .append(NucleationUi.pill("TP", iss.tpCommand(),
                                         "Teleport to (" + iss.x() + ", " + iss.y() + ", " + iss.z() + ")", ChatFormatting.AQUA))
                                 .append(Component.literal(" [" + iss.kind() + "] ").withStyle(ChatFormatting.RED))
                                 .append(Component.literal("(" + iss.x() + "," + iss.y() + "," + iss.z() + ") ").withStyle(ChatFormatting.DARK_GRAY))
-                                .append(Component.literal(iss.detail()).withStyle(ChatFormatting.GRAY)), false);
+                                .append(Component.literal(iss.detail()).withStyle(ChatFormatting.GRAY)));
                     }
                     if (report.issues().size() > limit) {
-                        ctx.getSource().sendSuccess(() -> Component.literal(
+                        sendToCaller(ctx.getSource(), Component.literal(
                                 "  … and " + (report.issues().size() - limit) + " more.")
-                                .withStyle(ChatFormatting.DARK_GRAY), false);
+                                .withStyle(ChatFormatting.DARK_GRAY));
                     }
                 });
             } catch (Throwable t) {
@@ -1797,7 +1820,7 @@ final class NucleationCoreCommands {
             int delay = getInt(m, 0, "delayTicks");
             int length = getInt(m, 0, "wireLength");
             long elapsedMs = Math.round(getDouble(m, 0.0, "elapsedMs"));
-            String error = getString(m, null, "error");
+            String error = formatRouteError(getString(m, null, "error"));
             int drcCount = countDrcViolations(m.get("drcViolations"));
             List<NucleationCoreUi.AutoBusLane> lanes = List.of(
                     new NucleationCoreUi.AutoBusLane(0, routed, delay, length, error));
@@ -1808,13 +1831,38 @@ final class NucleationCoreCommands {
         NucleationCoreUi.AutoBusReport base = NucleationCoreUi.parseAutoBus(metaJson);
         Map<String, Object> m = asMap(NucleationCoreUi.parseJson(metaJson));
         int drcCount = countDrcViolations(m.get("drcViolations"));
-        if (drcCount == base.drcCount()) {
-            return base;
+        List<NucleationCoreUi.AutoBusLane> friendlyLanes = new ArrayList<>(base.lanes().size());
+        for (NucleationCoreUi.AutoBusLane lane : base.lanes()) {
+            friendlyLanes.add(new NucleationCoreUi.AutoBusLane(
+                    lane.bit(), lane.routed(), lane.delayRt(), lane.length(), formatRouteError(lane.error())));
         }
         return new NucleationCoreUi.AutoBusReport(
                 base.bits(), base.routedBits(), base.failedBits(), base.blocksPlaced(),
                 base.minDelayRt(), base.maxDelayRt(), base.skewRt(), base.equalized(),
-                drcCount, base.lanes(), base.elapsedMs(), base.error());
+                drcCount, friendlyLanes, base.elapsedMs(), formatRouteError(base.error()));
+    }
+
+    static String formatRouteError(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return raw;
+        }
+        if (raw.contains("NoPath")) {
+            return "No clear redstone path between pins — try widening margin (/nuc route go 16), swapping dest order (/nuc route swap), or clicking the top face of a solid floor block so pins sit in open air.";
+        }
+        if (raw.contains("Congestion") || raw.contains("congestion:")) {
+            return "Routes congested or crossed — try increasing margin (/nuc route go 16) or reversing destination order (/nuc route swap).";
+        }
+        if (raw.contains("NoSpace") || raw.toLowerCase(Locale.ROOT).contains("out of bounds")) {
+            return "Not enough clear routing space around the pins — try increasing margin (/nuc route go 16) or clearing nearby blocks.";
+        }
+        if (raw.contains("Emit(") || raw.contains("Collision")) {
+            return "Route was blocked by an existing solid block — clear obstacles between pins or increase margin (/nuc route go 16).";
+        }
+        if (raw.startsWith("Bus(") && raw.endsWith(")")) {
+            String inner = raw.substring(4, raw.length() - 1).trim();
+            return inner.replaceAll("^\"|\"$", "");
+        }
+        return raw;
     }
 
     private static int countDrcViolations(Object val) {
@@ -1894,10 +1942,27 @@ final class NucleationCoreCommands {
         }
     }
 
+    static void sendToCaller(CommandSourceStack src, Component msg) {
+        ServerPlayer sp = src.getPlayer();
+        if (sp != null) {
+            sp.sendSystemMessage(msg);
+        } else {
+            src.sendSuccess(() -> msg, false);
+        }
+    }
+
+    private static void okToCaller(CommandSourceStack src, String message) {
+        sendToCaller(src, NucleationUi.brand().append(Component.literal(message).withStyle(ChatFormatting.GRAY)));
+    }
+
     private static void failWithSound(CommandSourceStack src, ServerPlayer player, String msg) {
         playError(player);
         sendActionBar(player, "✖ " + msg, ChatFormatting.RED);
-        NucleationUi.fail(src, msg);
+        if (player != null) {
+            player.sendSystemMessage(Component.literal("✖ " + msg).withStyle(ChatFormatting.RED));
+        } else {
+            NucleationUi.fail(src, msg);
+        }
     }
 
     private static List<String> splitArgs(String raw) {

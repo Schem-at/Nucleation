@@ -249,6 +249,32 @@ public final class PlacementGhostManager {
         return true;
     }
 
+    public static List<String> getActiveGhostOverlappingRegions(ServerPlayer player) {
+        ActiveGhost ghost = ACTIVE_GHOSTS.get(player.getUUID());
+        if (ghost == null) {
+            return List.of();
+        }
+        SchematicLoader.LoadedSchematic s = ghost.rotatedSchematic;
+        BoundingBox box = new BoundingBox(
+                ghost.origin.getX(), ghost.origin.getY(), ghost.origin.getZ(),
+                ghost.origin.getX() + s.sizeX() - 1,
+                ghost.origin.getY() + s.sizeY() - 1,
+                ghost.origin.getZ() + s.sizeZ() - 1
+        );
+        List<String> names = new ArrayList<>();
+        for (RegionEngine r : NucleationRegionManager.all()) {
+            if (r.getDimension().equals(ghost.dimension) && r.getBox().intersects(box)) {
+                names.add(r.getName());
+            }
+        }
+        return names;
+    }
+
+    public static int getActiveGhostNonAirCount(UUID playerUuid) {
+        ActiveGhost ghost = playerUuid != null ? ACTIVE_GHOSTS.get(playerUuid) : null;
+        return ghost != null ? ghost.rotatedSchematic.nonAirCount() : 0;
+    }
+
     public static boolean cancelGhost(ServerPlayer player, boolean notify) {
         ActiveGhost ghost = ACTIVE_GHOSTS.remove(player.getUUID());
         if (ghost == null) {
@@ -504,10 +530,10 @@ public final class PlacementGhostManager {
         final int restoredCount = restored;
         String msg = entry.regionName() != null
                 ? String.format(Locale.ROOT,
-                        "↩ Undid paste of '%s' (unbound region & restored %,d block%s).",
+                        "↩ Undid paste of '%s' (unbound region & restored %,d non-air/changed block%s).",
                         entry.regionName(), restoredCount, restoredCount == 1 ? "" : "s")
                 : String.format(Locale.ROOT,
-                        "↩ Undid overlay paste (restored %,d block%s).",
+                        "↩ Undid overlay paste (restored %,d non-air/changed block%s).",
                         restoredCount, restoredCount == 1 ? "" : "s");
         player.sendSystemMessage(Component.literal(msg).withStyle(ChatFormatting.GREEN));
         return 1;
@@ -651,19 +677,19 @@ public final class PlacementGhostManager {
         Vec3 eye = player.getEyePosition();
         Vec3 look = player.getLookAngle();
         int maxDim = Math.max(schem.sizeX(), Math.max(schem.sizeY(), schem.sizeZ()));
-        double airDist = Math.max(5.0, Math.min(22.0, maxDim * 0.55 + 4.0));
+        double minDist = Math.max(6.0, Math.min(20.0, maxDim / 2.0 + 4.0));
 
-        Vec3 end = eye.add(look.scale(24.0));
+        Vec3 end = eye.add(look.scale(Math.max(24.0, minDist + 4.0)));
         BlockHitResult hit = player.level().clip(new ClipContext(
                 eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
         int cx, baseY, cz;
-        if (hit.getType() == HitResult.Type.BLOCK) {
+        if (hit.getType() == HitResult.Type.BLOCK && hit.getLocation().distanceTo(eye) >= minDist) {
             BlockPos hp = hit.getBlockPos();
             cx = hp.getX();
             baseY = hp.getY() + 1;
             cz = hp.getZ();
         } else {
-            Vec3 p = eye.add(look.scale(airDist));
+            Vec3 p = eye.add(look.scale(minDist));
             cx = (int) Math.floor(p.x);
             baseY = (int) Math.floor(p.y - schem.sizeY() * 0.25);
             cz = (int) Math.floor(p.z);
@@ -862,7 +888,7 @@ public final class PlacementGhostManager {
         MutableComponent line1 = NucleationUi.brand()
                 .append(Component.literal(ghost.regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .append(Component.literal(String.format(
-                        Locale.ROOT, " · %dx%dx%d (%,d blocks)",
+                        Locale.ROOT, " · %dx%dx%d (%,d non-air blocks)",
                         s.sizeX(), s.sizeY(), s.sizeZ(), s.nonAirCount())).withStyle(ChatFormatting.GRAY));
         MutableComponent line2 = Component.literal("  ")
                 .append(NucleationUi.primaryPill("✔ Paste", "/nuc confirm",

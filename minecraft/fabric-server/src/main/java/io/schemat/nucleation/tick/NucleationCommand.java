@@ -75,7 +75,7 @@ public final class NucleationCommand {
 
     private static final SuggestionProvider<CommandSourceStack> HELP_TOPIC_SUGGESTIONS =
             (ctx, builder) -> SharedSuggestionProvider.suggest(
-                    List.of("basics", "paste", "time", "visuals", "tools", "config"), builder);
+                    List.of("basics", "paste", "time", "visuals", "debug", "tools", "build", "core", "config"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> UI_TAB_SUGGESTIONS =
             (ctx, builder) -> SharedSuggestionProvider.suggest(
@@ -464,6 +464,7 @@ public final class NucleationCommand {
                                 .then(Commands.literal("ci")
                                         .executes(ctx -> { NucleationFabricUpdater.applyAsync(ctx.getSource(), true); return 1; }))))
                 .then(Commands.literal("shader")
+                        .executes(NucleationCommand::showShaderStatus)
                         .then(Commands.literal("field")
                                 .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_FIELD, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -516,7 +517,9 @@ public final class NucleationCommand {
                                                         BoolArgumentType.getBool(ctx, "enabled"),
                                                         StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.literal("pack")
-                                .executes(NucleationCommand::pushShaderPack)))
+                                .executes(NucleationCommand::pushShaderPack))
+                        .then(Commands.argument("style", StringArgumentType.word())
+                                .executes(ctx -> invalidShaderStyle(ctx, StringArgumentType.getString(ctx, "style")))))
                 .then(Commands.literal("probe")
                         .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> probeLookingAt(ctx, null))
@@ -1113,17 +1116,31 @@ public final class NucleationCommand {
         }
         try {
             long t0 = System.nanoTime();
+            List<String> overlaps = PlacementGhostManager.getActiveGhostOverlappingRegions(player);
+            int nonAirCount = PlacementGhostManager.getActiveGhostNonAirCount(player.getUUID());
             RegionEngine engine = PlacementGhostManager.confirmGhost(player);
             double ms = (System.nanoTime() - t0) / 1e6;
             if (engine == null) {
                 ctx.getSource().sendSuccess(() -> NucleationUi.brand()
-                        .append(Component.literal(String.format(Locale.ROOT, "Applied overlay in %.1f ms  ", ms))
+                        .append(Component.literal(String.format(
+                                Locale.ROOT, "Applied in-place (%,d non-air blocks) in %.1f ms  ",
+                                nonAirCount, ms))
                                 .withStyle(ChatFormatting.GREEN))
                         .append(NucleationUi.pill("↩ Undo", "/nuc undo",
                                 "Restore every original block", ChatFormatting.GOLD)), false);
+                if (!overlaps.isEmpty()) {
+                    String joined = String.join(", ", overlaps);
+                    String first = overlaps.get(0);
+                    ctx.getSource().sendSuccess(() -> Component.literal("  ")
+                            .append(Component.literal("Modified blocks inside '" + joined
+                                    + "'; run /nuc set reload " + first + " or re-select if bounds expanded. ")
+                                    .withStyle(ChatFormatting.YELLOW))
+                            .append(NucleationUi.pill("Reload " + first, "/nuc set reload " + first,
+                                    "Reload '" + first + "' from world blocks", ChatFormatting.AQUA)), false);
+                }
                 return 1;
             }
-            sendPasteSuccess(ctx.getSource(), engine, ms);
+            sendPasteSuccess(ctx.getSource(), engine, ms, nonAirCount);
             return 1;
         } catch (Exception ex) {
             ctx.getSource().sendFailure(Component.literal(
@@ -1182,12 +1199,20 @@ public final class NucleationCommand {
     }
 
     private static void sendPasteSuccess(CommandSourceStack source, RegionEngine engine, double ms) {
+        sendPasteSuccess(source, engine, ms, -1);
+    }
+
+    private static void sendPasteSuccess(CommandSourceStack source, RegionEngine engine, double ms, int nonAirBlocks) {
         BoundingBox b = engine.getBox();
+        long vol = (long) b.getXSpan() * b.getYSpan() * b.getZSpan();
+        String countText = nonAirBlocks >= 0
+                ? String.format(Locale.ROOT, "%,d non-air blocks", nonAirBlocks)
+                : String.format(Locale.ROOT, "%,d vol", vol);
         Component body = Component.literal(String.format(
                 Locale.ROOT,
-                "Pasted %dx%dx%d (%,d blocks) in %.1f ms · %s  ",
+                "Pasted %dx%dx%d (%s) in %.1f ms · %s  ",
                 b.getXSpan(), b.getYSpan(), b.getZSpan(),
-                (long) b.getXSpan() * b.getYSpan() * b.getZSpan(),
+                countText,
                 ms, engine.getLastStats().modeName()
         )).withStyle(ChatFormatting.GREEN)
                 .append(NucleationUi.pill("↩ Undo", "/nuc undo",
@@ -1223,7 +1248,7 @@ public final class NucleationCommand {
             SchematicLoader.LoadedSchematic schem = SchematicLoader.load(level, file);
             RegionEngine engine = PlacementGhostManager.pasteAndBind(level, player, schem, name, origin, 0);
             double ms = (System.nanoTime() - t0) / 1e6;
-            sendPasteSuccess(ctx.getSource(), engine, ms);
+            sendPasteSuccess(ctx.getSource(), engine, ms, schem.nonAirCount());
             return 1;
         } catch (Exception ex) {
             ctx.getSource().sendFailure(Component.literal(
@@ -1302,7 +1327,12 @@ public final class NucleationCommand {
         long t0 = System.nanoTime();
         try {
             RegionEngine region = NucleationRegionManager.bind(name, level, box);
-            region.showOutline(8);
+            ServerPlayer sp = ctx.getSource().getPlayer();
+            boolean hasShader = region.getShaderStyle() != NucleationPackServer.STYLE_OFF
+                    && sp != null && NucleationPackServer.hasPackLoaded(sp.getUUID());
+            if (!hasShader) {
+                region.showOutline(8);
+            }
             double ms = (System.nanoTime() - t0) / 1e6;
             NucleationUi.okRegion(ctx.getSource(), region, String.format(
                     Locale.ROOT,
@@ -1327,7 +1357,12 @@ public final class NucleationCommand {
         long t0 = System.nanoTime();
         try {
             RegionEngine fresh = NucleationRegionManager.rebind(target.getName(), ctx.getSource().getServer());
-            fresh.showOutline(6);
+            ServerPlayer sp = ctx.getSource().getPlayer();
+            boolean hasShader = fresh.getShaderStyle() != NucleationPackServer.STYLE_OFF
+                    && sp != null && NucleationPackServer.hasPackLoaded(sp.getUUID());
+            if (!hasShader) {
+                fresh.showOutline(6);
+            }
             double ms = (System.nanoTime() - t0) / 1e6;
             NucleationUi.okRegion(ctx.getSource(), fresh, String.format(
                     Locale.ROOT, "Reloaded from world in %.1f ms · %s",
@@ -2054,6 +2089,41 @@ public final class NucleationCommand {
                 .then(Commands.argument("name", StringArgumentType.word())
                         .suggests(REGION_SUGGESTIONS)
                         .executes(ctx -> setShaderStyle(ctx, style, StringArgumentType.getString(ctx, "name"))));
+    }
+
+    private static final String[] SHADER_STYLES = {
+            "field", "frame", "grid", "corners", "wavefront", "heatmap",
+            "optics", "plasma", "crystal", "singularity", "mandelbulb", "off"
+    };
+
+    private static int showShaderStatus(CommandContext<CommandSourceStack> ctx) {
+        RegionEngine r = resolve(ctx, null);
+        String cur = r != null ? r.getShaderStyleName() : NucleationConfig.get().defaultShaderStyle;
+        String suffix = r != null ? (" " + r.getName()) : "";
+        MutableComponent head = NucleationUi.brand()
+                .append(Component.literal("Shader: ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(cur).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD))
+                .append(Component.literal(r != null ? (" (" + r.getName() + ")") : " (default)")
+                        .withStyle(ChatFormatting.DARK_GRAY));
+        ctx.getSource().sendSuccess(() -> head, false);
+        MutableComponent list = Component.literal("  ").withStyle(ChatFormatting.GRAY);
+        for (int i = 0; i < SHADER_STYLES.length; i++) {
+            String s = SHADER_STYLES[i];
+            if (i > 0) list.append(NucleationUi.sp());
+            boolean active = s.equalsIgnoreCase(cur);
+            list.append(active
+                    ? NucleationUi.primaryPill(s, "/nuc shader " + s + suffix, "Current shader style", ChatFormatting.AQUA)
+                    : NucleationUi.pill(s, "/nuc shader " + s + suffix, "Set shader style to " + s, ChatFormatting.WHITE));
+        }
+        ctx.getSource().sendSuccess(() -> list, false);
+        return 1;
+    }
+
+    private static int invalidShaderStyle(CommandContext<CommandSourceStack> ctx, String badStyle) {
+        NucleationUi.fail(ctx.getSource(), "Unknown shader style '" + badStyle
+                + "'. Valid styles: " + String.join(", ", SHADER_STYLES)
+                + " (plus: demo, activity, pack).");
+        return 0;
     }
 
     /** Step through the tech demo set. */

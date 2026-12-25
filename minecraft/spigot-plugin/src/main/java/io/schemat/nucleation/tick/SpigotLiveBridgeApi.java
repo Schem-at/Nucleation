@@ -6,6 +6,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonSyntaxException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -299,12 +300,22 @@ final class SpigotLiveBridgeApi {
         }
 
         if ("POST".equals(method) && "sdf".equals(corePath)) {
-            JsonObject req = parseJsonObject(readBody(exchange));
+            JsonObject req;
+            try {
+                req = parseJsonObject(readBody(exchange));
+            } catch (IllegalArgumentException | JsonSyntaxException | IllegalStateException e) {
+                sendJson(exchange, 400, errorObj("invalid JSON body: " + e.getMessage()));
+                return;
+            }
             String expr = strField(req, "expr", "");
             String presetName = strField(req, "preset", "");
             if (expr.isBlank() && !presetName.isBlank()) {
                 var opt = NucleationPresets.findSdfPreset(presetName);
-                if (opt.isPresent()) expr = opt.get().expr();
+                if (opt.isEmpty()) {
+                    sendJson(exchange, 400, errorObj("unknown SDF preset: " + presetName));
+                    return;
+                }
+                expr = opt.get().expr();
             }
             if (expr.isBlank()) {
                 sendJson(exchange, 400, errorObj("missing 'expr' or valid 'preset'"));
@@ -317,8 +328,14 @@ final class SpigotLiveBridgeApi {
             String label = !presetName.isBlank() ? "sdf:" + presetName : "sdf:web";
 
             long t0 = System.nanoTime();
-            byte[] out = NucleationCoreBridge.nativeGenerateSdf(
-                    expr, new int[]{-radius, -radius, -radius, radius, radius, radius}, material);
+            byte[] out;
+            try {
+                out = NucleationCoreBridge.nativeGenerateSdf(
+                        expr, new int[]{-radius, -radius, -radius, radius, radius, radius}, material);
+            } catch (RuntimeException e) {
+                sendJson(exchange, 400, errorObj("invalid SDF expression: " + (e.getMessage() != null ? e.getMessage() : e.toString())));
+                return;
+            }
             NucleationBlockGrid grid = NucleationBlockGrid.decode(out);
             long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             boolean spawned = ghost && !playerName.isBlank() && trySpawnGhost(plugin, playerName, label, grid, false);
@@ -327,10 +344,26 @@ final class SpigotLiveBridgeApi {
         }
 
         if ("POST".equals(method) && "shape".equals(corePath)) {
-            JsonObject req = parseJsonObject(readBody(exchange));
+            JsonObject req;
+            try {
+                req = parseJsonObject(readBody(exchange));
+            } catch (IllegalArgumentException | JsonSyntaxException | IllegalStateException e) {
+                sendJson(exchange, 400, errorObj("invalid JSON body: " + e.getMessage()));
+                return;
+            }
             String shape = strField(req, "shape", "sphere").toLowerCase(Locale.ROOT);
+            if (!NucleationPresets.listShapeNames().contains(shape)) {
+                String hint = NucleationPresets.findSdfPreset(shape).isPresent()
+                        ? " (try /api/v1/core/sdf with preset '" + shape + "')"
+                        : "";
+                sendJson(exchange, 400, errorObj("unknown shape '" + shape + "'; valid: "
+                        + String.join(", ", NucleationPresets.listShapeNames()) + hint));
+                return;
+            }
             double radius = Math.max(1.0, Math.min(64.0, doubleField(req, "radius", 12.0)));
-            double height = Math.max(1.0, Math.min(128.0, doubleField(req, "height", 16.0)));
+            double height = req.has("height") && !req.get("height").isJsonNull()
+                    ? Math.max(1.0, Math.min(128.0, doubleField(req, "height", -1.0)))
+                    : -1.0;
             boolean hollow = boolField(req, "hollow", false);
             String material = strField(req, "material", "minecraft:stone");
             String playerName = strField(req, "player", "");
@@ -339,7 +372,13 @@ final class SpigotLiveBridgeApi {
             String label = "shape:" + shape;
 
             long t0 = System.nanoTime();
-            byte[] out = NucleationCoreBridge.nativeGenerateShape(specJson);
+            byte[] out;
+            try {
+                out = NucleationCoreBridge.nativeGenerateShape(specJson);
+            } catch (RuntimeException e) {
+                sendJson(exchange, 400, errorObj("invalid shape parameters: " + (e.getMessage() != null ? e.getMessage() : e.toString())));
+                return;
+            }
             NucleationBlockGrid grid = NucleationBlockGrid.decode(out);
             long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             boolean spawned = ghost && !playerName.isBlank() && trySpawnGhost(plugin, playerName, label, grid, false);
@@ -349,10 +388,23 @@ final class SpigotLiveBridgeApi {
 
         if ("POST".equals(method) && "voxelize".equals(corePath)) {
             Map<String, String> qs = parseQuery(exchange.getRequestURI().getRawQuery());
-            String ext = qs.getOrDefault("ext", "glb").toLowerCase(Locale.ROOT);
-            float size = (float) Math.max(4.0, Math.min(160.0, parseDoubleSafe(qs.get("size"), 48.0)));
+            String ext = qs.getOrDefault("ext", "glb").trim().toLowerCase(Locale.ROOT);
+            if (!"glb".equals(ext) && !"gltf".equals(ext) && !"obj".equals(ext)) {
+                sendJson(exchange, 400, errorObj("unsupported mesh ext '" + ext + "'; valid: glb, gltf, obj"));
+                return;
+            }
+            double rawSize;
+            double rawShell;
+            try {
+                rawSize = parseDoubleStrict(qs.get("size"), 48.0, "size");
+                rawShell = parseDoubleStrict(qs.get("shell"), 0.0, "shell");
+            } catch (IllegalArgumentException e) {
+                sendJson(exchange, 400, errorObj(e.getMessage()));
+                return;
+            }
+            float size = (float) Math.max(4.0, Math.min(160.0, rawSize));
             String palette = qs.getOrDefault("palette", "solid");
-            float shell = (float) Math.max(0.0, parseDoubleSafe(qs.get("shell"), 0.0));
+            float shell = (float) Math.max(0.0, rawShell);
             String playerName = qs.getOrDefault("player", "").trim();
 
             byte[] meshBytes = readBodyLimited(exchange, MAX_UPLOAD_BYTES);
@@ -365,7 +417,13 @@ final class SpigotLiveBridgeApi {
                 return;
             }
             long t0 = System.nanoTime();
-            byte[] out = NucleationCoreBridge.nativeVoxelizeMeshBytes(meshBytes, ext, size, palette, "", shell);
+            byte[] out;
+            try {
+                out = NucleationCoreBridge.nativeVoxelizeMeshBytes(meshBytes, ext, size, palette, "", shell);
+            } catch (RuntimeException e) {
+                sendJson(exchange, 400, errorObj("voxelize failed: " + (e.getMessage() != null ? e.getMessage() : e.toString())));
+                return;
+            }
             NucleationBlockGrid grid = NucleationBlockGrid.decode(out);
             long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             String label = "vox:upload." + ext;
@@ -417,14 +475,22 @@ final class SpigotLiveBridgeApi {
         }
 
         if ("POST".equals(method) && "palette".equals(corePath)) {
-            JsonObject req = parseJsonObject(readBody(exchange));
+            JsonObject req;
+            try {
+                req = parseJsonObject(readBody(exchange));
+            } catch (IllegalArgumentException | JsonSyntaxException | IllegalStateException e) {
+                sendJson(exchange, 400, errorObj("invalid JSON body: " + e.getMessage()));
+                return;
+            }
             String from = strField(req, "from", "#1a2a6c");
             String to = strField(req, "to", "#26ebff");
             int steps = Math.max(2, Math.min(24, intField(req, "steps", 7)));
             String palette = strField(req, "palette", "solid");
             boolean distinct = boolField(req, "distinct", false);
             String json = NucleationCoreBridge.nativePaletteGradient(from, to, steps, palette, distinct);
-            sendText(exchange, 200, "application/json; charset=utf-8", json);
+            JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
+            obj.addProperty("ok", true);
+            sendJson(exchange, 200, obj);
             return;
         }
 
@@ -536,6 +602,7 @@ final class SpigotLiveBridgeApi {
         size.add(grid.sizeY());
         size.add(grid.sizeZ());
         o.add("size", size);
+        o.addProperty("ghostStarted", ghostSpawned);
         o.addProperty("ghostSpawned", ghostSpawned);
         o.addProperty("elapsedMs", elapsedMs);
         return o;
@@ -566,9 +633,17 @@ final class SpigotLiveBridgeApi {
         try { return obj.get(key).getAsBoolean(); } catch (RuntimeException e) { return def; }
     }
 
-    private static double parseDoubleSafe(String raw, double def) {
+    private static double parseDoubleStrict(String raw, double def, String field) {
         if (raw == null || raw.isBlank()) return def;
-        try { return Double.parseDouble(raw.trim()); } catch (NumberFormatException e) { return def; }
+        try {
+            double v = Double.parseDouble(raw.trim());
+            if (!Double.isFinite(v)) {
+                throw new IllegalArgumentException("invalid numeric query param '" + field + "'");
+            }
+            return v;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("invalid numeric query param '" + field + "': " + raw);
+        }
     }
 
     private static int[] parseUnitsArray(JsonObject req) {
