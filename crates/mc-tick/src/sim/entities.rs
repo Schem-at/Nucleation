@@ -507,6 +507,31 @@ impl Simulation {
                 body.kind, body.pos, motion
             ));
         }
+        if matches!(
+            body.kind.as_str(),
+            "minecraft:oak_boat" | "minecraft:pale_oak_boat" | "minecraft:bamboo_chest_raft"
+        ) && !body.leashed
+            && body.passengers.is_empty()
+            && motion == [0.0; 3]
+            && matches!(self.data_version, Some(4671..))
+        {
+            let id = self.item_entities.next_id;
+            self.item_entities.next_id += 1;
+            self.bodies.push(crate::entity::EntityInstance {
+                id,
+                kind: body.kind.clone(),
+                physics: crate::entity::BodyPhysics::Boat {
+                    pos: body.pos,
+                    vel: [0.0; 3],
+                    status: crate::entity::BoatStatus::OnLand,
+                    old_status: crate::entity::BoatStatus::OnLand,
+                    water_level: 0.0,
+                },
+                leashed: false,
+            });
+            self.refresh_bodies();
+            return Ok(id);
+        }
         self.spawn_frozen_entity_leashed(body.kind.clone(), body.pos, body.leashed)
     }
 
@@ -893,6 +918,163 @@ impl Simulation {
                     ) {
                         self.item_entities.refusal = Some(why);
                         return true;
+                    }
+                    continue;
+                }
+                if let crate::entity::BodyPhysics::Boat {
+                    pos,
+                    vel,
+                    status,
+                    old_status,
+                    water_level,
+                } = &mut body.physics
+                {
+                    use crate::entity::{BoatStatus, CollisionWorld};
+                    let before_pos = [pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()];
+                    let before_vel = [vel[0].to_bits(), vel[1].to_bits(), vel[2].to_bits()];
+                    let before_status = *status;
+                    let Some((bmin, bmax)) = crate::entity::body_aabb(&body.kind, *pos) else {
+                        continue;
+                    };
+                    // 1. `AbstractBoat.getStatus()`: check underwater, then water surface, else land/air.
+                    let (mut next_status, mut next_water_level, mut land_friction) =
+                        (BoatStatus::InAir, f64::NEG_INFINITY, 0.0f32);
+                    // `isUnderwater`: probe slightly above boat top (`maxY + 0.001 .. maxY + 0.01`).
+                    let u_x0 = bmin[0].floor() as i32;
+                    let u_x1 = bmax[0].ceil() as i32;
+                    let u_y0 = bmax[1].floor() as i32;
+                    let u_y1 = (bmax[1] + 0.01).ceil() as i32;
+                    let u_z0 = bmin[2].floor() as i32;
+                    let u_z1 = bmax[2].ceil() as i32;
+                    let mut under = false;
+                    let mut under_flowing = false;
+                    let mut max_water = f64::NEG_INFINITY;
+                    for x in u_x0..u_x1 {
+                        for y in u_y0..u_y1 {
+                            for z in u_z0..u_z1 {
+                                let cell = Pos::new(x, y, z);
+                                let Some(kind) = collision.water(cell) else {
+                                    continue;
+                                };
+                                let above = collision.water(cell.offset(Dir::Up)).is_some();
+                                let surf = f64::from(y)
+                                    + f64::from(crate::fluid::surface_height(kind, above));
+                                if bmax[1] < surf {
+                                    under = true;
+                                    max_water = max_water.max(surf);
+                                    if !kind.is_source() {
+                                        under_flowing = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if under {
+                        next_status = if under_flowing {
+                            BoatStatus::UnderFlowingWater
+                        } else {
+                            BoatStatus::UnderWater
+                        };
+                        next_water_level = max_water;
+                    } else {
+                        // `checkInWater`: scan cells overlapping `[minY, minY + 0.001]`.
+                        let w_y0 = bmin[1].floor() as i32;
+                        let w_y1 = (bmin[1] + 0.001).ceil() as i32;
+                        let mut in_w = false;
+                        for x in u_x0..u_x1 {
+                            for y in w_y0..w_y1 {
+                                for z in u_z0..u_z1 {
+                                    let cell = Pos::new(x, y, z);
+                                    let Some(kind) = collision.water(cell) else {
+                                        continue;
+                                    };
+                                    let above = collision.water(cell.offset(Dir::Up)).is_some();
+                                    let surf = f64::from(y)
+                                        + f64::from(crate::fluid::surface_height(kind, above));
+                                    max_water = max_water.max(surf);
+                                    if bmin[1] < surf {
+                                        in_w = true;
+                                    }
+                                }
+                            }
+                        }
+                        if in_w {
+                            next_status = BoatStatus::InWater;
+                            next_water_level = max_water;
+                        } else {
+                            // `getGroundFriction`: check solid blocks right beneath `[minY - 0.001, minY]`.
+                            let probe_min = [bmin[0], bmin[1] - 0.001, bmin[2]];
+                            let probe_max = [bmax[0], bmin[1], bmax[2]];
+                            if let Some(sup) =
+                                collision.find_supporting_block(*pos, probe_min, probe_max)
+                            {
+                                next_status = BoatStatus::OnLand;
+                                land_friction = collision.friction(sup);
+                            }
+                        }
+                    }
+                    *old_status = *status;
+                    *status = next_status;
+                    if next_water_level.is_finite() {
+                        *water_level = next_water_level;
+                    }
+                    // 2. `Entity.baseTick` -> water current push (`0.014` scale).
+                    let (_, flow_sum) = crate::entity::water_in_box(bmin, bmax, &collision);
+                    let len_sqr = flow_sum[0] * flow_sum[0]
+                        + flow_sum[1] * flow_sum[1]
+                        + flow_sum[2] * flow_sum[2];
+                    if len_sqr >= 1.0e-5 {
+                        let len = len_sqr.sqrt();
+                        if len >= 1.0e-4 {
+                            for axis in 0..3 {
+                                vel[axis] += flow_sum[axis] / len * 0.014;
+                            }
+                        }
+                    }
+                    // 3. `AbstractBoat.floatBoat()`.
+                    let mut gravity = -0.04f64;
+                    let mut buoyancy = 0.0f64;
+                    let inv_friction: f32 = match *status {
+                        BoatStatus::InWater => {
+                            buoyancy = (*water_level - pos[1]) / 0.5625;
+                            0.9
+                        }
+                        BoatStatus::UnderFlowingWater => {
+                            gravity = -7.0e-4;
+                            0.9
+                        }
+                        BoatStatus::UnderWater => {
+                            buoyancy = 0.01_f32 as f64;
+                            0.45
+                        }
+                        BoatStatus::InAir => 0.9,
+                        BoatStatus::OnLand => land_friction,
+                    };
+                    vel[0] *= f64::from(inv_friction);
+                    vel[1] += gravity;
+                    vel[2] *= f64::from(inv_friction);
+                    if buoyancy > 0.0 {
+                        vel[1] = (vel[1] + buoyancy * (0.04 / 0.65)) * 0.75;
+                    }
+                    // 4. `Entity.move(MoverType.SELF, vel)`.
+                    let (delta, hit) =
+                        crate::entity::collide_move_among(&collision, bmin, bmax, *vel, &[]);
+                    let sqr = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+                    if sqr > 1.0e-14 {
+                        for axis in 0..3 {
+                            pos[axis] += delta[axis];
+                        }
+                    }
+                    for axis in 0..3 {
+                        if hit[axis] {
+                            vel[axis] = 0.0;
+                        }
+                    }
+                    if [pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()] != before_pos
+                        || [vel[0].to_bits(), vel[1].to_bits(), vel[2].to_bits()] != before_vel
+                        || *status != before_status
+                    {
+                        any_changed = true;
                     }
                     continue;
                 }
@@ -1364,7 +1546,7 @@ impl Simulation {
                     }
                 }
                 if found.is_none() {
-                    self.collect_loose_eggs(index);
+                    self.suck_cart_items(index, true);
                     continue;
                 }
                 found
@@ -1394,6 +1576,7 @@ impl Simulation {
                     .min_by_key(|stack| if furnace { 2 - stack.slot } else { stack.slot })
                     .map(|stack| (stack.slot, stack.id.clone(), stack.count))
             }) else {
+                self.suck_cart_items(index, false);
                 continue;
             };
             // First cart slot that takes it: stackable or empty, one walk —
@@ -1502,6 +1685,9 @@ impl Simulation {
             locked: false,
             fuse: None,
             yaw: 0.0,
+            damage: 0.0,
+            supporting_block: None,
+            on_ground_no_blocks: false,
         });
         self.refresh_bodies();
     }
@@ -1684,7 +1870,8 @@ impl Simulation {
                 let maybe_pos = match body.physics {
                     crate::entity::BodyPhysics::Frozen { pos } => Some(pos),
                     crate::entity::BodyPhysics::Hen { pos, .. }
-                    | crate::entity::BodyPhysics::Chick { pos, .. } => {
+                    | crate::entity::BodyPhysics::Chick { pos, .. }
+                    | crate::entity::BodyPhysics::Boat { pos, .. } => {
                         all_frozen = false;
                         Some(pos)
                     }
@@ -1814,11 +2001,13 @@ impl Simulation {
             Cart(usize),
             Body(usize),
             Tnt(usize),
+            Item(usize),
         }
-        // Per-tick tight envelopes across carts, TNTs, and all bodies so
+        // Per-tick tight envelopes across carts, TNTs, items, and all bodies so
         // distant piston sweeps reject in ~2 ns before scanning any entity list.
         let initial_carts_len = self.minecarts.len();
         let initial_tnts_len = self.tnts.len();
+        let initial_items_len = self.item_entities.items.len();
         let mut carts_min = [f64::INFINITY; 3];
         let mut carts_max = [f64::NEG_INFINITY; 3];
         let mut has_carts = false;
@@ -1843,6 +2032,18 @@ impl Simulation {
                 }
             }
         }
+        let mut items_min = [f64::INFINITY; 3];
+        let mut items_max = [f64::NEG_INFINITY; 3];
+        let mut has_items = false;
+        for item in &self.item_entities.items {
+            if !item.removed {
+                has_items = true;
+                for a in 0..3 {
+                    items_min[a] = items_min[a].min(item.pos[a]);
+                    items_max[a] = items_max[a].max(item.pos[a]);
+                }
+            }
+        }
         let mut all_min = [f64::INFINITY; 3];
         let mut all_max = [f64::NEG_INFINITY; 3];
         if has_carts {
@@ -1855,6 +2056,12 @@ impl Simulation {
             for a in 0..3 {
                 all_min[a] = all_min[a].min(tnts_min[a]);
                 all_max[a] = all_max[a].max(tnts_max[a]);
+            }
+        }
+        if has_items {
+            for a in 0..3 {
+                all_min[a] = all_min[a].min(items_min[a]);
+                all_max[a] = all_max[a].max(items_max[a]);
             }
         }
         let mut has_bodies_in_env = false;
@@ -1907,7 +2114,7 @@ impl Simulation {
             3.0
         };
         let has_falling = !self.item_entities.falling.is_empty();
-        if !has_falling && !has_carts && !has_tnts && !has_bodies_in_env {
+        if !has_falling && !has_carts && !has_tnts && !has_items && !has_bodies_in_env {
             self.piston_displace_scratch = scratch;
             self.notify_piston_probes();
             return;
@@ -1922,6 +2129,7 @@ impl Simulation {
             if self.bodies.len() != initial_bodies_len
                 || self.minecarts.len() != initial_carts_len
                 || self.tnts.len() != initial_tnts_len
+                || self.item_entities.items.len() != initial_items_len
             {
                 all_min = [f64::NEG_INFINITY; 3];
                 all_max = [f64::INFINITY; 3];
@@ -1929,8 +2137,11 @@ impl Simulation {
                 carts_max = [f64::INFINITY; 3];
                 tnts_min = [f64::NEG_INFINITY; 3];
                 tnts_max = [f64::INFINITY; 3];
+                items_min = [f64::NEG_INFINITY; 3];
+                items_max = [f64::INFINITY; 3];
                 has_carts = !self.minecarts.is_empty();
                 has_tnts = !self.tnts.is_empty();
+                has_items = !self.item_entities.items.is_empty();
             }
             let fx = f64::from(destination.x);
             let fy = f64::from(destination.y);
@@ -2085,7 +2296,8 @@ impl Simulation {
                     let eligible = match body.physics {
                         crate::entity::BodyPhysics::Frozen { .. }
                         | crate::entity::BodyPhysics::Hen { .. }
-                        | crate::entity::BodyPhysics::Chick { .. } => true,
+                        | crate::entity::BodyPhysics::Chick { .. }
+                        | crate::entity::BodyPhysics::Boat { .. } => true,
                         crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
                             if riders_snapshotted {
                                 piston_pos.is_some()
@@ -2135,6 +2347,29 @@ impl Simulation {
                     }
                 }
             }
+            let items_near = has_items
+                && fx + 3.0 >= items_min[0]
+                && fx - 2.0 <= items_max[0]
+                && fy + 3.0 >= items_min[1]
+                && fy - 2.5 <= items_max[1]
+                && fz + 3.0 >= items_min[2]
+                && fz - 2.0 <= items_max[2];
+            if items_near {
+                for (index, item) in self.item_entities.items.iter().enumerate() {
+                    if !item.removed {
+                        let pos = item.pos;
+                        if pos[0] >= fx - 2.0
+                            && pos[0] <= fx + 3.0
+                            && pos[2] >= fz - 2.0
+                            && pos[2] <= fz + 3.0
+                            && pos[1] >= fy - 2.5
+                            && pos[1] <= fy + 3.0
+                        {
+                            slots.push(Slot::Item(index));
+                        }
+                    }
+                }
+            }
             if !slots.is_empty() {
             if !shape_built {
                 let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
@@ -2155,6 +2390,7 @@ impl Simulation {
                     Slot::Cart(index) => self.minecarts[*index].id,
                     Slot::Body(index) => self.bodies[*index].id,
                     Slot::Tnt(index) => self.tnts[*index].id,
+                    Slot::Item(index) => self.item_entities.items[*index].id,
                 });
             }
             let is_slime_block = slime_state.is_some_and(|s| s == state);
@@ -2206,6 +2442,11 @@ impl Simulation {
                         let tnt = &self.tnts[*index];
                         let (min, max) = crate::explosion::tnt_aabb(tnt.pos);
                         (tnt.id, false, min, max)
+                    }
+                    Slot::Item(index) => {
+                        let item = &self.item_entities.items[*index];
+                        let (min, max) = crate::entity::item_aabb(item.pos);
+                        (item.id, false, min, max)
                     }
                 };
                 // Fast path for identical stacked Frozen non-hard-colliding bodies
@@ -2477,6 +2718,7 @@ impl Simulation {
                             | crate::entity::BodyPhysics::Hen { pos, .. }
                             | crate::entity::BodyPhysics::Chick { pos, .. }
                             | crate::entity::BodyPhysics::Ballistic { pos, .. }
+                            | crate::entity::BodyPhysics::Boat { pos, .. }
                             | crate::entity::BodyPhysics::Rider {
                                 piston_pos: Some(pos),
                                 ..
@@ -2537,6 +2779,24 @@ impl Simulation {
                                 let (dx, dy, dz) = travel.delta();
                                 let axis = travel.axis() as usize;
                                 tnt.vel[axis] = f64::from([dx, dy, dz][axis]);
+                            }
+                        }
+                        Slot::Item(index) => {
+                            let item = &mut sim.item_entities.items[*index];
+                            let (dx, dy, dz) = travel.delta();
+                            let axis = travel.axis() as usize;
+                            let requested = f64::from([dx, dy, dz][axis]) * amount;
+                            let hit = moved[axis] != requested;
+                            item.on_ground = axis == 1 && requested < 0.0 && hit;
+                            for (a, (p, &m)) in item.pos.iter_mut().zip(&moved).enumerate() {
+                                *p += m;
+                                items_min[a] = items_min[a].min(*p);
+                                items_max[a] = items_max[a].max(*p);
+                                all_min[a] = all_min[a].min(*p);
+                                all_max[a] = all_max[a].max(*p);
+                            }
+                            if is_slime_block {
+                                item.vel[axis] = f64::from([dx, dy, dz][axis]);
                             }
                         }
                     }
@@ -2885,7 +3145,7 @@ impl Simulation {
 
     /// `entityInside` for every cell one box overlaps.
     /// Returns `true` if any overlapped cell had `FLAG_HAS_ENTITY_INSIDE`.
-    fn notify_entity_inside(&mut self, emin: [f64; 3], emax: [f64; 3]) -> bool {
+    pub(super) fn notify_entity_inside(&mut self, emin: [f64; 3], emax: [f64; 3]) -> bool {
         if !self.behaviours.any_entity_inside {
             return false;
         }
@@ -3377,7 +3637,10 @@ impl Simulation {
             let vehicle = match body.physics {
                 BodyPhysics::Frozen { .. } => continue, // already in the prefix
                 BodyPhysics::Rider { vehicle, .. } => Some(vehicle),
-                BodyPhysics::Ballistic { .. } | BodyPhysics::Chick { .. } | BodyPhysics::Hen { .. } => None,
+                BodyPhysics::Ballistic { .. }
+                | BodyPhysics::Chick { .. }
+                | BodyPhysics::Hen { .. }
+                | BodyPhysics::Boat { .. } => None,
             };
             bodies.push(CartObstacle {
                 body: index,
@@ -3428,7 +3691,8 @@ impl Simulation {
             crate::entity::BodyPhysics::Frozen { pos }
             | crate::entity::BodyPhysics::Hen { pos, .. }
             | crate::entity::BodyPhysics::Chick { pos, .. }
-            | crate::entity::BodyPhysics::Ballistic { pos, .. } => Some(pos),
+            | crate::entity::BodyPhysics::Ballistic { pos, .. }
+            | crate::entity::BodyPhysics::Boat { pos, .. } => Some(pos),
             crate::entity::BodyPhysics::Rider {
                 vehicle,
                 seat,

@@ -64,6 +64,11 @@ pub struct ItemEntityState {
     /// `Entity.stuckSpeedMultiplier`, armed by a cobweb: the next move is
     /// scaled by it per axis and the velocity zeroed, then it clears.
     pub stuck: Option<[f64; 3]>,
+    /// `ItemEntity.health`: starts at 5, decremented by contact hazards (e.g. cactus).
+    pub health: u8,
+    /// Position before the current tick's move (`xo, yo, zo`), used by
+    /// swept `entityInside` checks (e.g. fast items crossing a tripwire).
+    pub prev_pos: [f64; 3],
 }
 
 /// A non-item entity as *blocks* see it: an id, a kind, and a world-space box.
@@ -659,6 +664,34 @@ pub enum BodyPhysics {
         /// A non-jockey chicken continues to lay while mounted.
         egg_lay_time: Option<i32>,
     },
+    /// An un-leashed boat with Vanilla `AbstractBoat` buoyancy and fluid drag.
+    Boat {
+        /// Feet-centre position.
+        pos: [f64; 3],
+        /// Velocity, blocks per tick.
+        vel: [f64; 3],
+        /// Current water/land contact status (`AbstractBoat.Status`).
+        status: BoatStatus,
+        /// Previous tick's status (`oldStatus`).
+        old_status: BoatStatus,
+        /// Highest water surface inside the boat's AABB (`waterLevel`).
+        water_level: f64,
+    },
+}
+
+/// `AbstractBoat.Status` for boat buoyancy & fluid drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoatStatus {
+    /// Floating at the water surface.
+    InWater,
+    /// Submerged beneath still water.
+    UnderWater,
+    /// Submerged beneath flowing water.
+    UnderFlowingWater,
+    /// Resting on solid blocks.
+    OnLand,
+    /// Airborne.
+    InAir,
 }
 
 /// `createAttributes().add(MAX_HEALTH, ...)` for the mobs a summon can
@@ -842,6 +875,8 @@ impl ItemEntities {
             pickup_delay,
             removed: false,
             stuck: None,
+            health: 5,
+            prev_pos: pos,
         });
     }
 }
@@ -866,6 +901,29 @@ pub trait CollisionWorld {
     /// (`BubbleColumnBlock.entityInside` reads the state *above*).
     fn is_air(&self, _pos: Pos) -> bool {
         false
+    }
+    /// Whether `pos` acts as open space above a bubble column
+    /// (`collisionShape.isEmpty() && fluidState.isEmpty()`, e.g. air or tripwire).
+    fn is_bubble_column_top(&self, pos: Pos) -> bool {
+        self.is_air(pos)
+    }
+    /// Whether `pos` is a slime block (bounces falling entities).
+    fn is_slime(&self, pos: Pos) -> bool {
+        self.friction(pos) == 0.8
+    }
+    /// Whether `pos` is a cactus block (hurts touching entities).
+    fn is_cactus(&self, _pos: Pos) -> bool {
+        false
+    }
+    /// `Level.findSupportingBlock`: nearest solid/partial-shape block overlapping
+    /// the thin probe box `(min, max)` beneath an entity's feet.
+    fn find_supporting_block(&self, _pos: [f64; 3], _min: [f64; 3], _max: [f64; 3]) -> Option<Pos> {
+        None
+    }
+    /// `Entity.getBlockSpeedFactor` using `mainSupportingBlockPos` when present.
+    fn movement_factor_at(&self, pos: [f64; 3], supporting: Option<Pos>) -> f64 {
+        let _ = supporting;
+        self.movement_factor(pos)
     }
     /// The collision-box height of a solid block at `pos` (1.0 for full
     /// cubes; soul sand answers 0.875).
@@ -1013,6 +1071,24 @@ fn apply_water_current(entity: &mut ItemEntityState, flow_sum: [f64; 3]) {
     }
 }
 
+/// Check whether an AABB overlaps any cactus cell (`CactusBlock.entityInside`).
+pub(crate) fn touches_cactus(min: [f64; 3], max: [f64; 3], world: &dyn CollisionWorld) -> bool {
+    const EPSILON: f64 = 1.0e-7;
+    if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    for x in ((min[0] + EPSILON).floor() as i32)..=((max[0] - EPSILON).floor() as i32) {
+        for y in ((min[1] + EPSILON).floor() as i32)..=((max[1] - EPSILON).floor() as i32) {
+            for z in ((min[2] + EPSILON).floor() as i32)..=((max[2] - EPSILON).floor() as i32) {
+                if world.is_cactus(Pos::new(x, y, z)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// `Entity.onInsideBubbleColumn` / `onAboveBubbleColumn`, dispatched for every
 /// bubble-column cell the item's box overlaps — the clamps come straight from
 /// the bytecode.
@@ -1027,7 +1103,7 @@ fn apply_bubble_columns(entity: &mut ItemEntityState, world: &dyn CollisionWorld
                     continue;
                 };
                 let vy = entity.vel[1];
-                entity.vel[1] = if world.is_air(cell.offset(crate::pos::Dir::Up)) {
+                entity.vel[1] = if world.is_bubble_column_top(cell.offset(crate::pos::Dir::Up)) {
                     if drag_down {
                         (vy - 0.03).max(-0.9)
                     } else {
@@ -1293,10 +1369,28 @@ fn move_with_collision(
     }
 
     // Vanilla zeroes collided components and derives onGround from a downward
-    // vertical collision of the attempted movement.
+    // vertical collision of the attempted movement. Landing on a slime block
+    // runs `SlimeBlock.updateEntityMovementAfterFallOn` (`vy = -vy * 0.8`).
     entity.on_ground = clipped_y && attempted_y < 0.0;
     if clipped_y {
-        entity.vel[1] = 0.0;
+        let bounced = if entity.on_ground && entity.vel[1] < 0.0 {
+            let below = Pos::new(
+                entity.pos[0].floor() as i32,
+                (entity.pos[1] - 0.2).floor() as i32,
+                entity.pos[2].floor() as i32,
+            );
+            if world.is_slime(below) {
+                entity.vel[1] = -entity.vel[1] * 0.8;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !bounced {
+            entity.vel[1] = 0.0;
+        }
     }
     if clipped_horizontal[0] || clipped_horizontal[1] {
         if order[0] == 0 && clipped_horizontal[0] || order[1] == 0 && clipped_horizontal[1] {
@@ -1659,6 +1753,8 @@ mod tests {
             pickup_delay: 0,
             removed: false,
             stuck: None,
+            health: 5,
+            prev_pos: [0.5, y, 0.5],
         }
     }
 

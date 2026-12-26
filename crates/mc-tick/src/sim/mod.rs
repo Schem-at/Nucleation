@@ -144,6 +144,111 @@ impl crate::entity::CollisionWorld for SimCollision<'_> {
     fn is_air(&self, pos: Pos) -> bool {
         self.world.get(pos) == StateId::AIR
     }
+    fn is_bubble_column_top(&self, pos: Pos) -> bool {
+        let state = self.world.get(pos);
+        if state == StateId::AIR {
+            return true;
+        }
+        let id = state.raw() as usize;
+        if self.water_kinds.get(id).copied().flatten().is_some() {
+            return false;
+        }
+        let has_shape = self.shapes.get(id).is_some_and(|s| !s.parts.is_empty());
+        let solid = self.solidity.get(id).copied().unwrap_or(false);
+        !has_shape && !solid
+    }
+    fn is_cactus(&self, pos: Pos) -> bool {
+        let state = self.world.get(pos);
+        self.shapes
+            .get(state.raw() as usize)
+            .is_some_and(|s| s.cactus)
+    }
+    fn find_supporting_block(&self, pos: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<Pos> {
+        if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        const EPSILON: f64 = 1.0e-7;
+        let x0 = (min[0] + EPSILON).floor() as i32;
+        let x1 = (max[0] - EPSILON).floor() as i32;
+        let y0 = (min[1] + EPSILON).floor() as i32;
+        let y1 = (max[1] - EPSILON).floor() as i32;
+        let z0 = (min[2] + EPSILON).floor() as i32;
+        let z1 = (max[2] - EPSILON).floor() as i32;
+        let mut best: Option<(f64, Pos)> = None;
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let cell = Pos::new(x, y, z);
+                    let id = self.world.get(cell).raw() as usize;
+                    if id == 0 {
+                        continue;
+                    }
+                    let base = [f64::from(x), f64::from(y), f64::from(z)];
+                    let hits = if let Some(shape) = self.shapes.get(id).filter(|s| !s.parts.is_empty()) {
+                        shape.parts.iter().any(|(lo, hi)| {
+                            lo[0] + base[0] < max[0]
+                                && hi[0] + base[0] > min[0]
+                                && lo[1] + base[1] < max[1]
+                                && hi[1] + base[1] > min[1]
+                                && lo[2] + base[2] < max[2]
+                                && hi[2] + base[2] > min[2]
+                        })
+                    } else if self.solidity.get(id).copied().unwrap_or(false) {
+                        let h = f64::from(self.heights.get(id).copied().unwrap_or(1.0));
+                        base[0] < max[0]
+                            && base[0] + 1.0 > min[0]
+                            && base[1] < max[1]
+                            && base[1] + h > min[1]
+                            && base[2] < max[2]
+                            && base[2] + 1.0 > min[2]
+                    } else {
+                        false
+                    };
+                    if hits {
+                        let dx = pos[0] - (base[0] + 0.5);
+                        let dy = pos[1] - (base[1] + 0.5);
+                        let dz = pos[2] - (base[2] + 0.5);
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if best.is_none_or(|(bd, _)| d2 < bd) {
+                            best = Some((d2, cell));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, cell)| cell)
+    }
+    fn movement_factor_at(&self, pos: [f64; 3], supporting: Option<Pos>) -> f64 {
+        if self.shapes.is_empty() {
+            return 1.0;
+        }
+        let feet = Pos::new(
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        );
+        if self
+            .shapes
+            .get(self.world.get(feet).raw() as usize)
+            .is_some_and(|s| s.slow)
+        {
+            return f64::from(0.4_f32);
+        }
+        let below_y = (pos[1] - f64::from(0.500001_f32)).floor() as i32;
+        let below = match supporting {
+            Some(sup) => Pos::new(sup.x, below_y, sup.z),
+            None => Pos::new(feet.x, below_y, feet.z),
+        };
+        if self
+            .shapes
+            .get(self.world.get(below).raw() as usize)
+            .is_some_and(|s| s.slow)
+        {
+            f64::from(0.4_f32)
+        } else {
+            1.0
+        }
+    }
     fn solid_height(&self, pos: Pos) -> f64 {
         let state = self.world.get(pos);
         f64::from(
