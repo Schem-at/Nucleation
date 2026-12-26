@@ -164,7 +164,7 @@ When `[region]` is omitted, commands automatically target the region you are ins
 |---|---|
 | `/nuc wand [bus\|path\|probe\|stack\|inspect]` | Give yourself the Omni-Wand, or switch its mode. **`F`** / **`Shift+F`** cycles modes in hand |
 | `/nuc bus [wand\|go\|pin src\|dst <pos>\|swap\|list\|clear\|undo]` (aliases `route`, `autobus`) | Pick pins and route a multi-bit redstone bus |
-| `/nuc bus wp [list\|add [pos]\|pop\|clear]` · `/nuc bus set <block\|equalize\|margin\|refresh\|staircap> <value>` | Waypoints and [router settings](../README.md#auto-bus-router) |
+| `/nuc bus wp [list\|add [pos]\|pop\|clear]` · `/nuc bus set <block\|equalize\|margin\|refresh\|staircap\|paintfloor\|antitwist\|analog\|bridge> <value>` | Waypoints and [router settings](../README.md#auto-bus-router) |
 | `/nuc sdf [list\|<preset\|expression>] [radius] [material]` · `/nuc shape <type> [radius] [height] [hollow] [material]` | Generate SDF and parametric shapes |
 | `/nuc voxelize <file> [size] [palette] [shell]` | Turn a `.glb`, `.gltf` or `.obj` into blocks |
 | `/nuc stack [detect] [region]` · `/nuc stack resize [index] <units>` | Detect repeating structure and change its length |

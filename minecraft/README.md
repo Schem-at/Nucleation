@@ -104,14 +104,14 @@ The dock above your hotbar shows the active mode and its settings. Clients witho
 <img src="../docs/media/autobus-route.gif" width="760" alt="An 8-bit color-coded redstone bus being placed lane by lane around an obstacle, then carrying a signal to eight lamps">
 </div>
 
-Pick source and destination pins, and Nucleation routes every bit, places repeaters, and matches the lanes' delay so the bits arrive together. When something blocks the direct path of a wide bus, add a waypoint or two: searching for a detour without them can take a long time.
+Pick source and destination pins, and Nucleation routes every bit, places repeaters, and matches the lanes' delay so the bits arrive together. When something blocks the direct path of a wide bus, add a waypoint or two: without them, some lanes may not find a way around.
 
 ```text
 /nuc wand bus                     # click sources, then destinations
 /nuc bus set block wool           # one wool color per lane
 /nuc bus wp add                   # steer around an obstacle
-/nuc bus go                       # route, check and place
-/nuc bus undo
+/nuc bus go                       # route, check and show a ghost preview
+/nuc confirm                      # place it; /nuc undo takes it back
 ```
 
 | Setting | Default | Range | What it changes |
@@ -121,8 +121,18 @@ Pick source and destination pins, and Nucleation routes every bit, places repeat
 | `margin` | `8` | 2–32 | How far the search may leave the pins' bounding box |
 | `refresh` | `13` | 4–14 | Longest dust run before a repeater |
 | `staircap` | `4` | 1–12 | Longest run of consecutive stair steps |
+| `paintfloor` | `auto` | `auto` / `on` / `off` | Swap plain solid blocks under a lane for the `block` setting. `auto` does this only for `wool`, `concrete`, `terracotta` and `rainbow` |
+| `antitwist` | `off` | `on` / `off` | Reverse the destination pins when the bus is crossed, so it runs flat |
+| `analog` | `off` | `on` / `off` | Carry exact signal strengths, 0–15, with comparators |
+| `bridge` | `on` | `on` / `off` | Let lanes go over, under and up; `off` keeps them between the pins' heights |
 
-Change them with `/nuc bus set <setting> <value>`, and list pins, waypoints and settings with `/nuc bus list` and `/nuc bus settings`.
+Change them with `/nuc bus set <setting> <value>`, and list pins, waypoints and settings with `/nuc bus list` and `/nuc bus settings`. The settings panel has buttons for each of these.
+
+**Analog mode.** By default, repeaters boost every lane to 15, which suits on/off signals. With `analog` on, comparators hold each lane at the strength it started with, so a bus can carry hex digits. `hex`, `comparator` and `ss` are accepted as names for the same setting. Analog lanes climb by stair steps only, not by torch ladders or glass towers.
+
+**Crossed pins.** If the pins are crossed and `antitwist` is off, the router keeps your pairing, crosses the lanes in 3D, and offers **Swap D** and **Anti-Twist ON** buttons in chat.
+
+**When a route fails.** Each pin that caused the failure gets a red label with the reason, such as `✖ D0: …`, and if no lane could be routed, chat lists those pins with **TP** buttons. Players with the server resource pack also see a pulsing red X-ray bezel around the block. The markers clear when you change a pin or route again.
 
 ---
 
@@ -134,6 +144,19 @@ Change them with `/nuc bus set <setting> <value>`, and list pins, waypoints and 
 </div>
 
 Both server builds host a browser workbench on the resource-pack port: `http://<server>:<port>/workbench`. Unless you set a port, it is the Minecraft port minus one, so `25564` on a default server. It has tabs for simulation, SDF and shapes, voxelizing and export, palettes and auto-stack, and Auto-Bus with DRC.
+
+The **Auto-Bus & DRC** tab edits the same settings as `/nuc bus set`:
+
+| Control | What it does |
+|---|---|
+| Carrier Block, Paint Floor, Margin, Refresh, Stair Cap | The settings above |
+| Equalize Delay, Anti-Twist, Analog Mode, 3D Bridges & 0-tick Glass Towers | The on/off settings above |
+| Player | Whose wand to change; blank means the first player online |
+| **Sync to In-Game Wand** | Save the settings to that player's wand |
+| **Route Ghost Preview** | Save, then route between the pins they picked; finish in game with `/nuc confirm` or `/nuc cancel` |
+| **Copy /nuc bus set** | Copy the settings as commands |
+
+Scripts can do the same with `POST /api/v1/core/bus/config`; add `"routeNow": true` to preview.
 
 Only localhost can use the API until you configure a token (`apiToken` on Fabric, `api.token` on Spigot). Then open the workbench with `?token=<token>`.
 
