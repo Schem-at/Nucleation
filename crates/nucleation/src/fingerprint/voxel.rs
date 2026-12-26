@@ -1,6 +1,7 @@
 //! Dense occupancy grid from a tokenized build (shared by the footprint and the
 //! phase-2 diff aligner). Normalized to the build's min corner.
 
+use crate::fingerprint::canonical::merge_bounds;
 use crate::fingerprint::FingerprintSpec;
 use crate::universal_schematic::UniversalSchematic;
 
@@ -10,37 +11,36 @@ pub struct Grid {
 }
 
 pub fn occupancy_grid(schem: &UniversalSchematic, spec: &FingerprintSpec) -> Grid {
-    let cells: Vec<(i32, i32, i32)> = schem
-        .iter_blocks()
-        .filter(|(_, b)| spec.blocks.tokenize(b).is_some())
-        .map(|(p, _)| (p.x, p.y, p.z))
+    let cells = schem.state_cells();
+    let usage = cells.usage();
+    let occupied: Vec<bool> = cells
+        .states
+        .iter()
+        .zip(&usage)
+        .map(|(state, usage)| usage.is_some() && spec.blocks.tokenize(state).is_some())
         .collect();
-    if cells.is_empty() {
+    let Some((mn, mx)) = merge_bounds(&usage, |state| occupied[state]) else {
         return Grid {
             dims: [0, 0, 0],
             data: vec![],
         };
-    }
-    let mn = cells.iter().fold((i32::MAX, i32::MAX, i32::MAX), |m, p| {
-        (m.0.min(p.0), m.1.min(p.1), m.2.min(p.2))
-    });
-    let mx = cells.iter().fold((i32::MIN, i32::MIN, i32::MIN), |m, p| {
-        (m.0.max(p.0), m.1.max(p.1), m.2.max(p.2))
-    });
+    };
     let dims = [
         (mx.0 - mn.0 + 1) as usize,
         (mx.1 - mn.1 + 1) as usize,
         (mx.2 - mn.2 + 1) as usize,
     ];
     let mut data = vec![0.0f32; dims[0] * dims[1] * dims[2]];
-    for (x, y, z) in cells {
-        let (i, j, k) = (
-            (x - mn.0) as usize,
-            (y - mn.1) as usize,
-            (z - mn.2) as usize,
-        );
-        data[i + dims[0] * (j + dims[1] * k)] = 1.0;
-    }
+    cells.for_each(|(x, y, z), state| {
+        if occupied[state as usize] {
+            let (i, j, k) = (
+                (x - mn.0) as usize,
+                (y - mn.1) as usize,
+                (z - mn.2) as usize,
+            );
+            data[i + dims[0] * (j + dims[1] * k)] = 1.0;
+        }
+    });
     Grid { dims, data }
 }
 
