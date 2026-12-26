@@ -116,6 +116,9 @@ pub struct ArrowState {
     pub damage: f64,
     /// `LeftOwner` flag.
     pub left_owner: bool,
+    /// Entity id of the Breeze that last deflected this arrow, ignored by
+    /// `canHitEntity` until the arrow moves clear (`Projectile.checkLeftOwner`).
+    pub deflected_by_entity_id: Option<u32>,
     /// Marked for removal at end of tick.
     pub removed: bool,
 }
@@ -420,6 +423,8 @@ pub enum BlockCollider {
 pub const PROJ_FLAG_TARGET: u8 = 1 << 0;
 /// Bitmask bit: state is toggled by `AbstractWindCharge.explode()` (`ExplosionInteraction.TRIGGER`).
 pub const PROJ_FLAG_WIND_TRIGGER: u8 = 1 << 1;
+/// Bitmask bit: state is in `BlockTags.BLOCKS_WIND_CHARGE_EXPLOSIONS` (`barrier`, `bedrock`).
+pub const PROJ_FLAG_BLOCKS_WIND_EXPLOSION: u8 = 1 << 2;
 
 /// Precomputed per-`StateId` projectile collision and interaction metadata.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -470,6 +475,9 @@ pub fn build_collider_table(
         if name == "minecraft:target" {
             flags |= PROJ_FLAG_TARGET;
         }
+        if matches!(name, "minecraft:barrier" | "minecraft:bedrock") {
+            flags |= PROJ_FLAG_BLOCKS_WIND_EXPLOSION;
+        }
         // `onExplosionHit`: levers always, buttons unless pressed, and doors,
         // trapdoors and gates only while unpowered (doors by their lower half).
         let unpowered = !desc.contains("powered=true");
@@ -487,6 +495,72 @@ pub fn build_collider_table(
         table[raw] = ProjectileStateMeta { collider, flags };
     }
     table
+}
+
+/// Exact Vanilla `ServerExplosion.calculateExplodedPositions()` for wind charge
+/// `ExplosionInteraction.TRIGGER` using `SimpleExplosionDamageCalculator`:
+///
+/// Only blocks in `BlockTags.BLOCKS_WIND_CHARGE_EXPLOSIONS` (`barrier`,
+/// `bedrock`) return a blast resistance (`3600000.0F`); all other blocks return
+/// `Optional.empty()` so rays step through them with only the `0.22500001F`
+/// per-step decay (`0.3` blocks per step), collecting every cell whose state
+/// carries `PROJ_FLAG_WIND_TRIGGER`.
+pub fn wind_trigger_set(
+    world: &World,
+    colliders: &[ProjectileStateMeta],
+    center: [f64; 3],
+    radius: f32,
+    mut roll: impl FnMut() -> f32,
+) -> smallvec::SmallVec<[Pos; 16]> {
+    let mut triggered: smallvec::SmallVec<[Pos; 16]> = smallvec::SmallVec::new();
+    let bounds = world.bounds();
+    for jx in 0..16 {
+        for jy in 0..16 {
+            for jz in 0..16 {
+                if jx != 0 && jx != 15 && jy != 0 && jy != 15 && jz != 0 && jz != 15 {
+                    continue;
+                }
+                let dir = [
+                    f64::from(jx) / 15.0 * 2.0 - 1.0,
+                    f64::from(jy) / 15.0 * 2.0 - 1.0,
+                    f64::from(jz) / 15.0 * 2.0 - 1.0,
+                ];
+                let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+                let dir = [dir[0] / norm, dir[1] / norm, dir[2] / norm];
+                let mut intensity = radius * (0.7 + roll() * 0.6);
+                let mut point = center;
+                while intensity > 0.0 {
+                    let cell = Pos::new(
+                        point[0].floor() as i32,
+                        point[1].floor() as i32,
+                        point[2].floor() as i32,
+                    );
+                    if bounds.contains(cell) {
+                        let st = world.get(cell);
+                        if st != StateId::AIR {
+                            if let Some(meta) = colliders.get(st.raw() as usize) {
+                                if meta.flags & PROJ_FLAG_BLOCKS_WIND_EXPLOSION != 0 {
+                                    intensity -= (3_600_000.0 + 0.3) * 0.3;
+                                }
+                                if intensity > 0.0
+                                    && (meta.flags & PROJ_FLAG_WIND_TRIGGER != 0)
+                                    && !triggered.contains(&cell)
+                                {
+                                    triggered.push(cell);
+                                }
+                            }
+                        }
+                    }
+                    point[0] += dir[0] * 0.3;
+                    point[1] += dir[1] * 0.3;
+                    point[2] += dir[2] * 0.3;
+                    intensity -= 0.225_000_01;
+                }
+            }
+        }
+    }
+    triggered.sort_unstable_by_key(|p| (p.y, p.z, p.x));
+    triggered
 }
 
 /// Check whether `point` is inside a block's precomputed collider at `cell`.
@@ -920,6 +994,46 @@ pub fn block_collider_boxes(
     // Soul sand (14/16).
     if name == "minecraft:soul_sand" {
         out.push(([0.0, 0.0, 0.0], [1.0, 14.0 / 16.0, 1.0]));
+        return out;
+    }
+
+    // Bell (`BellBlock.getVoxelShape`).
+    if name == "minecraft:bell" {
+        let bx = match (d.get("attachment"), d.get("facing")) {
+            (Some("floor"), Some("north" | "south")) => {
+                ([0.0, 0.0, 4.0 / 16.0], [1.0, 1.0, 12.0 / 16.0])
+            }
+            (Some("floor"), _) => ([4.0 / 16.0, 0.0, 0.0], [12.0 / 16.0, 1.0, 1.0]),
+            (Some("ceiling"), _) => (
+                [4.0 / 16.0, 4.0 / 16.0, 4.0 / 16.0],
+                [12.0 / 16.0, 1.0, 12.0 / 16.0],
+            ),
+            (Some("single_wall"), Some("north")) => (
+                [4.0 / 16.0, 4.0 / 16.0, 0.0],
+                [12.0 / 16.0, 15.0 / 16.0, 13.0 / 16.0],
+            ),
+            (Some("single_wall"), Some("south")) => (
+                [4.0 / 16.0, 4.0 / 16.0, 3.0 / 16.0],
+                [12.0 / 16.0, 15.0 / 16.0, 1.0],
+            ),
+            (Some("single_wall"), Some("east")) => (
+                [3.0 / 16.0, 4.0 / 16.0, 4.0 / 16.0],
+                [1.0, 15.0 / 16.0, 12.0 / 16.0],
+            ),
+            (Some("single_wall"), Some("west")) => (
+                [0.0, 4.0 / 16.0, 4.0 / 16.0],
+                [13.0 / 16.0, 15.0 / 16.0, 12.0 / 16.0],
+            ),
+            (_, Some("north" | "south")) => (
+                [4.0 / 16.0, 4.0 / 16.0, 0.0],
+                [12.0 / 16.0, 15.0 / 16.0, 1.0],
+            ),
+            _ => (
+                [0.0, 4.0 / 16.0, 4.0 / 16.0],
+                [1.0, 15.0 / 16.0, 12.0 / 16.0],
+            ),
+        };
+        out.push(bx);
         return out;
     }
 

@@ -725,6 +725,15 @@ pub enum PendingSpawn {
         /// Base damage (`2.0`).
         damage: f64,
     },
+    /// A wind charge fired by a dispenser (`WindChargeItem`).
+    WindCharge {
+        /// Registry id (`minecraft:wind_charge`).
+        kind: &'static str,
+        /// Spawn position (dispenser mouth).
+        pos: [f64; 3],
+        /// Initial velocity in blocks/tick.
+        vel: [f64; 3],
+    },
 }
 
 /// A projectile launched inside a neighbouring target. It hits the target
@@ -771,6 +780,10 @@ pub struct ItemEntities {
     /// block behaviours can see every entity, not just the items. Rebuilt by
     /// [`crate::sim::Simulation::refresh_bodies`]; see [`EntityBody`].
     pub others: Vec<EntityBody>,
+    /// Live `minecraft:arrow` AABBs, mirrored from `Simulation::arrows` so
+    /// wooden buttons, pressure plates, and tripwires can detect overlapping
+    /// arrows during both `on_entity_inside` and scheduled recheck ticks.
+    pub arrow_aabbs: Vec<([f64; 3], [f64; 3])>,
     /// The next id to assign.
     pub next_id: u32,
     /// Every id ever spawned with its item, surviving removal — a renderer

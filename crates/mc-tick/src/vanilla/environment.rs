@@ -650,7 +650,6 @@ pub(super) fn is_material(d: &DescriptorRef<'_>) -> bool {
             | "minecraft:base_coral_wall_fan"
             | "minecraft:beacon"
             | "minecraft:beehive"
-            | "minecraft:bell"
             | "minecraft:bonemealable_feature_placer"
             | "minecraft:brewing_stand"
             | "minecraft:budding_amethyst"

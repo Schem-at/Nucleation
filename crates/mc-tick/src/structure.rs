@@ -1251,6 +1251,7 @@ impl<'a> Parser<'a> {
         let mut push = [0.0f64; 2];
         let mut yaw = 0.0f64;
         let mut on_ground = false;
+        let mut no_ai = false;
         let mut no_gravity = false;
         let mut nonstandard_stand = false;
         let mut health = 20.0;
@@ -1315,6 +1316,7 @@ impl<'a> Parser<'a> {
                             "LeftOwner" => left_owner = self.boolean()?,
                             "acceleration_power" => acceleration_power = self.float()?,
                             "Health" => health = self.float()?,
+                            "NoAI" => no_ai = self.boolean()?,
                             "NoGravity" => no_gravity = self.boolean()?,
                             "Marker" | "Small" => nonstandard_stand |= self.boolean()?,
                             "PickupDelay" => pickup_delay = self.int()? as u32,
@@ -1466,6 +1468,24 @@ impl<'a> Parser<'a> {
                     });
                 }
                 let Some(pos) = pos else { return self.err("armadillo needs pos") };
+                Ok(SpawnedEntity::Body(SpawnedBody {
+                    egg_lay_time: None,
+                    kind: entity_id,
+                    pos,
+                    motion,
+                    leashed,
+                    passengers,
+                }))
+            }
+            Some(crate::entity_kind::EntityMotion::Passenger) if entity_id == "minecraft:breeze" => {
+                if !no_ai || leashed || motion != [0.0; 3] {
+                    return Err(StructureError::UnsupportedEntityState {
+                        entity_type: entity_id,
+                        reason: "free-standing breeze requires NoAI:1b and zero Motion",
+                        offset: self.at,
+                    });
+                }
+                let Some(pos) = pos else { return self.err("breeze needs pos") };
                 Ok(SpawnedEntity::Body(SpawnedBody {
                     egg_lay_time: None,
                     kind: entity_id,

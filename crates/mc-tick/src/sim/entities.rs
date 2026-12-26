@@ -463,6 +463,21 @@ impl Simulation {
             self.refresh_bodies();
             return Ok(id);
         }
+        // Stationary NoAI Breeze (`structure.rs` enforces `NoAI:1b` and zero
+        // Motion): kept as a frozen hitbox so incoming arrows deflect and
+        // incoming wind charges burst on contact.
+        if body.kind == "minecraft:breeze" && !body.leashed && motion == [0.0; 3] {
+            let id = self.item_entities.next_id;
+            self.item_entities.next_id += 1;
+            self.bodies.push(crate::entity::EntityInstance {
+                id,
+                kind: body.kind.clone(),
+                physics: crate::entity::BodyPhysics::Frozen { pos: body.pos },
+                leashed: false,
+            });
+            self.refresh_bodies();
+            return Ok(id);
+        }
         // A normal armor stand at rest on a shulker (or water/cobweb) retains
         // one step of downward gravity. It actually falls when support moves
         // out from under it.
@@ -809,6 +824,24 @@ impl Simulation {
                         pickup,
                         damage,
                         left_owner: true,
+                        deflected_by_entity_id: None,
+                        removed: false,
+                    });
+                    self.sync_arrow_aabbs();
+                }
+                crate::entity::PendingSpawn::WindCharge { kind, pos, vel } => {
+                    let id = self.item_entities.next_id;
+                    self.item_entities.next_id += 1;
+                    self.wind_charges.push(crate::projectiles::WindChargeState {
+                        id,
+                        kind: kind.to_string(),
+                        pos,
+                        vel,
+                        acceleration_power: 0.0,
+                        owner: None,
+                        shooter_entity_id: None,
+                        tick_count: 0,
+                        deflected: false,
                         removed: false,
                     });
                 }
@@ -3746,8 +3779,10 @@ impl Simulation {
             pickup: arrow.pickup,
             damage: arrow.damage,
             left_owner: arrow.left_owner,
+            deflected_by_entity_id: None,
             removed: false,
         });
+        self.sync_arrow_aabbs();
         id
     }
 
@@ -3775,9 +3810,21 @@ impl Simulation {
             pickup: 0,
             damage: 2.0,
             left_owner: true,
+            deflected_by_entity_id: None,
             removed: false,
         });
+        self.sync_arrow_aabbs();
         id
+    }
+
+    /// Refresh the mirrored live-arrow AABB table read by block behaviours.
+    pub(super) fn sync_arrow_aabbs(&mut self) {
+        self.item_entities.arrow_aabbs.clear();
+        for arrow in &self.arrows {
+            if !arrow.removed {
+                self.item_entities.arrow_aabbs.push(arrow.aabb());
+            }
+        }
     }
 
     /// Spawn an authored `minecraft:breeze_wind_charge` or `minecraft:wind_charge`.
@@ -3835,10 +3882,14 @@ impl Simulation {
     /// `minecraft:breeze_wind_charge` / `minecraft:wind_charge` projectiles.
     pub(super) fn tick_breezes_and_projectiles(&mut self) {
         if self.breeze_ai.is_empty() && self.arrows.is_empty() && self.wind_charges.is_empty() {
+            if !self.item_entities.arrow_aabbs.is_empty() {
+                self.item_entities.arrow_aabbs.clear();
+            }
             return;
         }
         // 1. Existing wind charges tick after Breeze spawns & arrow intercepts.
         let (target_hits, wind_bursts) = self.step_breezes_and_projectiles_motion();
+        self.sync_arrow_aabbs();
         self.apply_projectile_world_hits(target_hits, wind_bursts);
     }
 
@@ -3861,6 +3912,9 @@ impl Simulation {
         if self.colliders.len() < self.registry.len() {
             self.colliders =
                 crate::projectiles::build_collider_table(&self.registry, &self.solidity);
+        }
+        if self.bodies_dirty {
+            self.refresh_bodies();
         }
 
         let existing_wc_len = self.wind_charges.len();
@@ -3972,6 +4026,7 @@ impl Simulation {
 
         // 3. Tick arrows (`AbstractArrow.tick`) with O(1) precomputed colliders
         //    and cached `StateId` ground-state checks.
+        let mut moving_boxes: Vec<crate::piston::ShapeBox> = Vec::new();
         let colliders = &self.colliders;
         for ai in 0..self.arrows.len() {
             if self.arrows[ai].removed {
@@ -4004,12 +4059,35 @@ impl Simulation {
                 };
                 if state_changed {
                     let (imin, imax) = crate::projectiles::aabb_inflate(pos, pos, 0.06);
-                    if crate::projectiles::no_block_collision_fast(
+                    let mut clear = crate::projectiles::no_block_collision_fast(
                         &self.world,
                         colliders,
                         imin,
                         imax,
-                    ) {
+                    );
+                    if clear && !self.moves.is_empty() {
+                        moving_boxes.clear();
+                        let env = (
+                            [
+                                (imin[0] - 2.0).floor() as i32,
+                                (imin[1] - 2.0).floor() as i32,
+                                (imin[2] - 2.0).floor() as i32,
+                            ],
+                            [
+                                (imax[0] + 1.0).ceil() as i32,
+                                (imax[1] + 1.0).ceil() as i32,
+                                (imax[2] + 1.0).ceil() as i32,
+                            ],
+                        );
+                        self.append_blocks_in_flight_near(&mut moving_boxes, Some(env));
+                        if moving_boxes
+                            .iter()
+                            .any(|&(bmin, bmax)| crate::projectiles::aabb_intersects(imin, imax, bmin, bmax))
+                        {
+                            clear = false;
+                        }
+                    }
+                    if clear {
                         self.arrows[ai].in_ground = false;
                         self.arrows[ai].vel = [
                             self.arrows[ai].vel[0] * 0.1,
@@ -4040,7 +4118,8 @@ impl Simulation {
                 end = bh.hit_loc;
             }
 
-            // `findHitEntities` against live wind charges (`REDIRECTABLE_PROJECTILE`).
+            // `findHitEntities` against live wind charges (`REDIRECTABLE_PROJECTILE`)
+            // and `minecraft:breeze` bodies (`EntityTypeTags.DEFLECTS_PROJECTILES`).
             let margin = crate::projectiles::compute_projectile_margin(self.arrows[ai].tick_count);
             let mut best_wc: Option<(usize, f64, [f64; 3])> = None;
             for (wi, wc) in self.wind_charges.iter().enumerate() {
@@ -4065,8 +4144,59 @@ impl Simulation {
                     }
                 }
             }
+            if let Some(deflector_id) = self.arrows[ai].deflected_by_entity_id {
+                let (amin, amax) = self.arrows[ai].aabb();
+                let still_near = self.item_entities.others.iter().any(|body| {
+                    if body.id != deflector_id {
+                        return false;
+                    }
+                    let (bmin, bmax) = crate::projectiles::aabb_inflate(body.min, body.max, 1.0);
+                    crate::projectiles::aabb_intersects(amin, amax, bmin, bmax)
+                });
+                if !still_near {
+                    self.arrows[ai].deflected_by_entity_id = None;
+                }
+            }
+            let ignore_breeze = self.arrows[ai].deflected_by_entity_id;
+            let mut best_breeze: Option<(u32, f64, [f64; 3])> = None;
+            for body in &self.item_entities.others {
+                if body.kind != "minecraft:breeze" || ignore_breeze == Some(body.id) {
+                    continue;
+                }
+                if let Some(hit_loc) = crate::projectiles::clip_entity_with_margin_fast(
+                    &self.world,
+                    colliders,
+                    body.min,
+                    body.max,
+                    start,
+                    end,
+                    margin,
+                    false,
+                    true,
+                ) {
+                    let d2 = crate::projectiles::dist_sqr(start, hit_loc);
+                    if best_breeze.is_none_or(|b| d2 < b.1) {
+                        best_breeze = Some((body.id, d2, hit_loc));
+                    }
+                }
+            }
 
-            if let Some((wi, _, hit_loc)) = best_wc {
+            let breeze_closer = match (best_breeze, best_wc) {
+                (Some((_, bd2, _)), Some((_, wd2, _))) => bd2 < wd2,
+                (Some(_), None) => true,
+                _ => false,
+            };
+
+            if breeze_closer {
+                let (bid, _, hit_loc) = best_breeze.unwrap();
+                // `Breeze.deflection(arrow)` -> `ProjectileDeflection.REVERSE`:
+                // reverses velocity by `-0.5`, sets owner to the Breeze (so
+                // `canHitEntity` skips it until the arrow leaves), then
+                // continues end-of-tick drag & gravity.
+                self.arrows[ai].pos = hit_loc;
+                self.arrows[ai].vel = [vel[0] * -0.5, vel[1] * -0.5, vel[2] * -0.5];
+                self.arrows[ai].deflected_by_entity_id = Some(bid);
+            } else if let Some((wi, _, hit_loc)) = best_wc {
                 self.arrows[ai].pos = hit_loc;
                 if let Some(owner_uuid) = self.arrows[ai].owner {
                     if let Some(player) = self.players.get(&owner_uuid) {
@@ -4117,22 +4247,23 @@ impl Simulation {
                 if is_target {
                     target_hits.push((bh.block_pos, bh.hit_loc, bh.face, true));
                 }
-                let dv = [
-                    bh.hit_loc[0] - start[0],
-                    bh.hit_loc[1] - start[1],
-                    bh.hit_loc[2] - start[2],
-                ];
-                let dlen = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
-                let final_pos = if dlen > 1.0e-9 {
-                    let pull = 0.05 / dlen;
-                    [
-                        bh.hit_loc[0] - dv[0] * pull,
-                        bh.hit_loc[1] - dv[1] * pull,
-                        bh.hit_loc[2] - dv[2] * pull,
-                    ]
-                } else {
-                    bh.hit_loc
+                // Exact Vanilla 1.21.2+ / 26.2 `AbstractArrow.onHitBlock`:
+                // pulls back along `signum(vel) * 0.05f` from `hit_loc`.
+                let signum = |x: f64| -> f64 {
+                    if x > 0.0 {
+                        1.0
+                    } else if x < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
                 };
+                let step = f64::from(0.05_f32);
+                let final_pos = [
+                    bh.hit_loc[0] - signum(vel[0]) * step,
+                    bh.hit_loc[1] - signum(vel[1]) * step,
+                    bh.hit_loc[2] - signum(vel[2]) * step,
+                ];
                 self.arrows[ai].pos = final_pos;
                 self.arrows[ai].vel = [0.0; 3];
                 self.arrows[ai].in_ground = true;
@@ -4143,7 +4274,21 @@ impl Simulation {
                 self.arrows[ai].pos = end;
             }
 
-            let drag = f64::from(0.99_f32);
+            let cur_pos = self.arrows[ai].pos;
+            let cur_cell = Pos::new(
+                cur_pos[0].floor() as i32,
+                cur_pos[1].floor() as i32,
+                cur_pos[2].floor() as i32,
+            );
+            let in_water = self
+                .water_kinds
+                .get(self.world.get(cur_cell).raw() as usize)
+                .is_some_and(Option::is_some);
+            let drag = if in_water {
+                f64::from(0.6_f32)
+            } else {
+                f64::from(0.99_f32)
+            };
             self.arrows[ai].vel[0] *= drag;
             self.arrows[ai].vel[1] *= drag;
             self.arrows[ai].vel[2] *= drag;
@@ -4181,7 +4326,7 @@ impl Simulation {
             }
             let start = self.wind_charges[wi].pos;
             let vel = self.wind_charges[wi].vel;
-            let end = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
+            let mut end = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
             // Vanilla never holds a velocity that is not a number of blocks
             // (`Entity.setDeltaMovement` drops it), so there is nowhere for
             // this one to go.
@@ -4191,6 +4336,38 @@ impl Simulation {
             }
             let block_hit = crate::projectiles::clip_blocks_fast(&self.world, colliders, start, end);
             if let Some(bh) = block_hit {
+                end = bh.hit_loc;
+            }
+            // `ProjectileUtil.getHitResultOnMoveVector(..., 0.3f)` against Breezes:
+            // `Breeze.deflection(wind_charge) == NONE`, so the charge bursts on contact.
+            let shooter = self.wind_charges[wi].shooter_entity_id;
+            let mut best_breeze: Option<(f64, [f64; 3])> = None;
+            for body in &self.item_entities.others {
+                if body.kind != "minecraft:breeze" || shooter == Some(body.id) {
+                    continue;
+                }
+                if let Some(hit_loc) = crate::projectiles::clip_entity_with_margin_fast(
+                    &self.world,
+                    colliders,
+                    body.min,
+                    body.max,
+                    start,
+                    end,
+                    f64::from(0.3_f32),
+                    false,
+                    false,
+                ) {
+                    let d2 = crate::projectiles::dist_sqr(start, hit_loc);
+                    if best_breeze.is_none_or(|b| d2 < b.0) {
+                        best_breeze = Some((d2, hit_loc));
+                    }
+                }
+            }
+            if let Some((_, hit_loc)) = best_breeze {
+                self.wind_charges[wi].pos = hit_loc;
+                wind_bursts.push((hit_loc, self.wind_charges[wi].explosion_radius()));
+                self.wind_charges[wi].removed = true;
+            } else if let Some(bh) = block_hit {
                 self.wind_charges[wi].pos = bh.hit_loc;
                 let hit_state = self.world.get(bh.block_pos);
                 let is_target = colliders
@@ -4264,50 +4441,73 @@ impl Simulation {
         }
 
         // 6. Apply `AbstractWindCharge.explode()` (`ExplosionInteraction.TRIGGER`)
-        //    using precomputed `PROJ_FLAG_WIND_TRIGGER` flags.
+        //    using Vanilla's exact 16x16x16 ray march (`wind_trigger_set`) and
+        //    in-tick (`boundary: false`) block activation so button durations
+        //    match Vanilla to the exact game tick.
         for (center, radius) in wind_bursts {
-            let r = radius.ceil() as i32;
-            let cx = center[0].floor() as i32;
-            let cy = center[1].floor() as i32;
-            let cz = center[2].floor() as i32;
-            let r2 = radius * radius;
-            let mut to_click: smallvec::SmallVec<[Pos; 8]> = smallvec::SmallVec::new();
-            for y in (cy - r)..=(cy + r) {
-                let dy = (f64::from(y) + 0.5) - center[1];
-                let dy2 = dy * dy;
-                if dy2 > r2 {
-                    continue;
-                }
-                for z in (cz - r)..=(cz + r) {
-                    let dz = (f64::from(z) + 0.5) - center[2];
-                    let dyz2 = dy2 + dz * dz;
-                    if dyz2 > r2 {
-                        continue;
-                    }
-                    for x in (cx - r)..=(cx + r) {
-                        let p = Pos::new(x, y, z);
-                        let st = self.world.get(p);
-                        if st == StateId::AIR {
-                            continue;
-                        }
-                        if self
-                            .colliders
-                            .get(st.raw() as usize)
-                            .is_none_or(|m| m.flags & crate::projectiles::PROJ_FLAG_WIND_TRIGGER == 0)
-                        {
-                            continue;
-                        }
-                        let dx = (f64::from(x) + 0.5) - center[0];
-                        if dx * dx + dyz2 <= r2 {
-                            to_click.push(p);
-                        }
-                    }
-                }
-            }
+            let to_click = {
+                let rng = &mut self.item_entities.rng;
+                crate::projectiles::wind_trigger_set(
+                    &self.world,
+                    &self.colliders,
+                    center,
+                    radius as f32,
+                    || match rng.as_mut() {
+                        Some(r) => r.next_float(),
+                        // Deterministic envelope of the 1352 independent rays.
+                        None => 1.0,
+                    },
+                )
+            };
             for p in to_click {
-                self.use_block(p);
+                self.trigger_wind_charge_block(p);
             }
         }
+    }
+
+    /// Trigger a block hit by a wind charge burst inside `Phase::Entities`
+    /// (`boundary: false`, so scheduled durations count from `self.tick`).
+    fn trigger_wind_charge_block(&mut self, pos: Pos) {
+        let state = self.world.get(pos);
+        if state == StateId::AIR {
+            return;
+        }
+        let Some(behaviour) = self.behaviours.get(state) else {
+            self.unknown_seen.push(state);
+            return;
+        };
+        let mut ctx = crate::behaviour::TickCtx {
+            drain: Some(crate::behaviour::Drain {
+                pending: &mut self.pending,
+                unknown_seen: &mut self.unknown_seen,
+                upd_log: self.upd_log.as_mut(),
+                phase: self.phase,
+            }),
+            behaviours: Some(&self.behaviours),
+            world: &mut self.world,
+            ticks: &mut self.ticks,
+            fluids: &mut self.fluids,
+            events: &mut self.events,
+            states: &self.registry,
+            tick: self.tick,
+            boundary: false,
+            updates: &mut self.updates,
+            moves: &mut self.moves,
+            toggles: &mut self.toggles,
+            comparator_out: &mut self.comparator_out,
+            inventories: &mut self.inventories,
+            hopper_state: &mut self.hopper_state,
+            commands: &self.commands,
+            command_powered: &mut self.command_powered,
+            tickers: &mut self.tickers,
+            item_entities: &mut self.item_entities,
+            minecarts: &mut self.minecarts,
+            conductors: &self.conductors,
+            inv_log: self.inv_log.as_mut(),
+            log: self.log.as_mut(),
+        };
+        behaviour.on_used(&mut ctx, pos);
+        self.propagate();
     }
 
 }
