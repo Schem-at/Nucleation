@@ -1893,8 +1893,8 @@ impl Simulation {
         } else {
             3.0
         };
-        let has_powder = !self.item_entities.powder.is_empty();
-        if !has_powder && !has_carts && !has_tnts && !has_bodies_in_env {
+        let has_falling = !self.item_entities.falling.is_empty();
+        if !has_falling && !has_carts && !has_tnts && !has_bodies_in_env {
             self.piston_displace_scratch = scratch;
             self.notify_piston_probes();
             return;
@@ -1922,7 +1922,7 @@ impl Simulation {
             let fx = f64::from(destination.x);
             let fy = f64::from(destination.y);
             let fz = f64::from(destination.z);
-            if !has_powder
+            if !has_falling
                 && (fx + all_xz_hi < all_min[0]
                     || fx - all_xz_lo > all_max[0]
                     || fy + all_y_hi < all_min[1]
@@ -1933,7 +1933,7 @@ impl Simulation {
                 continue;
             }
             let mut shape_built = false;
-            if !self.item_entities.powder.is_empty() {
+            if !self.item_entities.falling.is_empty() {
                 let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
                 crate::piston::shove_shape_with_parts_into(
                     destination,
@@ -1944,13 +1944,13 @@ impl Simulation {
                     &mut boxes,
                 );
                 shape_built = true;
-                for powder in &self.item_entities.powder {
-                    let (min, max) = powder.bounds();
+                for block in &self.item_entities.falling {
+                    let (min, max) = block.bounds();
                     if crate::piston::moved_shape_displacement(&boxes, sweep.travel, min, max)
                         .is_some()
                     {
                         self.item_entities.refusal.get_or_insert_with(|| {
-                            format!("piston contacts falling concrete powder at {:?}", powder.pos)
+                            format!("a piston pushes a falling block at {:?}", block.pos)
                         });
                         self.piston_displace_scratch = scratch;
                         return;
@@ -2737,7 +2737,7 @@ impl Simulation {
             && self.item_entities.items.is_empty()
             && self.item_entities.others.is_empty()
             && self.tnts.is_empty()
-            && self.item_entities.powder.is_empty()
+            && self.item_entities.falling.is_empty()
             && self.piston_probes.is_empty()
     }
 
@@ -3584,8 +3584,8 @@ impl Simulation {
             }
         }
         self.piston_displace_scratch.body_meta = body_meta;
-        for powder in &self.item_entities.powder {
-            write(powder.id, "minecraft:falling_block", powder.bounds(), false, false);
+        for block in &self.item_entities.falling {
+            write(block.id, "minecraft:falling_block", block.bounds(), false, false);
         }
         bodies.truncate(count);
         self.item_entities.others = bodies;

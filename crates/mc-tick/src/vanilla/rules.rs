@@ -1333,6 +1333,17 @@ impl crate::wire::WireWorld for VanillaRules {
         }
     }
 
+    fn wire_floor(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
+        let state = ctx.world.get(pos);
+        self.wire_floors.contains(&state)
+            || (self.moving_pistons.contains(&state) && self.carried_floor(ctx, pos))
+            || ctx
+                .world
+                .floating_dust
+                .as_ref()
+                .is_some_and(|floating| floating.contains(&pos.offset(Dir::Up)))
+    }
+
     fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
         self.sturdy_face(world.get(pos), face)
     }
@@ -1501,6 +1512,10 @@ impl crate::wire::WireWorld for Arc<VanillaRules> {
 
     fn should_connect_to(&self, world: &World, pos: Pos, from: Option<Dir>) -> bool {
         <VanillaRules as crate::wire::WireWorld>::should_connect_to(self.as_ref(), world, pos, from)
+    }
+
+    fn wire_floor(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
+        self.as_ref().wire_floor(ctx, pos)
     }
 
     fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
@@ -1700,6 +1715,26 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
 }
 
 impl VanillaRules {
+    /// Every dust in `world` that has no floor.
+    pub(crate) fn floating_dust(
+        &self,
+        world: &World,
+    ) -> std::collections::HashSet<Pos, crate::pos::PosBuildHasher> {
+        if self.wire_shapes.is_empty() {
+            return Default::default();
+        }
+        world
+            .iter_non_air()
+            .filter(|(pos, state)| {
+                let floor = world.get(pos.offset(Dir::Down));
+                self.wires.contains_key(state)
+                    && !self.wire_floors.contains(&floor)
+                    && !self.moving_pistons.contains(&floor)
+            })
+            .map(|(pos, _)| pos)
+            .collect()
+    }
+
     /// Whether a block in flight through `pos` has a whole top face there now.
     fn carried_floor(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
         let Some(movement) = ctx.moves.iter().find(|m| m.resolve_on != u64::MAX && m.pos == pos) else { return false; };

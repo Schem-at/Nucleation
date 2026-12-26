@@ -1333,8 +1333,44 @@ impl BlockBehaviour for PistonHead {
         ctx.notify(base, self.facing);
     }
 
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        head_loses_base(&self.bases, self.facing, ctx, pos, from);
+    }
+
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        break_base(self.facing, ctx, pos);
+    }
+
     fn name(&self) -> &'static str {
         "piston_head"
+    }
+}
+
+/// `PistonHeadBlock.updateShape`: a head goes when its base does.
+#[inline]
+fn head_loses_base(bases: &[StateId], facing: Dir, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+    if from == facing.opposite() && !bases.contains(&ctx.world.get(pos.offset(from))) {
+        ctx.set(pos, StateId::AIR);
+    }
+}
+
+/// `PistonHeadBlock.affectNeighborsAfterRemoval`: a broken head takes its
+/// extended base along, which drops as an item. A base already retracting is a
+/// `moving_piston` by now and stays.
+#[cold]
+fn break_base(facing: Dir, ctx: &mut TickCtx<'_>, pos: Pos) {
+    let base = pos.offset(facing.opposite());
+    let Some(descriptor) = ctx.states.descriptor(ctx.world.get(base)) else {
+        return;
+    };
+    let block = crate::state::block_name(descriptor);
+    let fits = matches!(block, "minecraft:piston" | "minecraft:sticky_piston")
+        && descriptor.contains("extended=true")
+        && descriptor.contains(&format!("facing={}", facing.name()));
+    if fits {
+        let block = block.to_string();
+        ctx.pop_item(base, &block);
+        ctx.set(base, StateId::AIR);
     }
 }
 
@@ -1423,6 +1459,14 @@ impl BlockBehaviour for FastPistonHead {
             return;
         }
         ctx.notify(base, self.facing);
+    }
+
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        head_loses_base(&self.bases[..self.len as usize], self.facing, ctx, pos, from);
+    }
+
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        break_base(self.facing, ctx, pos);
     }
 
     fn name(&self) -> &'static str {
@@ -1979,14 +2023,9 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 for &pos in &plan.to_destroy {
                     // A destroyed shulker box drops itself with its slots
                     // intact — `dropResources` through the box's loot table,
-                    // whose container component survives the break. Spawn
-                    // position and velocity are `Block.popResource` plus the
-                    // four-arg `ItemEntity` constructor: centre ±0.25 uniform
-                    // per axis (y also down half an item height), velocity
-                    // `(U*0.2-0.1, 0.2, U*0.2-0.1)`, pickup delay 10. With no
-                    // seeded rng, the distribution means. Other DESTROY blocks
-                    // (dust, torches) intentionally drop nothing yet — the
-                    // conformance goldens predate loot.
+                    // whose container component survives the break. Other
+                    // DESTROY blocks (dust, torches) intentionally drop nothing
+                    // yet — the conformance goldens predate loot.
                     let destroyed = ctx.world.get(pos);
                     let is_shulker = if let Some(table) = self.movability.flags_table() {
                         (table.get(destroyed.raw() as usize).copied().unwrap_or(0) & MOV_SHULKER)
@@ -2007,28 +2046,7 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                             .remove(&pos)
                             .map(|inv| inv.stacks)
                             .unwrap_or_default();
-                        let (offset, vel) = if let Some(rng) = ctx.item_entities.rng.as_mut() {
-                            (
-                                [
-                                    rng.next_double_between(-0.25, 0.25),
-                                    rng.next_double_between(-0.25, 0.25) - 0.125,
-                                    rng.next_double_between(-0.25, 0.25),
-                                ],
-                                [
-                                    rng.next_double() * 0.2 - 0.1,
-                                    0.2,
-                                    rng.next_double() * 0.2 - 0.1,
-                                ],
-                            )
-                        } else {
-                            ([0.0, -0.125, 0.0], [0.0, 0.2, 0.0])
-                        };
-                        let spawn = [
-                            f64::from(pos.x) + 0.5 + offset[0],
-                            f64::from(pos.y) + 0.5 + offset[1],
-                            f64::from(pos.z) + 0.5 + offset[2],
-                        ];
-                        let entity = ctx.item_entities.spawn((name, 1), spawn, vel, 10);
+                        let entity = ctx.pop_item(pos, &name);
                         if !carried.is_empty() {
                             ctx.item_entities.contents.insert(entity, carried);
                         }
@@ -2183,7 +2201,6 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     };
                     ctx.land_moved_block(head, state);
                 }
-                ctx.set(pos, self.moving);
                 // The base is what *lands*; the head is what *travels*. Vanilla's
                 // `PistonHeadRenderer.extractRenderState` singles this case out —
                 // `isSourcePiston() && !isExtending()` puts a `piston_head` in the
@@ -2203,6 +2220,9 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                         extending: false,
                     }),
                 );
+                // Written after the move is known: what stands on the base asks
+                // for its shape when it hears of this.
+                ctx.set(pos, self.moving);
 
                 if self.sticky {
                     let back = self.facing.opposite();

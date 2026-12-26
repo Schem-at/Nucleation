@@ -1078,14 +1078,10 @@ impl TickGraph {
         {
             return Err(CompileError::DynamicEntities);
         }
-        if let Some((pos, _)) = sim
-            .world()
-            .iter_non_air()
-            .find(|&(pos, _)| sim.container_is_working(pos))
-        {
-            return Err(CompileError::UnsupportedComponent(format!(
-                "the container at {pos:?} is smelting or crafting"
-            )));
+        if sim.has_restless_block() {
+            return Err(CompileError::UnsupportedComponent(
+                "a block that smelts, crafts or falls by itself requires mc-tick".into(),
+            ));
         }
         extract_tick_graph(sim)
     }

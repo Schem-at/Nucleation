@@ -2240,6 +2240,32 @@ impl<'a> TickCtx<'a> {
         self.updates.push(UpdateEntry::own_shapes(pos));
     }
 
+    /// `Block.popResource`: throw `item` out of the middle of `pos`, returning
+    /// the entity. Without a seeded random, at the mean of the scatter.
+    pub(crate) fn pop_item(&mut self, pos: Pos, item: &str) -> u32 {
+        let (offset, velocity) = match self.item_entities.rng.as_mut() {
+            Some(rng) => (
+                [
+                    rng.next_double_between(-0.25, 0.25),
+                    rng.next_double_between(-0.25, 0.25) - 0.125,
+                    rng.next_double_between(-0.25, 0.25),
+                ],
+                [
+                    rng.next_double() * 0.2 - 0.1,
+                    0.2,
+                    rng.next_double() * 0.2 - 0.1,
+                ],
+            ),
+            None => ([0.0, -0.125, 0.0], [0.0, 0.2, 0.0]),
+        };
+        let at = [
+            f64::from(pos.x) + 0.5 + offset[0],
+            f64::from(pos.y) + 0.5 + offset[1],
+            f64::from(pos.z) + 0.5 + offset[2],
+        ];
+        self.item_entities.spawn((item.to_string(), 1), at, velocity, 10)
+    }
+
     /// Queue a single notification (`level.neighborChanged` directly).
     pub fn notify(&mut self, pos: Pos, from: Dir) {
         trace_update("neighbor", pos);
@@ -3194,6 +3220,14 @@ pub trait BlockBehaviour: Send + Sync {
     /// torch never hears that the torch came on.
     fn on_state_changed(&self, _ctx: &mut TickCtx<'_>, _pos: Pos) {}
 
+    /// Whether this block, falling, can come to rest at `pos` (`canSurvive`).
+    fn can_land(&self, _ctx: &TickCtx<'_>, _pos: Pos) -> bool {
+        true
+    }
+
+    /// `Fallable.onLand`: this block fell to `pos`, where `replaced` was.
+    fn on_landed(&self, _ctx: &mut TickCtx<'_>, _pos: Pos, _replaced: StateId) {}
+
     /// This block was just replaced by a *different* block — vanilla's
     /// `onRemove`, which `LevelChunk.setBlockState` only calls when the
     /// block identity changes, never on a state flip of the same block.
@@ -3800,7 +3834,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaPistonHead(head),
-            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE,
+            FLAG_REGISTERED | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -4149,6 +4183,9 @@ impl BehaviourTable {
             }
             RegisteredBehaviour::VanillaRepeater(repeater) => {
                 repeater.on_shape_update(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaPistonHead(head) => {
+                head.on_shape_update(ctx, pos, from);
             }
             RegisteredBehaviour::Dynamic(behaviour) => {
                 behaviour.on_shape_update(ctx, pos, from);

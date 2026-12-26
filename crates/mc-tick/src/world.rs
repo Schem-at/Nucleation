@@ -187,6 +187,9 @@ pub struct World {
     pub(crate) creaking_hearts: std::collections::HashMap<Pos, (u32, u8), crate::pos::PosBuildHasher>,
     /// Furnaces with something to do and crafters showing `crafting=true`.
     pub(crate) working: std::collections::HashMap<Pos, Working, crate::pos::PosBuildHasher>,
+    /// Dust loaded with nothing under it, which stays there. `None` until the
+    /// first block runs.
+    pub(crate) floating_dust: Option<std::collections::HashSet<Pos, crate::pos::PosBuildHasher>>,
     /// Ceiling on [`World::grow_to_include`]; see [`DEFAULT_GROWTH_LIMIT`].
     growth_limit: u64,
     /// Optional 256-cell dirty-page bitset (`1` bit per 256 flat `states` cells)
@@ -343,6 +346,7 @@ impl World {
             jukebox_ticks: Default::default(),
             creaking_hearts: Default::default(),
             working: Default::default(),
+            floating_dust: None,
             dirty_pages: Vec::new(),
             dirty_full_rescan: false,
             dirty_comparators: Vec::new(),

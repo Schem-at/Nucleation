@@ -752,7 +752,7 @@ pub struct ItemEntities {
     pub(crate) rest_phase: std::collections::HashMap<u32, u32>,
     /// Egg launches join the entity list this tick after the existing bodies.
     pub(crate) eggs: Vec<ThrownEgg>,
-    pub(crate) powder: Vec<crate::sim::falling::FallingPowder>,
+    pub(crate) falling: Vec<crate::sim::falling::FallingBlock>,
     /// Save version for versioned block-entity updates and dispenser launches.
     pub(crate) data_version: Option<i32>,
     /// In spawn order, which is also vanilla's entity-list iteration order.

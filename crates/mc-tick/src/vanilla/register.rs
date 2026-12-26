@@ -505,6 +505,9 @@ pub fn register_all_at(
         // A full support face is distinct from a full collision cube.
         if descriptor.physics.is_some_and(|p| p.sturdy_up()) {
             rules.scaffold_supports.push(*id);
+            rules.wire_floors.push(*id);
+        } else if descriptor.name == "minecraft:hopper" {
+            rules.wire_floors.push(*id);
         }
         // MovingPistonBlock asks the block entity for its carried shape.
         // Empty-world data alone would lose a connection during travel.
@@ -1184,9 +1187,17 @@ pub fn register_all_at(
                                 ("bottom", if bottom { "true" } else { "false" })]));
                     }
                 }
+                let dry = ["false", "true"].map(|bottom| {
+                    registry.get(&descriptor.with_values([
+                        ("distance", "7"),
+                        ("bottom", bottom),
+                        ("waterlogged", "false"),
+                    ]))
+                });
                 table.register_vanilla(
                     *id,
                     Box::new(crate::scaffolding::Scaffolding {
+                        dry,
                         distance: descriptor.get("distance").and_then(|v| v.parse().ok()).unwrap_or(7),
                         waterlogged: descriptor.flag("waterlogged"), family, rules: rules.clone(),
                     }),
@@ -1258,7 +1269,7 @@ pub fn register_all_at(
                     table.register_vanilla(
                         *id,
                         Box::new(crate::piston::PistonHead { bases, facing }),
-                        FLAG_NO_SHAPE_UPDATE,
+                        FLAG_HAS_ON_REMOVED,
                     );
                 }
             }
@@ -1682,10 +1693,16 @@ pub fn register_all_at(
                         | FLAG_HAS_ON_REMOVED,
                 );
             }
-            _ if descriptor.kind() == "minecraft:concrete_powder" => {
+            _ if descriptor.kind() == "minecraft:concrete_powder"
+                || matches!(name, "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel") =>
+            {
+                let sets_as = name.strip_suffix("_powder").and_then(|solid| registry.get(solid));
                 table.register_vanilla(
                     *id,
-                    Box::new(crate::sim::falling::ConcretePowder),
+                    Box::new(crate::sim::falling::Loose {
+                        sets_as,
+                        rules: rules.clone(),
+                    }),
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED | FLAG_SHAPE_WATCHES_WIRE_POWER,
                 );
             }

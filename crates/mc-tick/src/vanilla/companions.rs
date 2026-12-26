@@ -596,6 +596,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }
                 all
             }
+            _ if descriptor.kind() == "minecraft:concrete_powder" => descriptor
+                .name
+                .strip_suffix("_powder")
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
             _ if descriptor.leaves() => (1u8..=7)
                 .map(|d| descriptor.with("distance", &d.to_string()))
                 .collect(),

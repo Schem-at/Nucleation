@@ -460,7 +460,7 @@ impl TransitionCache {
             && e.contents.is_empty()
             && e.others.is_empty()
             && e.eggs.is_empty()
-            && e.powder.is_empty()
+            && e.falling.is_empty()
             && e.pending_spawns.is_empty()
             && e.wire_orientation.is_none()
             && e.refusal.is_none()

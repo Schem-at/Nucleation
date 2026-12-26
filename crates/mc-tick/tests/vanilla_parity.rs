@@ -430,3 +430,88 @@ fn a_crafter_makes_planks_and_shows_it_for_five_ticks() {
     plot.to(12).is([1, 1, 0], "crafter[crafting=true]");
     plot.to(13).is([1, 1, 0], "crafter[crafting=false,triggered=true]");
 }
+
+#[test]
+fn a_piston_head_and_its_base_go_together() {
+    let mut plot = Plot::new(
+        "0 1 0 lever\n0 1 1 piston[extended=false,facing=east]\n\
+         2 1 0 lever\n2 1 1 sticky_piston[extended=false,facing=east]",
+    );
+    plot.to(2).click([0, 1, 0]).click([2, 1, 0]).to(8);
+    plot.is([1, 1, 1], "piston_head[facing=east]");
+    plot.is([3, 1, 1], "piston_head[facing=east,type=sticky]");
+    plot.place([1, 1, 1], "air").place([2, 1, 1], "air");
+    plot.is([0, 1, 1], "air").is([3, 1, 1], "air");
+}
+
+#[test]
+fn dust_pops_when_a_piston_moves_its_floor() {
+    let mut plot = Plot::new(
+        "0 1 1 lever\n1 1 1 piston[extended=false,facing=east]\n2 1 1 stone\n3 1 1 glass
+         2 2 1 dust:ew\n3 2 1 dust:ew\n1 2 1 lever\n4 2 1 lamp",
+    );
+    plot.to(2).click([1, 2, 1]).to(6).is([4, 2, 1], "redstone_lamp[lit=true]");
+    plot.click([0, 1, 1]).to(7).is([2, 2, 1], "air").is([3, 2, 1], "air");
+    plot.to(12).is([4, 2, 1], "redstone_lamp[lit=false]");
+    let dropped = plot.sim.item_entities().iter().filter(|e| e.item.0 == "minecraft:redstone");
+    assert_eq!(dropped.count(), 2);
+}
+
+#[test]
+fn sand_and_gravel_fall_and_land_as_blocks() {
+    for block in ["sand", "gravel", "white_concrete_powder"] {
+        let mut plot = Plot::with("0 4 0 stone\n0 5 0 BLOCK\n0 6 0 BLOCK".replace("BLOCK", block).as_str(), "", &[]);
+        plot.to(4).place([0, 4, 0], "air").to(5).is([0, 5, 0], block);
+        plot.to(6).is([0, 5, 0], "air").is([0, 6, 0], block);
+        plot.to(8).is([0, 6, 0], "air");
+        plot.to(19).is([0, 1, 0], "air").to(20).is([0, 1, 0], block);
+        plot.to(22).is([0, 2, 0], block);
+    }
+}
+
+#[test]
+fn sand_breaks_on_what_it_cannot_replace() {
+    for (landing, ends) in [
+        ("torch", "torch"),
+        ("smooth_stone_slab[type=bottom,waterlogged=false]", "smooth_stone_slab"),
+        ("short_grass", "sand"),
+    ] {
+        let mut plot = Plot::new(&format!("0 1 0 {landing}\n0 4 0 stone\n0 5 0 sand"));
+        plot.to(4).place([0, 4, 0], "air").to(30).is([0, 1, 0], ends).is([0, 2, 0], "air");
+        let dropped = plot.sim.item_entities().iter().filter(|e| e.item.0 == "minecraft:sand");
+        assert_eq!(dropped.count(), usize::from(ends != "sand"), "{landing}");
+    }
+}
+
+#[test]
+fn sand_with_no_ground_in_the_build_stays_put() {
+    let mut plot = Plot::new("0 0 0 air\n0 1 0 stone\n0 2 0 sand");
+    plot.to(4).place([0, 1, 0], "air").to(20).is([0, 2, 0], "sand");
+}
+
+#[test]
+fn powder_sets_in_and_beside_water() {
+    let mut falls = Plot::new(
+        "0 1 1 stone\n1 1 0 stone\n2 1 1 stone\n1 1 2 stone\n1 1 1 water[level=0]\n\
+         1 3 1 stone\n1 4 1 red_concrete_powder",
+    );
+    falls.to(4).place([1, 3, 1], "air").to(24).is([1, 1, 1], "red_concrete");
+    let water = ["water[level=0]"];
+    let mut touched = Plot::with("1 1 1 red_concrete_powder\n2 1 1 sand", "", &water);
+    touched.to(4).place([1, 2, 1], "water[level=0]").is([1, 1, 1], "red_concrete");
+    touched.place([2, 2, 1], "water[level=0]").to(8).is([2, 1, 1], "sand");
+}
+
+#[test]
+fn scaffolding_out_of_reach_falls_and_stands_again() {
+    let mut plot = Plot::with(
+        "0 1 0 scaffolding[bottom=false,distance=0,waterlogged=false]\n3 1 0 air",
+        "",
+        &["scaffolding[bottom=true,distance=7,waterlogged=false]"],
+    );
+    let far = [3, 4, 0];
+    plot.to(4).place(far, "scaffolding[bottom=true,distance=7,waterlogged=false]");
+    plot.to(5).is(far, "air");
+    plot.to(30).is([3, 1, 0], "scaffolding[bottom=false,distance=0]");
+}
+

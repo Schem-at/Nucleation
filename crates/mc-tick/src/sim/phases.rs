@@ -383,7 +383,7 @@ impl Simulation {
             || !self.world.jukebox_ticks.is_empty()
             || !self.world.creaking_hearts.is_empty()
             || !self.item_entities.eggs.is_empty()
-            || !self.item_entities.powder.is_empty()
+            || !self.item_entities.falling.is_empty()
             || !self.item_entities.pending_spawns.is_empty()
             || self.item_entities.wire_orientation.is_some()
             || !self.minecarts.is_empty()
@@ -552,7 +552,7 @@ impl Simulation {
 
         let mut ok = self.fluids.is_empty()
             && self.item_entities.eggs.is_empty()
-            && self.item_entities.powder.is_empty()
+            && self.item_entities.falling.is_empty()
             && self.item_entities.pending_spawns.is_empty()
             && self.minecarts.is_empty()
             && self.refusal().is_none()
@@ -1130,7 +1130,7 @@ impl Simulation {
             || !self.wind_charges.is_empty()
             || !self.breeze_ai.is_empty()
             || !self.item_entities.eggs.is_empty()
-            || !self.item_entities.powder.is_empty()
+            || !self.item_entities.falling.is_empty()
             || !self.item_entities.pending_spawns.is_empty()
             || self.bodies_dirty
             || self.ent_log.is_some()
@@ -1404,9 +1404,22 @@ impl Simulation {
         ctx.drain();
     }
 
+    /// Before the first block runs, note the dust that was saved floating: a
+    /// contraption or fixture drawn that way is taken as authored, and only
+    /// dust that loses its floor pops.
+    #[inline]
+    fn note_floating_dust(&mut self) {
+        if self.world.floating_dust.is_none() {
+            let rules = self.behaviours.vanilla_rules();
+            self.world.floating_dust =
+                Some(rules.map_or_else(Default::default, |r| r.floating_dust(&self.world)));
+        }
+    }
+
     /// A dispatch context over this simulation, with the update pump wired in
     /// so a behaviour can drain mid-handler.
     pub(super) fn ctx(&mut self) -> TickCtx<'_> {
+        self.note_floating_dust();
         TickCtx {
             drain: Some(crate::behaviour::Drain {
                 pending: &mut self.pending,
@@ -1575,6 +1588,7 @@ impl Simulation {
     /// change log, so it must not be used while a timeline is recording — see
     /// the invariant on [`Simulation::record_timeline`].
     pub fn place_on_place(&mut self, order: &[Pos]) {
+        self.note_floating_dust();
         if order.is_empty() {
             return;
         }
@@ -1735,6 +1749,7 @@ impl Simulation {
 
     /// Run block hooks between ticks, with the behaviour table at hand.
     pub(super) fn at_boundary(&mut self, hooks: impl FnOnce(&crate::behaviour::BehaviourTable, &mut TickCtx<'_>)) {
+        self.note_floating_dust();
         // Field-disjoint borrows: `self.ctx()` would reborrow `behaviours`
         // mutably.
         let mut ctx = TickCtx {
@@ -2062,6 +2077,7 @@ impl Simulation {
     /// exactly as a block placed between server ticks behaves. Breaking a block
     /// is placing air.
     pub fn place_block(&mut self, pos: Pos, state: StateId) {
+        self.note_floating_dust();
         if let Some(timeline) = self.timeline.as_mut() {
             timeline
                 .inputs
@@ -2895,7 +2911,7 @@ impl Simulation {
                     && self.wind_charges.is_empty()
                     && self.breeze_ai.is_empty()
                     && self.item_entities.eggs.is_empty()
-                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.falling.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                 {
                     return None;
@@ -2932,7 +2948,7 @@ impl Simulation {
                     && self.wind_charges.is_empty()
                     && self.breeze_ai.is_empty()
                     && self.item_entities.eggs.is_empty()
-                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.falling.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                     && !self.bodies_dirty
                     && self.ent_log.is_none();
@@ -3115,7 +3131,7 @@ impl Simulation {
                 // Reseat passengers of stationary vehicles such as boats.
                 let mut any_body_moved = any_cart_pos_changed
                     || !self.tnts.is_empty()
-                    || !self.item_entities.powder.is_empty()
+                    || !self.item_entities.falling.is_empty()
                     || !self.item_entities.pending_spawns.is_empty()
                     || !self.item_entities.eggs.is_empty()
                     || !rider_contacts.is_empty();
@@ -3158,8 +3174,8 @@ impl Simulation {
                 if tnt_or_body_changed {
                     any_body_moved = true;
                 }
-                if !self.item_entities.powder.is_empty() {
-                    self.tick_powder();
+                if !self.item_entities.falling.is_empty() {
+                    self.tick_falling();
                 }
                 if self.refusal().is_some() {
                     return Some(StopReason::Unsupported);
@@ -3223,7 +3239,7 @@ impl Simulation {
                 }
                 // The carts have finished moving, so the box view behaviours
                 // read has to catch up before entityInside runs. Skip when no
-                // body/cart/powder moved or spawned since the last refresh.
+                // body/cart/falling block moved or spawned since the last refresh.
                 if any_body_moved || self.bodies_dirty {
                     self.refresh_bodies();
                 }
@@ -3362,7 +3378,7 @@ impl Simulation {
                     && self.wind_charges.is_empty()
                     && self.breeze_ai.is_empty()
                     && self.item_entities.eggs.is_empty()
-                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.falling.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                     && !self.bodies_dirty
                     && self.ent_log.is_none()

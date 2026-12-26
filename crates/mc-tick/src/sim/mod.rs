@@ -599,7 +599,7 @@ pub struct Simulation {
     webs: Vec<bool>,
     /// Precomputed projectile collider shapes & flags, indexed by `StateId`.
     colliders: Vec<crate::projectiles::ProjectileStateMeta>,
-    /// True whenever `bodies`, `minecarts`, or `powder` changed since the last `refresh_bodies`.
+    /// True whenever `bodies`, `minecarts`, or falling blocks changed since the last `refresh_bodies`.
     bodies_dirty: bool,
     /// Monotonic counter bumped whenever an entity is spawned, displaced, or
     /// restored, paired with `world.state_gen()` (for cart/body physics) and
@@ -1526,7 +1526,7 @@ impl Simulation {
             && self.moves.is_empty()
             && self.world.jukebox_ticks.is_empty()
             && self.item_entities.eggs.is_empty()
-            && self.item_entities.powder.is_empty()
+            && self.item_entities.falling.is_empty()
             && self.refusal().is_none()
             && !self.bodies.iter().any(|body| matches!(
                 body.physics,

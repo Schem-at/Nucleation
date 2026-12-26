@@ -62,6 +62,11 @@ pub trait WireWorld: Send + Sync {
     fn should_connect_to(&self, world: &World, pos: Pos, from: Option<Dir>) -> bool;
     /// Whether dust can climb this neighbour, including the trapdoor case.
     fn sturdy_up(&self, world: &World, pos: Pos) -> bool;
+    /// Whether dust can lie on the block at `pos` (`canSurviveOn`). Rule sets
+    /// that do not know never pop any.
+    fn wire_floor(&self, _ctx: &TickCtx<'_>, _pos: Pos) -> bool {
+        true
+    }
     /// Whether the block fills the cell with its collision shape.
     fn full_block(&self, world: &World, pos: Pos) -> bool;
     /// Whether the horizontal face back toward the wire supports an `up`
@@ -783,6 +788,20 @@ pub fn update_power_strength(rules: &dyn WireWorld, ctx: &mut TickCtx<'_>, pos: 
     });
 }
 
+/// Dust without a floor breaks and drops itself. Returns whether it did.
+///
+/// Vanilla asks on every update; the answer can only change with the block
+/// below, which always tells the dust, so the engine asks when it does.
+#[inline]
+fn pops_off<R: WireWorld>(rules: &R, ctx: &mut TickCtx<'_>, pos: Pos) -> bool {
+    if rules.wire_floor(ctx, pos.offset(Dir::Down)) {
+        return false;
+    }
+    ctx.pop_item(pos, "minecraft:redstone");
+    ctx.set(pos, StateId::AIR);
+    true
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn update_power_strength_concrete<R: WireWorld>(
@@ -1264,6 +1283,9 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
         from: Dir,
         world_idx: usize,
     ) {
+        if from == Dir::Down && pops_off(&self.rules, ctx, pos) {
+            return;
+        }
         if ctx.item_entities.wire_orientation.is_none()
             && !crate::diagnostics::tracing()
             && ctx.world.is_wire_settled(world_idx)
@@ -1282,6 +1304,9 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
         pos: Pos,
         from: Dir,
     ) {
+        if from == Dir::Down && pops_off(&self.rules, ctx, pos) {
+            return;
+        }
         self.on_neighbor_changed_vanilla_inner(ctx, pos, from, usize::MAX);
     }
 
@@ -1456,6 +1481,7 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
     #[inline]
     pub(crate) fn on_shape_update_vanilla(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
         if from == Dir::Down {
+            pops_off(&self.rules, ctx, pos);
             return;
         }
         let rules = self.rules.as_ref();
@@ -1592,6 +1618,9 @@ impl<R: WireWorld + Clone + 'static> BlockBehaviour for Wire<R> {
     }
 
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        if from == Dir::Down && pops_off(&self.rules, ctx, pos) {
+            return;
+        }
         update_power_strength_concrete(&self.rules, ctx, pos, self.power_level, from);
     }
 
@@ -1625,16 +1654,10 @@ impl<R: WireWorld + Clone + 'static> BlockBehaviour for Wire<R> {
     /// which preserves an `up` that a full recompute would flatten. Anything
     /// else recomputes from scratch, keeping only the power level.
     ///
-    /// From below vanilla asks whether the dust can still survive
-    /// (`canSurviveOn`) and pops it when it cannot. The one measured pop is
-    /// dust on a **test block** under a *plain* structure placement
-    /// (`cuc_placed.txt`, the oracle's dump) — but the gametest framework
-    /// places with `knownShape`, no update passes run, and lithium's
-    /// machines bank on that dust surviving: five of them hang their start
-    /// wiring on it. The engine models the framework's placement, so no pop
-    /// here.
+    /// From below, all that matters is whether the dust still has a floor.
     fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
         if from == Dir::Down {
+            pops_off(&self.rules, ctx, pos);
             return;
         }
         let Some((power, current)) = self.rules.wire_shape(ctx.world, pos) else {

@@ -128,9 +128,24 @@ pub struct StateRegistry {
     block_of: Vec<u16>,
     block_lookup: HashMap<Arc<str>, u16, StrBuildHasher>,
     /// Precomputed per-StateId wetness (`water`, `bubble_column`, or `waterlogged=true`)
-    /// so `ConcretePowder::on_scheduled_tick` never parses strings on hot ticks.
+    /// so falling blocks never parse strings on hot ticks.
     wet: Vec<bool>,
     any_wet: bool,
+    /// `BlockStateBase.canBeReplaced()`, per state.
+    replaceable: Vec<bool>,
+}
+
+/// What a falling or placed block takes the place of.
+fn descriptor_is_replaceable(descriptor: &str) -> bool {
+    matches!(
+        block_name(descriptor).strip_prefix("minecraft:").unwrap_or_default(),
+        "air" | "cave_air" | "void_air" | "structure_void" | "light"
+            | "water" | "lava" | "bubble_column" | "fire" | "soul_fire" | "snow"
+            | "short_grass" | "tall_grass" | "fern" | "large_fern" | "bush" | "dead_bush"
+            | "short_dry_grass" | "tall_dry_grass" | "seagrass" | "tall_seagrass"
+            | "vine" | "glow_lichen" | "resin_clump" | "leaf_litter" | "hanging_roots"
+            | "nether_sprouts" | "warped_roots" | "crimson_roots"
+    )
 }
 
 #[inline]
@@ -154,6 +169,7 @@ impl StateRegistry {
             block_lookup,
             wet: vec![false],
             any_wet: false,
+            replaceable: vec![true],
         }
     }
 
@@ -163,6 +179,7 @@ impl StateRegistry {
         self.lookup.reserve(additional);
         self.block_of.reserve(additional);
         self.wet.reserve(additional);
+        self.replaceable.reserve(additional);
     }
 
     /// Intern (or look up) a block name without properties, returning its block ID.
@@ -189,6 +206,7 @@ impl StateRegistry {
         let next = u16::try_from(self.descriptors.len()).map_err(|_| StateError::TooManyStates)?;
         let id = StateId(next);
         let is_wet = descriptor_is_wet(descriptor.as_ref());
+        self.replaceable.push(descriptor_is_replaceable(descriptor.as_ref()));
         self.descriptors.push(Arc::clone(&descriptor));
         self.lookup.insert(descriptor, id);
         self.block_of.push(block);
@@ -227,6 +245,7 @@ impl StateRegistry {
         };
         self.block_of.push(block);
         let is_wet = descriptor_is_wet(descriptor);
+        self.replaceable.push(descriptor_is_replaceable(descriptor));
         self.wet.push(is_wet);
         if is_wet {
             self.any_wet = true;
@@ -240,7 +259,13 @@ impl StateRegistry {
         self.any_wet
     }
 
-    /// O(1) precomputed wetness check for `ConcretePowder`.
+    /// Whether another block can take this one's place.
+    #[inline]
+    pub(crate) fn is_replaceable(&self, state: StateId) -> bool {
+        self.replaceable.get(state.raw() as usize).copied().unwrap_or(false)
+    }
+
+    /// O(1) precomputed wetness check for falling blocks.
     #[inline(always)]
     pub(crate) fn is_wet(&self, state: StateId) -> bool {
         self.wet.get(state.raw() as usize).copied().unwrap_or(false)

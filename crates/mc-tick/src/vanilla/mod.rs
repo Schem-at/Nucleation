@@ -200,6 +200,8 @@ pub struct VanillaRules {
     redstone_blocks: StateSet,
     /// Blocks dust can climb, including trapdoors and dynamic piston support.
     sturdy_up: StateSet,
+    /// Blocks dust can lie on (`RedStoneWireBlock.canSurviveOn`).
+    wire_floors: StateSet,
     /// `PushReaction.DESTROY`: broken by a push rather than carried.
     destroyed_by_push: StateSet,
     /// A leaf state's `distance`, and the log states that count as distance 0.
