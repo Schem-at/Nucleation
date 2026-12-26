@@ -175,6 +175,8 @@ final class NativeBoundaryTest {
                 for (int round = 0; round < 40; round++) {
                     long handle = 0;
                     if (takesHandle && !lifecycle.contains(method.getName()) && round % 10 != 0) {
+                        Files.writeString(LAST_CALL, "nativeCreateFromSnbt[SNBT, 0, 64, 0] (for "
+                                + method.getName() + " round " + round + ")");
                         handle = NativeTickBridge.nativeCreateFromSnbt(SNBT, 0, 64, 0)[0];
                     }
                     Object[] args = new Object[types.length];

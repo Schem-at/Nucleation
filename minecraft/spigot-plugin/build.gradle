@@ -32,6 +32,7 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    jvmArgs "-XX:ErrorFile=${layout.buildDirectory.file('hs_err_pid%p.log').get().asFile.absolutePath}"
     // NativeBoundaryTest needs the engine: `cargo build -p mc-tick-jni`, then
     // NUCLEATION_JNI_LIB=<path to the library> ./gradlew test. Without it, it is skipped.
     def nativeLib = System.getenv('NUCLEATION_JNI_LIB')

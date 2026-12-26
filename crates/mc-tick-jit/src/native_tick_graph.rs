@@ -1013,11 +1013,65 @@ fn build_module_imports(
     Ok((imports, sig_void_ptr_u32))
 }
 
+/// Stack size (8 MiB) reserved for Cranelift IR optimization and code emission.
+///
+/// JVM threads (Fabric/Spigot/Paper server threads and Gradle test executors)
+/// default to `-Xss1m`, which unoptimized debug builds of Cranelift's ISLE
+/// egraph optimizer (`constructor_simplify`) can exceed on Linux x86_64.
+const JIT_COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Wrapper allowing a synchronous scoped thread to receive/return `!Send`
+/// Cranelift compilation state (such as a freshly constructed `JITModule`
+/// whose raw pointers are exclusively owned and never accessed concurrently).
+struct SyncBridge<T>(T);
+// SAFETY: Used strictly inside `run_on_jit_stack`, where the caller blocks
+// on `ScopedJoinHandle::join()` for the entire lifetime of the worker thread
+// so no value is ever accessed from two threads concurrently.
+unsafe impl<T> Send for SyncBridge<T> {}
+
+/// Run a Cranelift compilation closure on a dedicated 8 MiB native stack so
+/// JNI callers running on small JVM thread stacks (`-Xss1m` or smaller) can
+/// never hit a native stack overflow.
+fn run_on_jit_stack<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let mut f_slot = Some(f);
+    let slot_ptr = SyncBridge(&mut f_slot as *mut Option<F>);
+    let spawned = std::thread::scope(|scope| {
+        match std::thread::Builder::new()
+            .name("mc-tick-jit".to_string())
+            .stack_size(JIT_COMPILE_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                // SAFETY: `f_slot` lives on the parent stack for the entire
+                // duration of `std::thread::scope` and is only accessed here
+                // once `spawn_scoped` succeeds.
+                let slot_ptr = slot_ptr;
+                let func = unsafe { (*slot_ptr.0).take().expect("jit closure taken once") };
+                SyncBridge(func())
+            }) {
+            Ok(handle) => match handle.join() {
+                Ok(SyncBridge(res)) => Some(res),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+            Err(_) => None,
+        }
+    });
+    match spawned {
+        Some(res) => res,
+        None => f_slot.take().expect("jit closure available on fallback")(),
+    }
+}
+
 impl NativeTickGraph {
     /// Compile a [`TickGraph`] to native host machine code (eagerly compiling up
     /// to `max_jit_nodes` hot gates starting from node ID `0`, and lazily promoting
     /// any cold 256-gate chunk that crosses [`HOT_CHUNK_THRESHOLD`] fires).
-    pub fn compile(mut graph: TickGraph, max_jit_nodes: usize) -> Result<Self, CompileError> {
+    pub fn compile(graph: TickGraph, max_jit_nodes: usize) -> Result<Self, CompileError> {
+        run_on_jit_stack(|| Self::compile_inner(graph, max_jit_nodes))
+    }
+
+    fn compile_inner(mut graph: TickGraph, max_jit_nodes: usize) -> Result<Self, CompileError> {
         graph.reset();
         let t0 = Instant::now();
         let n = graph.node_count();
@@ -1187,6 +1241,10 @@ impl NativeTickGraph {
         if self.host.pending_promote_chunks.is_empty() {
             return;
         }
+        run_on_jit_stack(|| self.promote_hot_chunks_inner());
+    }
+
+    fn promote_hot_chunks_inner(&mut self) {
         let pending = std::mem::take(&mut self.host.pending_promote_chunks);
         let n = self.host.graph.node_count();
         let inline_limit = self.host.inline_limit;

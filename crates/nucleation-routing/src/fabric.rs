@@ -608,15 +608,24 @@ impl<'a> CompiledFabric<'a> {
         let cells = f.ws.cells();
         let max_dense: usize = 131_072;
         let dense_dims = f.bounds.and_then(|bb| {
-            let pad_xz = 2;
-            let pad_y_lo = 3;
-            let pad_y_hi = 3;
-            let ox = bb.min.x - pad_xz;
-            let oy = bb.min.y - pad_y_lo;
-            let oz = bb.min.z - pad_xz;
-            let sx = (bb.max.x - bb.min.x + 1 + 2 * pad_xz) as usize;
-            let sy = (bb.max.y - bb.min.y + 1 + pad_y_lo + pad_y_hi) as usize;
-            let sz = (bb.max.z - bb.min.z + 1 + 2 * pad_xz) as usize;
+            let pad_xz = 2i32;
+            let pad_y_lo = 3i32;
+            let pad_y_hi = 3i32;
+            let ox = bb.min.x.checked_sub(pad_xz)?;
+            let oy = bb.min.y.checked_sub(pad_y_lo)?;
+            let oz = bb.min.z.checked_sub(pad_xz)?;
+            let sx = usize::try_from(
+                i64::from(bb.max.x) - i64::from(bb.min.x) + 1 + 2 * i64::from(pad_xz),
+            )
+            .ok()?;
+            let sy = usize::try_from(
+                i64::from(bb.max.y) - i64::from(bb.min.y) + 1 + i64::from(pad_y_lo) + i64::from(pad_y_hi),
+            )
+            .ok()?;
+            let sz = usize::try_from(
+                i64::from(bb.max.z) - i64::from(bb.min.z) + 1 + 2 * i64::from(pad_xz),
+            )
+            .ok()?;
             let vol = sx.checked_mul(sy)?.checked_mul(sz)?;
             (vol <= max_dense && (vol <= 32_768 || cells.len() * 16 >= vol))
                 .then_some((ox, oy, oz, sx, sy, sz, vol))

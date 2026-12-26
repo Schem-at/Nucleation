@@ -3687,7 +3687,7 @@ fn plan_tall_obstacle_detour(
     let s_u_max = s_uv.iter().map(|&(u, _)| u).max()?;
     let d_u_min = d_uv.iter().map(|&(u, _)| u).min()?;
     let d_u_max = d_uv.iter().map(|&(u, _)| u).max()?;
-    if s_u_max - s_u_min > 2 || d_u_max - d_u_min > 2 {
+    if i64::from(s_u_max) - i64::from(s_u_min) > 2 || i64::from(d_u_max) - i64::from(d_u_min) > 2 {
         return None;
     }
     let avg_du = if run_x { d_avg_x - s_avg_x } else { d_avg_z - s_avg_z };
@@ -3697,7 +3697,7 @@ fn plan_tall_obstacle_detour(
     let dir: i32 = if avg_du >= 0.0 { 1 } else { -1 };
 
     // Require predominantly straight parallel lanes (v aligned within <= 2).
-    if (0..bits).any(|i| (s_uv[i].1 - d_uv[i].1).abs() > 2) {
+    if (0..bits).any(|i| (i64::from(s_uv[i].1) - i64::from(d_uv[i].1)).abs() > 2) {
         return None;
     }
 
@@ -3707,13 +3707,14 @@ fn plan_tall_obstacle_detour(
     let bus_v_max = s_uv[v_sorted[bits - 1]].1;
 
     let (u_lo, u_hi) = if dir > 0 {
-        (s_u_max + 1, d_u_min - 1)
+        (s_u_max.checked_add(1)?, d_u_min.checked_sub(1)?)
     } else {
-        (d_u_max + 1, s_u_min - 1)
+        (d_u_max.checked_add(1)?, s_u_min.checked_sub(1)?)
     };
-    if u_lo > u_hi {
+    if u_lo > u_hi || i64::from(u_hi) - i64::from(u_lo) > 4096 {
         return None;
     }
+    let y0_top = y0.checked_add(5)?;
 
     // Detect whether a TALL head-on obstacle blocks at least half the bus lanes
     // (blocking y0..=y0+5 so a normal 3D bridge cannot simply hop over it).
@@ -3725,7 +3726,7 @@ fn plan_tall_obstacle_detour(
         for u in u_lo..=u_hi {
             if base_cells.contains_key(&from_uv(u, y0, v)) {
                 lane_blocked = true;
-                let tall_hits = (y0..=(y0 + 5))
+                let tall_hits = (y0..=y0_top)
                     .filter(|&y| base_cells.contains_key(&from_uv(u, y, v)))
                     .count();
                 if tall_hits >= 5 {
@@ -3976,6 +3977,49 @@ fn plan_tall_obstacle_detour(
     }
 }
 
+/// Maximum span (in blocks along any axis) accepted by a single JNI route request.
+/// Prevents extreme/hostile coordinates (e.g. `i32::MIN..=i32::MAX`) from overflowing
+/// router arithmetic or causing unbounded A* searches.
+const MAX_ROUTE_SPAN: i64 = 2048;
+/// Minecraft world coordinate safety bound (leaves generous headroom below `i32::MAX`).
+const MAX_ROUTE_COORD: i64 = 60_000_000;
+
+fn validate_route_pins(pins: &[RPos]) -> Result<(), String> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
+    let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
+    let (mut min_z, mut max_z) = (i64::MAX, i64::MIN);
+    for p in pins {
+        let (x, y, z) = (i64::from(p.x), i64::from(p.y), i64::from(p.z));
+        if x.abs() > MAX_ROUTE_COORD || y.abs() > MAX_ROUTE_COORD || z.abs() > MAX_ROUTE_COORD {
+            return Err(format!(
+                "pin coordinate ({}, {}, {}) out of supported range (±{MAX_ROUTE_COORD})",
+                p.x, p.y, p.z
+            ));
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+    }
+    if max_x - min_x > MAX_ROUTE_SPAN
+        || max_y - min_y > MAX_ROUTE_SPAN
+        || max_z - min_z > MAX_ROUTE_SPAN
+    {
+        return Err(format!(
+            "routing span ({}x{}x{}) exceeds maximum supported span ({MAX_ROUTE_SPAN})",
+            max_x - min_x,
+            max_y - min_y,
+            max_z - min_z
+        ));
+    }
+    Ok(())
+}
+
 pub fn route_net(
     obstacles_grid: &[u8],
     src: &[i32],
@@ -4003,6 +4047,11 @@ pub fn route_net(
     let base_cells = ws.cells().clone();
     let raw_src = RPos::new(src[0], src[1], src[2]);
     let raw_dst = RPos::new(dst[0], dst[1], dst[2]);
+    let mut check_pins = Vec::with_capacity(raw_waypoints.len() + 2);
+    check_pins.push(raw_src);
+    check_pins.push(raw_dst);
+    check_pins.extend_from_slice(&raw_waypoints);
+    validate_route_pins(&check_pins)?;
     let src_pos = resolve_terminal_pin(raw_src, raw_dst, true, &base_cells);
     let dst_pos = resolve_terminal_pin(raw_dst, raw_src, false, &base_cells);
     let empty_claimed = HashSet::new();
@@ -4188,6 +4237,11 @@ pub fn route_bus(
     let raw_dsts: Vec<RPos> = (0..bits)
         .map(|i| RPos::new(dst_pins[i * 3], dst_pins[i * 3 + 1], dst_pins[i * 3 + 2]))
         .collect();
+    let mut check_pins = Vec::with_capacity(raw_srcs.len() + raw_dsts.len() + raw_waypoints.len());
+    check_pins.extend_from_slice(&raw_srcs);
+    check_pins.extend_from_slice(&raw_dsts);
+    check_pins.extend_from_slice(&raw_waypoints);
+    validate_route_pins(&check_pins)?;
     let labels: Vec<String> = (0..bits).map(|i| format!("{prefix}_{i}")).collect();
 
     let grid = decode_nbg1(obstacles_grid)?;
