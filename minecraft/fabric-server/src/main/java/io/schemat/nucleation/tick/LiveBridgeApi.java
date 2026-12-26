@@ -14,7 +14,6 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -119,7 +118,7 @@ final class LiveBridgeApi {
                     exchange.sendResponseHeaders(204, -1);
                     return;
                 }
-                if (!isAuthorized(exchange, token, allowRemote)) {
+                if (!ApiAccess.isAuthorized(exchange, token, allowRemote)) {
                     sendJson(exchange, 403, errorObj("forbidden: configure apiToken (Bearer) or connect from localhost"));
                     return;
                 }
@@ -947,22 +946,6 @@ final class LiveBridgeApi {
             }
         });
         return fut.get(15, TimeUnit.SECONDS);
-    }
-
-    private static boolean isAuthorized(HttpExchange exchange, String token, boolean allowRemote) {
-        if (!token.isEmpty()) {
-            String auth = exchange.getRequestHeaders().getFirst("Authorization");
-            if (auth != null && auth.equals("Bearer " + token)) {
-                return true;
-            }
-            String xTok = exchange.getRequestHeaders().getFirst("X-Nucleation-Token");
-            return token.equals(xTok);
-        }
-        if (allowRemote) {
-            return true;
-        }
-        InetAddress addr = exchange.getRemoteAddress() != null ? exchange.getRemoteAddress().getAddress() : null;
-        return addr != null && addr.isLoopbackAddress();
     }
 
     // -------------------------------------------------------------------------
