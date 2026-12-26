@@ -239,7 +239,7 @@ let adder = SchematicBuilder::new()
 
 ## Examples
 
-See the [examples directory](https://github.com/Schem-at/Nucleation/tree/master/examples) for complete working examples:
+See the [examples directory](https://github.com/Schem-at/Nucleation/tree/master/crates/nucleation/examples) for complete working examples:
 - [4-Bit Adder](https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/build_4bit_ripple_carry_adder.py) - Hierarchical circuit composition
 - [Checkerboard](https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/test_checkerboard.rs) - 2D tiling patterns
 - [CLI source](https://github.com/Schem-at/Nucleation/tree/master/services/cli) - Command-line workflows

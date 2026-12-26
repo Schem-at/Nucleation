@@ -1,10 +1,16 @@
 <div align="center">
 
-# Nucleation
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme-hero.png">
+  <img src="docs/media/readme-hero.webp" width="100%" alt="Nucleation: a scorched 3x7 torus knot with a molten core, its braid flowing in a seamless loop">
+</picture>
 
-**A Minecraft schematic & vanilla-exact tick simulation engine in Rust —
-available as a Fabric/Paper server mod, seven-language SDK, CLI, Studio MCP,
-and standalone remote compute worker.**
+<sub>Every frame of this 3×7 torus knot is a separate schematic, generated and rendered by Nucleation.<br>
+Its braid advances while a cellular field cuts scorched plates over a molten core.<br>
+<a href="crates/nucleation/examples/readme/hero/">Python source</a> · <a href="docs/downloads/readme/hero/scorched-3x7-frame-000.schem">Frame 0 as a <code>.schem</code></a> · <a href="docs/features/sdf-and-fields.md">How SDFs and fields work</a></sub>
+
+**A Minecraft schematic engine, vanilla-accurate tick simulator and redstone router, written in Rust.**<br>
+Use it as a library in seven languages, a command-line tool, a Fabric or Paper/Spigot mod, or an MCP server for agents.
 
 [![GitHub Release](https://img.shields.io/github/v/release/Schem-at/Nucleation)](https://github.com/Schem-at/Nucleation/releases)
 [![Crates.io](https://img.shields.io/crates/v/nucleation.svg)](https://crates.io/crates/nucleation)
@@ -12,127 +18,745 @@ and standalone remote compute worker.**
 [![PyPI](https://img.shields.io/pypi/v/nucleation.svg)](https://pypi.org/project/nucleation)
 [![Dev Tiers](https://github.com/Schem-at/Nucleation/actions/workflows/dev-tiers.yml/badge.svg)](https://github.com/Schem-at/Nucleation/actions/workflows/dev-tiers.yml)
 [![Docs](https://github.com/Schem-at/Nucleation/actions/workflows/docs.yml/badge.svg)](https://schem-at.github.io/Nucleation/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/hero.gif" width="760" alt="A scorched animated 3x7 torus knot whose braided geometry and raised cellular surface flow in a seamless loop">
-
-*Every frame of this 3x7 knot is a separately generated schematic: its braid
-advances while a periodic cellular field flows along the curve, cutting raised
-scorched plates over a molten core. It was built **and rendered** by nucleation
-([Python source](crates/nucleation/examples/readme/hero/) · [frame 0 `.schem`](docs/downloads/readme/hero/scorched-3x7-frame-000.schem) · [SDFs and fields](docs/features/sdf-and-fields.md)).*
+**[Quickstart](#quickstart)** · **[Generate](#generate)** · **[Color](#color)** · **[Worlds](#worlds)** · **[Edit and analyze](#edit-and-analyze)** · **[Simulate](#simulate)** · **[Route](#route)** · **[Render](#render-and-animate)** · **[Languages and agents](#languages-and-agents)** · **[Minecraft](#inside-minecraft)** · **[Docs site](https://schem-at.github.io/Nucleation/)**
 
 </div>
-
-## Quick Start
-
-### 1. Minecraft Server Mod & Plugin (Fabric 26.3 · Paper/Spigot)
-
-Run individual 3D regions of a live Minecraft server from **0.2 TPS slow-motion** up to **100,000+ TPS** on Rust `mc-tick` + **Cranelift native JIT** while the rest of the server stays at 20 TPS — complete with 2× HiDPI glass HUDs, 3D surface-pinned telemetry panels, unlimited redstone probes + floating oscilloscope, 3D schematic placement ghosts, seed fuzzing, G4mespeed integration, and optional remote compute offloading.
-
-1. Download the all-in-one JAR (bundled natives included — no manual `.so`/`.dylib` setup) from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**:
-   - **Fabric 26.3 Server:** `nucleation-tick-fabric-v*.jar` → `mods/` ([Fabric Server README](minecraft/fabric-server/README.md))
-   - **Fabric 26.3 Client *(optional)*:** `nucleation-client-fabric-v*.jar` → client `mods/` ([Fabric Client README](minecraft/fabric-client/README.md))
-   - **Paper / Spigot 1.21+:** `nucleation-tick-spigot-v*.jar` → `plugins/` ([Spigot/Paper Plugin README](minecraft/spigot-plugin/README.md))
-2. Jump in-game:
-   ```text
-   /nuc paste my_door.litematic   # aim 3D placement ghost, /nuc rotate, /nuc confirm
-   /nuc tps 4000                  # run this region at 200× (or /nuc tps 2 for 0.1× slow-mo)
-   /nuc hud cockpit               # slim 2× HiDPI glass cockpit + 8-bar scope (/nuc hud pin for 3D)
-   /nuc probe wand                # click blocks to attach live oscilloscope channels
-   ```
-
-> **Minecraft overview:** [`minecraft/README.md`](minecraft/README.md) · **Fabric Server:** [`minecraft/fabric-server/README.md`](minecraft/fabric-server/README.md) · **Paper/Spigot:** [`minecraft/spigot-plugin/README.md`](minecraft/spigot-plugin/README.md) · **Client Mod:** [`minecraft/fabric-client/README.md`](minecraft/fabric-client/README.md) · **Remote Worker:** [`services/worker/README.md`](services/worker/README.md)
-
-### 2. SDK & Libraries (Seven Languages)
 
 ```bash
 cargo add nucleation        # Rust
-npm  install nucleation     # JavaScript / TypeScript (Node ≥ 18 or a bundler)
-pip  install nucleation     # Python (CPython 3.12+)
+pip install nucleation      # Python, CPython 3.12+
+npm install nucleation      # JavaScript and TypeScript, Node 18+ or a bundler
 ```
 
-Kotlin/JVM, PHP, C, and C++ ship as archives on
-[Releases](https://github.com/Schem-at/Nucleation/releases); see the
-[quickstarts](docs/features/bindings-and-languages.md).
+## What Nucleation Does
 
-### 3. Studio MCP Server & CLI
+| | Area | What you get |
+|---|---|---|
+| 🧊 | **[Generate](#generate)** | Signed distance fields, a formula language, shapes and brushes, and GLB/OBJ models turned into blocks |
+| 🎨 | **[Color](#color)** | Measured block colors, OKLab gradients, ordered dithering, images and textures mapped onto builds |
+| 🌍 | **[Worlds](#worlds)** | Infinite generated terrain, real mountains and cities, and chunk streaming in flat memory |
+| 🔍 | **[Edit and analyze](#edit-and-analyze)** | Every common schematic format, regions, transforms, diffs, fingerprints, repeat detection and version migration |
+| ⏱️ | **[Simulate](#simulate)** | Redstone, pistons, fluids and entities in vanilla phase order, plus circuits compiled to native code |
+| 🔀 | **[Route](#route)** | Multi-bit redstone buses with matched delays, and Verilog compiled to working schematics |
+| 🎬 | **[Render and animate](#render-and-animate)** | Headless PNG, GIF and video, GLB and USDZ export, and construction animations |
+| 🤖 | **[Languages and agents](#languages-and-agents)** | Seven languages from one API, embedded Lua and JS, and an MCP server with a live 3D Studio |
+| ⛏️ | **[Inside Minecraft](#inside-minecraft)** | Fabric and Paper/Spigot mods that run each region at its own tick rate |
 
-Run the interactive 3D Studio + MCP server (`nucleation-mcp`) or CLI (`nucleation`) — see [`services/mcp/README.md`](services/mcp/README.md) or grab prebuilt bundles from [Releases](https://github.com/Schem-at/Nucleation/releases).
+Every image below was rendered by Nucleation or captured from its own interface.
 
-## Features
+## Generate
 
-Every capability, with its own deep-dive doc:
+### Signed distance fields
 
-- [Basics](docs/features/basics.md) — create, inspect, load, save, and download a complete example
-- [Formats and I/O](docs/features/formats-and-io.md) — load, edit, and save every supported format
-- [Regions, transforms, stamping](docs/features/regions-and-transforms.md) — deterministic multi-region builds, scoped rigid transforms, and reusable stamping
-- [Shapes, brushes, masked fills](docs/features/shapes-and-brushes.md) — the building primitives
-- [SDF shapes, terrain, and fields](docs/features/sdf-and-fields.md) — unified `Field` DAG, infix expression language, composable `Material` / `VoxelPipeline` (layers, tag seam dithering, fluids, scatter), CSE compiler, and `8×8×8` interval pruning
-- [Palettes and color](docs/features/palettes-and-color.md) — turning colors into blocks
-- [Voxelizing 3D models](docs/features/voxelize.md) — GLB/OBJ meshes, texture projection
-- [Geodata](docs/features/geo.md) — elevation grids and OSM footprints
-- [Composition](docs/features/composition.md) — stacking the primitives
-- [Chunk iteration, streaming, worlds](docs/features/streaming-and-worlds.md) — constant-memory pipelines and world I/O
-- [World segmentation](docs/features/world-segmentation.md) — a whole world into individual builds with provenance, deterministically
-- [Embedded schematic provenance](docs/features/schematic-provenance.md) — standardized world, map, dimension, coordinates, and source identity inside each build
-- [Transformation and content policies](docs/features/transformation-policies.md) — canonical palettes, material standards, entity/NBT rules, UUID rewriting, and registry-safe inspection
-- [Block entities, entities, NBT](docs/features/block-entities-nbt.md) — SNBT round-trips
-- [Redstone simulation](docs/features/redstone-simulation.md) — MCHPRS redpiler, typed circuit executors
-- [Tick simulation](docs/features/tick-simulation.md) — vanilla-accurate tick loop, verified against captures from the game
+Describe a form as math and Nucleation finds the blocks. Fields blend, bevel, repeat, twist and warp like clay, and the same field can drive both the geometry and the material.
 
-  <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/tick-sim/subtick-wave.gif?v=2" width="470" alt="One game tick played in dispatch order: after a button press, the update cursor sweeps a 13x13 field of redstone dust in the engine's position-hash order">
-
-- [Meshing and rendering](docs/features/meshing-and-rendering.md) — GLB/glTF/USDZ and the headless renderer
-- [CLI scenes and video](docs/cli-scenes-and-video.md) — place blocks, run timed interactions, and film them with an animated camera
-- [Animating a build](docs/features/animation.md) — assembly, layer printing, reveals along a curve
-- [Analysis](docs/features/analysis.md) — diff, fingerprint, auto-stack
-- [Versions and translation](docs/features/versions-and-translation.md) — data-version migration, Java <-> Bedrock
-- [The block database](docs/features/block-database.md) — 1,286 blocks, facts and measured colors
-- [Embedded scripting](docs/features/scripting.md) — Lua and JS against the full API
-- [Pluggable storage](docs/features/storage.md) — mem, fs, SSH, S3, Redis, Postgres
-- [Bindings and languages](docs/features/bindings-and-languages.md) — one generated API, seven languages
-
-## Normalize imported schematics
-
-Normalization is an explicit, versioned pipeline rather than an implicit part
-of loading or saving. Dry-run the exact plan first, inspect its stable audit
-report, then apply it atomically:
+<table>
+<tr>
+<td width="50%" align="center"><img src="docs/media/features/sdf-and-fields/sdf_sanctuary.png" alt="A domed sanctuary with a colonnade, composed from blended SDF primitives"></td>
+<td width="50%" align="center"><img src="docs/media/features/sdf-and-fields/gyroid-bloom.gif" alt="A gyroid lattice assembling block by block"></td>
+</tr>
+<tr>
+<td align="center"><sub>Architecture from blended primitives and polar repeats</sub></td>
+<td align="center"><sub>A gyroid lattice, assembling cluster by cluster</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/media/gallery-mandelbulb.png" alt="A power-8 Mandelbulb fractal in blocks with an ember-red to gold gradient"></td>
+<td align="center"><img src="docs/media/gallery-menger.png" alt="A level-4 Menger sponge fractal in blue and white blocks"></td>
+</tr>
+<tr>
+<td align="center"><sub>A power-8 Mandelbulb, <a href="docs/features/sdf-and-fields.md#power-8-mandelbulb-in-18-lines">in 18 lines</a></sub></td>
+<td align="center"><sub>A Menger sponge, four levels deep</sub></td>
+</tr>
+</table>
 
 ```python
-from nucleation import Schematic, TransformPlan, inspect_transform, apply_transform
+from nucleation import Brush, BuildingTool, Field, Schematic
 
-schematic = Schematic.open("incoming.schem")
-plan = TransformPlan.registry_safe()
+gyroid = Field.expr("""
+    let q = p * 0.35;
+    let shell = abs(sin(q.x)*cos(q.y) + sin(q.y)*cos(q.z) + sin(q.z)*cos(q.x)) - 0.45;
+    max(shell / 0.35, sphere(p, 24))
+""")
 
-preview = inspect_transform(schematic, plan)  # never mutates schematic
-if not preview.rejected and not preview.quarantined:
-    report = apply_transform(schematic, plan)  # all passes commit, or none do
-    schematic.save("normalized.schem")
+orb = Schematic.create("gyroid_orb")
+BuildingTool.fill(orb, gyroid.to_shape_bounded(-24, -24, -24, 24, 24, 24),
+                  Brush.solid("minecraft:prismarine"))
+orb.save("gyroid.schem")
 ```
 
-Use `TransformPlan.canonical()` for lossless deterministic palette cleanup.
-Use a custom plan for material conventions, text/NBT/item/entity rules, limits,
-or UUID standardization. The complete [transformation-policy
-guide](docs/features/transformation-policies.md) documents every field, default,
-action, report, safety guarantee, Python helper, shared JSON contract, and the
-storage-backed registry pipeline.
+- **Combine** with smooth, chamfered and stepped unions, then hollow, twist, bend or repeat.
+- **Add detail** with Perlin, ridged and cellular noise, heightmaps and Voronoi cells.
+- **Paint by rule**: grass on flat tops, dirt below, rock by height, water in basins, flowers on top.
+- **Expressions are sandboxed**. They are type-checked and always terminate, so untrusted input is safe to compile.
 
-## The gallery
+Read more: [SDFs, terrain and fields](docs/features/sdf-and-fields.md) · [Composition](docs/features/composition.md)
 
-Ten more builds, each a short recipe that leans on the same handful of
-primitives: a rainbow DNA helix and a trefoil knot, a Menger sponge, a fractal
-tree, a gyroid, a Mandelbulb, a voxelized fox, a supershape, animated wave
-interference, and type set in blocks.
+### Shapes, brushes and masks
 
-<div align="center">
-<a href="docs/gallery.md"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/gallery-montage.png" width="900" alt="A gyroid, a trefoil knot, a voxelized fox, and a fractal tree, four of the gallery builds"></a>
-</div>
+A shape decides where blocks go. A brush decides which block. Any brush works on any shape, including SDFs and voxelized models.
 
-Every one is a few dozen lines. Open the [gallery](docs/gallery.md) for all ten
-with their code.
+<p align="center">
+<img src="docs/media/shapes-gallery.png" width="900" alt="A row of primitive shapes filled with different brushes">
+</p>
 
-## Monorepo Structure
+<table>
+<tr>
+<td width="38%" align="center"><img src="docs/media/readme/shapes-brushes/torus-sweep.gif" alt="A wool torus assembling around its ring as its colors run through the spectrum"></td>
+<td width="62%" align="center"><img src="docs/media/masked-fill.png" alt="Fills limited by a mask, so only the selected blocks change"></td>
+</tr>
+<tr>
+<td align="center"><sub>A gradient that follows the curve of the ring</sub></td>
+<td align="center"><sub>Masked fills change only the blocks you name</sub></td>
+</tr>
+</table>
 
-Nucleation is organized as a unified Rust + JVM + Web monorepo:
+| Shapes | Brushes |
+|---|---|
+| Spheres, cuboids, ellipsoids, cylinders, cones, pyramids, prisms | Solid blocks and flat colors |
+| Tori, lines, Béziers and tubes along any curve | Linear, bilinear, point and curve gradients |
+| Disks, planes and triangles | Shading by surface normal, and spotlights |
+| Unions, intersections, differences and hollow shells | Any scalar field, including noise and SDFs |
+
+Read more: [Shapes and brushes](docs/features/shapes-and-brushes.md) · [Fast generation](docs/features/fast-generation.md)
+
+### Voxelize 3D models
+
+GLB and OBJ models load as shapes. Textures project onto the voxels, so each block takes the closest palette color to the surface it covers.
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="docs/media/textured-duck.png" alt="The Khronos duck voxelized with its texture projected onto blocks"></td>
+<td width="33%" align="center"><img src="docs/media/teapot-spotlight.png" alt="The Utah teapot lit by one spotlight through a grayscale block palette"></td>
+<td width="33%" align="center"><img src="docs/media/printer.gif" alt="The teapot printing layer by layer inside a glass ghost"></td>
+</tr>
+<tr>
+<td align="center"><sub>Texture projection</sub></td>
+<td align="center"><sub>One spotlight, grayscale blocks</sub></td>
+<td align="center"><sub>Printed layer by layer</sub></td>
+</tr>
+</table>
+
+```python
+from pathlib import Path
+from nucleation import Palette, Voxelizer
+
+duck = Voxelizer.schematic_from_glb_textured(
+    Path("duck.glb").read_bytes(), 44.0, 0.7, Palette.solid(), "duck")
+duck.save("duck.litematic")
+```
+
+It scales to whole scenes. This Rainbow Road is 51,000 blocks with a road eight blocks wide, voxelized in 1.5 seconds.
+
+<p align="center">
+<img src="docs/media/mariokart-track.png" width="820" alt="Rainbow Road from Mario Kart 64, voxelized as a glowing rainbow ribbon">
+</p>
+
+Read more: [Voxelizing 3D models](docs/features/voxelize.md)
+
+## Color
+
+### Palettes and OKLab gradients
+
+Nucleation knows the measured color of every block. Gradients interpolate in OKLab, so steps look even to the eye, and ordered dithering creates shades the palette doesn't have.
+
+<table>
+<tr>
+<td width="44%" align="center"><img src="docs/media/palette-ramps.png" alt="Gradient ramps through several block palettes"></td>
+<td width="56%" align="center"><img src="docs/media/dither-compare.png" alt="The same gradient with nearest-color matching and with ordered dithering"></td>
+</tr>
+<tr>
+<td align="center"><sub>Ramps through different palettes</sub></td>
+<td align="center"><sub>Nearest color against ordered dithering</sub></td>
+</tr>
+</table>
+
+```python
+from nucleation import Brush, BuildingTool, InterpolationSpace, Palette, Schematic, Shape
+
+glow = Brush.linear_gradient(0, -10, 0,  40,  60, 200,     # deep blue at the bottom
+                             0,  10, 0, 250, 245, 235,     # warm white at the top
+                             InterpolationSpace.Oklab)
+glow.set_palette(Palette.concrete().dithered())            # snap to real blocks
+
+orb = Schematic.create("orb")
+BuildingTool.fill(orb, Shape.sphere(0, 0, 0, 10.0), glow)
+```
+
+Pick a preset (`concrete`, `wool`, `terracotta`, `wood`, `grayscale`, `structural`, `solid`), list your own blocks, or filter by tag, shape, gravity, survival availability and measured color.
+
+### Paint with images, slopes and gradients
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="docs/media/painting-starry-night.png" alt="Van Gogh's Starry Night reproduced in dithered blocks"></td>
+<td width="50%" align="center"><img src="docs/media/compose-torus.gif" alt="A warped torus with lattice holes, wrapped in Starry Night, on a turntable"></td>
+</tr>
+<tr>
+<td align="center"><sub><i>The Starry Night</i>, dithered into blocks</sub></td>
+<td align="center"><sub>The same painting wrapped around a warped torus</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/media/slope-paint.png" alt="Terrain painted by slope, with grass on flat ground and rock on steep faces"></td>
+<td align="center"><img src="docs/media/gradient-torus.png" alt="A torus with a rainbow gradient running around its ring"></td>
+</tr>
+<tr>
+<td align="center"><sub>Material chosen by slope</sub></td>
+<td align="center"><sub>A gradient around a ring</sub></td>
+</tr>
+</table>
+
+Read more: [Palettes and color](docs/features/palettes-and-color.md) · [Block database](docs/features/block-database.md), with 1,286 blocks and their states, tags, models and colors
+
+## Worlds
+
+### Generate terrain that never ends
+
+A `WorldGenerator` computes any chunk from its coordinates alone. Stream a range straight into a playable Java world while holding one chunk in memory.
+
+<table>
+<tr>
+<td width="42%" align="center"><img src="docs/media/worldgen-sdf.gif" alt="An SDF island generating chunk by chunk from its center outward"></td>
+<td width="58%" align="center"><img src="docs/media/streaming-chunks.png" alt="Terrain visited chunk by chunk from the center outward, tinted by visiting order"></td>
+</tr>
+<tr>
+<td align="center"><sub>An island generated chunk by chunk</sub></td>
+<td align="center"><sub>Center-outward traversal, frozen partway</sub></td>
+</tr>
+</table>
+
+```python
+from nucleation import Brush, Field, WorldGenerator, WorldSink
+
+hills = Field.heightmap(12.0, Field.perlin_fbm2(0.018, 42, 5).mul_const(18.0))
+caves = Field.expr("let q = p * 0.14; "
+                   "abs(sin(q.x)*cos(q.y) + sin(q.y)*cos(q.z) + sin(q.z)*cos(q.x)) - 0.3")
+world = WorldGenerator.sdf(hills.subtract(caves), Brush.solid("minecraft:stone"),
+                           -32, 64, "hills", "1")
+
+sink = WorldSink.create("hills-world/", "")
+stream = world.stream(-4, -4, 3, 3)                  # any chunk range, one chunk in memory
+while stream.remaining():
+    sink.write_chunk(stream.next().take_view())
+sink.finish()                                        # region/*.mca and level.dat, ready to open
+```
+
+### Rebuild real places
+
+Pass in elevation grids or OpenStreetMap footprints and get terrain and cities back.
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="docs/media/geo-mountains.png" alt="The Matterhorn and its surroundings, voxelized from elevation data"></td>
+<td width="50%" align="center"><img src="docs/media/geo-city-skyline.png" alt="A low-angle skyline of Manhattan's Financial District in blocks"></td>
+</tr>
+<tr>
+<td align="center"><sub>The Matterhorn from elevation tiles, about 53 m per block</sub></td>
+<td align="center"><sub>179 buildings in Manhattan's Financial District, 2.4 million blocks</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/media/worldgen-osm.gif" alt="The Financial District generating chunk by chunk in a diagonal sweep"></td>
+<td align="center"><img src="docs/media/globe-day-night.webp" width="300" alt="A voxel Earth turning through day and night"></td>
+</tr>
+<tr>
+<td align="center"><sub>The same district streaming one chunk column at a time</sub></td>
+<td align="center"><sub>Every block re-picked by brightness as the Earth turns</sub></td>
+</tr>
+</table>
+
+The same streaming works on existing saves. Read a world, filter or edit each chunk, and write a copy, or [split a whole world into individual builds](docs/features/world-segmentation.md) with a record of where each one came from.
+
+Read more: [Streaming and worlds](docs/features/streaming-and-worlds.md) · [Geodata](docs/features/geo.md) · [World segmentation](docs/features/world-segmentation.md)
+
+## Edit and analyze
+
+### Formats
+
+Loading detects the format from the file's contents, not its name.
+
+| Format | Extension | Read | Write |
+|---|---|:---:|:---:|
+| Litematica | `.litematic` | ✅ | ✅ |
+| Sponge v2 and v3 | `.schem` | ✅ | ✅ |
+| Bedrock structure | `.mcstructure` | ✅ | ✅ |
+| Java structure | `.nbt`, `.snbt` | ✅ | ✅ |
+| Java world | folder, `.zip` or `.mca` | ✅ | ✅ folder or zip |
+| Nucleation snapshot | `.nusn` | ✅ | ✅ |
+| Legacy MCEdit | `.schematic` | ✅ | |
+
+<p align="center">
+<img src="docs/media/block-entities.png" width="560" alt="A stone-brick vault with chests, barrels, shulker boxes, furnaces, a spawner and an enchanting table">
+<br><sub>Inventories, signs, entities and other NBT survive the round trip.</sub>
+</p>
+
+Read more: [Formats and I/O](docs/features/formats-and-io.md) · [Block entities and NBT](docs/features/block-entities-nbt.md) · [Storage](docs/features/storage.md) on disk, SSH, S3, Redis or Postgres
+
+### Regions, transforms and stamping
+
+Split a build into named regions, then turn, mirror or move one without disturbing the rest. Block states follow along, so stairs and repeaters still face the right way.
+
+<table>
+<tr>
+<td width="68%" align="center"><img src="docs/media/regions.png" alt="A quartz keep with two wings as named regions, before and after one wing is rotated in place"></td>
+<td width="32%" align="center"><img src="docs/media/transforms.png" alt="A four-fold mandala made by mirroring one petal"></td>
+</tr>
+<tr>
+<td align="center"><sub>Rotate one region in place</sub></td>
+<td align="center"><sub>One petal, mirrored four ways</sub></td>
+</tr>
+</table>
+
+Read more: [Regions and transforms](docs/features/regions-and-transforms.md)
+
+### Diff, fingerprint and extend
+
+<p align="center">
+<img src="docs/media/diff-engine.png" width="900" alt="A cottage before an edit, after it, and the difference shown as a ghost">
+<br><sub><b>Diff</b> shows what was added, removed, changed or swapped.</sub>
+<br><br>
+<img src="docs/media/fingerprint.png" width="900" alt="A build, a moved and rotated copy flagged as a duplicate, and a one-block edit flagged as unique">
+<br><sub><b>Fingerprint</b> recognizes a copy after it has been moved and turned.</sub>
+<br><br>
+<img src="docs/media/autostack.png" width="900" alt="A two-unit wall extended to six units">
+<br><sub><b>Auto-stack</b> finds the repeating unit and restamps it to any length.</sub>
+</p>
+
+```python
+import json
+from nucleation import Autostack, Diff, Fingerprint, Schematic
+
+wall = Schematic.create("wall")
+for x in (0, 4):                                                  # the same bay, twice
+    wall.fill_cuboid(x, 0, 0, x + 3, 0, 0, "minecraft:stone_bricks")
+    wall.fill_cuboid(x, 1, 0, x + 3, 2, 0, "minecraft:oak_planks")
+    wall.fill_cuboid(x + 1, 1, 0, x + 2, 2, 0, "minecraft:glass")
+    wall.fill_cuboid(x, 3, 0, x + 3, 3, 0, "minecraft:oak_slab")
+
+json.loads(Autostack.detect_structures(wall))[0]["vectors"]       # [[4, 0, 0]]
+longer = Autostack.resize_1d(wall, 4, 0, 0, 6)                    # 2 bays become 6
+
+edited = wall.deep_clone()
+edited.set_block(1, 1, 0, "minecraft:gold_block")
+Diff.compute(wall, edited, "exact").distance()                    # 1
+
+moved = wall.deep_clone()
+moved.rotate_y(90)
+Fingerprint.is_duplicate(wall, moved, "shape")                    # True: rotation ignored
+```
+
+Read more: [Analysis](docs/features/analysis.md)
+
+### Normalize and migrate
+
+Clean up imported files with a versioned plan you can preview first, then move them between Minecraft versions with a report of anything the target can't represent.
+
+<p align="center">
+<img src="docs/media/migration.png" width="820" alt="Blocks from many Minecraft versions, recolored green where they survive a downgrade to 1.12.2 and red where they are lost">
+<br><sub>What survives a downgrade to 1.12.2, block by block. Green is kept, red is lost.</sub>
+</p>
+
+```python
+import json
+from nucleation import Schematic, TransformPlan, apply_transform, inspect_transform
+
+build = Schematic.open("incoming.litematic")
+
+plan = TransformPlan.registry_safe()
+preview = inspect_transform(build, plan)                  # a dry run: changes nothing
+if not preview.rejected and not preview.quarantined:
+    apply_transform(build, plan)                          # every pass commits, or none do
+
+report = json.loads(build.convert_to_data_version(1343, build.canonical_data_version()))
+lost = [e["path"] for e in report if e["severity"] == "loss"]   # what 1.12.2 cannot hold
+```
+
+Java and Bedrock translation uses GeyserMC's mappings.
+
+Read more: [Transformation policies](docs/features/transformation-policies.md) · [Versions and translation](docs/features/versions-and-translation.md) · [Provenance](docs/features/schematic-provenance.md)
+
+## Simulate
+
+### Step a build tick by tick
+
+[`mc-tick`](crates/mc-tick/README.md) runs redstone, pistons, fluids, items and entities in the same phase order as the vanilla server. It is checked against captures from the real game.
+
+<p align="center">
+<img src="docs/media/mctick-sim.gif" width="760" alt="A 6x6 sliding piston door closing and reopening one game tick at a time, with a chart of blocks changed on each tick">
+<br><sub>A 6×6 sliding door. The bars count blocks changed on each game tick.</sub>
+</p>
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="docs/media/tick-sim/subtick-wave.gif" alt="Redstone updates sweeping a 13x13 dust field within a single game tick"></td>
+<td width="33%" align="center"><img src="docs/media/tick-sim/water.gif" alt="Water spreading ring by ring from the middle of a stone basin"></td>
+<td width="33%" align="center"><img src="docs/media/tick-sim/hitbox.gif" alt="Three minecarts landing on a villager, in a boat, and through an armor stand"></td>
+</tr>
+<tr>
+<td align="center"><sub>Update order inside one tick</sub></td>
+<td align="center"><sub>Fluid spread</sub></td>
+<td align="center"><sub>Entity collisions</sub></td>
+</tr>
+</table>
+
+Read more: [Tick simulation](docs/features/tick-simulation.md) · [Mechanics notes](docs/features/tick-simulation-mechanics.md)
+
+### Treat circuits as functions
+
+Bind levers and lamps to typed ports, then call the circuit with a number and read a number back.
+
+<p align="center">
+<img src="docs/media/typed-executor.png" width="820" alt="An 8-bit lamp bus driven to 42 and then to 178">
+</p>
+
+<table>
+<tr>
+<td width="62%" align="center"><img src="docs/media/simulation-byte.gif" alt="Eight lamps lighting in sequence to show the binary pattern 10110010"></td>
+<td width="38%" align="center"><img src="docs/media/signal-heatmap.png" alt="Signal strength falling from 15 to 0 along a dust line, drawn as a colored staircase"></td>
+</tr>
+<tr>
+<td align="center"><sub>Eight lines set one after another</sub></td>
+<td align="center"><sub>Signal strength read from the circuit and plotted</sub></td>
+</tr>
+</table>
+
+```python
+import json
+from nucleation import CircuitBuilder, ExecutionMode, IoType, Schematic
+
+bus, levers, lamps = Schematic.create("bus"), [], []
+for z in range(0, 16, 2):                                         # eight lever-dust-lamp lines
+    bus.fill_cuboid(0, 0, z, 2, 0, z, "minecraft:gray_concrete")
+    bus.set_block(0, 1, z, "minecraft:lever[facing=east,face=floor,powered=false]")
+    bus.set_block(1, 1, z, "minecraft:redstone_wire[power=0,east=side,west=side]")
+    bus.set_block(2, 1, z, "minecraft:redstone_lamp[lit=false]")
+    levers += [0, 1, z]
+    lamps += [2, 1, z]
+
+cb = CircuitBuilder.create(bus)
+cb.with_input_auto("a", IoType.unsigned_int(8), levers)
+cb.with_output_auto("y", IoType.unsigned_int(8), lamps)
+result = json.loads(cb.build().execute('{"a": 178}', ExecutionMode.until_stable(2, 100)))
+result["outputs"]["y"]["value"]                                   # 178, read off the lamps
+```
+
+Read more: [Redstone circuits](docs/features/redstone-simulation.md)
+
+### Performance
+
+Measured on an Apple M2 Max. A normal Minecraft world runs at 10 redstone ticks per second.
+
+**Full simulation**, every tick and every update, with [local wiring plans](crates/mc-tick-jit/README.md#full-tick-simulation-with-local-wiring-plans) on:
+
+| Circuit | Redstone ticks per second | Compared with a normal world |
+|---|---:|---:|
+| 4-bit counter | 45,869 | 4,587× |
+| 4×4 multiplier | 16,146 | 1,615× |
+| Bank of 32 sticky pistons | 9,735 | 974× |
+| CPU running a sieve program | 1,728 | 173× |
+| 32-bit Kogge-Stone adder | 1,625 | 163× |
+
+**Settled outputs only.** [`mc-tick-jit`](crates/mc-tick-jit/README.md) compiles eligible circuits to machine code with Cranelift and skips the ticks in between. Results for a 264,794-block neural network that reads handwritten digits:
+
+| Method | Time per image |
+|---|---:|
+| Tick by tick in `mc-tick` | 221.8 ms |
+| Compiled graph, interpreted | 60.5 µs |
+| Native code, one input | 15.4 µs |
+| Native SIMD, batches of 32 | 1.25 µs |
+
+Method, raw data and limits: [live simulation](crates/mc-tick-jit/benchmarks/live.md) · [native readout](crates/mc-tick-jit/README.md#measurements)
+
+## Route
+
+### Auto-Bus
+
+Choose two ends and a width, and the router builds the redstone between them. It avoids obstacles, inserts repeaters, matches the delay of every lane and checks for crosstalk.
+
+<p align="center">
+<img src="docs/media/autobus-route.gif" width="760" alt="An 8-bit color-coded redstone bus placed lane by lane around an obstacle, then carrying a signal to eight lamps">
+<br><sub>Eight bits routed past a tower through two optional waypoints. All eight lamps light on the same tick.</sub>
+</p>
+
+Read more: [Auto-Bus in game](minecraft/README.md#auto-bus-router) · [Routing crate](crates/nucleation-routing/README.md)
+
+### Redstone EDA
+
+**Verilog in, simulation-verified `.schem` out.** The toolchain in [`research/redstone-eda/`](research/redstone-eda/README.md) covers combinational and clocked logic, a verified cell library, place and route, and a [browser compositor](apps/eda-studio/README.md).
+
+<p align="center">
+<a href="research/redstone-eda/README.md"><img src="research/redstone-eda/docs/img/kogge_stone_32bit.png" width="900" alt="A 32-bit Kogge-Stone adder in redstone, 154,152 blocks, produced by the HDL compiler"></a>
+<br><sub>A 32-bit Kogge-Stone adder in 154,152 blocks, produced by the compiler.</sub>
+</p>
+
+It ships 18 finished circuits, 221,785 blocks in total, covered by 2,660 checks. Each one is proven in `mc-tick` before it is saved, and saved settled, so what you paste is what was proven.
+
+## Render and animate
+
+Render on a headless machine to PNG, GIF or video, or export GLB and USDZ for browsers, game engines and AR.
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="docs/media/build-timelapse.gif" alt="A Mandelbrot set assembling itself in blocks"></td>
+<td width="33%" align="center"><img src="docs/media/readme/animation/workshop.gif" alt="A small workshop assembling, with each piece dropping or spinning into place"></td>
+<td width="33%" align="center"><img src="docs/media/readme/meshing-and-rendering/render-lab-turntable.gif" alt="A glass-walled prismarine room on a turntable"></td>
+</tr>
+<tr>
+<td align="center"><sub>Build timelapse</sub></td>
+<td align="center"><sub>Per-piece effects and camera moves</sub></td>
+<td align="center"><sub>Opaque, cutout and transparent layers</sub></td>
+</tr>
+</table>
+
+```python
+from pathlib import Path
+from nucleation import AnimationEffect, BuildAnimation, RenderConfig
+
+scene = BuildAnimation.create("workshop")
+scene.begin_group()                                       # the floor lands as one piece
+for x in range(-3, 3):
+    for z in range(-2, 3):
+        scene.set_block(x, 0, z, "minecraft:oak_planks")
+scene.end_group()
+scene.with_effect(AnimationEffect.spin_in(600, 1)).set_block(
+    -2, 1, -1, "minecraft:furnace[facing=south]")
+scene.set_block(1, 1, -1, "minecraft:chest[facing=south]")
+scene.animate_camera(AnimationEffect.turntable(3_000), 0)
+
+camera = RenderConfig.create(420, 420)
+camera.set_isometric()
+camera.set_sphere_fit(True)
+scene.render_gif(Path("pack.zip").read_bytes(), camera, "workshop.gif", 18, 1_000)
+```
+
+Read more: [Meshing and rendering](docs/features/meshing-and-rendering.md) · [Animating a build](docs/features/animation.md) · [CLI scenes and video](docs/cli-scenes-and-video.md)
+
+## Languages and agents
+
+### Seven languages, one API
+
+<table>
+<tr>
+<td width="34%" align="center"><img src="docs/media/readme/bindings-and-languages/binding-stack.gif" alt="A four-layer stack assembling, the shared example built by every language"></td>
+<td width="66%">
+
+| Language | Get it |
+|---|---|
+| Rust | `cargo add nucleation` |
+| Python | `pip install nucleation` |
+| JavaScript, TypeScript | `npm install nucleation` |
+| Kotlin and the JVM | JAR on [Releases](https://github.com/Schem-at/Nucleation/releases) |
+| PHP, C, C++ | archives on [Releases](https://github.com/Schem-at/Nucleation/releases) |
+
+</td>
+</tr>
+</table>
+
+The Rust core defines the API once and the other six bindings are generated from it. Release CI fails if they drift. Scripts can also run inside Nucleation through [embedded Lua and JavaScript](docs/features/scripting.md).
+
+Read more: [Bindings and languages](docs/features/bindings-and-languages.md) · [Python](bindings/python/README.md) · [JavaScript](bindings/npm/README.md)
+
+### MCP server and Studio
+
+Agents build, route and simulate in shared workspaces while you watch the same scene in the browser. They can also publish control panels, so a build comes with its own sliders and buttons.
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="docs/media/studio-scene.png" alt="The Studio showing a ringed planet beside sliders for its radius, rings and tilt"></td>
+<td width="50%" align="center"><img src="docs/media/studio-bus.png" alt="The Studio driving a 32-bit redstone bus, with byte switches and a readback of the arrival tick"></td>
+</tr>
+<tr>
+<td align="center"><sub><a href="services/mcp/examples/panels/orbit.js"><code>orbit.js</code></a>: a scene rebuilt from its controls</sub></td>
+<td align="center"><sub><a href="services/mcp/examples/hdl/byte-stack.js"><code>byte-stack.js</code></a>: a 32-bit word, driven and read back</sub></td>
+</tr>
+</table>
+
+```bash
+./deploy/install/install.sh --start          # Windows: .\deploy\install\install.ps1 -Start
+claude mcp add --transport http nucleation http://127.0.0.1:2565/mcp
+```
+
+Read more: [MCP server](services/mcp/README.md) · [Custom control panels](services/mcp/examples/panels/README.md)
+
+## Inside Minecraft
+
+[`nucleation-tick`](minecraft/README.md) runs selected regions of a live Fabric or Paper/Spigot server on `mc-tick`. Slow one machine down to watch it work, or run it thousands of times faster, while the rest of the server stays at 20 TPS. Heavy regions can move to another machine with [`nucleation-worker`](services/worker/README.md).
+
+```text
+/nuc bind my_door 0 64 0 32 96 32   # or select with WorldEdit and run /nuc bind my_door
+/nuc tps 2                          # slow this region down; the server stays at 20 TPS
+/nuc hud cockpit                    # live telemetry
+```
+
+### New and still evolving
+
+These in-game and browser tools are recent. Expect their controls and layout to keep changing between releases.
+
+<table>
+<tr>
+<td width="50%" align="center"><a href="minecraft/README.md#omni-wand"><img src="docs/media/omni-wand-dock.png" alt="The five Omni-Wand modes with their models, controls and toolbar"></a></td>
+<td width="50%" align="center"><a href="minecraft/README.md#web-workbench"><img src="docs/media/workbench-studio.png" alt="The web workbench with regions, telemetry, a tick scrubber and an oscilloscope, showing demo data"></a></td>
+</tr>
+<tr>
+<td align="center"><sub><b><a href="minecraft/README.md#omni-wand">Omni-Wand</a></b>: one tool, five modes, <kbd>F</kbd> to switch</sub></td>
+<td align="center"><sub><b><a href="minecraft/README.md#web-workbench">Web workbench</a></b>: inspect and scrub regions in a browser</sub></td>
+</tr>
+</table>
+
+Read more: [Minecraft guide](minecraft/README.md) · [Fabric server](minecraft/fabric-server/README.md) · [Fabric client](minecraft/fabric-client/README.md) · [Paper and Spigot](minecraft/spigot-plugin/README.md)
+
+## Gallery
+
+<p align="center">
+<a href="docs/gallery.md"><img src="docs/media/gallery-montage.png" width="900" alt="A gyroid, a trefoil knot, a voxelized fox and a fractal tree"></a>
+</p>
+
+<table>
+<tr>
+<td width="25%" align="center"><img src="docs/media/gallery-dna.png" width="130" alt="A rainbow DNA double helix in blocks"></td>
+<td width="25%" align="center"><img src="docs/media/gallery-supershape.png" alt="A seven-lobed supershape in rainbow blocks"></td>
+<td width="25%" align="center"><img src="docs/media/gallery-wave.gif" alt="Two wave sources interfering across a block heightfield"></td>
+<td width="25%" align="center"><img src="docs/media/voronoi-planet.png" alt="A planet divided into Voronoi cells"></td>
+</tr>
+</table>
+
+Each is a few dozen lines. The **[gallery](docs/gallery.md)** has the code, and the Voronoi planet has [its own snippet](docs/readme-snippets/21-voronoi-planet-python.md).
+
+## Quickstart
+
+### Rust
+
+```bash
+cargo add nucleation
+```
+
+```rust
+use nucleation::UniversalSchematic;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut stack = UniversalSchematic::new("stack".into());
+    stack.fill_cuboid_str((-3, 0, -3), (3, 0, 3), "minecraft:polished_deepslate");
+    stack.fill_cuboid_str((-2, 1, -2), (2, 1, 2), "minecraft:light_blue_concrete");
+    stack.set_block_from_string(0, 2, 0, "minecraft:emerald_block")?;
+
+    std::fs::write("stack.schem", stack.to_schematic()?)?;
+    Ok(())
+}
+```
+
+<details>
+<summary><b>Python and JavaScript</b></summary>
+
+```bash
+pip install nucleation     # CPython 3.12+
+npm install nucleation     # Node 18+ or a bundler
+```
+
+```python
+from nucleation import Schematic
+
+stack = Schematic.create("stack")
+stack.fill_cuboid(-3, 0, -3, 3, 0, 3, "minecraft:polished_deepslate")
+stack.set_block(0, 1, 0, "minecraft:emerald_block")
+stack.save_to_file("stack.schem")
+```
+
+```js
+import { writeFileSync } from "node:fs";
+import { Schematic } from "nucleation";
+
+const stack = Schematic.create("stack");
+stack.fillCuboid(-3, 0, -3, 3, 0, 3, "minecraft:polished_deepslate");
+stack.setBlock(0, 1, 0, "minecraft:emerald_block");
+writeFileSync("stack.schem", Buffer.from(stack.toSchematicB64(), "base64"));
+```
+
+Kotlin/JVM, PHP, C and C++ ship as archives on [Releases](https://github.com/Schem-at/Nucleation/releases). See [bindings and languages](docs/features/bindings-and-languages.md).
+
+</details>
+
+### Command line
+
+```bash
+git clone https://github.com/Schem-at/Nucleation && cd Nucleation
+cargo install --locked --path services/cli
+
+DOOR=crates/mc-tick/tests/corpus/litematics/6x6_sliding_door.litematic
+
+nucleation info $DOOR                                   # size, palette, metadata
+nucleation convert $DOOR -o door.schem                  # change format
+nucleation sdf --expr 'smin(torus(p, 9, 3), sphere(p, 6), 3)' \
+  --block minecraft:prismarine -o ring.schem            # formula to blocks
+nucleation render ring.schem -o ring.png                # headless render
+nucleation render $DOOR -o door.gif \
+  --ticks 48 --use 4:9,3,0 --use 27:9,3,0               # flip the lever, film it
+```
+
+Rendering uses the textures of your newest installed Minecraft; pass `--pack` or set `NUCLEATION_PACK` to choose a resource pack. [Scenes and video](docs/cli-scenes-and-video.md) covers cameras, overlays and formats.
+
+### Minecraft server
+
+1. Get the JAR for your server from [Releases](https://github.com/Schem-at/Nucleation/releases), or [build from source](minecraft/README.md#building-from-source) for the newest features:
+   - **Fabric 26.3**: `nucleation-tick-<version>.jar` in `mods/`, with Fabric API
+   - **Paper / Spigot 1.21+**: `nucleation-tick-spigot-<version>.jar` in `plugins/`
+2. In game:
+
+```text
+/nuc bind my_door 0 64 0 32 96 32   # or select with WorldEdit and run /nuc bind my_door
+/nuc tps 2                          # slow this region down; the server stays at 20 TPS
+/nuc hud cockpit                    # live telemetry
+/nuc wand                           # the Omni-Wand
+```
+
+The [Minecraft guide](minecraft/README.md) has the full command reference. Heavy regions can run on another machine with [`nucleation-worker`](services/worker/README.md).
+
+### MCP server and Studio
+
+```bash
+git clone https://github.com/Schem-at/Nucleation && cd Nucleation
+./deploy/install/install.sh --start          # Windows: .\deploy\install\install.ps1 -Start
+claude mcp add --transport http nucleation http://127.0.0.1:2565/mcp
+```
+
+Then open `http://127.0.0.1:2565/?view=overview` to watch workspaces live. [Other clients and options](services/mcp/README.md#client-setup-one-liners).
+
+## Architecture
+
+```mermaid
+flowchart TB
+  mods["Fabric and Paper/Spigot mods"]
+  tools["nucleation CLI, MCP server and Studio"]
+  sdk["Python, JS, Kotlin, PHP, C, C++"]
+  worker["nucleation-worker (optional)"]
+  jni["mc-tick-jni"]
+  core["nucleation: formats, SDF, voxelizer, palettes, rendering"]
+  jit["mc-tick-jit (Cranelift)"]
+  tick["mc-tick"]
+  route["nucleation-routing + pnr-core"]
+  mods -. "TCP" .-> worker
+  mods --> jni
+  worker --> jni
+  tools --> core
+  sdk --> core
+  jni --> jit
+  jni --> core
+  jit --> tick
+  core --> tick
+  core --> route
+```
+
+## Guides
+
+| Topic | Guides |
+|---|---|
+| **Schematics** | [Basics](docs/features/basics.md) · [Formats and I/O](docs/features/formats-and-io.md) · [Regions and transforms](docs/features/regions-and-transforms.md) · [Block entities and NBT](docs/features/block-entities-nbt.md) · [Versions and translation](docs/features/versions-and-translation.md) · [Provenance](docs/features/schematic-provenance.md) · [Normalization and content policies](docs/features/transformation-policies.md) |
+| **Building** | [SDF and fields](docs/features/sdf-and-fields.md) · [Shapes and brushes](docs/features/shapes-and-brushes.md) · [Palettes and color](docs/features/palettes-and-color.md) · [Voxelizing models](docs/features/voxelize.md) · [Composition](docs/features/composition.md) · [Geodata](docs/features/geo.md) |
+| **Simulation** | [Tick simulation](docs/features/tick-simulation.md) · [Mechanics notes](docs/features/tick-simulation-mechanics.md) · [Redstone circuits](docs/features/redstone-simulation.md) |
+| **Rendering** | [Meshing and rendering](docs/features/meshing-and-rendering.md) · [CLI scenes and video](docs/cli-scenes-and-video.md) · [Animating a build](docs/features/animation.md) |
+| **Worlds and data** | [Streaming and worlds](docs/features/streaming-and-worlds.md) · [World segmentation](docs/features/world-segmentation.md) · [Analysis: diff, fingerprint, auto-stack](docs/features/analysis.md) · [Block database](docs/features/block-database.md) · [Storage backends](docs/features/storage.md) |
+| **Languages** | [Bindings](docs/features/bindings-and-languages.md) · [Lua and JS scripting](docs/features/scripting.md) · [Documentation index](docs/README.md) |
+
+## Repository Layout
 
 | Directory | Contents |
 |---|---|
@@ -145,78 +769,7 @@ Nucleation is organized as a unified Rust + JVM + Web monorepo:
 | [`research/`](research/) | Prototypes, EDA corpus, reference circuits, and design notes (`redstone-eda`, `circuit-adapters`, `computational-schematics`, `samples`, `notes`) |
 | [`docs/`](docs/) & [`tools/`](tools/) | Material for MkDocs documentation site (`docs/overrides/`) and developer/benchmark tooling (`tools/tick/`, `tools/docs/`, `tools/mc-data/`) |
 
-## Minecraft Mods, Plugins & Remote Workers
-
-See **[`minecraft/README.md`](minecraft/README.md)** for full install instructions, HUD presets, the Omni-Wand and Glass Dock, the Core JNI and HTTP API, and the complete `/nuc` command reference, and **[`services/worker/README.md`](services/worker/README.md)** for running standalone remote compute workers.
-
-Build all Minecraft artifacts (`:common`, Fabric server mod, Fabric client companion, and Spigot/Paper plugin) from one Gradle root:
-
-```bash
-cd minecraft && ./gradlew build --no-daemon
-```
-
-By default every bound region runs **in-process locally** via JNI (`LocalJniBackend`) with zero network overhead. To optionally offload heavy regions, million-tick warps, or multi-core fuzzing to a separate machine or Kubernetes cluster:
-
-```bash
-cargo run --release -p nucleation-worker -- --bind 0.0.0.0:25595 --metrics-bind 0.0.0.0:9090
-# Or via Docker / Kubernetes:
-docker build -f deploy/docker/Dockerfile.worker -t nucleation-worker .
-kubectl apply -f deploy/k8s/nucleation-worker.yaml
-```
-
-Then connect live in-game with `/nuc worker connect <host:port> [token]` and `/nuc worker migrate <region> remote`.
-
-## Redstone EDA
-
-Electronic design automation for redstone lives in
-[`research/redstone-eda/`](research/redstone-eda/README.md) (with the Rust compiler
-and P&R libraries in [`crates/nucleation-hdl`](crates/nucleation-hdl/) and
-[`crates/nucleation-routing`](crates/nucleation-routing/)): **Verilog in, exhaustively
-sim-verified `.schem` out.**
-
-<div align="center">
-<a href="research/redstone-eda/README.md"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/research/redstone-eda/docs/img/kogge_stone_32bit.png" width="900" alt="A 32-bit Kogge-Stone prefix adder in redstone, 154,152 blocks, emitted by the HDL compiler"></a>
-</div>
-
-An HDL compiler (combinational *and* sequential — `always @(posedge clk)`
-becomes a characterized DFF bank plus a clock spine), a verified
-comparator-cell library, place-and-route (`crates/pnr-core` +
-`crates/nucleation-routing`, with DRC/LVS/STA on a generated `Routing`
-bridge), an interactive compositor with a
-[browser app](apps/eda-studio/README.md), and 18 baked-at-rest artifacts
-totalling 221,785 blocks and 2,660 verification checks — up to the 32-bit
-Kogge-Stone adder above.
-
-Nothing is trusted because it looks right: every artifact is proven in
-[mc-tick](crates/mc-tick), the vanilla-accurate tick simulator, before it is
-saved, and is saved settled so what you paste is what was proven.
-
-
-
-## Documentation & development
-
-- [Documentation index](docs/README.md): per-language references and all
-  feature guides ([shapes & brushes](docs/features/shapes-and-brushes.md),
-  [palettes](docs/features/palettes-and-color.md), [SDF terrain](docs/features/sdf-and-fields.md),
-  [scripting](docs/features/scripting.md),
-  [block database](docs/features/block-database.md))
-- [`docs/readme-snippets/`](docs/readme-snippets/): every snippet in the
-  feature docs, with its verified output
-- [Release notes](RELEASE_NOTES.md)
-
-The public documentation site is built with Material for MkDocs. Preview it
-locally with:
-
-```bash
-python -m venv .venv
-.venv/bin/pip install -r requirements-docs.txt
-.venv/bin/mkdocs serve
-```
-
-Pushes to `master` publish the same strict build to GitHub Pages through
-`.github/workflows/docs.yml`.
-
-Also in the box: layer-art templates (schematics from ASCII art).
+## Development
 
 **Start here: [`docs/DEV.md`](docs/DEV.md) — the iteration recipe.** The crate
 builds under many feature combinations, and each one recompiles all 159
@@ -225,7 +778,7 @@ edit-check loops into hour-long ones. `docs/DEV.md` has the canonical feature
 set, the tier table, and the disk-hygiene rules.
 
 ```bash
-brew install sccache                # recommended; used when installed
+brew install sccache                # optional: used automatically when on PATH
 tools/dev.sh fast [crate]           # the loop — seconds
 tools/dev.sh pre-land               # tests + wasm32 + studio + smoke — minutes
 tools/dev.sh full                   # the merge gate — exhaustive, all features
@@ -240,6 +793,16 @@ cargo test                          # core suite (default-members = crates/nucle
 sccache and target caching. The release/manual CI matrix regenerates bindings
 and fails on drift, exercises every built wheel and the assembled JAR, and
 smoke-tests all seven language bindings.
+
+The documentation site is built with Material for MkDocs. Preview it with:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements-docs.txt
+.venv/bin/mkdocs serve
+```
+
+See the [release notes](RELEASE_NOTES.md) for what changed in each version.
 
 ## License
 

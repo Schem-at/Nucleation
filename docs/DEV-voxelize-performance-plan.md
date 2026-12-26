@@ -1,5 +1,7 @@
 # Voxelize performance: implementation plan (0.10.17)
 
+> **Paths:** written before the monorepo move. `src/`, `tests/`, `benches/` and `examples/` below are now under `crates/nucleation/`.
+
 **Goal.** Make mesh voxelization O(N^3) in the target size instead of O(N^6),
 make the textured path stop re-deriving colour per voxel, and add the three
 bridge calls schemat.io needs, without changing a single placed block for the

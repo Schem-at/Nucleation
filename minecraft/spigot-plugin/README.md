@@ -1,12 +1,48 @@
-# Nucleation Tick Engine — Paper / Spigot Plugin
+<div align="center">
 
-**Run individual 3D regions of a live Paper / Spigot 1.21+ server from 0.05× slow-motion up to 100,000× speed** on Nucleation's native Rust `mc-tick` + **Cranelift JIT** engine, while the rest of the server stays at 20 TPS.
+# Nucleation for Paper and Spigot
 
-- **All-in-one plugin JAR** — bundles `:common` and `libmc_tick_jni` native libraries for Linux (`x86_64`, `arm64`), macOS (`arm64`), and Windows (`x86_64`) with zero manual `.so`/`.dylib` setup.
+**Run individual 3D regions of a Paper / Spigot 1.21+ server at their own tick rate, from slow motion to thousands of TPS, while everything else stays at 20.**
+
+[Install](#requirements--installation) · [Permissions](#permissions--luckperms-integration) · [PlotSquared](#plotsquared-v7-integration) · [Quickstart](#quickstart-in-game) · [Commands](#command-reference) · [Config](#configuration-pluginsnucleationtickconfigyml) · [Build](#building-from-source)
+
+<img src="../../docs/media/mctick-sim.gif" width="720" alt="A 6x6 sliding piston door closing and reopening one game tick at a time, with a bar chart of blocks changed on each tick">
+
+</div>
+
+- **All-in-one plugin JAR** — bundles `:common` and `libmc_tick_jni` native libraries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) with zero manual `.so`/`.dylib` setup.
 - **Full redstone & contraption toolkit** — vanilla tick-exact redstone/pistons/hoppers/minecarts/items, custom GLSL region shaders, unlimited multimeter probes + floating 3D oscilloscope, checkpoints & time-travel scrubbing, map display tick-warp sync, seed fuzzing, and genetic optimization.
+- **Omni-Wand, Auto-Bus and in-world building** — the same bus router, SDF, voxelizer, recolor and auto-stack tools as the Fabric mod, plus the [web workbench](../README.md#web-workbench).
 - **Optional WorldEdit / FAWE, PlotSquared v7 & LuckPerms integration** — auto-detects WorldEdit/FAWE selections, enforces PlotSquared plot ownership & auto-unbinds on `/plot clear`/`delete`, and reads LuckPerms granular permissions + per-rank numeric caps (zero hard dependencies).
 
 > Looking for the Fabric 26.3 server/client mods or an overview of all Minecraft modules? See [`minecraft/fabric-server/README.md`](../fabric-server/README.md), [`minecraft/fabric-client/README.md`](../fabric-client/README.md), and [`minecraft/README.md`](../README.md).
+
+---
+
+## What It Looks Like
+
+### Every region has its own clock
+
+<p align="center">
+<img src="../../docs/media/region-clocks.webp" width="820" alt="The same piston door in two regions, one at 5 TPS and one at 20 TPS">
+<br><sub>Rendered from mc-tick, not captured in game.</sub>
+</p>
+
+### Build from formulas
+
+`/nuc sdf <preset>` previews any of these as a ghost you can aim and confirm. [More building commands](../README.md#build-in-the-world).
+
+<p align="center">
+<img src="../../docs/media/sdf-presets.png" width="820" alt="The 12 SDF presets, from gyroid to pillars">
+</p>
+
+### Route a bus
+
+`/nuc bus` connects two rows of pins and matches the delay of every lane. [Auto-Bus guide](../README.md#auto-bus-router).
+
+<p align="center">
+<img src="../../docs/media/autobus-route.gif" width="720" alt="An 8-bit redstone bus placed lane by lane around a tower, then lighting eight lamps">
+</p>
 
 ---
 
@@ -16,6 +52,10 @@
 - **Optional:** WorldEdit / FastAsyncWorldEdit, **PlotSquared v7**, **LuckPerms** (all `softdepend`, zero hard dependencies)
 
 ### Install
+
+> [!NOTE]
+> These docs track `master`. The Omni-Wand, Auto-Bus router, core building commands and web workbench are newer than the v0.22.0 release; until a later release is published, [build from source](#building-from-source) to get them.
+
 1. Download `nucleation-tick-spigot-<version>.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
 2. Drop it into `<server>/plugins/`.
 3. Restart the server. On startup you should see `NucleationTick` load the bundled native `mc-tick` + Cranelift JIT library and start the optional built-in shader/HUD resource pack server.
@@ -29,10 +69,11 @@ Nucleation exposes a hierarchical permission tree compatible with **LuckPerms** 
 | Permission | Default | Description |
 |---|---|---|
 | `nucleation.admin` | `op` | Full access to all `/nuc` commands, `/nuc unbind all`, and bypasses plot & rank caps |
-| `nucleation.use` | `op` | Base access to `/nuc`, `/nuc list`, `/nuc status`, `/nuc hud`, `/nuc shader`, `/nuc visual`, `/nuc use` |
+| `nucleation.use` | `op` | Base access to `/nuc`, `help`, `list`, `status`, `hud`, `wand`, `palette`, `blockinfo` |
 | `nucleation.bind` | `op` | Bind, rebind, and unbind simulation regions (`/nuc bind`, `/nuc rebind`, `/nuc unbind`) |
-| `nucleation.speed` | `op` | Control speed, pause/resume, single-step, checkpoints, and warping (`/nuc tps`, `/nuc rate`, `/nuc warp`, `/nuc pause`, `/nuc step`, `/nuc save`, `/nuc rewind`) |
-| `nucleation.debug` | `op` | Multimeter probes, 3D oscilloscope, hardware breakpoints, and time-travel scrubbing (`/nuc probe`, `/nuc scope`, `/nuc break`, `/nuc record`, `/nuc back`/`fwd`/`scrub`) |
+| `nucleation.speed` | `op` | Control time and trigger blocks (`tps`, `rate`, `pause`, `resume`, `step`, `warp`, `stop`, `use`) |
+| `nucleation.debug` | `op` | Probes, scope, breakpoints, checkpoints and scrubbing, shaders, visual filters and engine flags, plus `export`, `diff`, `inspect` and `drc` |
+| `nucleation.paste` | `op` | Anything that places or saves blocks: `paste`/`load`, `save`, ghost controls, `sdf`, `shape`, `voxelize`, `recolor`, `normalize`, `stack`, `bus` |
 | `nucleation.lab` | `op` | Multi-threaded seed fuzzing and genetic optimizer (`/nuc fuzz`, `/nuc evolve`) |
 | `nucleation.update` | `op` | Check and apply GitHub Release / CI updates (`/nuc update`) and receive join update alerts |
 | `nucleation.bypass.plot` | `op` | Bypass PlotSquared plot ownership and boundary restrictions |
@@ -44,9 +85,9 @@ When **LuckPerms** is installed, Nucleation automatically reads per-rank numeric
 
 | Limit | LuckPerms Meta Key | Alternative Permission Node | `config.yml` Fallback |
 |---|---|---|---|
-| Max active regions owned | `nucleation.max-regions` | `nucleation.limit.regions.<N>` | `limits.default-max-regions` (`3`) |
-| Max target TPS | `nucleation.max-tps` | `nucleation.limit.tps.<N>` | `limits.default-max-tps` (`2000`) |
-| Max region volume (blocks) | `nucleation.max-volume` | `nucleation.limit.volume.<N>` | `limits.default-max-volume` (`262144`) |
+| Max active regions owned | `nucleation.max-regions` | `nucleation.limit.regions.<N>` | `limits.default-max-regions` (`2`) |
+| Max target TPS | `nucleation.max-tps` | `nucleation.limit.tps.<N>` | `limits.default-max-tps` (`200`) |
+| Max region volume (blocks) | `nucleation.max-volume` | `nucleation.limit.volume.<N>` | `limits.default-max-volume` (`131072`) |
 | Max single `/nuc warp` ticks | `nucleation.max-warp` | `nucleation.limit.warp.<N>` | `limits.default-max-warp` (`100000`) |
 
 Example LuckPerms setup for a creative redstone server:
@@ -111,8 +152,6 @@ All commands use **`/nuc`** (alias `/nucleation`). Run `/nuc` with no arguments 
 
 When `[region]` is omitted, commands automatically target the region you are inside or nearest to.
 
-> The **Omni-Wand**, its **Glass Dock**, the Core library commands (`/nuc sdf`, `shape`, `voxelize`, `export`, `palette`, `recolor`, `autostack`, `diff`, `drc`) and the HTTP API work the same on Fabric and Spigot. They are described in [`minecraft/README.md`](../README.md#omni-wand--glass-dock).
-
 ### Regions & Time Control
 | Command | Description |
 |---|---|
@@ -142,6 +181,36 @@ When `[region]` is omitted, commands automatically target the region you are ins
 | `/nuc fuzz <quick\|seeds N\|locationality WxHxL\|spam csv\|replay seed> [door\|storage\|shulker\|farm]` | Multi-threaded seed & reliability fuzzing |
 | `/nuc evolve [gens] [pop] [fast\|door\|storage\|shulker\|repair]` · `/nuc evolve apply [region]` | Genetic timing/layout optimizer with one-click apply |
 
+### Omni-Wand, Building and Routing
+
+<p align="center">
+<img src="../../docs/media/omni-wand-dock.png" width="820" alt="The five Omni-Wand modes with their in-game models, controls, and the glass toolbar shown above the hotbar">
+</p>
+
+| Command | Description |
+|---|---|
+| `/nuc wand [bus\|path\|probe\|stack\|inspect]` | Give yourself the Omni-Wand, or switch its mode. **`F`** / **`Shift+F`** cycles modes in hand |
+| `/nuc bus [wand\|go\|pin src\|dst <pos>\|swap\|list\|clear\|undo]` (aliases `route`, `autobus`) | Pick pins and route a multi-bit redstone bus |
+| `/nuc bus wp [list\|add [pos]\|pop\|clear]` · `/nuc bus set <block\|equalize\|margin\|refresh\|staircap\|paintfloor\|antitwist\|analog\|bridge> <value>` | Waypoints and [router settings](../README.md#auto-bus-router) |
+| `/nuc sdf [list\|<preset\|expression>] [radius] [material]` · `/nuc shape <type> [radius] [height] [hollow] [material]` | Generate SDF and parametric shapes |
+| `/nuc voxelize <file> [size] [palette] [shell]` | Turn a `.glb`, `.gltf` or `.obj` into blocks |
+| `/nuc stack [detect] [region]` · `/nuc stack resize [index] <units>` | Detect repeating structure and change its length |
+| `/nuc palette <from> <to> [steps] [palette] [distinct]` · `/nuc recolor <palette> [structures\|all\|tint:#hex] [region]` | OKLab block gradients and in-place recoloring |
+| `/nuc drc [region]` · `/nuc inspect [region]` · `/nuc diff <a> [b] [preset]` | Design-rule check, statistics, structural diff |
+| `/nuc export <file> [format] [region]` · `/nuc save <file> [format] [region]` | Write `schem`, `litematic`, `nbt`, `snbt`, `mcstructure`, `glb` or `usdz` |
+| `/nuc blockinfo [id]` · `/nuc normalize [canonical\|registry_safe] [region]` | Block lookup and palette cleanup |
+
+### Schematic Ghosts
+| Command | Description |
+|---|---|
+| `/nuc paste <file>` (alias `load`) | Preview a schematic from `plugins/Nucleation/schematics/` or the plugin's own `schematics/` folder |
+| `/nuc rotate` · `lock` · `nudge <dx dy dz>` · `confirm` · `cancel` · `undo` | Place the ghost, or revert the last placement |
+
+### Differences from Fabric
+- Engine flags sit at the top level here (`/nuc jit true`); on Fabric they live under `/nuc set`.
+- Remote workers, the sidebar HUD preset and `follow` for flying machines are Fabric only.
+- `/nuc use`, `/nuc rebind`, `/nuc checkpoint` and `/nuc reset` are Spigot only.
+
 ### Engine Flags
 - `/nuc jit <true|false> [region]` — toggle Tier 2 Cranelift native JIT
 - `/nuc fastwire <true|false> [region]` — toggle fast redstone wire collapsing
@@ -154,15 +223,15 @@ When `[region]` is omitted, commands automatically target the region you are ins
 ## Configuration (`plugins/NucleationTick/config.yml`)
 
 ```yaml
-max-region-volume: 16777216
+max-region-volume: 128000000
 max-warp-ticks: 10000000
 default-flush-budget-ms: 12
 default-visual-mode: all       # all | nodust | display | map
-default-shader-style: frame    # field | frame | grid | corners | off
+default-shader-style: frame    # field | frame | grid | corners | wavefront | heatmap | off
 
 shader-pack:
   enabled: true
-  port: 0                      # 0 = auto-pick free port
+  port: 0                      # 0 = Minecraft port - 1
   public-host: ""              # set public IP/domain if behind NAT or reverse proxy
   url: ""                      # optional external pack URL override
 
@@ -174,15 +243,15 @@ plotsquared:
   auto-unbind-on-clear: true    # auto-unbind regions when a plot is cleared, deleted, or unlinked
 
 limits:
-  default-max-regions: 3        # overridden per-rank via LuckPerms meta `nucleation.max-regions`
-  default-max-tps: 2000.0       # overridden per-rank via LuckPerms meta `nucleation.max-tps`
-  default-max-volume: 262144    # overridden per-rank via LuckPerms meta `nucleation.max-volume`
+  default-max-regions: 2        # overridden per-rank via LuckPerms meta `nucleation.max-regions`
+  default-max-tps: 200.0        # overridden per-rank via LuckPerms meta `nucleation.max-tps`
+  default-max-volume: 131072    # overridden per-rank via LuckPerms meta `nucleation.max-volume`
   default-max-warp: 100000      # overridden per-rank via LuckPerms meta `nucleation.max-warp`
 
 api:
   enabled: true
-  token: ""                    # needed behind a reverse proxy or from another machine
-  allow-remote: false          # true lets anyone who can reach the port in when no token is set
+  token: ""                    # Bearer token; when blank, only localhost can connect
+  allow-remote: false
 ```
 
 ---

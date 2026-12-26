@@ -253,4 +253,4 @@ schematic-builder -i blocks.txt -o blocks.litematic --no-palette
 
 - [SchematicBuilder Guide](guide/schematic-builder.md)
 - [CLI source](https://github.com/Schem-at/Nucleation/tree/master/services/cli)
-- [Examples](https://github.com/Schem-at/Nucleation/tree/master/examples)
+- [Examples](https://github.com/Schem-at/Nucleation/tree/master/crates/nucleation/examples)

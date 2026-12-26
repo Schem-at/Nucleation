@@ -14,7 +14,7 @@ Nucleation is a Rust library for Minecraft builds — read and write every
 schematic format, mesh them, diff and fingerprint them, segment them out of
 worlds, and (via `crates/mc-tick`) simulate them tick-for-tick against vanilla.
 It ships to Python, JS/wasm, JVM, PHP and C through generated bindings
-(`src/bridge/` → `bindings/`), and vanilla parity is the thing it sells.
+(`crates/nucleation/src/bridge/` → `bindings/`), and vanilla parity is the thing it sells.
 
 `apps/sim-lab-wasm/` is a **demo and a test harness**: the most convincing
 proof that the library works, and the fastest way to see a machine misbehave.
@@ -39,7 +39,7 @@ input, colours, DOM.
 Library work carries library obligations, in this order:
 
 1. a Rust test that fails without it,
-2. exposure through `src/bridge/` so *every* binding gets it, not just JS,
+2. exposure through `crates/nucleation/src/bridge/` so *every* binding gets it, not just JS,
 3. regenerated bindings,
 4. the app rewritten to consume it rather than keeping its own copy.
 
@@ -79,7 +79,7 @@ edit. `npm run dev` if you want hot reload instead.
 
 ### Rebuilding the wasm engine
 
-Only needed when Rust changes (`crates/mc-tick`, `src/bridge`):
+Only needed when Rust changes (`crates/mc-tick`, `crates/nucleation/src/bridge`):
 
 ```sh
 NUCLEATION_WASM_FEATURES=bridge,simulation,meshing,mc-tick ./tools/package-npm.sh dist/npm-mctick
@@ -204,7 +204,7 @@ pub enum PistonAction { /* extend, retract (pulling when sticky) */ }
 
 Authoritative, from the simulator itself, with the tick it was dispatched on —
 so it knows when a stroke starts *and* when it lands. **It is not exposed
-through the bridge**: `grep -n 'Timeline' src/bridge/mc_tick.rs` returns
+through the bridge**: `grep -n 'Timeline' crates/nucleation/src/bridge/mc_tick.rs` returns
 nothing. The lab guesses because nobody gave it the answer.
 
 Every symptom in this section follows from that. Wall-clock durations exist
@@ -292,8 +292,8 @@ every consumer slides the whole piston body a block backwards.
   which is vanilla's `progressO` reaching 1.0 on the landing tick.
 
 **Bridge**: `TickSimulation::moving_blocks_json()`, bindings regenerated — all
-five. Binding-level tests added to `tests/node_mc_tick_sim_test.mjs` (19/19)
-and `tests/python_mc_tick_sim_test.py`, including the invariant that
+five. Binding-level tests added to `crates/nucleation/tests/node_mc_tick_sim_test.mjs` (19/19)
+and `crates/nucleation/tests/python_mc_tick_sim_test.py`, including the invariant that
 `remains != null` exactly when a flight is a retracting source piston.
 
 **App**: `world.ts` lost the `moving_piston` regex, the `FACING` table and the
@@ -436,7 +436,7 @@ The real fix for the residual 40 ms (which is almost entirely the ~10% of
 parses that still miss).
 
 - Lives in **`../Schematic-Mesher`** (local clone present), pinned by git rev
-  in `Cargo.toml:177`.
+  in `crates/nucleation/Cargo.toml`.
 - Relevant: `src/atlas.rs` (`AtlasBuilder`, `TextureAtlas`), `src/mesh_output.rs`,
   and `set_atlas_max_size` already exists in `src/wasm.rs`.
 - Build the atlas from the **pack**, not the chunk's block set; emit it once
@@ -482,7 +482,7 @@ sustaining ~590 — against an engine ceiling of 11,100. Note that ~590 is
 Exists and works — **CLI only, not in the browser**.
 
 - `crates/mc-tick/src/timeline.rs` — data model, cycle detection
-- `crates/nucleation-cli/src/commands/animate.rs` -> `src/meshing/mod.rs`
+- `services/cli/src/commands/animate.rs` -> `crates/nucleation/src/meshing/mod.rs`
   `to_animated_glb`
 
 Gated behind `--features mesh`, which is why `animate --help` prints nothing
@@ -514,14 +514,14 @@ cargo build --features mc-tick --examples                 # NOT covered by the a
 cd apps/sim-lab-wasm && npm run build
 ```
 
-`--tests --lib` skips examples, which is how `examples/scenario_inspect.rs`
+`--tests --lib` skips examples, which is how `crates/nucleation/examples/scenario_inspect.rs`
 rotted unnoticed after its `#[path]` target became the `mc-test` crate. Run
 both.
 
 - **Vanilla parity is the product.** Never modify a test, fixture, expectation
   or benchmark assertion to make a change pass.
 - **No `Co-Authored-By` or generated-by trailers on commits.**
-- `tools/gametest/pack/data/nucleation/structure/cca32.snbt` and `cca64.snbt`
+- `minecraft/gametest/pack/data/nucleation/structure/cca32.snbt` and `cca64.snbt`
   are pinned deliberately: they record that *vanilla itself* gives the "wrong"
   answer on the 8-bit adder's upper bits. Not bugs to fix.
 

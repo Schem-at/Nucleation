@@ -1133,8 +1133,8 @@ console.log(out.get_block_count(), "blocks");
 
 The same logical methods exist across Python (`detect_structures`,
 `autostack_resize_1d`, `autostack_resize_2d`), FFI, and PHP — see
-[`autostack.md`](features/analysis.md). The Python/WASM/FFI trio is checked by
-`tools/check_api_parity.rs`.
+[`autostack.md`](features/analysis.md). All of them are generated from
+`crates/nucleation/src/bridge/`.
 
 ---
 

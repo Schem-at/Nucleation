@@ -5,6 +5,7 @@ is committed on `master`; the working tree is clean.
 
 **Spec:** `docs/superpowers/specs/2026-08-06-sim-lab-event-timeline-glb-export-design.md`
 **Plan (Stage 3b):** `docs/superpowers/plans/2026-08-08-timeline-strip-and-export.md`
+(Neither file was committed to this repository.)
 **Ledger** (per-task rulings, deferred minors, review outcomes):
 `.superpowers/sdd/2026-08-08-timeline-strip-and-export/progress.md` — git-ignored
 scratch, so read it before any `git clean -fdx`.

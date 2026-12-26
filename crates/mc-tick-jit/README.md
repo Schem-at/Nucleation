@@ -1,4 +1,32 @@
-# Compiling combinational and clocked redstone
+# mc-tick-jit
+
+**Compiles settled and single-clock redstone to native machine code with Cranelift.** It is the `CraneliftJIT` tier behind the [Minecraft server mods](../../minecraft/README.md#execution-tiers) and the `sim.compile_*` operations in the [MCP server](../../services/mcp/README.md).
+
+[Live wiring plans](#full-tick-simulation-with-local-wiring-plans) · [Clocked mode](#clocked-mode) · [Measurements](#measurements) · [MCP usage](#mcp-usage) · [How it works](#how-it-works)
+
+<p align="center">
+<img src="../../docs/media/typed-executor.png" width="760" alt="An 8-bit lamp bus driven to 42 and then to 178">
+<br><sub>The idea: treat a settled circuit as a function from input levers to output strengths. This picture is from the <a href="../../docs/features/redstone-simulation.md">typed circuit executor</a>, which works the same way without native code.</sub>
+</p>
+
+| | Tick by tick | Compiled |
+|---|---:|---:|
+| 264,794-block digit classifier, per image | 221.8 ms | 1.25 µs in batches of 32 |
+| 32-bit Kogge-Stone adder, live simulation | 75.1 ms | 52.8 ms with local wiring plans |
+
+The first row skips intermediate ticks, and the second keeps them all. [Measurements](#measurements) and the [live benchmark](benchmarks/live.md) have the method and limits.
+
+```mermaid
+flowchart LR
+  A["Settled mc-tick world"] --> B["Trace dust and power sources"]
+  B --> C["Signal graph: max, subtract, compare, invert"]
+  C --> D["Portable Rust evaluator"]
+  C --> E["Cranelift kernels: scalar or SIMD"]
+  D --> F["Signal strengths at each probe"]
+  E --> F
+```
+
+## Compiling combinational and clocked redstone
 
 The compiler works from a loaded mc-tick world. Use `Circuit` for final signal strengths on independent inputs and `Clocked` for a sequence of inputs on a single-clock register circuit. Both use the physical layout. MNIST needs no training weights, labels, or prediction table.
 
@@ -39,7 +67,7 @@ Bit zero is the first probe. Treat any nonzero hex digit as on. These cycles rea
 
 The model assumes stable data and long clock phases. It cannot predict clock skew, races, pulse widths, transient outputs or arbitrary oscillators. Use mc-tick for timing, data-controlled locks, unsupported components, and live block updates. The compiler does not prove a physical circuit will settle. Check the intended clock sequence in mc-tick before relying on compiled values.
 
-Run `cargo run --locked --release -p mc-tick-jit --example systems` from the repository root. This checks eight saved boards in `redstone-eda/showcase`. The two library cells get the same supported lever connections as their Python test harness. The remaining schematics are used as saved.
+Run `cargo run --locked --release -p mc-tick-jit --example systems` from the repository root. This checks eight saved boards in [`research/redstone-eda/showcase`](../../research/redstone-eda/showcase/). The two library cells get the same supported lever connections as their Python test harness. The remaining schematics are used as saved.
 
 ## Run the MNIST-NN benchmark
 
@@ -51,7 +79,7 @@ cargo test --locked --release -p mc-tick-jit
 cargo test --locked --release -p mc-tick-jit --no-default-features
 cargo run --locked --release -p mc-tick-jit --example mnist -- target/fixture 22 60000
 cargo build --locked --release -p nucleation-mcp --no-default-features --features redstone-jit,code-js,http
-python3 crates/mc-tick-jit/examples/stdio_mnist.py target/release/nucleation-mcp target/fixture redstone-eda/showcase
+python3 crates/mc-tick-jit/examples/stdio_mnist.py target/release/nucleation-mcp target/fixture research/redstone-eda/showcase
 ```
 
 The Python demo launches a private in-memory stdio server. It checks predictions for ten repeated examples, verifies that the first input remains unchanged, checks malformed requests, and tests handle invalidation. It does not connect to a running Studio server.

@@ -1,13 +1,77 @@
+<div align="center">
+
 # mc-tick
 
-A vanilla-accurate Minecraft tick engine. Load a build, run it the way the game
-would — tick by tick, in the game's own phase order, with pistons that push what
-vanilla pushes, comparators that read what vanilla reads, and entities that move
-the way vanilla moves them — then read the results as data.
+**A headless, vanilla-accurate Minecraft tick engine in Rust.**
+
+[See it run](#see-it-run) · [What it covers](#what-it-covers) · [Validation](#how-it-is-verified) · [Using it](#using-it) · [Documentation](#documentation-map) · [Native JIT](../mc-tick-jit/README.md)
+
+<img src="../../docs/media/mctick-sim.gif" width="760" alt="A 6x6 sliding piston door closing and reopening one game tick at a time, with a bar chart of blocks changed on each tick">
+
+<sub>A 6×6 sliding door from this crate's <a href="tests/corpus/litematics/6x6_sliding_door.litematic">test corpus</a>. Each step is one mc-tick game tick; the bars count blocks changed on that tick.</sub>
+
+</div>
+
+Load a build, run it the way the game would — tick by tick, in the game's own
+phase order, with pistons that push what vanilla pushes, comparators that read
+what vanilla reads, and entities that move the way vanilla moves them — then
+read the results as data.
 
 The engine is headless and self-contained: no window, no game, no rendering.
 Rendering a run is a separate nucleation feature that consumes this engine's
 output; see [the user manual](../../docs/features/tick-simulation.md).
+
+## See it run
+
+### Redstone and pistons
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="../../docs/media/tick-sim/quickstart.gif" alt="A button press extends a sticky piston, which pushes a stone block and pulls it back"></td>
+<td width="50%" align="center"><img src="../../docs/media/tick-sim/piston-shove.gif" alt="A sticky piston pushing a frozen fireball and leaving it displaced"></td>
+</tr>
+<tr>
+<td align="center"><sub>A button, a sticky piston and one stone</sub></td>
+<td align="center"><sub>Pistons displace entities by the exact vanilla distance</sub></td>
+</tr>
+</table>
+
+### Order inside a tick
+
+Every update is recorded in the order it was dispatched, so you can look inside a single tick.
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="../../docs/media/tick-sim/subtick-wave.gif" alt="Redstone updates sweeping a 13x13 dust field within one game tick"></td>
+<td width="50%" align="center"><img src="../../docs/media/tick-sim/subtick-heat.png" alt="The same dust field colored by how many updates each cell received"></td>
+</tr>
+<tr>
+<td align="center"><sub>One tick of dust updates, in dispatch order</sub></td>
+<td align="center"><sub>Updates per cell for the same press</sub></td>
+</tr>
+</table>
+
+### Items, fluids and entities
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="../../docs/media/tick-sim/items.gif" alt="A dropper throwing items that slide to rest"></td>
+<td width="33%" align="center"><img src="../../docs/media/tick-sim/water.gif" alt="Water spreading ring by ring in a stone basin"></td>
+<td width="33%" align="center"><img src="../../docs/media/tick-sim/hitbox.gif" alt="Three minecarts landing on a villager, in a boat, and through an armor stand"></td>
+</tr>
+<tr>
+<td align="center"><sub>Items</sub></td>
+<td align="center"><sub>Fluids</sub></td>
+<td align="center"><sub>Hitboxes</sub></td>
+</tr>
+</table>
+
+<p align="center">
+<img src="../../docs/media/tick-sim/entity-cast.png" width="860" alt="Minecarts, a blaze, a villager, an armor stand, a boat and fireballs">
+<br><sub>The entity types the engine models as machine parts.</sub>
+</p>
+
+The code for each scene is in the [user manual](../../docs/features/tick-simulation.md).
 
 ## What it covers
 
@@ -44,11 +108,16 @@ quietly wrong simulation is the one failure mode this tool does not permit.
 
 Behaviour is derived from the unobfuscated Minecraft server jar and validated
 against traces captured from the real game running headless
-(`minecraft/gametest/`). `cargo test -p mc-tick` replays those captures and diffs
+([`minecraft/gametest/`](../../minecraft/gametest/README.md)). `cargo test -p mc-tick` replays those captures and diffs
 the engine tick by tick; when the engine and a capture disagree, the capture
-wins. Builds can also carry their own tests — a `.litematic` with an embedded
-scenario descriptor is picked up by `cargo test -p nucleation --test embedded_cases` with no
-Rust naming it (see [`crates/nucleation/tests/scenarios/`](../nucleation/tests/scenarios/README.md)).
+wins. Builds can also carry their own tests: a `.litematic` with an embedded
+scenario descriptor runs under the `nucleation test` command with no Rust naming
+it (see the [descriptor format](tests/cases/README.md) and the
+[scenario builds](../nucleation/tests/scenarios/)).
+
+```text
+nucleation test crates/nucleation/tests/scenarios     # from the repository root
+```
 
 The flagship conformance target is the world-record 55-block 3x3 piston door —
 a machine made of NaN minecarts, frozen fireballs and a blaze used as an entity
@@ -67,8 +136,8 @@ with the renderer.
 workspace, but constructing a fully-wired `Simulation` takes several steps
 (state interning, behaviour registration, physics/fluid/rail tables, entity
 spawning, settle mode). The canonical setup is
-[`crates/mc-test/src/eval.rs`](../mc-test/src/eval.rs)'s `build_sim`, and the
-bridge (`crates/nucleation/src/bridge/mc_tick.rs` in the workspace root) shows the same wiring
+`build_sim` in [`crates/mc-test/src/eval.rs`](../mc-test/src/eval.rs), and the
+bridge ([`crates/nucleation/src/bridge/mc_tick.rs`](../nucleation/src/bridge/mc_tick.rs)) shows the same wiring
 behind the `TickSimulation` API. Small self-contained tools live in
 [`examples/`](examples/):
 

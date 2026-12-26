@@ -1,7 +1,7 @@
 # Bindings and languages
 
 Nucleation has one native Rust model and six generated foreign-language
-bindings. The annotations in `crates/nucleation/src/bridge/` define the shared API. Diplomat
+bindings. The annotations in `src/bridge/` define the shared API. Diplomat
 generates JavaScript/TypeScript, Python, Kotlin/JVM, PHP, C, and C++ from those
 definitions.
 
@@ -39,19 +39,19 @@ writes a Sponge schematic for the verifier.
 === "Python"
 
     ```python
-    --8<-- "crates/nucleation/examples/readme/bindings-and-languages/bindings.py:build"
+    --8<-- "examples/readme/bindings-and-languages/bindings.py:build"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "crates/nucleation/examples/readme/bindings-and-languages/bindings.mjs:build"
+    --8<-- "examples/readme/bindings-and-languages/bindings.mjs:build"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "crates/nucleation/examples/readme/bindings-and-languages/rust/src/main.rs:build"
+    --8<-- "examples/readme/bindings-and-languages/rust/src/main.rs:build"
     ```
 
 <figure markdown="span">
@@ -193,7 +193,7 @@ minimum construction calls are:
 The release workflow compiles and runs C, C++, PHP, JavaScript, and Python smoke
 programs against generated output. It separately assembles the JVM JAR, loads
 its bundled native library, and runs a Kotlin smoke program. The runnable
-sources live in [`crates/nucleation/examples/bridge_smoke`](https://github.com/Schem-at/Nucleation/tree/master/crates/nucleation/examples/bridge_smoke).
+sources live in [`examples/bridge_smoke`](https://github.com/Schem-at/Nucleation/tree/master/crates/nucleation/examples/bridge_smoke).
 
 ## Type information and lifecycle
 
@@ -214,7 +214,7 @@ diff distance of zero between all three exports, and regenerates the still,
 download, and 57-frame animation.
 
 ```bash
-./tools/docs/verify-bindings-docs.sh
+./tools/verify-bindings-docs.sh
 ```
 
 The full cross-language generator and smoke suite belongs to the release

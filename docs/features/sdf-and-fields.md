@@ -115,12 +115,12 @@ pipeline produces in a few dozen lines of code:
 
 <figure markdown="span">
   ![The Sunken Gyroid Sanctuary: a terraced limestone basin with fluted polar pillars, a twisted obsidian gyroid spire, mossy cliff caps, a glowing amethyst core, water pools, and hanging berry vines](../media/features/sdf-and-fields/sdf_sanctuary.png){ width="720" }
-  <figcaption><strong>The Sunken Gyroid Sanctuary</strong> (<a href="https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/sdf_sanctuary.rs"><code>crates/nucleation/examples/sdf_sanctuary.rs</code></a>) — 80,915 blocks compiled to 67 CSE instructions. Combines a <code>heightmap</code> basin, chamfer-unioned terraces, polar-repeated columns, a twisted <code>Field::expr</code> gyroid spire, 5 material tags with smooth seam dithering, a <code>FluidLayer</code> pool, and top/bottom <code>ScatterRule</code> foliage.</figcaption>
+  <figcaption><strong>The Sunken Gyroid Sanctuary</strong> (<a href="https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/sdf_sanctuary.rs"><code>examples/sdf_sanctuary.rs</code></a>) — 80,915 blocks compiled to 67 CSE instructions. Combines a <code>heightmap</code> basin, chamfer-unioned terraces, polar-repeated columns, a twisted <code>Field::expr</code> gyroid spire, 5 material tags with smooth seam dithering, a <code>FluidLayer</code> pool, and top/bottom <code>ScatterRule</code> foliage.</figcaption>
 </figure>
 
 <figure markdown="span">
   ![Power-8 Mandelbulb fractal rendered in Minecraft blocks with orbit-trap coloring from obsidian crevices through lapis and prismarine to sea-lantern gold tips](../media/features/sdf-and-fields/sdf_mandelbulb.png){ width="720" }
-  <figcaption><strong>Power-8 Mandelbulb + Orbit-Trap Coloring</strong> (<a href="https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/sdf_mandelbulb.rs"><code>crates/nucleation/examples/sdf_mandelbulb.rs</code></a>) — 148,566 blocks compiled to 8 CSE instructions. Written as two 18-line <code>Field::expr</code> programs (Hubbard-Douady distance estimator + spherical orbit-trap channel) driving an Oklab <code>ChannelGradient</code> across a dithered full-block palette.</figcaption>
+  <figcaption><strong>Power-8 Mandelbulb + Orbit-Trap Coloring</strong> (<a href="https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/sdf_mandelbulb.rs"><code>examples/sdf_mandelbulb.rs</code></a>) — 148,566 blocks compiled to 8 CSE instructions. Written as two 18-line <code>Field::expr</code> programs (Hubbard-Douady distance estimator + spherical orbit-trap channel) driving an Oklab <code>ChannelGradient</code> across a dithered full-block palette.</figcaption>
 </figure>
 
 ---
@@ -139,19 +139,19 @@ bounds inspection, material gradients, or serialization.
 === "Python"
 
     ```python
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.py:graph"
+    --8<-- "examples/readme/sdf-and-fields/sdf_fields.py:graph"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.mjs:graph"
+    --8<-- "examples/readme/sdf-and-fields/sdf_fields.mjs:graph"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/rust/src/main.rs:graph"
+    --8<-- "examples/readme/sdf-and-fields/rust/src/main.rs:graph"
     ```
 
 `to_shape()` bridges any bounded `Field` to `BuildingTool.fill`, and
@@ -160,19 +160,19 @@ bounds inspection, material gradients, or serialization.
 === "Python"
 
     ```python
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.py:build"
+    --8<-- "examples/readme/sdf-and-fields/sdf_fields.py:build"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.mjs:build"
+    --8<-- "examples/readme/sdf-and-fields/sdf_fields.mjs:build"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/rust/src/main.rs:build"
+    --8<-- "examples/readme/sdf-and-fields/rust/src/main.rs:build"
     ```
 
 All three bindings produce the exact same **3,175 blocks** in a `22 × 14 × 24`
@@ -191,19 +191,19 @@ versioned JSON round-trips from every binding:
 === "Python"
 
     ```python
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.py:inspect"
+    --8<-- "examples/readme/sdf-and-fields/sdf_fields.py:inspect"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.mjs:inspect"
+    --8<-- "examples/readme/sdf-and-fields/sdf_fields.mjs:inspect"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "crates/nucleation/examples/readme/sdf-and-fields/rust/src/main.rs:inspect"
+    --8<-- "examples/readme/sdf-and-fields/rust/src/main.rs:inspect"
     ```
 
 <figure markdown="span">
@@ -800,7 +800,7 @@ exact-diffs all three schematics, checks the 3,175-block count and `22 × 14 × 
 dimensions, exercises v2 JSON round-trips, and validates the generated media:
 
 ```bash
-./tools/docs/verify-sdf-fields-docs.sh
+./tools/verify-sdf-fields-docs.sh
 ```
 
 Continue with [Palettes and color](palettes-and-color.md) for palette presets,

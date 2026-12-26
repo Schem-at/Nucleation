@@ -6,6 +6,17 @@ diff, fingerprint, and generate schematics in Node or the browser.
 This package ships generated ESM bindings (with TypeScript typings) plus the WASM binary. It
 requires Node 18+ or a bundler; no native dependencies.
 
+<table>
+<tr>
+<td width="50%" align="center"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/gallery-gyroid.png" alt="A gyroid lattice in rainbow blocks"></td>
+<td width="50%" align="center"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/diff-engine.png" alt="A cottage before and after an edit, with the difference"></td>
+</tr>
+<tr>
+<td align="center"><sub>Procedural geometry</sub></td>
+<td align="center"><sub>Structural diffs</sub></td>
+</tr>
+</table>
+
 ## Install
 
 ```bash
