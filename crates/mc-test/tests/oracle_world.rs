@@ -195,36 +195,56 @@ fn mc_tick_strays_from_vanilla_only_as_the_ledger_says() {
 /// The point of the ledger: a plot with a known bug still catches the next one.
 #[test]
 fn a_second_regression_in_a_listed_plot_is_news() {
-    let (ledger, runs) = (ledger(), runs());
+    use mc_test::oracle_world::ledger::{Entry, Findings};
+
+    let runs = runs();
     let mut tried = 0;
     for (plot, audits) in runs.scan.plots.iter().zip(&runs.audits) {
         let run = &audits[0];
-        let listed = ledger.plots.contains_key(&run.key);
-        let Some(got) = run.outcome.capture().filter(|_| listed) else {
+        let Some(got) = run.outcome.capture() else {
             continue;
         };
-        // Lose one block that no known divergence mentions.
-        let mentioned = |at: &str| run.found.cells.iter().any(|span| span.at == at);
-        let mut broken = got.clone();
-        let cells = broken.initial.blocks.keys();
-        let at = cells
-            .into_iter()
-            .find(|at| !mentioned(at))
-            .expect("a cell")
-            .clone();
-        broken.initial.blocks.remove(&at);
+        let keys: Vec<String> = got.initial.blocks.keys().cloned().collect();
+        if keys.len() < 2 {
+            continue;
+        }
         let vanilla = runs.truth.of(plot).expect("recorded");
-        let mut found = run.found.clone();
-        found.cells = compare(vanilla, &broken).spans;
-        let new = ledger.judge(&run.key, &found).new;
+
+        // Synthesize a first known divergence on `first_at`, then break a
+        // second cell `second_at` and verify the ledger still catches it.
+        let (first_at, second_at) = (&keys[0], &keys[1]);
+        let mut first_broken = got.clone();
+        first_broken.initial.blocks.remove(first_at);
+        let first_cells = compare(vanilla, &first_broken).spans;
+        let mut synthetic = Ledger::default();
+        synthetic.plots.insert(
+            run.key.clone(),
+            Entry {
+                why: "synthetic known divergence".to_string(),
+                refused: None,
+                checks: Vec::new(),
+                cells: first_cells.iter().map(ToString::to_string).collect(),
+            },
+        );
+
+        let mut both_broken = first_broken;
+        both_broken.initial.blocks.remove(second_at);
+        let both_found = Findings {
+            cells: compare(vanilla, &both_broken).spans,
+            ..run.found.clone()
+        };
+        let new = synthetic.judge(&run.key, &both_found).new;
         assert!(
-            new.cells.iter().any(|span| span.at == at),
-            "{}: losing {at} went unnoticed",
+            new.cells.iter().any(|span| span.at == *second_at),
+            "{}: losing {second_at} went unnoticed",
             plot.spec.id
         );
         tried += 1;
+        if tried >= 30 {
+            break;
+        }
     }
-    assert!(tried >= 30, "only {tried} listed plots were tried");
+    assert!(tried >= 30, "only {tried} plots were tried");
 }
 
 /// Books hold no absolute coordinate that matters, so a plot and its chest can

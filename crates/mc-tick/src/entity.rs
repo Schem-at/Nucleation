@@ -954,15 +954,18 @@ pub(crate) fn water_in_box(
     bmax: [f64; 3],
     world: &dyn CollisionWorld,
 ) -> (f64, [f64; 3]) {
+    if !bmin.iter().all(|v| v.is_finite()) || !bmax.iter().all(|v| v.is_finite()) {
+        return (0.0, [0.0; 3]);
+    }
     let min = [bmin[0] + 0.001, bmin[1] + 0.001, bmin[2] + 0.001];
     let max = [bmax[0] - 0.001, bmax[1] - 0.001, bmax[2] - 0.001];
     let mut height = 0.0f64;
     let mut flow_sum = [0.0f64; 3];
     let water_at = |pos: Pos| world.water(pos);
     let solid_at = |pos: Pos| world.is_solid(pos);
-    for x in (min[0].floor() as i32)..=((max[0].ceil() as i32) - 1) {
-        for y in (min[1].floor() as i32)..=((max[1].ceil() as i32) - 1) {
-            for z in (min[2].floor() as i32)..=((max[2].ceil() as i32) - 1) {
+    for x in (min[0].floor() as i32)..=(max[0].ceil() as i32).saturating_sub(1) {
+        for y in (min[1].floor() as i32)..=(max[1].ceil() as i32).saturating_sub(1) {
+            for z in (min[2].floor() as i32)..=(max[2].ceil() as i32).saturating_sub(1) {
                 let cell = Pos::new(x, y, z);
                 let Some(kind) = world.water(cell) else {
                     continue;

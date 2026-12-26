@@ -406,6 +406,26 @@ impl ActiveJit {
             }
         }
     }
+
+    fn hand_over(&mut self, sim: &mut Simulation) {
+        match self {
+            Self::Pure(j) => {
+                j.sync_to_sim(sim);
+                for (ahead, pos, priority) in j.pending_ticks() {
+                    sim.schedule_tick(pos, ahead.saturating_sub(1), priority);
+                }
+            }
+            Self::PureCompact { graph, sync_cache } => {
+                graph.sync_to_sim_cached(sim, sync_cache);
+                for (ahead, pos, priority) in graph.pending_ticks() {
+                    sim.schedule_tick(pos, ahead.saturating_sub(1), priority);
+                }
+            }
+            Self::Hybrid(h) => {
+                h.hand_over(sim);
+            }
+        }
+    }
 }
 
 /// One accelerated region hosted inside a Minecraft Fabric server.
@@ -1958,8 +1978,11 @@ impl FabricRegionEngine {
     }
 
     fn drop_jit(&mut self) {
-        self.flush_jit_to_sim();
-        self.jit_graph = None;
+        if let Some(mut jit) = self.jit_graph.take() {
+            jit.hand_over(&mut self.sim);
+        }
+        self.jit_dirty = false;
+        self.jit_wires_deferred = false;
         self.jit_compile_attempted = false;
         self.sim.set_compiled_tick_suppressed(false);
     }

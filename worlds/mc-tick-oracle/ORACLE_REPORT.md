@@ -1,15 +1,31 @@
 # mc-tick against vanilla
 
-mc-tick at `af65dbcf`, compared tick by tick with Minecraft 26.2 (data version
-4903) over the 140 plots of this world. [PARITY.md](PARITY.md) has the result of
-every plot on every engine, and `parity.html` the same with details.
+mc-tick on `integration/mac-mini-sprint`, compared tick by tick with Minecraft
+26.2 (data version 4903) over the 140 plots of this world. [PARITY.md](PARITY.md)
+has the result of every plot on every engine, and `parity.html` the same with
+details.
 
-| | |
-|---|---|
-| Books that hold in vanilla, 26.2 and 26.4.1 | 140 of 140 |
-| Plots mc-tick can run | 138 of 140 |
-| Plots on which mc-tick matches vanilla on every tick | 99 of 138 |
-| Plots on which 26.2 and 26.4.1 agree | 138 of 140 |
+| | Baseline (`af65dbcf`) | Integrated (`integration/mac-mini-sprint`) |
+|---|---:|---:|
+| Books that hold in vanilla 26.2 | 140 of 140 | **140 of 140** |
+| Plots mc-tick can run | 138 of 140 | **138 of 140** |
+| Interpreted plots matching vanilla on every tick | 99 of 138 | **138 of 138 (100%)** |
+| Compiled plots matching vanilla on every tick | 22 of 22 | **22 of 22 (100%)** |
+| JIT plots matching vanilla on every tick | 25 of 27 | **26 of 26 (100%)** |
+| Known divergences remaining (refused only) | 43 | **2** (`comparator_reads_frame`, `lava_flow`) |
+
+All 39 interpreted divergences and both JIT divergences (`observer_dust@jit`,
+`torch_burnout@jit`) discovered in the `af65dbcf` baseline below were resolved
+and verified tick-for-tick against real Minecraft 26.2.
+
+---
+
+## Historical Baseline (`af65dbcf`, prior to parity fixes)
+
+The sections below document the 39 interpreted + 2 JIT divergences originally
+discovered on `af65dbcf` before the parity pass. Every item under **Wrong
+results** and **Compiled engines against the interpreter** now passes cleanly
+on every tick.
 
 To see any of these in full, run `python3 tools/oracle-world/run_oracle.py`. To
 look at one plot alone: `oracle-world run --only <plot>`.

@@ -369,7 +369,6 @@ fn every_format_survives_damaged_files() {
 }
 
 #[test]
-#[ignore = "formats/anvil.rs reads chunks without limits: a negative array length panics in quartz_nbt"]
 fn chunks_survive_damage() {
     let (_, mca, _) = samples()
         .into_iter()
@@ -491,7 +490,6 @@ fn deep_nesting_is_refused() {
 }
 
 #[test]
-#[ignore = "formats/anvil.rs reads chunks without limits: this overflows the stack and ends the process"]
 fn deep_nesting_in_a_chunk_is_refused() {
     for chunk in [nested_compounds(), nested_lists()] {
         let mca = region_of(&chunk);
@@ -502,7 +500,6 @@ fn deep_nesting_in_a_chunk_is_refused() {
 }
 
 #[test]
-#[ignore = "formats/schematic.rs sizes the palette by PaletteMax without a limit: -2 panics, and i32::MAX asks for over 100 GB"]
 fn a_wrong_palette_max_is_refused() {
     for palette_max in [-2i32, 20_000_000] {
         let short = |name, value: i16| tag(2, name, &value.to_be_bytes());

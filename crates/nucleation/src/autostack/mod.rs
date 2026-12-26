@@ -484,7 +484,8 @@ fn check_resize(grid: &Grid, periods: &[(Vec3, usize)]) -> Result<(), AutostackE
         .positions
         .iter()
         .fold(o, |m, p| [m[0].max(p.0), m[1].max(p.1), m[2].max(p.2)]);
-    let mut size: [i128; 3] = std::array::from_fn(|k| i128::from(end[k]) - i128::from(o[k]) + 1);
+    let extent: [i128; 3] = std::array::from_fn(|k| i128::from(end[k]) - i128::from(o[k]));
+    let mut size: [i128; 3] = std::array::from_fn(|k| extent[k] + 1);
     let mut copies = blocks;
     for &(v, units) in periods {
         if units == 0 {
@@ -494,15 +495,34 @@ fn check_resize(grid: &Grid, periods: &[(Vec3, usize)]) -> Result<(), AutostackE
         if n2 == 0 {
             return Err(AutostackError::NotPeriodic);
         }
-        if n2 * blocks > MAX_PHASE_WORK {
+        let max_span: i128 = v
+            .iter()
+            .zip(&extent)
+            .map(|(&c, &e)| i128::from(c).abs() * e)
+            .sum();
+        let offsets = if max_span < n2 { 1 } else { n2 };
+        if offsets.saturating_mul(blocks) > MAX_PHASE_WORK {
             return Err(AutostackError::TooLarge);
+        }
+        let extra = (units - 1) as i128;
+        if extra > 0 {
+            for &c in &v {
+                if i128::from(c).abs().saturating_mul(extra) > i128::from(i32::MAX) {
+                    return Err(AutostackError::BadUnits);
+                }
+            }
         }
         copies = copies.saturating_mul(units as i128);
         for (axis, &c) in size.iter_mut().zip(&v) {
-            *axis += i128::from(c).abs() * units as i128;
+            *axis += i128::from(c).abs() * extra;
         }
     }
     let limits = crate::formats::limits::DecodeLimits::default();
+    if periods.iter().any(|&(_, units)| units > 1)
+        && size.iter().any(|&axis| axis > limits.max_dimension as i128)
+    {
+        return Err(AutostackError::TooLarge);
+    }
     let volume = size
         .iter()
         .fold(1i128, |all, &axis| all.saturating_mul(axis));

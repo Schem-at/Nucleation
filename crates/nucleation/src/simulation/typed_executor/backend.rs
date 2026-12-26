@@ -219,6 +219,10 @@ pub struct McTickBackend {
     /// Strength reported by each interned state, filled on first use, so a
     /// read is a table lookup rather than a descriptor parse.
     strengths: Vec<Option<Strength>>,
+    /// Recent snapshots of `(pos, comparator_out)` while `sim.is_settled()`
+    /// holds without full quiescence (self-subtracting comparators that
+    /// alternate between positive strengths forever in vanilla).
+    settled_comp_hist: Vec<Vec<(mc_tick::Pos, u8)>>,
 }
 
 /// How the strength at a cell is found from its block state.
@@ -291,6 +295,7 @@ impl McTickBackend {
             per_flip_budget: 64,
             observe: HashMap::new(),
             strengths: Vec::new(),
+            settled_comp_hist: Vec::new(),
         })
     }
 
@@ -436,6 +441,47 @@ impl McTickBackend {
             Strength::Container => self.sim.inventory(p).map_or(0, |i| i.analog_signal()),
         }
     }
+
+    fn record_settled_tick(&mut self) {
+        if self.sim.is_settled() && !self.sim.is_quiescent() {
+            let outs = self.sim.comparator_outputs();
+            let mut snap: Vec<(mc_tick::Pos, u8)> = self
+                .sim
+                .pending_ticks()
+                .into_iter()
+                .map(|(_, pos)| (pos, outs.get(&pos).copied().unwrap_or(0)))
+                .collect();
+            snap.sort_by_key(|&(p, _)| (p.x, p.y, p.z));
+            snap.dedup();
+            self.settled_comp_hist.push(snap);
+            if self.settled_comp_hist.len() > 16 {
+                self.settled_comp_hist.remove(0);
+            }
+        } else {
+            self.settled_comp_hist.clear();
+        }
+    }
+
+    fn is_quiescent_or_comparator_cycle(&self) -> bool {
+        if self.sim.is_quiescent() {
+            return true;
+        }
+        if !self.sim.is_settled() {
+            return false;
+        }
+        let n = self.settled_comp_hist.len();
+        self.sim.tick_count() % 2 == 0
+            && (2..=8).any(|period| {
+                n >= period * 2
+                    && (0..period).all(|k| {
+                        self.settled_comp_hist[n - 1 - k]
+                            == self.settled_comp_hist[n - 1 - k - period]
+                    })
+                    && (1..period).any(|k| {
+                        self.settled_comp_hist[n - 1 - k] != self.settled_comp_hist[n - 1]
+                    })
+            })
+    }
 }
 
 #[cfg(feature = "mc-tick")]
@@ -449,6 +495,7 @@ impl SimBackend for McTickBackend {
                 nibbles.len()
             ));
         }
+        self.settled_comp_hist.clear();
         for (&pos, &nib) in positions.iter().zip(nibbles) {
             if self.operate(pos, nib)? {
                 if self.per_flip_budget > 0 {
@@ -462,21 +509,36 @@ impl SimBackend for McTickBackend {
     }
 
     fn settle(&mut self, budget: u32) -> bool {
-        let stop = self.sim.run_until_quiescent(u64::from(budget));
-        self.sim.refusal().is_none()
-            && (stop == mc_tick::StopReason::Quiescent || self.sim.is_quiescent())
+        self.settled_comp_hist.clear();
+        for _ in 0..budget {
+            if self.sim.refusal().is_some() {
+                return false;
+            }
+            if self.is_quiescent_or_comparator_cycle() {
+                return true;
+            }
+            self.sim.step();
+            self.record_settled_tick();
+        }
+        self.sim.refusal().is_none() && self.is_quiescent_or_comparator_cycle()
     }
 
     fn advance(&mut self, ticks: u32) -> Result<(), String> {
         match ticks {
-            1 => self.sim.step(),
-            n => self.sim.run(u64::from(n)),
+            1 => {
+                self.sim.step();
+                self.record_settled_tick();
+            }
+            n => {
+                self.settled_comp_hist.clear();
+                self.sim.run(u64::from(n));
+            }
         };
         self.check_running()
     }
 
     fn is_quiescent(&mut self) -> Option<bool> {
-        Some(self.sim.is_quiescent())
+        Some(self.is_quiescent_or_comparator_cycle())
     }
 
     fn tick_count(&self) -> Option<u64> {
@@ -490,6 +552,7 @@ impl SimBackend for McTickBackend {
 
     fn reset(&mut self) -> Result<(), String> {
         self.sim.restore(&self.initial);
+        self.settled_comp_hist.clear();
         Ok(())
     }
 

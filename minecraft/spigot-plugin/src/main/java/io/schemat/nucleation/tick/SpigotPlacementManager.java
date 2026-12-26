@@ -859,6 +859,9 @@ final class SpigotPlacementManager {
 
     /** Tells the player and returns true when plot protection covers part of {@code area}. */
     private static boolean isDenied(Player player, World world, IntBox area) {
+        if (plugin == null) {
+            return false;
+        }
         String reason = PlotSquaredHook.checkBoxAccess(player, world, area, plugin.getPluginConfig());
         if (reason == null) {
             return false;
@@ -948,7 +951,8 @@ final class SpigotPlacementManager {
     }
 
     private static Container containerAt(Block block) {
-        return SpigotRegionEngine.isContainerMaterial(block.getType())
+        Material type = block.getType();
+        return type != null && SpigotRegionEngine.isContainerMaterial(type)
                 && block.getState() instanceof Container container ? container : null;
     }
 
