@@ -1073,7 +1073,7 @@ fn voxel_distance_grid_parallel_edt_matches_exact_euclidean() {
 /// combining op, transform and leaf that graph specialization has to respect.
 fn random_field(rng: &mut impl FnMut(u32) -> u32, depth: u32) -> Field {
     use crate::sdf::Axis;
-    let mut size = |rng: &mut dyn FnMut(u32) -> u32| 2.0 + rng(120) as f32 * 0.1;
+    let size = |rng: &mut dyn FnMut(u32) -> u32| 2.0 + rng(120) as f32 * 0.1;
     if depth == 0 {
         let (a, b, c) = (size(rng), size(rng), size(rng));
         let leaf = match rng(19) {
