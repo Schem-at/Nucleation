@@ -52,8 +52,14 @@ pub struct Inventory {
     /// disabled empty slot is deliberately distinct from an occupied one: it
     /// contributes one to the crafter's comparator signal, but there is no item
     /// for a hopper underneath to extract.
+    ///
+    /// A lectern or chiseled bookshelf has no such slots and keeps its
+    /// comparator signal here instead; see [`Inventory::kept_signal`].
     pub blocked_slots: u16,
 }
+
+/// Slots of a chiseled bookshelf; no other container has six.
+pub(crate) const SHELF_SLOTS: u32 = 6;
 
 /// Vanilla default `maxStackSize` for items that do not stack to 64.
 ///
@@ -153,7 +159,14 @@ impl Inventory {
 
     /// Whether external insertion is forbidden for `slot`.
     pub fn slot_blocked(&self, slot: u8) -> bool {
-        slot < 16 && self.blocked_slots & (1 << slot) != 0
+        slot < 16 && self.slots != SHELF_SLOTS && self.blocked_slots & (1 << slot) != 0
+    }
+
+    /// The signal of a block that remembers more than its slots: how far a
+    /// lectern's book is open, or which slot of a chiseled bookshelf was
+    /// touched last (1 to 6, 0 for none).
+    pub fn kept_signal(&self) -> u8 {
+        self.blocked_slots.min(15) as u8
     }
 
     /// `CrafterBlockEntity.getRedstoneSignal`: one strength for each occupied

@@ -210,6 +210,8 @@ impl VanillaRules {
             }
             analog_kind[raw] = if let Some(&lvl) = self.state_analog.get(&id) {
                 lvl.min(15) + 1
+            } else if self.kept_signals.contains(&id) {
+                22
             } else if self.jukeboxes.contains(&id) {
                 20
             } else if self.crafters.contains(&id) {
@@ -1693,6 +1695,13 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
         if !self.moving_pistons.contains(&state) {
             return self.scaffold_supports.contains(&state);
         }
+        self.carried_floor(ctx, pos)
+    }
+}
+
+impl VanillaRules {
+    /// Whether a block in flight through `pos` has a whole top face there now.
+    fn carried_floor(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
         let Some(movement) = ctx.moves.iter().find(|m| m.resolve_on != u64::MAX && m.pos == pos) else { return false; };
         let Some(sweep) = movement.sweep else { return false; };
         let progress = (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
@@ -2048,12 +2057,26 @@ impl PowerSource for VanillaRules {
                             .map_or(0, |(strength, _)| strength),
                     );
                 }
+                22 => {
+                    return Some(
+                        inventories
+                            .get(&pos)
+                            .map_or(0, crate::inventory::Inventory::kept_signal),
+                    );
+                }
                 _ => {} // 18 (chest) and 21 (detector rail) fall through below.
             }
         }
         // State-derived reads first: a composter's level is its signal.
         if let Some(level) = self.state_analog.get(&state) {
             return Some(*level);
+        }
+        if self.kept_signals.contains(&state) {
+            return Some(
+                inventories
+                    .get(&pos)
+                    .map_or(0, crate::inventory::Inventory::kept_signal),
+            );
         }
         // JukeboxBlock.getAnalogOutputSignal depends on the disc, even
         // after playback ends. Ordinary container fullness does not apply.

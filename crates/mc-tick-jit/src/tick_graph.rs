@@ -1078,6 +1078,15 @@ impl TickGraph {
         {
             return Err(CompileError::DynamicEntities);
         }
+        if let Some((pos, _)) = sim
+            .world()
+            .iter_non_air()
+            .find(|&(pos, _)| sim.container_is_working(pos))
+        {
+            return Err(CompileError::UnsupportedComponent(format!(
+                "the container at {pos:?} is smelting or crafting"
+            )));
+        }
         extract_tick_graph(sim)
     }
 
@@ -5564,20 +5573,6 @@ impl<'a> Extractor<'a> {
     }
 }
 
-fn container_signal_at(sim: &Simulation, pos: Pos) -> Option<u8> {
-    if let Some(inv) = sim.inventory(pos) {
-        return Some(inv.analog_signal());
-    }
-    let sid = sim.world().get(pos);
-    let desc_str = sim.registry().descriptor(sid)?;
-    let desc = Descriptor::parse(desc_str);
-    let name = desc.name.strip_prefix("minecraft:").unwrap_or(&desc.name);
-    if name == "composter" {
-        return desc.get("level").and_then(|s| s.parse::<u8>().ok());
-    }
-    None
-}
-
 /// Intermediate mutable node used during constant folding and BFS reordering.
 struct RawNode {
     pos: Pos,
@@ -6528,7 +6523,7 @@ fn extract_tick_graph_with_exclusions(
                 let container_direct = if direct_bulb.is_some() {
                     None
                 } else {
-                    container_signal_at(sim, rear_pos)
+                    sim.analog_signal(rear_pos)
                 };
                 let through_pos = rear_pos.offset(facing);
                 if direct_bulb.is_none()
@@ -6545,7 +6540,7 @@ fn extract_tick_graph_with_exclusions(
                     && container_direct.is_none()
                     && ex.solid(rear_pos)
                 {
-                    container_signal_at(sim, through_pos)
+                    sim.analog_signal(through_pos)
                 } else {
                     None
                 };

@@ -454,6 +454,7 @@ impl TransitionCache {
             && s.pending_exited_minecarts.is_empty()
             && s.pending_exited_arrows.is_empty()
             && s.world.creaking_hearts.is_empty()
+            && s.world.working.is_empty()
             && s.world.jukebox_ticks.is_empty()
             && e.items.is_empty()
             && e.contents.is_empty()

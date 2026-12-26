@@ -657,6 +657,7 @@ impl HybridTickGraph {
         }
         for &cpos in &container_positions {
             if wide_halo.contains(&cpos)
+                || sim.container_is_working(cpos)
                 || ALL_DIRS
                     .iter()
                     .any(|&d| mover_positions.contains(&cpos.offset(d)))

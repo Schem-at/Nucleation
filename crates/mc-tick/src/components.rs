@@ -41,7 +41,7 @@ use crate::behaviour::{BlockBehaviour, TickCtx};
 use crate::pos::{Dir, Pos};
 use crate::schedule::TickPriority;
 use crate::state::StateId;
-use crate::world::World;
+use crate::world::{Working, World};
 
 /// Game ticks between a redstone torch seeing a change and acting on it.
 ///
@@ -1214,6 +1214,7 @@ impl<P: PowerSource> Hopper<P> {
             return self.eject_into_cart(ctx, pos, target);
         };
         let segments = &seg_arr[..seg_len];
+        let side = self.facing.opposite();
         if segments
             .iter()
             .all(|(seg, slots)| inventory_is_full(ctx, *seg, *slots))
@@ -1226,7 +1227,7 @@ impl<P: PowerSource> Hopper<P> {
             };
             for (seg, seg_slots) in segments {
                 if let Some(target_slot) =
-                    insert_one(ctx, &self.power, Some(pos), *seg, *seg_slots, &id)
+                    insert_one(ctx, &self.power, Some(pos), *seg, *seg_slots, side, &id)
                 {
                     let carried = ctx.take_slot_contents(pos, slot);
                     let remaining = count - 1;
@@ -1284,19 +1285,21 @@ impl<P: PowerSource> Hopper<P> {
                 .map(|s| s.slot)
                 .collect();
             occupied.sort_unstable();
+            if *seg_slots == FURNACE_SLOTS {
+                occupied.reverse();
+                occupied.retain(|slot| Furnace::gives(ctx, *seg, *slot));
+            }
             for slot in occupied {
                 if let Some((id, count)) = ctx.inventory_slot(*seg, slot) {
                     attempted.get_or_insert(*seg);
                     if let Some(target_slot) =
-                        insert_one(ctx, &self.power, None, pos, u32::from(HOPPER_SLOTS), &id)
+                        insert_one(ctx, &self.power, None, pos, u32::from(HOPPER_SLOTS), Dir::Up, &id)
                     {
                         let carried = ctx.take_slot_contents(*seg, slot);
                         let remaining = count - 1;
-                        ctx.set_inventory_slot(
-                            *seg,
-                            slot,
-                            (remaining > 0).then(|| (id, remaining)),
-                        );
+                        ctx.write_slot(*seg, slot, (remaining > 0).then(|| (id, remaining)));
+                        container_touched(ctx, *seg, *seg_slots, slot);
+                        ctx.poke_container_output(*seg);
                         if *seg_slots == 1 && Jukebox::is_at(ctx, *seg) {
                             Jukebox::take_record(ctx, *seg);
                         }
@@ -1353,7 +1356,7 @@ impl<P: PowerSource> Hopper<P> {
         for slot in 0..slots.min(255) as u8 {
             if let Some((id, count)) = ctx.cart_slot(cart, slot) {
                 if let Some(target_slot) =
-                    insert_one(ctx, &self.power, None, pos, u32::from(HOPPER_SLOTS), &id)
+                    insert_one(ctx, &self.power, None, pos, u32::from(HOPPER_SLOTS), Dir::Up, &id)
                 {
                     let carried = ctx.take_cart_slot_contents(cart, slot);
                     let remaining = count - 1;
@@ -1408,6 +1411,7 @@ impl<P: PowerSource> Hopper<P> {
                     None,
                     pos,
                     u32::from(HOPPER_SLOTS),
+                    Dir::Up,
                     &item_id,
                 ) else {
                     break;
@@ -1548,8 +1552,14 @@ fn insert_one<P: PowerSource>(
     source_hopper: Option<Pos>,
     target: Pos,
     target_slots: u32,
+    side: Dir,
     id: &str,
 ) -> Option<u8> {
+    match target_slots {
+        FURNACE_SLOTS => return Furnace::insert(ctx, target, side, id, power.max_stack_of(id)),
+        crate::inventory::SHELF_SLOTS => return insert_book(ctx, target, id),
+        _ => {}
+    }
     let target_was_empty = ctx
         .inventories
         .get(&target)
@@ -2062,10 +2072,11 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         }
         if !self.dispenser {
             let front = pos.offset(self.facing);
+            let side = self.facing.opposite();
             if let Some(segments) = self.power.container_segments(ctx.world, front) {
                 for (seg, seg_slots) in &segments {
                     if let Some(target_slot) =
-                        insert_one(ctx, &self.power, None, *seg, *seg_slots, &id)
+                        insert_one(ctx, &self.power, None, *seg, *seg_slots, side, &id)
                     {
                         let carried = ctx.take_slot_contents(pos, slot);
                         let remaining = count - 1;
@@ -2117,11 +2128,284 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
     }
 }
 
+/// Slots of a furnace: input, fuel, output. No other container has three.
+pub(crate) const FURNACE_SLOTS: u32 = 3;
+
+/// A furnace, blast furnace or smoker (`AbstractFurnaceBlockEntity`).
+///
+/// It keeps [`Working::Furnace`] timers only while it burns, cools or could
+/// light, so a furnace used as a comparator source costs nothing. Saved burn
+/// and cook times are not read: a furnace loaded mid-smelt starts that item
+/// again.
+pub struct Furnace {
+    /// The same furnace unlit and lit.
+    pub states: StatePair,
+}
+
+impl Furnace {
+    fn block(ctx: &TickCtx<'_>, pos: Pos) -> &'static str {
+        let state = ctx.states.descriptor(ctx.world.get(pos)).unwrap_or("");
+        match crate::state::block_name(state) {
+            "minecraft:blast_furnace" => "blast_furnace",
+            "minecraft:smoker" => "smoker",
+            _ => "furnace",
+        }
+    }
+
+    /// What the input slot becomes, if the output slot has room for it.
+    fn smelting(ctx: &TickCtx<'_>, pos: Pos) -> Option<((String, u8), i32)> {
+        let (input, _) = ctx.inventory_slot(pos, 0)?;
+        let (result, time) = crate::vanilla::recipes::smelt(Self::block(ctx, pos), &input)?;
+        let result = format!("minecraft:{result}");
+        let count = match ctx.inventory_slot(pos, 2) {
+            None => 1,
+            Some((held, count))
+                if held == result && count < crate::inventory::max_stack_size(&result) =>
+            {
+                count + 1
+            }
+            Some(_) => return None,
+        };
+        Some(((result, count), time))
+    }
+
+    /// Start ticking if there is something to do.
+    pub(crate) fn wake(ctx: &mut TickCtx<'_>, pos: Pos) {
+        if ctx.world.working.contains_key(&pos) {
+            return ctx.start_ticker(pos);
+        }
+        let Some((_, cook_time)) = Self::smelting(ctx, pos) else {
+            return;
+        };
+        let fuel = ctx.inventory_slot(pos, 1);
+        if fuel.is_some_and(|(id, _)| crate::vanilla::recipes::fuel_ticks(&id).is_some()) {
+            let timers = Working::Furnace {
+                lit: 0,
+                cooked: 0,
+                cook_time,
+            };
+            ctx.world.working.insert(pos, timers);
+            ctx.start_ticker(pos);
+        }
+    }
+
+    /// `setItem` on the input slot with another item: cooking starts over.
+    fn restart(ctx: &mut TickCtx<'_>, pos: Pos) {
+        let time = Self::smelting(ctx, pos).map_or(200, |(_, time)| time);
+        if let Some(Working::Furnace {
+            cooked, cook_time, ..
+        }) = ctx.world.working.get_mut(&pos)
+        {
+            (*cooked, *cook_time) = (0, time);
+        }
+    }
+
+    /// The top takes ingredients; the sides and the bottom take fuel.
+    fn insert(ctx: &mut TickCtx<'_>, pos: Pos, side: Dir, id: &str, limit: u8) -> Option<u8> {
+        let slot = u8::from(side != Dir::Up);
+        let held = ctx.inventory_slot(pos, slot);
+        if slot == 1 && crate::vanilla::recipes::fuel_ticks(id).is_none() {
+            let second_bucket = held.as_ref().is_some_and(|(held, _)| held == "minecraft:bucket");
+            if id != "minecraft:bucket" || second_bucket {
+                return None;
+            }
+        }
+        let (fresh, count) = match held {
+            None => (true, 1),
+            Some((held, count)) if held == id && count < limit => (false, count + 1),
+            Some(_) => return None,
+        };
+        ctx.write_slot(pos, slot, Some((id.to_string(), count)));
+        if slot == 0 && fresh {
+            Self::restart(ctx, pos);
+        }
+        Self::wake(ctx, pos);
+        ctx.poke_container_output(pos);
+        Some(slot)
+    }
+
+    /// Whether a hopper below may take `slot`: the output, or an empty bucket.
+    pub(crate) fn gives(ctx: &TickCtx<'_>, pos: Pos, slot: u8) -> bool {
+        let bucket = |(id, _): (String, u8)| {
+            matches!(id.as_str(), "minecraft:bucket" | "minecraft:water_bucket")
+        };
+        slot == 2 || slot == 1 && ctx.inventory_slot(pos, 1).is_some_and(bucket)
+    }
+}
+
+impl BlockBehaviour for Furnace {
+    /// `AbstractFurnaceBlockEntity.serverTick`.
+    fn on_block_entity_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        let Some(&Working::Furnace {
+            mut lit,
+            mut cooked,
+            mut cook_time,
+        }) = ctx.world.working.get(&pos)
+        else {
+            return;
+        };
+        let was_lit = lit > 0;
+        lit -= i32::from(was_lit);
+        let mut changed = false;
+        let input = ctx.inventory_slot(pos, 0);
+        let fuel = ctx.inventory_slot(pos, 1);
+        if lit == 0 && (input.is_none() || fuel.is_none()) {
+            cooked = (cooked - 2).clamp(0, cook_time);
+        } else if let Some((input, input_count)) = input {
+            if let Some((result, time)) = Self::smelting(ctx, pos) {
+                if let (0, Some((fuel, count))) = (lit, fuel) {
+                    let burns = crate::vanilla::recipes::fuel_ticks(&fuel).unwrap_or(0);
+                    lit = if time == 200 { burns } else { burns / 2 };
+                    if lit > 0 {
+                        let left = match count {
+                            1 if fuel == "minecraft:lava_bucket" => {
+                                Some(("minecraft:bucket".to_string(), 1))
+                            }
+                            1 => None,
+                            _ => Some((fuel, count - 1)),
+                        };
+                        ctx.write_slot(pos, 1, left);
+                        changed = true;
+                    }
+                }
+                cooked = if lit > 0 { cooked + 1 } else { 0 };
+                if lit > 0 && cooked == cook_time {
+                    (cooked, cook_time) = (0, time);
+                    ctx.write_slot(pos, 2, Some(result));
+                    let bucket = |(id, _): (String, u8)| id == "minecraft:bucket";
+                    if input == "minecraft:wet_sponge"
+                        && ctx.inventory_slot(pos, 1).is_some_and(bucket)
+                    {
+                        ctx.write_slot(pos, 1, Some(("minecraft:water_bucket".to_string(), 1)));
+                    }
+                    let left = (input_count > 1).then(|| (input, input_count - 1));
+                    ctx.write_slot(pos, 0, left);
+                    changed = true;
+                }
+            } else {
+                cooked = 0;
+            }
+        } else {
+            cooked = 0;
+        }
+        let timers = Working::Furnace {
+            lit,
+            cooked,
+            cook_time,
+        };
+        ctx.world.working.insert(pos, timers);
+        if was_lit != (lit > 0) {
+            changed = true;
+            ctx.set(pos, if lit > 0 { self.states.on } else { self.states.off });
+        }
+        if changed {
+            ctx.poke_container_output(pos);
+        }
+        if lit == 0 && cooked == 0 {
+            ctx.world.working.remove(&pos);
+            Self::wake(ctx, pos);
+        }
+    }
+
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        ctx.world.working.remove(&pos);
+    }
+
+    fn ticks_as_block_entity(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "furnace"
+    }
+}
+
+/// `text`, a chiseled bookshelf, holding a book in each slot set in `books`.
+pub(crate) fn bookshelf_with(text: &str, books: u8) -> String {
+    (0..crate::inventory::SHELF_SLOTS).fold(text.to_string(), |text, slot| {
+        let full = books & 1 << slot != 0;
+        let key = format!("slot_{slot}_occupied=");
+        text.replace(&format!("{key}{}", !full), &format!("{key}{full}"))
+    })
+}
+
+/// `ChiseledBookShelfBlockEntity.setItem`: books only, one to a slot.
+fn insert_book(ctx: &mut TickCtx<'_>, pos: Pos, id: &str) -> Option<u8> {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    if short != "book" && !matches!(short.strip_suffix("_book"), Some("written" | "enchanted" | "writable" | "knowledge")) {
+        return None;
+    }
+    let slots = 0..crate::inventory::SHELF_SLOTS as u8;
+    let slot = { slots }.find(|&slot| ctx.inventory_slot(pos, slot).is_none())?;
+    ctx.write_slot(pos, slot, Some((id.to_string(), 1)));
+    container_touched(ctx, pos, crate::inventory::SHELF_SLOTS, slot);
+    ctx.poke_container_output(pos);
+    Some(slot)
+}
+
+/// What a container does about a change to `slot`, before its comparators hear
+/// of it. Only furnaces and bookshelves do anything.
+fn container_touched(ctx: &mut TickCtx<'_>, pos: Pos, slots: u32, slot: u8) {
+    match slots {
+        FURNACE_SLOTS => Furnace::wake(ctx, pos),
+        // `updateState`: remember the slot, and show which ones are full.
+        crate::inventory::SHELF_SLOTS => {
+            let Some(inventory) = ctx.inventories.get_mut(&pos) else {
+                return;
+            };
+            inventory.slots = slots;
+            inventory.blocked_slots = u16::from(slot) + 1;
+            let books = inventory.stacks.iter().filter(|stack| stack.count > 0);
+            let books = books.fold(0, |books, stack| books | 1 << stack.slot);
+            ctx.world.bump_inv_gen_at(pos);
+            let now = ctx.states.descriptor(ctx.world.get(pos)).unwrap_or("");
+            if let Some(shown) = ctx.states.get(&bookshelf_with(now, books)) {
+                ctx.set(pos, shown);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Someone else rewrote a furnace's or bookshelf's contents; `before` is what
+/// it held. Does nothing until the block has its behaviour.
+pub(crate) fn contents_replaced(
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    before: &crate::inventory::Inventory,
+) {
+    let registered = ctx.behaviours.is_some_and(|table| table.get(ctx.world.get(pos)).is_some());
+    let Some(now) = ctx.inventories.get(&pos).filter(|_| registered) else {
+        return;
+    };
+    let (slots, kept) = (now.slots, now.blocked_slots);
+    let changed: Vec<u8> = (0..slots as u8)
+        .filter(|&slot| {
+            let item = |of: &crate::inventory::Inventory| {
+                let stack = of.stacks.iter().find(|s| s.slot == slot && s.count > 0);
+                stack.map(|stack| stack.id.clone())
+            };
+            item(before) != item(now)
+        })
+        .collect();
+    if slots == FURNACE_SLOTS {
+        if changed.contains(&0) {
+            Furnace::restart(ctx, pos);
+        }
+        Furnace::wake(ctx, pos);
+    } else if kept == before.blocked_slots {
+        for slot in changed {
+            container_touched(ctx, pos, slots, slot);
+        }
+    }
+}
+
 /// Delay in game ticks between a crafter's rising edge and crafting (`CrafterBlock.CRAFTING_TICK_DELAY`).
 pub const CRAFTER_DELAY: u64 = 4;
 
-/// Ticks the `crafting=true` visual/observer state remains lit after a craft (`CrafterBlockEntity`).
-pub const CRAFTER_CRAFTING_TICKS: u64 = 6;
+/// Block-entity ticks a crafter shows `crafting=true`, the first of them in the
+/// tick it crafts (`CrafterBlock.MAX_CRAFTING_TICKS`).
+pub const CRAFTER_CRAFTING_TICKS: u8 = 6;
 
 /// `minecraft:crafter` (`CrafterBlock`): 9-slot auto-crafter with disabled
 /// slots, slot-spreading insertion, 4-tick trigger delay, and container/entity
@@ -2139,72 +2423,6 @@ pub struct Crafter<P: PowerSource> {
     pub power: P,
 }
 
-fn match_crafter_recipe(grid: &[Option<&str>; 9]) -> Option<(&'static str, u8)> {
-    let mut non_empty = 0usize;
-    let mut first: Option<&str> = None;
-    let mut all_same = true;
-    for item in grid.iter().flatten() {
-        non_empty += 1;
-        match first {
-            None => first = Some(item),
-            Some(prev) if prev != *item => all_same = false,
-            _ => {}
-        }
-    }
-    let item = first?;
-    // 3x3 full-grid compacting recipes (9 identical items -> 1 block/ingot).
-    if non_empty == 9 && all_same {
-        return match item {
-            "minecraft:redstone" => Some(("minecraft:redstone_block", 1)),
-            "minecraft:iron_ingot" => Some(("minecraft:iron_block", 1)),
-            "minecraft:gold_ingot" => Some(("minecraft:gold_block", 1)),
-            "minecraft:diamond" => Some(("minecraft:diamond_block", 1)),
-            "minecraft:emerald" => Some(("minecraft:emerald_block", 1)),
-            "minecraft:coal" => Some(("minecraft:coal_block", 1)),
-            "minecraft:copper_ingot" => Some(("minecraft:copper_block", 1)),
-            "minecraft:lapis_lazuli" => Some(("minecraft:lapis_block", 1)),
-            "minecraft:slime_ball" => Some(("minecraft:slime_block", 1)),
-            "minecraft:wheat" => Some(("minecraft:hay_block", 1)),
-            "minecraft:bone_meal" => Some(("minecraft:bone_block", 1)),
-            "minecraft:dried_kelp" => Some(("minecraft:dried_kelp_block", 1)),
-            "minecraft:iron_nugget" => Some(("minecraft:iron_ingot", 1)),
-            "minecraft:gold_nugget" => Some(("minecraft:gold_ingot", 1)),
-            "minecraft:netherite_ingot" => Some(("minecraft:netherite_block", 1)),
-            "minecraft:raw_iron" => Some(("minecraft:raw_iron_block", 1)),
-            "minecraft:raw_gold" => Some(("minecraft:raw_gold_block", 1)),
-            "minecraft:raw_copper" => Some(("minecraft:raw_copper_block", 1)),
-            "minecraft:resin_clump" => Some(("minecraft:resin_block", 1)),
-            _ => None,
-        };
-    }
-    // 1-item shapeless uncompacting recipes (1 block/ingot -> 9 items).
-    if non_empty == 1 {
-        return match item {
-            "minecraft:redstone_block" => Some(("minecraft:redstone", 9)),
-            "minecraft:iron_block" => Some(("minecraft:iron_ingot", 9)),
-            "minecraft:gold_block" => Some(("minecraft:gold_ingot", 9)),
-            "minecraft:diamond_block" => Some(("minecraft:diamond", 9)),
-            "minecraft:emerald_block" => Some(("minecraft:emerald", 9)),
-            "minecraft:coal_block" => Some(("minecraft:coal", 9)),
-            "minecraft:copper_block" => Some(("minecraft:copper_ingot", 9)),
-            "minecraft:lapis_block" => Some(("minecraft:lapis_lazuli", 9)),
-            "minecraft:slime_block" => Some(("minecraft:slime_ball", 9)),
-            "minecraft:hay_block" => Some(("minecraft:wheat", 9)),
-            "minecraft:bone_block" => Some(("minecraft:bone_meal", 9)),
-            "minecraft:dried_kelp_block" => Some(("minecraft:dried_kelp", 9)),
-            "minecraft:iron_ingot" => Some(("minecraft:iron_nugget", 9)),
-            "minecraft:gold_ingot" => Some(("minecraft:gold_nugget", 9)),
-            "minecraft:netherite_block" => Some(("minecraft:netherite_ingot", 9)),
-            "minecraft:raw_iron_block" => Some(("minecraft:raw_iron", 9)),
-            "minecraft:raw_gold_block" => Some(("minecraft:raw_gold", 9)),
-            "minecraft:raw_copper_block" => Some(("minecraft:raw_copper", 9)),
-            "minecraft:resin_block" => Some(("minecraft:resin_clump", 9)),
-            _ => None,
-        };
-    }
-    None
-}
-
 impl<P: PowerSource> BlockBehaviour for Crafter<P> {
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
         let powered = self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
@@ -2217,67 +2435,68 @@ impl<P: PowerSource> BlockBehaviour for Crafter<P> {
     }
 
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        if self.crafting {
-            ctx.set_shape_only(pos, self.states[usize::from(self.triggered) * 2]);
-            return;
-        }
-        let mut owned: [Option<(String, u8)>; 9] = std::array::from_fn(|_| None);
-        for (slot, dst) in owned.iter_mut().enumerate() {
-            *dst = ctx.inventory_slot(pos, slot as u8);
-        }
-        let grid: [Option<&str>; 9] =
-            std::array::from_fn(|i| owned[i].as_ref().map(|(id, _)| id.as_str()));
-        let Some((out_id, out_count)) = match_crafter_recipe(&grid) else {
+        let grid: [Option<(String, u8)>; 9] =
+            std::array::from_fn(|slot| ctx.inventory_slot(pos, slot as u8));
+        let items = std::array::from_fn(|slot| grid[slot].as_ref().map(|(id, _)| id.as_str()));
+        let Some((made, count)) = crate::vanilla::recipes::craft(&items) else {
             return;
         };
-
-        // Enter crafting state for 6 ticks (cleared on falling edge or timer).
+        let left = CRAFTER_CRAFTING_TICKS;
+        ctx.world.working.insert(pos, Working::Crafter { left });
+        ctx.start_ticker(pos);
         ctx.set_shape_only(pos, self.states[usize::from(self.triggered) * 2 + 1]);
-        ctx.schedule(pos, CRAFTER_CRAFTING_TICKS, TickPriority::Normal);
-
-        // Consume 1 item from each occupied input slot.
-        for (slot, entry) in owned.into_iter().enumerate() {
-            if let Some((id, count)) = entry {
-                ctx.set_inventory_slot(
-                    pos,
-                    slot as u8,
-                    (count > 1).then_some((id, count - 1)),
-                );
-            }
-        }
 
         // Output into the container (or container cart) in front; eject leftovers.
         let front = pos.offset(self.front);
-        let mut remaining = out_count;
+        let mut remaining = count;
         if let Some(segments) = self.power.container_segments(ctx.world, front) {
-            while remaining > 0 {
-                let mut inserted = false;
-                for (seg, seg_slots) in &segments {
-                    if insert_one(ctx, &self.power, None, *seg, *seg_slots, out_id).is_some() {
-                        inserted = true;
-                        remaining -= 1;
-                        break;
-                    }
-                }
-                if !inserted {
-                    break;
-                }
+            let side = self.front.opposite();
+            while remaining > 0
+                && segments.iter().any(|&(seg, slots)| {
+                    insert_one(ctx, &self.power, None, seg, slots, side, &made).is_some()
+                })
+            {
+                remaining -= 1;
             }
         } else {
             let center = [front.x, front.y, front.z].map(|c| f64::from(c) + 0.5);
             if let Some(cart) = ctx.cart_container_at(center) {
-                while remaining > 0 {
-                    if cart_insert_one(ctx, &self.power, cart, out_id).is_some() {
-                        remaining -= 1;
-                    } else {
-                        break;
-                    }
+                while remaining > 0 && cart_insert_one(ctx, &self.power, cart, &made).is_some() {
+                    remaining -= 1;
                 }
             }
         }
-        for _ in 0..remaining {
-            spawn_dispensed_item(ctx, pos, self.front, out_id);
+        if remaining > 0 {
+            let thrown = spawn_dispensed_item(ctx, pos, self.front, &made);
+            let items = &mut ctx.item_entities.items;
+            if let Some(entity) = items.iter_mut().rfind(|entity| entity.id == thrown) {
+                entity.item.1 = remaining;
+            }
         }
+
+        // One of each ingredient, all in one `setChanged`.
+        for (slot, entry) in grid.into_iter().enumerate() {
+            if let Some((id, count)) = entry {
+                ctx.write_slot(pos, slot as u8, (count > 1).then_some((id, count - 1)));
+            }
+        }
+        ctx.poke_container_output(pos);
+    }
+
+    /// `CrafterBlockEntity.serverTick`: stop showing the craft.
+    fn on_block_entity_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        let Some(Working::Crafter { left }) = ctx.world.working.get_mut(&pos) else {
+            return;
+        };
+        *left -= 1;
+        if *left == 0 {
+            ctx.world.working.remove(&pos);
+            ctx.set(pos, self.states[usize::from(self.triggered) * 2]);
+        }
+    }
+
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        ctx.world.working.remove(&pos);
     }
 
     fn name(&self) -> &'static str {

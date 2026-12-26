@@ -253,7 +253,7 @@ impl Simulation {
         if self.tickers.is_empty() {
             return true;
         }
-        if !self.minecarts.is_empty() {
+        if !self.minecarts.is_empty() || !self.world.working.is_empty() {
             return false;
         }
         let mut any_moving_item = false;
@@ -1123,6 +1123,7 @@ impl Simulation {
             || !self.moves.is_empty()
             || self.random_ticks_matter()
             || !self.world.creaking_hearts.is_empty()
+            || !self.world.working.is_empty()
             || !self.item_entities.items.is_empty()
             || !self.tnts.is_empty()
             || !self.arrows.is_empty()
@@ -1733,7 +1734,7 @@ impl Simulation {
     }
 
     /// Run block hooks between ticks, with the behaviour table at hand.
-    fn at_boundary(&mut self, hooks: impl FnOnce(&crate::behaviour::BehaviourTable, &mut TickCtx<'_>)) {
+    pub(super) fn at_boundary(&mut self, hooks: impl FnOnce(&crate::behaviour::BehaviourTable, &mut TickCtx<'_>)) {
         // Field-disjoint borrows: `self.ctx()` would reborrow `behaviours`
         // mutably.
         let mut ctx = TickCtx {
@@ -2442,6 +2443,7 @@ impl Simulation {
                     && self.tickers_rest_gen == Some(be_gen)
                     && entities_quiet
                     && self.world.creaking_hearts.is_empty()
+                    && self.world.working.is_empty()
                     && self.item_entities.items.is_empty()
                     && self.tickers.iter().all(|p| {
                         self.hopper_state
@@ -2476,6 +2478,7 @@ impl Simulation {
                     && self.minecarts.is_empty()
                     && self.bodies.is_empty()
                     && self.world.creaking_hearts.is_empty()
+                    && self.world.working.is_empty()
                     && self.world.jukebox_ticks.is_empty();
                 let active = if use_hot_tickers {
                     let key = (self.world.inv_gen(), self.tickers.len());
@@ -2591,6 +2594,7 @@ impl Simulation {
                 }
                 if self.moves.is_empty()
                     && self.world.creaking_hearts.is_empty()
+                    && self.world.working.is_empty()
                     && self.item_entities.items.is_empty()
                     && entities_quiet
                     && (self.world.state_gen(), self.world.inv_gen(), self.entity_edit_gen)

@@ -126,6 +126,15 @@ pub const DEFAULT_GROWTH_LIMIT: u64 = 128_000_000;
 /// that to one reallocation per 16 blocks travelled.
 const GROWTH_STEP: i32 = 16;
 
+/// The timers of a container's block entity, in ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Working {
+    /// A furnace that burns, cooks or is about to.
+    Furnace { lit: i32, cooked: i32, cook_time: i32 },
+    /// A crafter that just crafted, and how long it still shows it.
+    Crafter { left: u8 },
+}
+
 /// The simulated region's blocks.
 #[derive(Clone)]
 pub struct World {
@@ -176,6 +185,8 @@ pub struct World {
     pub(crate) jukebox_ticks: std::collections::HashMap<Pos, u32, crate::pos::PosBuildHasher>,
     /// Linked entity id and cached comparator strength at each awake heart.
     pub(crate) creaking_hearts: std::collections::HashMap<Pos, (u32, u8), crate::pos::PosBuildHasher>,
+    /// Furnaces with something to do and crafters showing `crafting=true`.
+    pub(crate) working: std::collections::HashMap<Pos, Working, crate::pos::PosBuildHasher>,
     /// Ceiling on [`World::grow_to_include`]; see [`DEFAULT_GROWTH_LIMIT`].
     growth_limit: u64,
     /// Optional 256-cell dirty-page bitset (`1` bit per 256 flat `states` cells)
@@ -253,6 +264,7 @@ impl PartialEq for World {
             && self.layer_stride == other.layer_stride
             && self.jukebox_ticks == other.jukebox_ticks
             && self.creaking_hearts == other.creaking_hearts
+            && self.working == other.working
             && self.growth_limit == other.growth_limit
     }
 }
@@ -266,6 +278,7 @@ impl std::fmt::Debug for World {
             .field("size", &self.size).field("layer_stride", &self.layer_stride)
             .field("jukebox_ticks", &self.jukebox_ticks)
             .field("creaking_hearts", &self.creaking_hearts)
+            .field("working", &self.working)
             .field("growth_limit", &self.growth_limit).finish()
     }
 }
@@ -329,6 +342,7 @@ impl World {
             growth_limit: DEFAULT_GROWTH_LIMIT,
             jukebox_ticks: Default::default(),
             creaking_hearts: Default::default(),
+            working: Default::default(),
             dirty_pages: Vec::new(),
             dirty_full_rescan: false,
             dirty_comparators: Vec::new(),
@@ -2606,6 +2620,7 @@ impl World {
             && self.growth_limit == other.growth_limit
             && self.jukebox_ticks == other.jukebox_ticks
             && self.creaking_hearts == other.creaking_hearts
+            && self.working == other.working
             && self.states.len() == other.states.len()
             && self.states.iter().zip(&other.states)
                 .fold(0u16, |diff,(a,b)| diff | (a.raw() ^ b.raw())) == 0

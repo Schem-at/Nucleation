@@ -88,12 +88,6 @@ const INERT: &[&str] = &[
     "minecraft:player_wall_head",
     "minecraft:lightning_rod",
     "minecraft:tripwire_hook",
-    // Smelting is not modelled, but a furnace is comparator-readable and its
-    // slot count is carried in `container_slots`, so a stocked one still
-    // reads correctly.
-    "minecraft:furnace",
-    "minecraft:blast_furnace",
-    "minecraft:smoker",
 ];
 
 /// Register vanilla behaviour for every state currently in `registry`.
@@ -258,6 +252,10 @@ pub fn register_all_at(
             rules.shulker_boxes.push(*id);
         }
         let slots = slots_for(descriptor.name, is_shulker);
+        let number = |key: &str| -> u8 {
+            let value = descriptor.get(key).and_then(|v| v.parse().ok());
+            value.unwrap_or(0)
+        };
         match descriptor.name {
             n if CONSTANT_SOURCES.contains(&n) => {
                 rules.powered.push(*id);
@@ -278,6 +276,9 @@ pub fn register_all_at(
                 }
                 if n == "minecraft:jukebox" {
                     rules.jukeboxes.push(*id);
+                }
+                if n == "minecraft:chiseled_bookshelf" {
+                    rules.kept_signals.push(*id);
                 }
                 if matches!(n, "minecraft:chest" | "minecraft:trapped_chest") {
                     rules.lidded_chests.push(*id);
@@ -365,6 +366,24 @@ pub fn register_all_at(
             }
             _ if descriptor.bulb() => {
                 rules.state_analog.insert(*id, 15 * u8::from(descriptor.flag("lit")));
+            }
+            "minecraft:cake" => {
+                rules.state_analog.insert(*id, (7 - number("bites").min(7)) * 2);
+            }
+            n if n == "minecraft:candle_cake" || n.ends_with("_candle_cake") => {
+                rules.state_analog.insert(*id, 14);
+            }
+            "minecraft:respawn_anchor" => {
+                rules.state_analog.insert(*id, number("charges").min(4) * 15 / 4);
+            }
+            "minecraft:beehive" | "minecraft:bee_nest" => {
+                rules.state_analog.insert(*id, number("honey_level"));
+            }
+            "minecraft:end_portal_frame" => {
+                rules.state_analog.insert(*id, 15 * u8::from(descriptor.flag("eye")));
+            }
+            "minecraft:lectern" if descriptor.flag("has_book") => {
+                rules.kept_signals.push(*id);
             }
             "minecraft:composter" => {
                 let level = descriptor
@@ -1312,6 +1331,22 @@ pub fn register_all_at(
                     FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
                 );
             }
+            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
+                let lit = |value| registry.get(&descriptor.with("lit", value)).unwrap_or(*id);
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::Furnace {
+                        states: StatePair {
+                            off: lit("false"),
+                            on: lit("true"),
+                        },
+                    }),
+                    FLAG_NO_NEIGHBOR
+                        | FLAG_NO_SHAPE_UPDATE
+                        | FLAG_NON_TOPO_BOUNDARY
+                        | FLAG_HAS_ON_REMOVED,
+                );
+            }
             "minecraft:jukebox" => {
                 table.register_vanilla(
                     *id,
@@ -1388,7 +1423,7 @@ pub fn register_all_at(
                         states: [s0, s1, s2, s3],
                         power: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_NON_TOPO_BOUNDARY,
+                    FLAG_NO_SHAPE_UPDATE | FLAG_NON_TOPO_BOUNDARY | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:tnt" => {

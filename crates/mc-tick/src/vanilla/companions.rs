@@ -482,7 +482,14 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     descriptor.with("powered", "true"),
                 ]
             }
-            "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => {
+            "minecraft:chiseled_bookshelf" => (0..1u8 << crate::inventory::SHELF_SLOTS)
+                .map(|books| crate::components::bookshelf_with(text, books))
+                .collect(),
+            "minecraft:furnace"
+            | "minecraft:blast_furnace"
+            | "minecraft:smoker"
+            | "minecraft:redstone_torch"
+            | "minecraft:redstone_wall_torch" => {
                 vec![
                     descriptor.with("lit", "false"),
                     descriptor.with("lit", "true"),

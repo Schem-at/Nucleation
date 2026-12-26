@@ -1357,6 +1357,10 @@ impl Simulation {
                 }
                 found
             };
+            let furnace = matches!(
+                source,
+                Some("minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker")
+            );
             // First occupied source slot, in slot order.
             let source_stacks = match source_cart {
                 Some(other) => self.minecarts[other]
@@ -1369,7 +1373,13 @@ impl Simulation {
                 stacks
                     .iter()
                     .filter(|stack| stack.count > 0)
-                    .min_by_key(|stack| stack.slot)
+                    // A furnace gives its output, then empty buckets.
+                    .filter(|stack| match (furnace, stack.slot) {
+                        (true, 0) => false,
+                        (true, 1) => stack.id.ends_with("bucket"),
+                        _ => true,
+                    })
+                    .min_by_key(|stack| if furnace { 2 - stack.slot } else { stack.slot })
                     .map(|stack| (stack.slot, stack.id.clone(), stack.count))
             }) else {
                 continue;
@@ -1444,6 +1454,9 @@ impl Simulation {
                     source_slot,
                     (remaining > 0).then(|| (id.clone(), remaining)),
                 ),
+            }
+            if furnace {
+                crate::components::Furnace::wake(&mut ctx, above);
             }
             if source == Some("minecraft:jukebox") {
                 crate::components::Jukebox::take_record(&mut ctx, above);

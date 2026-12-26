@@ -2706,6 +2706,13 @@ impl<'a> TickCtx<'a> {
         }
     }
 
+    /// Have the block entity at `pos` tick, after those that already do.
+    pub(crate) fn start_ticker(&mut self, pos: Pos) {
+        if !self.tickers.contains(&pos) {
+            self.tickers.push(pos);
+        }
+    }
+
     /// The output strength a comparator at `pos` last emitted.
     pub fn stored_comparator_output(&self, pos: Pos) -> u8 {
         self.comparator_out.get(&pos).copied().unwrap_or(0)
@@ -3873,7 +3880,6 @@ impl BehaviourTable {
         )
     }
 
-    #[cfg(feature = "live-wire-plans")]
     pub(crate) fn vanilla_rules(&self) -> Option<std::sync::Arc<crate::vanilla::VanillaRules>> {
         for entry in self.entries.iter().flatten() {
             match entry {

@@ -434,10 +434,8 @@ pub(super) fn slots_for(name: &str, shulker: bool) -> Option<u32> {
         "minecraft:hopper" => Some(5),
         "minecraft:jukebox" => Some(1),
         "minecraft:dropper" | "minecraft:dispenser" | "minecraft:crafter" => Some(9),
-        // A furnace is comparator-readable, so it needs its slot count even
-        // though its smelting is not modelled — registering it inert without
-        // this would silently read every furnace as empty.
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => Some(3),
+        "minecraft:chiseled_bookshelf" => Some(6),
         _ => None,
     }
 }

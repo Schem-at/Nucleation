@@ -1160,7 +1160,21 @@ impl Simulation {
     ///
     /// Order matters and is preserved: it is vanilla's `tickBlockEntities`
     /// insertion order, which decides which of two hoppers moves first.
+    ///
+    /// A furnace only counts when it has something to smelt or a hopper beside
+    /// it that could change that; others join when their contents call for it.
     pub fn add_block_entity_ticker(&mut self, pos: Pos) {
+        let state = self.world.get(pos);
+        if self.behaviours.get(state).is_some_and(|b| b.name() == "furnace") {
+            self.at_boundary(|_, ctx| crate::components::Furnace::wake(ctx, pos));
+            let beside_hopper = crate::pos::UPDATE_ORDER.iter().any(|&dir| {
+                let beside = self.world.get(pos.offset(dir));
+                self.behaviours.get(beside).is_some_and(|b| b.name() == "hopper")
+            });
+            if !beside_hopper {
+                return;
+            }
+        }
         if !self.tickers.contains(&pos) {
             self.tickers.push(pos);
             self.hot_tickers_key = None;
@@ -1557,10 +1571,18 @@ impl Simulation {
     }
 
     /// Set the stored output signal of the comparator at `pos` (its
-    /// `OutputSignal` block-entity value).
+    /// `OutputSignal` block-entity value), or what the lectern there reads as.
     pub fn set_comparator_output(&mut self, pos: Pos, strength: u8) {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
+        let block = self.registry.descriptor(self.world.get(pos)).unwrap_or("");
+        if crate::state::block_name(block) == "minecraft:lectern" {
+            let mut book = crate::inventory::Inventory::empty(0);
+            book.blocked_slots = strength.into();
+            self.inventories.insert(pos, book);
+            self.world.bump_inv_gen();
+            return;
+        }
         self.comparator_out.insert(pos, strength);
         self.world.mark_dirty_comparator(pos);
         self.world.bump_gen();
@@ -1585,8 +1607,14 @@ impl Simulation {
             self.item_entities.egg_rng();
         }
         self.block_entities.insert(pos);
-        self.inventories.insert(pos, inventory);
+        let slots = inventory.slots;
+        let before = self.inventories.insert(pos, inventory);
         self.world.bump_inv_gen();
+        if matches!(slots, 3 | crate::inventory::SHELF_SLOTS) {
+            let before = before.unwrap_or_else(|| crate::inventory::Inventory::empty(slots));
+            self.at_boundary(|_, ctx| crate::components::contents_replaced(ctx, pos, &before));
+            self.propagate();
+        }
     }
 
     /// The container contents at `pos`, if any.
@@ -1597,6 +1625,20 @@ impl Simulation {
     /// All container inventories in the simulation.
     pub fn inventories(&self) -> &crate::inventory::InventoryMap {
         &self.inventories
+    }
+
+    /// What a comparator facing `pos` reads there (`getAnalogOutputSignal`), or
+    /// `None` for a block it reads as ordinary power.
+    pub fn analog_signal(&self, pos: Pos) -> Option<u8> {
+        use crate::components::PowerSource;
+        let rules = self.behaviours.vanilla_rules()?;
+        rules.analog_signal(&self.world, &self.inventories, &self.minecarts, pos)
+    }
+
+    /// Whether the container at `pos` changes by itself: a furnace with
+    /// something to do, or a crafter still showing its last craft.
+    pub fn container_is_working(&self, pos: Pos) -> bool {
+        self.world.working.contains_key(&pos)
     }
 
     /// Return to the state at construction, or at the last [`Simulation::mark_initial`].

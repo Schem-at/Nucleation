@@ -1,0 +1,1135 @@
+# Vanilla 26.2 recipes and fuels that take one kind of item, from the game's data.
+# craft SHAPE ITEM RESULT COUNT (shape xN: N of it anywhere), smelt ITEM RESULT [blast] [smoke], fuel ITEM TICKS
+craft 001/011/111 acacia_planks acacia_stairs 4
+craft 001/011/111 andesite andesite_stairs 4
+craft 001/011/111 bamboo_mosaic bamboo_mosaic_stairs 4
+craft 001/011/111 bamboo_planks bamboo_stairs 4
+craft 001/011/111 birch_planks birch_stairs 4
+craft 001/011/111 blackstone blackstone_stairs 4
+craft 001/011/111 bricks brick_stairs 4
+craft 001/011/111 cherry_planks cherry_stairs 4
+craft 001/011/111 chiseled_quartz_block quartz_stairs 4
+craft 001/011/111 chiseled_red_sandstone red_sandstone_stairs 4
+craft 001/011/111 chiseled_sandstone sandstone_stairs 4
+craft 001/011/111 cinnabar cinnabar_stairs 4
+craft 001/011/111 cinnabar_bricks cinnabar_brick_stairs 4
+craft 001/011/111 cobbled_deepslate cobbled_deepslate_stairs 4
+craft 001/011/111 cobblestone cobblestone_stairs 4
+craft 001/011/111 crimson_planks crimson_stairs 4
+craft 001/011/111 cut_copper cut_copper_stairs 4
+craft 001/011/111 cut_red_sandstone red_sandstone_stairs 4
+craft 001/011/111 cut_sandstone sandstone_stairs 4
+craft 001/011/111 dark_oak_planks dark_oak_stairs 4
+craft 001/011/111 dark_prismarine dark_prismarine_stairs 4
+craft 001/011/111 deepslate_bricks deepslate_brick_stairs 4
+craft 001/011/111 deepslate_tiles deepslate_tile_stairs 4
+craft 001/011/111 diorite diorite_stairs 4
+craft 001/011/111 end_stone_bricks end_stone_brick_stairs 4
+craft 001/011/111 exposed_cut_copper exposed_cut_copper_stairs 4
+craft 001/011/111 granite granite_stairs 4
+craft 001/011/111 jungle_planks jungle_stairs 4
+craft 001/011/111 mangrove_planks mangrove_stairs 4
+craft 001/011/111 mossy_cobblestone mossy_cobblestone_stairs 4
+craft 001/011/111 mossy_stone_bricks mossy_stone_brick_stairs 4
+craft 001/011/111 mud_bricks mud_brick_stairs 4
+craft 001/011/111 nether_bricks nether_brick_stairs 4
+craft 001/011/111 oak_planks oak_stairs 4
+craft 001/011/111 oxidized_cut_copper oxidized_cut_copper_stairs 4
+craft 001/011/111 pale_oak_planks pale_oak_stairs 4
+craft 001/011/111 polished_andesite polished_andesite_stairs 4
+craft 001/011/111 polished_blackstone polished_blackstone_stairs 4
+craft 001/011/111 polished_blackstone_bricks polished_blackstone_brick_stairs 4
+craft 001/011/111 polished_cinnabar polished_cinnabar_stairs 4
+craft 001/011/111 polished_deepslate polished_deepslate_stairs 4
+craft 001/011/111 polished_diorite polished_diorite_stairs 4
+craft 001/011/111 polished_granite polished_granite_stairs 4
+craft 001/011/111 polished_sulfur polished_sulfur_stairs 4
+craft 001/011/111 polished_tuff polished_tuff_stairs 4
+craft 001/011/111 prismarine prismarine_stairs 4
+craft 001/011/111 prismarine_bricks prismarine_brick_stairs 4
+craft 001/011/111 purpur_block purpur_stairs 4
+craft 001/011/111 purpur_pillar purpur_stairs 4
+craft 001/011/111 quartz_block quartz_stairs 4
+craft 001/011/111 quartz_pillar quartz_stairs 4
+craft 001/011/111 red_nether_bricks red_nether_brick_stairs 4
+craft 001/011/111 red_sandstone red_sandstone_stairs 4
+craft 001/011/111 resin_bricks resin_brick_stairs 4
+craft 001/011/111 sandstone sandstone_stairs 4
+craft 001/011/111 smooth_quartz smooth_quartz_stairs 4
+craft 001/011/111 smooth_red_sandstone smooth_red_sandstone_stairs 4
+craft 001/011/111 smooth_sandstone smooth_sandstone_stairs 4
+craft 001/011/111 spruce_planks spruce_stairs 4
+craft 001/011/111 stone stone_stairs 4
+craft 001/011/111 stone_bricks stone_brick_stairs 4
+craft 001/011/111 sulfur sulfur_stairs 4
+craft 001/011/111 sulfur_bricks sulfur_brick_stairs 4
+craft 001/011/111 tuff tuff_stairs 4
+craft 001/011/111 tuff_bricks tuff_brick_stairs 4
+craft 001/011/111 warped_planks warped_stairs 4
+craft 001/011/111 waxed_cut_copper waxed_cut_copper_stairs 4
+craft 001/011/111 waxed_exposed_cut_copper waxed_exposed_cut_copper_stairs 4
+craft 001/011/111 waxed_oxidized_cut_copper waxed_oxidized_cut_copper_stairs 4
+craft 001/011/111 waxed_weathered_cut_copper waxed_weathered_cut_copper_stairs 4
+craft 001/011/111 weathered_cut_copper weathered_cut_copper_stairs 4
+craft 001/111/101 armadillo_scute wolf_armor 1
+craft 01/10 iron_ingot shears 1
+craft 010/010 waxed_cut_copper_slab waxed_chiseled_copper 1
+craft 010/010 waxed_exposed_cut_copper_slab waxed_exposed_chiseled_copper 1
+craft 010/010 waxed_oxidized_cut_copper_slab waxed_oxidized_chiseled_copper 1
+craft 010/010 waxed_weathered_cut_copper_slab waxed_weathered_chiseled_copper 1
+craft 010/101/010 brick decorated_pot 1
+craft 010/101/010 copper_block copper_grate 4
+craft 010/101/010 exposed_copper exposed_copper_grate 4
+craft 010/101/010 oxidized_copper oxidized_copper_grate 4
+craft 010/101/010 waxed_copper_block waxed_copper_grate 4
+craft 010/101/010 waxed_exposed_copper waxed_exposed_copper_grate 4
+craft 010/101/010 waxed_oxidized_copper waxed_oxidized_copper_grate 4
+craft 010/101/010 waxed_weathered_copper waxed_weathered_copper_grate 4
+craft 010/101/010 weathered_copper weathered_copper_grate 4
+craft 011/011/100 string lead 2
+craft 1/1 acacia_planks stick 4
+craft 1/1 bamboo stick 1
+craft 1/1 bamboo_planks stick 4
+craft 1/1 bamboo_slab bamboo_mosaic 1
+craft 1/1 birch_planks stick 4
+craft 1/1 cherry_planks stick 4
+craft 1/1 cinnabar_slab chiseled_cinnabar 1
+craft 1/1 cobbled_deepslate_slab chiseled_deepslate 1
+craft 1/1 crimson_planks stick 4
+craft 1/1 cut_copper_slab chiseled_copper 1
+craft 1/1 dark_oak_planks stick 4
+craft 1/1 exposed_cut_copper_slab exposed_chiseled_copper 1
+craft 1/1 jungle_planks stick 4
+craft 1/1 mangrove_planks stick 4
+craft 1/1 nether_brick_slab chiseled_nether_bricks 1
+craft 1/1 oak_planks stick 4
+craft 1/1 oxidized_cut_copper_slab oxidized_chiseled_copper 1
+craft 1/1 pale_oak_planks stick 4
+craft 1/1 polished_blackstone_slab chiseled_polished_blackstone 1
+craft 1/1 purpur_slab purpur_pillar 1
+craft 1/1 quartz_block quartz_pillar 2
+craft 1/1 quartz_slab chiseled_quartz_block 1
+craft 1/1 red_sandstone_slab chiseled_red_sandstone 1
+craft 1/1 resin_brick_slab chiseled_resin_bricks 1
+craft 1/1 sandstone_slab chiseled_sandstone 1
+craft 1/1 spruce_planks stick 4
+craft 1/1 stone_brick_slab chiseled_stone_bricks 1
+craft 1/1 sulfur_slab chiseled_sulfur 1
+craft 1/1 tuff_brick_slab chiseled_tuff_bricks 1
+craft 1/1 tuff_slab chiseled_tuff 1
+craft 1/1 warped_planks stick 4
+craft 1/1 weathered_cut_copper_slab weathered_chiseled_copper 1
+craft 1/1/1 copper_ingot lightning_rod 1
+craft 10/01 iron_ingot shears 1
+craft 100/110/111 acacia_planks acacia_stairs 4
+craft 100/110/111 andesite andesite_stairs 4
+craft 100/110/111 bamboo_mosaic bamboo_mosaic_stairs 4
+craft 100/110/111 bamboo_planks bamboo_stairs 4
+craft 100/110/111 birch_planks birch_stairs 4
+craft 100/110/111 blackstone blackstone_stairs 4
+craft 100/110/111 bricks brick_stairs 4
+craft 100/110/111 cherry_planks cherry_stairs 4
+craft 100/110/111 chiseled_quartz_block quartz_stairs 4
+craft 100/110/111 chiseled_red_sandstone red_sandstone_stairs 4
+craft 100/110/111 chiseled_sandstone sandstone_stairs 4
+craft 100/110/111 cinnabar cinnabar_stairs 4
+craft 100/110/111 cinnabar_bricks cinnabar_brick_stairs 4
+craft 100/110/111 cobbled_deepslate cobbled_deepslate_stairs 4
+craft 100/110/111 cobblestone cobblestone_stairs 4
+craft 100/110/111 crimson_planks crimson_stairs 4
+craft 100/110/111 cut_copper cut_copper_stairs 4
+craft 100/110/111 cut_red_sandstone red_sandstone_stairs 4
+craft 100/110/111 cut_sandstone sandstone_stairs 4
+craft 100/110/111 dark_oak_planks dark_oak_stairs 4
+craft 100/110/111 dark_prismarine dark_prismarine_stairs 4
+craft 100/110/111 deepslate_bricks deepslate_brick_stairs 4
+craft 100/110/111 deepslate_tiles deepslate_tile_stairs 4
+craft 100/110/111 diorite diorite_stairs 4
+craft 100/110/111 end_stone_bricks end_stone_brick_stairs 4
+craft 100/110/111 exposed_cut_copper exposed_cut_copper_stairs 4
+craft 100/110/111 granite granite_stairs 4
+craft 100/110/111 jungle_planks jungle_stairs 4
+craft 100/110/111 mangrove_planks mangrove_stairs 4
+craft 100/110/111 mossy_cobblestone mossy_cobblestone_stairs 4
+craft 100/110/111 mossy_stone_bricks mossy_stone_brick_stairs 4
+craft 100/110/111 mud_bricks mud_brick_stairs 4
+craft 100/110/111 nether_bricks nether_brick_stairs 4
+craft 100/110/111 oak_planks oak_stairs 4
+craft 100/110/111 oxidized_cut_copper oxidized_cut_copper_stairs 4
+craft 100/110/111 pale_oak_planks pale_oak_stairs 4
+craft 100/110/111 polished_andesite polished_andesite_stairs 4
+craft 100/110/111 polished_blackstone polished_blackstone_stairs 4
+craft 100/110/111 polished_blackstone_bricks polished_blackstone_brick_stairs 4
+craft 100/110/111 polished_cinnabar polished_cinnabar_stairs 4
+craft 100/110/111 polished_deepslate polished_deepslate_stairs 4
+craft 100/110/111 polished_diorite polished_diorite_stairs 4
+craft 100/110/111 polished_granite polished_granite_stairs 4
+craft 100/110/111 polished_sulfur polished_sulfur_stairs 4
+craft 100/110/111 polished_tuff polished_tuff_stairs 4
+craft 100/110/111 prismarine prismarine_stairs 4
+craft 100/110/111 prismarine_bricks prismarine_brick_stairs 4
+craft 100/110/111 purpur_block purpur_stairs 4
+craft 100/110/111 purpur_pillar purpur_stairs 4
+craft 100/110/111 quartz_block quartz_stairs 4
+craft 100/110/111 quartz_pillar quartz_stairs 4
+craft 100/110/111 red_nether_bricks red_nether_brick_stairs 4
+craft 100/110/111 red_sandstone red_sandstone_stairs 4
+craft 100/110/111 resin_bricks resin_brick_stairs 4
+craft 100/110/111 sandstone sandstone_stairs 4
+craft 100/110/111 smooth_quartz smooth_quartz_stairs 4
+craft 100/110/111 smooth_red_sandstone smooth_red_sandstone_stairs 4
+craft 100/110/111 smooth_sandstone smooth_sandstone_stairs 4
+craft 100/110/111 spruce_planks spruce_stairs 4
+craft 100/110/111 stone stone_stairs 4
+craft 100/110/111 stone_bricks stone_brick_stairs 4
+craft 100/110/111 sulfur sulfur_stairs 4
+craft 100/110/111 sulfur_bricks sulfur_brick_stairs 4
+craft 100/110/111 tuff tuff_stairs 4
+craft 100/110/111 tuff_bricks tuff_brick_stairs 4
+craft 100/110/111 warped_planks warped_stairs 4
+craft 100/110/111 waxed_cut_copper waxed_cut_copper_stairs 4
+craft 100/110/111 waxed_exposed_cut_copper waxed_exposed_cut_copper_stairs 4
+craft 100/110/111 waxed_oxidized_cut_copper waxed_oxidized_cut_copper_stairs 4
+craft 100/110/111 waxed_weathered_cut_copper waxed_weathered_cut_copper_stairs 4
+craft 100/110/111 weathered_cut_copper weathered_cut_copper_stairs 4
+craft 100/111/101 armadillo_scute wolf_armor 1
+craft 101/010 acacia_planks bowl 4
+craft 101/010 bamboo_planks bowl 4
+craft 101/010 birch_planks bowl 4
+craft 101/010 brick flower_pot 1
+craft 101/010 cherry_planks bowl 4
+craft 101/010 crimson_planks bowl 4
+craft 101/010 dark_oak_planks bowl 4
+craft 101/010 glass glass_bottle 3
+craft 101/010 iron_ingot bucket 1
+craft 101/010 jungle_planks bowl 4
+craft 101/010 mangrove_planks bowl 4
+craft 101/010 oak_planks bowl 4
+craft 101/010 pale_oak_planks bowl 4
+craft 101/010 spruce_planks bowl 4
+craft 101/010 warped_planks bowl 4
+craft 101/101 copper_ingot copper_boots 1
+craft 101/101 diamond diamond_boots 1
+craft 101/101 gold_ingot golden_boots 1
+craft 101/101 iron_ingot iron_boots 1
+craft 101/101 leather leather_boots 1
+craft 101/101/111 acacia_slab composter 1
+craft 101/101/111 bamboo_slab composter 1
+craft 101/101/111 birch_slab composter 1
+craft 101/101/111 cherry_slab composter 1
+craft 101/101/111 crimson_slab composter 1
+craft 101/101/111 dark_oak_slab composter 1
+craft 101/101/111 iron_ingot cauldron 1
+craft 101/101/111 jungle_slab composter 1
+craft 101/101/111 mangrove_slab composter 1
+craft 101/101/111 oak_slab composter 1
+craft 101/101/111 pale_oak_slab composter 1
+craft 101/101/111 spruce_slab composter 1
+craft 101/101/111 warped_slab composter 1
+craft 101/111 acacia_planks acacia_boat 1
+craft 101/111 bamboo_planks bamboo_raft 1
+craft 101/111 birch_planks birch_boat 1
+craft 101/111 cherry_planks cherry_boat 1
+craft 101/111 dark_oak_planks dark_oak_boat 1
+craft 101/111 iron_ingot minecart 1
+craft 101/111 jungle_planks jungle_boat 1
+craft 101/111 mangrove_planks mangrove_boat 1
+craft 101/111 oak_planks oak_boat 1
+craft 101/111 pale_oak_planks pale_oak_boat 1
+craft 101/111 spruce_planks spruce_boat 1
+craft 101/111/101 leather leather_horse_armor 1
+craft 101/111/101 stick ladder 3
+craft 101/111/111 copper_ingot copper_chestplate 1
+craft 101/111/111 diamond diamond_chestplate 1
+craft 101/111/111 gold_ingot golden_chestplate 1
+craft 101/111/111 iron_ingot iron_chestplate 1
+craft 101/111/111 leather leather_chestplate 1
+craft 11 acacia_planks acacia_pressure_plate 1
+craft 11 bamboo_planks bamboo_pressure_plate 1
+craft 11 birch_planks birch_pressure_plate 1
+craft 11 black_wool black_carpet 3
+craft 11 blue_wool blue_carpet 3
+craft 11 brown_wool brown_carpet 3
+craft 11 cherry_planks cherry_pressure_plate 1
+craft 11 crimson_planks crimson_pressure_plate 1
+craft 11 cyan_wool cyan_carpet 3
+craft 11 dark_oak_planks dark_oak_pressure_plate 1
+craft 11 gold_ingot light_weighted_pressure_plate 1
+craft 11 gray_wool gray_carpet 3
+craft 11 green_wool green_carpet 3
+craft 11 iron_ingot heavy_weighted_pressure_plate 1
+craft 11 jungle_planks jungle_pressure_plate 1
+craft 11 light_blue_wool light_blue_carpet 3
+craft 11 light_gray_wool light_gray_carpet 3
+craft 11 lime_wool lime_carpet 3
+craft 11 magenta_wool magenta_carpet 3
+craft 11 mangrove_planks mangrove_pressure_plate 1
+craft 11 moss_block moss_carpet 3
+craft 11 oak_planks oak_pressure_plate 1
+craft 11 orange_wool orange_carpet 3
+craft 11 pale_moss_block pale_moss_carpet 3
+craft 11 pale_oak_planks pale_oak_pressure_plate 1
+craft 11 pink_wool pink_carpet 3
+craft 11 polished_blackstone polished_blackstone_pressure_plate 1
+craft 11 purple_wool purple_carpet 3
+craft 11 red_wool red_carpet 3
+craft 11 spruce_planks spruce_pressure_plate 1
+craft 11 stone stone_pressure_plate 1
+craft 11 warped_planks warped_pressure_plate 1
+craft 11 white_wool white_carpet 3
+craft 11 yellow_wool yellow_carpet 3
+craft 11/11 acacia_log acacia_wood 3
+craft 11/11 acacia_planks crafting_table 1
+craft 11/11 amethyst_shard amethyst_block 1
+craft 11/11 andesite polished_andesite 4
+craft 11/11 bamboo_planks crafting_table 1
+craft 11/11 basalt polished_basalt 4
+craft 11/11 birch_log birch_wood 3
+craft 11/11 birch_planks crafting_table 1
+craft 11/11 blackstone polished_blackstone 4
+craft 11/11 brick bricks 1
+craft 11/11 cherry_log cherry_wood 3
+craft 11/11 cherry_planks crafting_table 1
+craft 11/11 cinnabar polished_cinnabar 4
+craft 11/11 clay_ball clay 1
+craft 11/11 cobbled_deepslate polished_deepslate 4
+craft 11/11 copper_block cut_copper 4
+craft 11/11 copper_ingot copper_trapdoor 1
+craft 11/11 crimson_planks crafting_table 1
+craft 11/11 crimson_stem crimson_hyphae 3
+craft 11/11 dark_oak_log dark_oak_wood 3
+craft 11/11 dark_oak_planks crafting_table 1
+craft 11/11 deepslate_bricks deepslate_tiles 4
+craft 11/11 diorite polished_diorite 4
+craft 11/11 end_stone end_stone_bricks 4
+craft 11/11 exposed_copper exposed_cut_copper 4
+craft 11/11 glowstone_dust glowstone 1
+craft 11/11 granite polished_granite 4
+craft 11/11 honeycomb honeycomb_block 1
+craft 11/11 iron_ingot iron_trapdoor 1
+craft 11/11 jungle_log jungle_wood 3
+craft 11/11 jungle_planks crafting_table 1
+craft 11/11 magma_cream magma_block 1
+craft 11/11 mangrove_log mangrove_wood 3
+craft 11/11 mangrove_planks crafting_table 1
+craft 11/11 nether_brick nether_bricks 1
+craft 11/11 oak_log oak_wood 3
+craft 11/11 oak_planks crafting_table 1
+craft 11/11 oxidized_copper oxidized_cut_copper 4
+craft 11/11 packed_mud mud_bricks 4
+craft 11/11 pale_oak_log pale_oak_wood 3
+craft 11/11 pale_oak_planks crafting_table 1
+craft 11/11 pointed_dripstone dripstone_block 1
+craft 11/11 polished_blackstone polished_blackstone_bricks 4
+craft 11/11 polished_cinnabar cinnabar_bricks 4
+craft 11/11 polished_deepslate deepslate_bricks 4
+craft 11/11 polished_sulfur sulfur_bricks 4
+craft 11/11 polished_tuff tuff_bricks 4
+craft 11/11 popped_chorus_fruit purpur_block 4
+craft 11/11 prismarine_shard prismarine 1
+craft 11/11 quartz quartz_block 1
+craft 11/11 quartz_block quartz_bricks 4
+craft 11/11 rabbit_hide leather 1
+craft 11/11 red_sand red_sandstone 1
+craft 11/11 red_sandstone cut_red_sandstone 4
+craft 11/11 resin_brick resin_bricks 1
+craft 11/11 sand sandstone 1
+craft 11/11 sandstone cut_sandstone 4
+craft 11/11 snowball snow_block 1
+craft 11/11 spruce_log spruce_wood 3
+craft 11/11 spruce_planks crafting_table 1
+craft 11/11 stone stone_bricks 4
+craft 11/11 string white_wool 1
+craft 11/11 stripped_acacia_log stripped_acacia_wood 3
+craft 11/11 stripped_birch_log stripped_birch_wood 3
+craft 11/11 stripped_cherry_log stripped_cherry_wood 3
+craft 11/11 stripped_crimson_stem stripped_crimson_hyphae 3
+craft 11/11 stripped_dark_oak_log stripped_dark_oak_wood 3
+craft 11/11 stripped_jungle_log stripped_jungle_wood 3
+craft 11/11 stripped_mangrove_log stripped_mangrove_wood 3
+craft 11/11 stripped_oak_log stripped_oak_wood 3
+craft 11/11 stripped_pale_oak_log stripped_pale_oak_wood 3
+craft 11/11 stripped_spruce_log stripped_spruce_wood 3
+craft 11/11 stripped_warped_stem stripped_warped_hyphae 3
+craft 11/11 sulfur polished_sulfur 4
+craft 11/11 sulfur_spike sulfur 1
+craft 11/11 tuff polished_tuff 4
+craft 11/11 warped_planks crafting_table 1
+craft 11/11 warped_stem warped_hyphae 3
+craft 11/11 waxed_copper_block waxed_cut_copper 4
+craft 11/11 waxed_exposed_copper waxed_exposed_cut_copper 4
+craft 11/11 waxed_oxidized_copper waxed_oxidized_cut_copper 4
+craft 11/11 waxed_weathered_copper waxed_weathered_cut_copper 4
+craft 11/11 weathered_copper weathered_cut_copper 4
+craft 11/11/11 acacia_planks acacia_door 3
+craft 11/11/11 bamboo_planks bamboo_door 3
+craft 11/11/11 birch_planks birch_door 3
+craft 11/11/11 cherry_planks cherry_door 3
+craft 11/11/11 copper_ingot copper_door 3
+craft 11/11/11 crimson_planks crimson_door 3
+craft 11/11/11 dark_oak_planks dark_oak_door 3
+craft 11/11/11 iron_ingot iron_door 3
+craft 11/11/11 jungle_planks jungle_door 3
+craft 11/11/11 mangrove_planks mangrove_door 3
+craft 11/11/11 oak_planks oak_door 3
+craft 11/11/11 pale_oak_planks pale_oak_door 3
+craft 11/11/11 spruce_planks spruce_door 3
+craft 11/11/11 warped_planks warped_door 3
+craft 110/110/001 string lead 2
+craft 111 acacia_planks acacia_slab 6
+craft 111 andesite andesite_slab 6
+craft 111 bamboo_mosaic bamboo_mosaic_slab 6
+craft 111 bamboo_planks bamboo_slab 6
+craft 111 birch_planks birch_slab 6
+craft 111 blackstone blackstone_slab 6
+craft 111 bricks brick_slab 6
+craft 111 cherry_planks cherry_slab 6
+craft 111 chiseled_quartz_block quartz_slab 6
+craft 111 chiseled_red_sandstone red_sandstone_slab 6
+craft 111 chiseled_sandstone sandstone_slab 6
+craft 111 cinnabar cinnabar_slab 6
+craft 111 cinnabar_bricks cinnabar_brick_slab 6
+craft 111 cobbled_deepslate cobbled_deepslate_slab 6
+craft 111 cobblestone cobblestone_slab 6
+craft 111 crimson_planks crimson_slab 6
+craft 111 cut_copper cut_copper_slab 6
+craft 111 cut_red_sandstone cut_red_sandstone_slab 6
+craft 111 cut_sandstone cut_sandstone_slab 6
+craft 111 dark_oak_planks dark_oak_slab 6
+craft 111 dark_prismarine dark_prismarine_slab 6
+craft 111 deepslate_bricks deepslate_brick_slab 6
+craft 111 deepslate_tiles deepslate_tile_slab 6
+craft 111 diorite diorite_slab 6
+craft 111 end_stone_bricks end_stone_brick_slab 6
+craft 111 exposed_cut_copper exposed_cut_copper_slab 6
+craft 111 granite granite_slab 6
+craft 111 jungle_planks jungle_slab 6
+craft 111 mangrove_planks mangrove_slab 6
+craft 111 mossy_cobblestone mossy_cobblestone_slab 6
+craft 111 mossy_stone_bricks mossy_stone_brick_slab 6
+craft 111 mud_bricks mud_brick_slab 6
+craft 111 nether_bricks nether_brick_slab 6
+craft 111 oak_planks oak_slab 6
+craft 111 oxidized_cut_copper oxidized_cut_copper_slab 6
+craft 111 pale_oak_planks pale_oak_slab 6
+craft 111 polished_andesite polished_andesite_slab 6
+craft 111 polished_blackstone polished_blackstone_slab 6
+craft 111 polished_blackstone_bricks polished_blackstone_brick_slab 6
+craft 111 polished_cinnabar polished_cinnabar_slab 6
+craft 111 polished_deepslate polished_deepslate_slab 6
+craft 111 polished_diorite polished_diorite_slab 6
+craft 111 polished_granite polished_granite_slab 6
+craft 111 polished_sulfur polished_sulfur_slab 6
+craft 111 polished_tuff polished_tuff_slab 6
+craft 111 prismarine prismarine_slab 6
+craft 111 prismarine_bricks prismarine_brick_slab 6
+craft 111 purpur_block purpur_slab 6
+craft 111 purpur_pillar purpur_slab 6
+craft 111 quartz_block quartz_slab 6
+craft 111 quartz_pillar quartz_slab 6
+craft 111 red_nether_bricks red_nether_brick_slab 6
+craft 111 red_sandstone red_sandstone_slab 6
+craft 111 resin_bricks resin_brick_slab 6
+craft 111 sandstone sandstone_slab 6
+craft 111 smooth_quartz smooth_quartz_slab 6
+craft 111 smooth_red_sandstone smooth_red_sandstone_slab 6
+craft 111 smooth_sandstone smooth_sandstone_slab 6
+craft 111 smooth_stone smooth_stone_slab 6
+craft 111 snow_block snow 6
+craft 111 spruce_planks spruce_slab 6
+craft 111 stone stone_slab 6
+craft 111 stone_bricks stone_brick_slab 6
+craft 111 sugar_cane paper 3
+craft 111 sulfur sulfur_slab 6
+craft 111 sulfur_bricks sulfur_brick_slab 6
+craft 111 tuff tuff_slab 6
+craft 111 tuff_bricks tuff_brick_slab 6
+craft 111 warped_planks warped_slab 6
+craft 111 waxed_cut_copper waxed_cut_copper_slab 6
+craft 111 waxed_exposed_cut_copper waxed_exposed_cut_copper_slab 6
+craft 111 waxed_oxidized_cut_copper waxed_oxidized_cut_copper_slab 6
+craft 111 waxed_weathered_cut_copper waxed_weathered_cut_copper_slab 6
+craft 111 weathered_cut_copper weathered_cut_copper_slab 6
+craft 111 wheat bread 1
+craft 111/000/111 stripped_acacia_log acacia_shelf 6
+craft 111/000/111 stripped_bamboo_block bamboo_shelf 6
+craft 111/000/111 stripped_birch_log birch_shelf 6
+craft 111/000/111 stripped_cherry_log cherry_shelf 6
+craft 111/000/111 stripped_crimson_stem crimson_shelf 6
+craft 111/000/111 stripped_dark_oak_log dark_oak_shelf 6
+craft 111/000/111 stripped_jungle_log jungle_shelf 6
+craft 111/000/111 stripped_mangrove_log mangrove_shelf 6
+craft 111/000/111 stripped_oak_log oak_shelf 6
+craft 111/000/111 stripped_pale_oak_log pale_oak_shelf 6
+craft 111/000/111 stripped_spruce_log spruce_shelf 6
+craft 111/000/111 stripped_warped_stem warped_shelf 6
+craft 111/101 copper_ingot copper_helmet 1
+craft 111/101 diamond diamond_helmet 1
+craft 111/101 gold_ingot golden_helmet 1
+craft 111/101 iron_ingot iron_helmet 1
+craft 111/101 leather leather_helmet 1
+craft 111/101 turtle_scute turtle_helmet 1
+craft 111/101/101 copper_ingot copper_leggings 1
+craft 111/101/101 diamond diamond_leggings 1
+craft 111/101/101 gold_ingot golden_leggings 1
+craft 111/101/101 iron_ingot iron_leggings 1
+craft 111/101/101 leather leather_leggings 1
+craft 111/101/111 acacia_planks chest 1
+craft 111/101/111 bamboo_planks chest 1
+craft 111/101/111 birch_planks chest 1
+craft 111/101/111 blackstone furnace 1
+craft 111/101/111 cherry_planks chest 1
+craft 111/101/111 cobbled_deepslate furnace 1
+craft 111/101/111 cobblestone furnace 1
+craft 111/101/111 crimson_planks chest 1
+craft 111/101/111 dark_oak_planks chest 1
+craft 111/101/111 jungle_planks chest 1
+craft 111/101/111 mangrove_planks chest 1
+craft 111/101/111 oak_planks chest 1
+craft 111/101/111 pale_oak_planks chest 1
+craft 111/101/111 spruce_planks chest 1
+craft 111/101/111 warped_planks chest 1
+craft 111/111 acacia_planks acacia_trapdoor 2
+craft 111/111 andesite andesite_wall 6
+craft 111/111 bamboo_planks bamboo_trapdoor 2
+craft 111/111 birch_planks birch_trapdoor 2
+craft 111/111 black_stained_glass black_stained_glass_pane 16
+craft 111/111 blackstone blackstone_wall 6
+craft 111/111 blue_stained_glass blue_stained_glass_pane 16
+craft 111/111 bricks brick_wall 6
+craft 111/111 brown_stained_glass brown_stained_glass_pane 16
+craft 111/111 cherry_planks cherry_trapdoor 2
+craft 111/111 cinnabar cinnabar_wall 6
+craft 111/111 cinnabar_bricks cinnabar_brick_wall 6
+craft 111/111 cobbled_deepslate cobbled_deepslate_wall 6
+craft 111/111 cobblestone cobblestone_wall 6
+craft 111/111 copper_ingot copper_bars 16
+craft 111/111 crimson_planks crimson_trapdoor 2
+craft 111/111 cyan_stained_glass cyan_stained_glass_pane 16
+craft 111/111 dark_oak_planks dark_oak_trapdoor 2
+craft 111/111 deepslate_bricks deepslate_brick_wall 6
+craft 111/111 deepslate_tiles deepslate_tile_wall 6
+craft 111/111 diorite diorite_wall 6
+craft 111/111 end_stone_bricks end_stone_brick_wall 6
+craft 111/111 glass glass_pane 16
+craft 111/111 granite granite_wall 6
+craft 111/111 gray_stained_glass gray_stained_glass_pane 16
+craft 111/111 green_stained_glass green_stained_glass_pane 16
+craft 111/111 iron_ingot iron_bars 16
+craft 111/111 jungle_planks jungle_trapdoor 2
+craft 111/111 light_blue_stained_glass light_blue_stained_glass_pane 16
+craft 111/111 light_gray_stained_glass light_gray_stained_glass_pane 16
+craft 111/111 lime_stained_glass lime_stained_glass_pane 16
+craft 111/111 magenta_stained_glass magenta_stained_glass_pane 16
+craft 111/111 mangrove_planks mangrove_trapdoor 2
+craft 111/111 mossy_cobblestone mossy_cobblestone_wall 6
+craft 111/111 mossy_stone_bricks mossy_stone_brick_wall 6
+craft 111/111 mud_bricks mud_brick_wall 6
+craft 111/111 nether_bricks nether_brick_wall 6
+craft 111/111 oak_planks oak_trapdoor 2
+craft 111/111 orange_stained_glass orange_stained_glass_pane 16
+craft 111/111 pale_oak_planks pale_oak_trapdoor 2
+craft 111/111 pink_stained_glass pink_stained_glass_pane 16
+craft 111/111 polished_blackstone polished_blackstone_wall 6
+craft 111/111 polished_blackstone_bricks polished_blackstone_brick_wall 6
+craft 111/111 polished_cinnabar polished_cinnabar_wall 6
+craft 111/111 polished_deepslate polished_deepslate_wall 6
+craft 111/111 polished_sulfur polished_sulfur_wall 6
+craft 111/111 polished_tuff polished_tuff_wall 6
+craft 111/111 prismarine prismarine_wall 6
+craft 111/111 purple_stained_glass purple_stained_glass_pane 16
+craft 111/111 red_nether_bricks red_nether_brick_wall 6
+craft 111/111 red_sandstone red_sandstone_wall 6
+craft 111/111 red_stained_glass red_stained_glass_pane 16
+craft 111/111 resin_bricks resin_brick_wall 6
+craft 111/111 sandstone sandstone_wall 6
+craft 111/111 spruce_planks spruce_trapdoor 2
+craft 111/111 stone_bricks stone_brick_wall 6
+craft 111/111 sulfur sulfur_wall 6
+craft 111/111 sulfur_bricks sulfur_brick_wall 6
+craft 111/111 tuff tuff_wall 6
+craft 111/111 tuff_bricks tuff_brick_wall 6
+craft 111/111 warped_planks warped_trapdoor 2
+craft 111/111 white_stained_glass white_stained_glass_pane 16
+craft 111/111 yellow_stained_glass yellow_stained_glass_pane 16
+craft 111/111/111 bone_meal bone_block 1
+craft 111/111/111 coal coal_block 1
+craft 111/111/111 copper_ingot copper_block 1
+craft 111/111/111 copper_nugget copper_ingot 1
+craft 111/111/111 diamond diamond_block 1
+craft 111/111/111 dried_kelp dried_kelp_block 1
+craft 111/111/111 emerald emerald_block 1
+craft 111/111/111 gold_ingot gold_block 1
+craft 111/111/111 gold_nugget gold_ingot 1
+craft 111/111/111 iron_ingot iron_block 1
+craft 111/111/111 iron_nugget iron_ingot 1
+craft 111/111/111 lapis_lazuli lapis_block 1
+craft 111/111/111 netherite_ingot netherite_block 1
+craft 111/111/111 raw_copper raw_copper_block 1
+craft 111/111/111 raw_gold raw_gold_block 1
+craft 111/111/111 raw_iron raw_iron_block 1
+craft 111/111/111 redstone redstone_block 1
+craft 111/111/111 resin_clump resin_block 1
+craft 111/111/111 slime_ball slime_block 1
+craft x1 acacia_log acacia_planks 4
+craft x1 acacia_planks acacia_button 1
+craft x1 acacia_wood acacia_planks 4
+craft x1 allium magenta_dye 1
+craft x1 azure_bluet light_gray_dye 1
+craft x1 bamboo_block bamboo_planks 2
+craft x1 bamboo_planks bamboo_button 1
+craft x1 beetroot red_dye 1
+craft x1 birch_log birch_planks 4
+craft x1 birch_planks birch_button 1
+craft x1 birch_wood birch_planks 4
+craft x1 blaze_rod blaze_powder 2
+craft x1 blue_orchid light_blue_dye 1
+craft x1 bone bone_meal 3
+craft x1 bone_block bone_meal 9
+craft x1 bone_meal white_dye 1
+craft x1 breeze_rod wind_charge 4
+craft x1 cactus_flower pink_dye 1
+craft x1 cherry_log cherry_planks 4
+craft x1 cherry_planks cherry_button 1
+craft x1 cherry_wood cherry_planks 4
+craft x1 closed_eyeblossom gray_dye 1
+craft x1 coal_block coal 9
+craft x1 cocoa_beans brown_dye 1
+craft x1 copper_block copper_ingot 9
+craft x1 copper_ingot copper_nugget 9
+craft x1 cornflower blue_dye 1
+craft x1 crimson_hyphae crimson_planks 4
+craft x1 crimson_planks crimson_button 1
+craft x1 crimson_stem crimson_planks 4
+craft x1 dandelion yellow_dye 1
+craft x1 dark_oak_log dark_oak_planks 4
+craft x1 dark_oak_planks dark_oak_button 1
+craft x1 dark_oak_wood dark_oak_planks 4
+craft x1 diamond_block diamond 9
+craft x1 dried_kelp_block dried_kelp 9
+craft x1 emerald_block emerald 9
+craft x1 gold_block gold_ingot 9
+craft x1 gold_ingot gold_nugget 9
+craft x1 golden_dandelion yellow_dye 1
+craft x1 hay_block wheat 9
+craft x1 ink_sac black_dye 1
+craft x1 iron_block iron_ingot 9
+craft x1 iron_ingot iron_nugget 9
+craft x1 jungle_log jungle_planks 4
+craft x1 jungle_planks jungle_button 1
+craft x1 jungle_wood jungle_planks 4
+craft x1 lapis_block lapis_lazuli 9
+craft x1 lapis_lazuli blue_dye 1
+craft x1 lilac magenta_dye 2
+craft x1 lily_of_the_valley white_dye 1
+craft x1 mangrove_log mangrove_planks 4
+craft x1 mangrove_planks mangrove_button 1
+craft x1 mangrove_wood mangrove_planks 4
+craft x1 melon_slice melon_seeds 1
+craft x1 netherite_block netherite_ingot 9
+craft x1 oak_log oak_planks 4
+craft x1 oak_planks oak_button 1
+craft x1 oak_wood oak_planks 4
+craft x1 open_eyeblossom orange_dye 1
+craft x1 orange_tulip orange_dye 1
+craft x1 oxeye_daisy light_gray_dye 1
+craft x1 pale_oak_log pale_oak_planks 4
+craft x1 pale_oak_planks pale_oak_button 1
+craft x1 pale_oak_wood pale_oak_planks 4
+craft x1 peony pink_dye 2
+craft x1 pink_petals pink_dye 1
+craft x1 pink_tulip pink_dye 1
+craft x1 pitcher_plant cyan_dye 2
+craft x1 polished_blackstone polished_blackstone_button 1
+craft x1 poppy red_dye 1
+craft x1 pumpkin pumpkin_seeds 4
+craft x1 raw_copper_block raw_copper 9
+craft x1 raw_gold_block raw_gold 9
+craft x1 raw_iron_block raw_iron 9
+craft x1 red_tulip red_dye 1
+craft x1 redstone_block redstone 9
+craft x1 resin_block resin_clump 9
+craft x1 rose_bush red_dye 2
+craft x1 slime_block slime_ball 9
+craft x1 spruce_log spruce_planks 4
+craft x1 spruce_planks spruce_button 1
+craft x1 spruce_wood spruce_planks 4
+craft x1 stone stone_button 1
+craft x1 stripped_acacia_log acacia_planks 4
+craft x1 stripped_acacia_wood acacia_planks 4
+craft x1 stripped_bamboo_block bamboo_planks 2
+craft x1 stripped_birch_log birch_planks 4
+craft x1 stripped_birch_wood birch_planks 4
+craft x1 stripped_cherry_log cherry_planks 4
+craft x1 stripped_cherry_wood cherry_planks 4
+craft x1 stripped_crimson_hyphae crimson_planks 4
+craft x1 stripped_crimson_stem crimson_planks 4
+craft x1 stripped_dark_oak_log dark_oak_planks 4
+craft x1 stripped_dark_oak_wood dark_oak_planks 4
+craft x1 stripped_jungle_log jungle_planks 4
+craft x1 stripped_jungle_wood jungle_planks 4
+craft x1 stripped_mangrove_log mangrove_planks 4
+craft x1 stripped_mangrove_wood mangrove_planks 4
+craft x1 stripped_oak_log oak_planks 4
+craft x1 stripped_oak_wood oak_planks 4
+craft x1 stripped_pale_oak_log pale_oak_planks 4
+craft x1 stripped_pale_oak_wood pale_oak_planks 4
+craft x1 stripped_spruce_log spruce_planks 4
+craft x1 stripped_spruce_wood spruce_planks 4
+craft x1 stripped_warped_hyphae warped_planks 4
+craft x1 stripped_warped_stem warped_planks 4
+craft x1 sugar_cane sugar 1
+craft x1 sunflower yellow_dye 2
+craft x1 torchflower orange_dye 1
+craft x1 warped_hyphae warped_planks 4
+craft x1 warped_planks warped_button 1
+craft x1 warped_stem warped_planks 4
+craft x1 waxed_copper_block copper_ingot 9
+craft x1 white_tulip light_gray_dye 1
+craft x1 wildflowers yellow_dye 1
+craft x1 wither_rose black_dye 1
+craft x9 bamboo bamboo_block 1
+craft x9 disc_fragment_5 music_disc_5 1
+craft x9 ice packed_ice 1
+craft x9 melon_slice melon 1
+craft x9 nether_wart nether_wart_block 1
+craft x9 packed_ice blue_ice 1
+craft x9 prismarine_shard prismarine_bricks 1
+craft x9 sulfur potent_sulfur 1
+craft x9 wheat hay_block 1
+smelt acacia_leaves leaf_litter
+smelt acacia_log charcoal
+smelt acacia_wood charcoal
+smelt ancient_debris netherite_scrap blast
+smelt azalea_leaves leaf_litter
+smelt basalt smooth_basalt
+smelt beef cooked_beef smoke
+smelt birch_leaves leaf_litter
+smelt birch_log charcoal
+smelt birch_wood charcoal
+smelt black_terracotta black_glazed_terracotta
+smelt blue_terracotta blue_glazed_terracotta
+smelt brown_terracotta brown_glazed_terracotta
+smelt cactus green_dye
+smelt chainmail_boots iron_nugget blast
+smelt chainmail_chestplate iron_nugget blast
+smelt chainmail_helmet iron_nugget blast
+smelt chainmail_leggings iron_nugget blast
+smelt cherry_leaves leaf_litter
+smelt cherry_log charcoal
+smelt cherry_wood charcoal
+smelt chicken cooked_chicken smoke
+smelt chorus_fruit popped_chorus_fruit
+smelt clay terracotta
+smelt clay_ball brick
+smelt coal_ore coal blast
+smelt cobbled_deepslate deepslate
+smelt cobblestone stone
+smelt cod cooked_cod smoke
+smelt copper_axe copper_nugget blast
+smelt copper_boots copper_nugget blast
+smelt copper_chestplate copper_nugget blast
+smelt copper_helmet copper_nugget blast
+smelt copper_hoe copper_nugget blast
+smelt copper_horse_armor copper_nugget blast
+smelt copper_leggings copper_nugget blast
+smelt copper_nautilus_armor copper_nugget blast
+smelt copper_ore copper_ingot blast
+smelt copper_pickaxe copper_nugget blast
+smelt copper_shovel copper_nugget blast
+smelt copper_spear copper_nugget blast
+smelt copper_sword copper_nugget blast
+smelt cyan_terracotta cyan_glazed_terracotta
+smelt dark_oak_leaves leaf_litter
+smelt dark_oak_log charcoal
+smelt dark_oak_wood charcoal
+smelt deepslate_bricks cracked_deepslate_bricks
+smelt deepslate_coal_ore coal blast
+smelt deepslate_copper_ore copper_ingot blast
+smelt deepslate_diamond_ore diamond blast
+smelt deepslate_emerald_ore emerald blast
+smelt deepslate_gold_ore gold_ingot blast
+smelt deepslate_iron_ore iron_ingot blast
+smelt deepslate_lapis_ore lapis_lazuli blast
+smelt deepslate_redstone_ore redstone blast
+smelt deepslate_tiles cracked_deepslate_tiles
+smelt diamond_ore diamond blast
+smelt emerald_ore emerald blast
+smelt flowering_azalea_leaves leaf_litter
+smelt gold_ore gold_ingot blast
+smelt golden_axe gold_nugget blast
+smelt golden_boots gold_nugget blast
+smelt golden_chestplate gold_nugget blast
+smelt golden_helmet gold_nugget blast
+smelt golden_hoe gold_nugget blast
+smelt golden_horse_armor gold_nugget blast
+smelt golden_leggings gold_nugget blast
+smelt golden_nautilus_armor gold_nugget blast
+smelt golden_pickaxe gold_nugget blast
+smelt golden_shovel gold_nugget blast
+smelt golden_spear gold_nugget blast
+smelt golden_sword gold_nugget blast
+smelt gray_terracotta gray_glazed_terracotta
+smelt green_terracotta green_glazed_terracotta
+smelt iron_axe iron_nugget blast
+smelt iron_boots iron_nugget blast
+smelt iron_chestplate iron_nugget blast
+smelt iron_helmet iron_nugget blast
+smelt iron_hoe iron_nugget blast
+smelt iron_horse_armor iron_nugget blast
+smelt iron_leggings iron_nugget blast
+smelt iron_nautilus_armor iron_nugget blast
+smelt iron_ore iron_ingot blast
+smelt iron_pickaxe iron_nugget blast
+smelt iron_shovel iron_nugget blast
+smelt iron_spear iron_nugget blast
+smelt iron_sword iron_nugget blast
+smelt jungle_leaves leaf_litter
+smelt jungle_log charcoal
+smelt jungle_wood charcoal
+smelt kelp dried_kelp smoke
+smelt lapis_ore lapis_lazuli blast
+smelt light_blue_terracotta light_blue_glazed_terracotta
+smelt light_gray_terracotta light_gray_glazed_terracotta
+smelt lime_terracotta lime_glazed_terracotta
+smelt magenta_terracotta magenta_glazed_terracotta
+smelt mangrove_leaves leaf_litter
+smelt mangrove_log charcoal
+smelt mangrove_wood charcoal
+smelt mutton cooked_mutton smoke
+smelt nether_bricks cracked_nether_bricks
+smelt nether_gold_ore gold_ingot blast
+smelt nether_quartz_ore quartz blast
+smelt netherrack nether_brick
+smelt oak_leaves leaf_litter
+smelt oak_log charcoal
+smelt oak_wood charcoal
+smelt orange_terracotta orange_glazed_terracotta
+smelt pale_oak_leaves leaf_litter
+smelt pale_oak_log charcoal
+smelt pale_oak_wood charcoal
+smelt pink_terracotta pink_glazed_terracotta
+smelt polished_blackstone_bricks cracked_polished_blackstone_bricks
+smelt porkchop cooked_porkchop smoke
+smelt potato baked_potato smoke
+smelt purple_terracotta purple_glazed_terracotta
+smelt quartz_block smooth_quartz
+smelt rabbit cooked_rabbit smoke
+smelt raw_copper copper_ingot blast
+smelt raw_gold gold_ingot blast
+smelt raw_iron iron_ingot blast
+smelt red_sand glass
+smelt red_sandstone smooth_red_sandstone
+smelt red_terracotta red_glazed_terracotta
+smelt redstone_ore redstone blast
+smelt resin_clump resin_brick
+smelt salmon cooked_salmon smoke
+smelt sand glass
+smelt sandstone smooth_sandstone
+smelt sea_pickle lime_dye
+smelt spruce_leaves leaf_litter
+smelt spruce_log charcoal
+smelt spruce_wood charcoal
+smelt stone smooth_stone
+smelt stone_bricks cracked_stone_bricks
+smelt stripped_acacia_log charcoal
+smelt stripped_acacia_wood charcoal
+smelt stripped_birch_log charcoal
+smelt stripped_birch_wood charcoal
+smelt stripped_cherry_log charcoal
+smelt stripped_cherry_wood charcoal
+smelt stripped_dark_oak_log charcoal
+smelt stripped_dark_oak_wood charcoal
+smelt stripped_jungle_log charcoal
+smelt stripped_jungle_wood charcoal
+smelt stripped_mangrove_log charcoal
+smelt stripped_mangrove_wood charcoal
+smelt stripped_oak_log charcoal
+smelt stripped_oak_wood charcoal
+smelt stripped_pale_oak_log charcoal
+smelt stripped_pale_oak_wood charcoal
+smelt stripped_spruce_log charcoal
+smelt stripped_spruce_wood charcoal
+smelt wet_sponge sponge
+smelt white_terracotta white_glazed_terracotta
+smelt yellow_terracotta yellow_glazed_terracotta
+fuel acacia_boat 1200
+fuel acacia_button 100
+fuel acacia_chest_boat 1200
+fuel acacia_door 200
+fuel acacia_fence 300
+fuel acacia_fence_gate 300
+fuel acacia_hanging_sign 800
+fuel acacia_log 300
+fuel acacia_planks 300
+fuel acacia_pressure_plate 300
+fuel acacia_sapling 100
+fuel acacia_shelf 300
+fuel acacia_sign 200
+fuel acacia_slab 150
+fuel acacia_stairs 300
+fuel acacia_trapdoor 300
+fuel acacia_wood 300
+fuel azalea 100
+fuel bamboo 50
+fuel bamboo_block 300
+fuel bamboo_button 100
+fuel bamboo_chest_raft 1200
+fuel bamboo_door 200
+fuel bamboo_fence 300
+fuel bamboo_fence_gate 300
+fuel bamboo_hanging_sign 800
+fuel bamboo_mosaic 300
+fuel bamboo_mosaic_slab 150
+fuel bamboo_mosaic_stairs 300
+fuel bamboo_planks 300
+fuel bamboo_pressure_plate 300
+fuel bamboo_raft 1200
+fuel bamboo_shelf 300
+fuel bamboo_sign 200
+fuel bamboo_slab 150
+fuel bamboo_stairs 300
+fuel bamboo_trapdoor 300
+fuel barrel 300
+fuel birch_boat 1200
+fuel birch_button 100
+fuel birch_chest_boat 1200
+fuel birch_door 200
+fuel birch_fence 300
+fuel birch_fence_gate 300
+fuel birch_hanging_sign 800
+fuel birch_log 300
+fuel birch_planks 300
+fuel birch_pressure_plate 300
+fuel birch_sapling 100
+fuel birch_shelf 300
+fuel birch_sign 200
+fuel birch_slab 150
+fuel birch_stairs 300
+fuel birch_trapdoor 300
+fuel birch_wood 300
+fuel black_banner 300
+fuel black_carpet 67
+fuel black_wool 100
+fuel blaze_rod 2400
+fuel blue_banner 300
+fuel blue_carpet 67
+fuel blue_wool 100
+fuel bookshelf 300
+fuel bow 300
+fuel bowl 100
+fuel brown_banner 300
+fuel brown_carpet 67
+fuel brown_wool 100
+fuel cartography_table 300
+fuel charcoal 1600
+fuel cherry_boat 1200
+fuel cherry_button 100
+fuel cherry_chest_boat 1200
+fuel cherry_door 200
+fuel cherry_fence 300
+fuel cherry_fence_gate 300
+fuel cherry_hanging_sign 800
+fuel cherry_log 300
+fuel cherry_planks 300
+fuel cherry_pressure_plate 300
+fuel cherry_sapling 100
+fuel cherry_shelf 300
+fuel cherry_sign 200
+fuel cherry_slab 150
+fuel cherry_stairs 300
+fuel cherry_trapdoor 300
+fuel cherry_wood 300
+fuel chest 300
+fuel chiseled_bookshelf 300
+fuel coal 1600
+fuel coal_block 16000
+fuel composter 300
+fuel crafting_table 300
+fuel crossbow 300
+fuel cyan_banner 300
+fuel cyan_carpet 67
+fuel cyan_wool 100
+fuel dark_oak_boat 1200
+fuel dark_oak_button 100
+fuel dark_oak_chest_boat 1200
+fuel dark_oak_door 200
+fuel dark_oak_fence 300
+fuel dark_oak_fence_gate 300
+fuel dark_oak_hanging_sign 800
+fuel dark_oak_log 300
+fuel dark_oak_planks 300
+fuel dark_oak_pressure_plate 300
+fuel dark_oak_sapling 100
+fuel dark_oak_shelf 300
+fuel dark_oak_sign 200
+fuel dark_oak_slab 150
+fuel dark_oak_stairs 300
+fuel dark_oak_trapdoor 300
+fuel dark_oak_wood 300
+fuel daylight_detector 300
+fuel dead_bush 100
+fuel dried_kelp_block 4001
+fuel fishing_rod 300
+fuel fletching_table 300
+fuel flowering_azalea 100
+fuel gray_banner 300
+fuel gray_carpet 67
+fuel gray_wool 100
+fuel green_banner 300
+fuel green_carpet 67
+fuel green_wool 100
+fuel jukebox 300
+fuel jungle_boat 1200
+fuel jungle_button 100
+fuel jungle_chest_boat 1200
+fuel jungle_door 200
+fuel jungle_fence 300
+fuel jungle_fence_gate 300
+fuel jungle_hanging_sign 800
+fuel jungle_log 300
+fuel jungle_planks 300
+fuel jungle_pressure_plate 300
+fuel jungle_sapling 100
+fuel jungle_shelf 300
+fuel jungle_sign 200
+fuel jungle_slab 150
+fuel jungle_stairs 300
+fuel jungle_trapdoor 300
+fuel jungle_wood 300
+fuel ladder 300
+fuel lava_bucket 20000
+fuel leaf_litter 100
+fuel lectern 300
+fuel light_blue_banner 300
+fuel light_blue_carpet 67
+fuel light_blue_wool 100
+fuel light_gray_banner 300
+fuel light_gray_carpet 67
+fuel light_gray_wool 100
+fuel lime_banner 300
+fuel lime_carpet 67
+fuel lime_wool 100
+fuel loom 300
+fuel magenta_banner 300
+fuel magenta_carpet 67
+fuel magenta_wool 100
+fuel mangrove_boat 1200
+fuel mangrove_button 100
+fuel mangrove_chest_boat 1200
+fuel mangrove_door 200
+fuel mangrove_fence 300
+fuel mangrove_fence_gate 300
+fuel mangrove_hanging_sign 800
+fuel mangrove_log 300
+fuel mangrove_planks 300
+fuel mangrove_pressure_plate 300
+fuel mangrove_propagule 100
+fuel mangrove_roots 300
+fuel mangrove_shelf 300
+fuel mangrove_sign 200
+fuel mangrove_slab 150
+fuel mangrove_stairs 300
+fuel mangrove_trapdoor 300
+fuel mangrove_wood 300
+fuel note_block 300
+fuel oak_boat 1200
+fuel oak_button 100
+fuel oak_chest_boat 1200
+fuel oak_door 200
+fuel oak_fence 300
+fuel oak_fence_gate 300
+fuel oak_hanging_sign 800
+fuel oak_log 300
+fuel oak_planks 300
+fuel oak_pressure_plate 300
+fuel oak_sapling 100
+fuel oak_shelf 300
+fuel oak_sign 200
+fuel oak_slab 150
+fuel oak_stairs 300
+fuel oak_trapdoor 300
+fuel oak_wood 300
+fuel orange_banner 300
+fuel orange_carpet 67
+fuel orange_wool 100
+fuel pale_oak_boat 1200
+fuel pale_oak_button 100
+fuel pale_oak_chest_boat 1200
+fuel pale_oak_door 200
+fuel pale_oak_fence 300
+fuel pale_oak_fence_gate 300
+fuel pale_oak_hanging_sign 800
+fuel pale_oak_log 300
+fuel pale_oak_planks 300
+fuel pale_oak_pressure_plate 300
+fuel pale_oak_sapling 100
+fuel pale_oak_shelf 300
+fuel pale_oak_sign 200
+fuel pale_oak_slab 150
+fuel pale_oak_stairs 300
+fuel pale_oak_trapdoor 300
+fuel pale_oak_wood 300
+fuel pink_banner 300
+fuel pink_carpet 67
+fuel pink_wool 100
+fuel purple_banner 300
+fuel purple_carpet 67
+fuel purple_wool 100
+fuel red_banner 300
+fuel red_carpet 67
+fuel red_wool 100
+fuel scaffolding 50
+fuel short_dry_grass 100
+fuel smithing_table 300
+fuel spruce_boat 1200
+fuel spruce_button 100
+fuel spruce_chest_boat 1200
+fuel spruce_door 200
+fuel spruce_fence 300
+fuel spruce_fence_gate 300
+fuel spruce_hanging_sign 800
+fuel spruce_log 300
+fuel spruce_planks 300
+fuel spruce_pressure_plate 300
+fuel spruce_sapling 100
+fuel spruce_shelf 300
+fuel spruce_sign 200
+fuel spruce_slab 150
+fuel spruce_stairs 300
+fuel spruce_trapdoor 300
+fuel spruce_wood 300
+fuel stick 100
+fuel stripped_acacia_log 300
+fuel stripped_acacia_wood 300
+fuel stripped_bamboo_block 300
+fuel stripped_birch_log 300
+fuel stripped_birch_wood 300
+fuel stripped_cherry_log 300
+fuel stripped_cherry_wood 300
+fuel stripped_dark_oak_log 300
+fuel stripped_dark_oak_wood 300
+fuel stripped_jungle_log 300
+fuel stripped_jungle_wood 300
+fuel stripped_mangrove_log 300
+fuel stripped_mangrove_wood 300
+fuel stripped_oak_log 300
+fuel stripped_oak_wood 300
+fuel stripped_pale_oak_log 300
+fuel stripped_pale_oak_wood 300
+fuel stripped_spruce_log 300
+fuel stripped_spruce_wood 300
+fuel tall_dry_grass 100
+fuel trapped_chest 300
+fuel white_banner 300
+fuel white_carpet 67
+fuel white_wool 100
+fuel wooden_axe 200
+fuel wooden_hoe 200
+fuel wooden_pickaxe 200
+fuel wooden_shovel 200
+fuel wooden_spear 200
+fuel wooden_sword 200
+fuel yellow_banner 300
+fuel yellow_carpet 67
+fuel yellow_wool 100

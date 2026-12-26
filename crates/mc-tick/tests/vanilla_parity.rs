@@ -6,7 +6,7 @@
 
 use mc_test::eval::build_sim;
 use mc_test::spec::SettleMode;
-use mc_tick::{Pos, Simulation, StateId};
+use mc_tick::{Inventory, ItemStack, Pos, Simulation, StateId};
 
 /// Blocks by position, written as `x y z block [nbt]`, one per line, on a floor
 /// of stone.
@@ -135,6 +135,34 @@ impl Plot {
         };
         self.sim.place_block(pos(at), state);
         self
+    }
+
+    /// Rewrite one container slot, as the oracle world does by command.
+    fn put(&mut self, at: [i32; 3], slot: u8, item: &str, count: u8) -> &mut Self {
+        let block = self.at(at).split('[').next().unwrap();
+        let slots = mc_tick::vanilla::container_slots(block).expect("a container");
+        let held = self.sim.inventory(pos(at)).cloned();
+        let mut inventory = held.unwrap_or_else(|| Inventory::empty(slots));
+        inventory.stacks.retain(|stack| stack.slot != slot);
+        if count > 0 {
+            inventory.stacks.push(ItemStack {
+                slot,
+                id: format!("minecraft:{item}"),
+                count,
+                contents: None,
+            });
+        }
+        self.sim.set_inventory(pos(at), inventory);
+        self.sim.notify_comparator_output_changed(pos(at));
+        self
+    }
+
+    /// `(slot, item, count)` of everything in a container, by slot.
+    fn items(&self, at: [i32; 3]) -> Vec<(u8, String, u8)> {
+        let stacks = self.sim.inventory(pos(at)).map_or(&[][..], |held| &held.stacks);
+        let mut items: Vec<_> = stacks.iter().map(|s| (s.slot, s.id.clone(), s.count)).collect();
+        items.sort();
+        items
     }
 
     fn at(&self, at: [i32; 3]) -> &str {
@@ -287,4 +315,118 @@ fn a_fast_wind_charge_still_hits_what_is_in_its_way() {
         plot.sim.spawn_wind_charge("minecraft:wind_charge", [1.5, 1.5, 1.5], velocity, None);
         plot.to(3).is([4, 1, 1], "lever[powered=true]");
     }
+}
+
+const COMPARATOR: &str = "comparator[facing=north,mode=compare,powered=false]";
+
+#[test]
+fn comparators_read_levels_kept_in_the_block_state() {
+    let sources = [
+        ("cake[bites=3]", 8),
+        ("cake[bites=0]", 14),
+        ("respawn_anchor[charges=2]", 7),
+        ("beehive[facing=north,honey_level=3]", 3),
+        ("end_portal_frame[eye=true,facing=north]", 15),
+        ("end_portal_frame[eye=false,facing=north]", 0),
+    ];
+    for (source, power) in sources {
+        let mut plot = Plot::with(
+            &format!("0 1 1 {COMPARATOR}\n0 1 2 dust:ns"),
+            "",
+            &[source],
+        );
+        plot.to(1).place([0, 1, 0], source).to(5);
+        plot.is([0, 1, 2], &format!("redstone_wire[power={power}]"));
+    }
+}
+
+#[test]
+fn a_lectern_reads_how_far_its_book_is_open() {
+    for (pages, open, power) in [(15, 0, 1), (15, 7, 8), (15, 14, 15), (5, 2, 8), (1, 0, 15)] {
+        let pages = vec!["{raw:\".\"}"; pages].join(",");
+        let mut plot = Plot::with(
+            &format!(
+                "0 1 0 lectern[facing=north,has_book=true,powered=false] \
+                 {{Page:{open},Book:{{id:\"minecraft:writable_book\",count:1,components:\
+                 {{\"minecraft:writable_book_content\":{{pages:[{pages}]}}}}}}}}
+                 0 1 1 {COMPARATOR}
+                 0 1 2 dust:ns"
+            ),
+            "",
+            &["stone"],
+        );
+        plot.to(4).place([1, 1, 1], "stone").to(8);
+        plot.is([0, 1, 2], &format!("redstone_wire[power={power}]"));
+    }
+}
+
+const SHELF: &str = "chiseled_bookshelf[facing=north,slot_0_occupied=false,slot_1_occupied=false,\
+     slot_2_occupied=false,slot_3_occupied=false,slot_4_occupied=false,slot_5_occupied=false]";
+
+#[test]
+fn a_chiseled_bookshelf_reads_the_slot_last_touched() {
+    let mut plot = Plot::new(&format!(
+        "0 1 0 {SHELF} {{Items:[]}}
+         0 1 1 {COMPARATOR}
+         0 1 2 dust:ns"
+    ));
+    let touches = [(4, 0, 1, 1), (10, 3, 1, 4), (16, 5, 1, 6), (22, 0, 0, 1)];
+    for (tick, slot, count, power) in touches {
+        plot.to(tick).put([0, 1, 0], slot, "book", count).to(tick + 4);
+        plot.is([0, 1, 2], &format!("redstone_wire[power={power}]"));
+        let full = format!("chiseled_bookshelf[slot_{slot}_occupied={}]", count > 0);
+        plot.is([0, 1, 0], &full);
+    }
+}
+
+#[test]
+fn a_hopper_shelves_books_one_to_a_slot_and_nothing_else() {
+    let mut plot = Plot::new(&format!(
+        "0 1 0 {SHELF}
+         0 2 0 hopper[enabled=true,facing=down] \
+         {{Items:[{{Slot:0b,id:\"minecraft:stone\",count:1}},{{Slot:1b,id:\"minecraft:book\",count:2}}]}}"
+    ));
+    plot.to(20);
+    plot.is([0, 1, 0], "chiseled_bookshelf[slot_0_occupied=true,slot_1_occupied=true]");
+    assert_eq!(plot.items([0, 2, 0]), [(0, "minecraft:stone".into(), 1)]);
+}
+
+#[test]
+fn hoppers_load_a_furnace_by_side_and_it_smelts() {
+    let mut plot = Plot::new(
+        "1 1 0 furnace[facing=south,lit=false]
+         1 2 0 hopper[enabled=true,facing=down]
+         0 1 0 hopper[enabled=true,facing=east]
+         1 0 0 hopper[enabled=true,facing=down]",
+    );
+    plot.to(4).put([1, 2, 0], 0, "sand", 1).put([0, 1, 0], 0, "coal", 1).to(5);
+    let furnace = [1, 1, 0];
+    let (sand, coal) = ("minecraft:sand".to_string(), "minecraft:coal".to_string());
+    assert_eq!(plot.items(furnace), [(0, sand.clone(), 1), (1, coal, 1)]);
+    plot.is(furnace, "furnace[lit=false]").to(6);
+    assert_eq!(plot.items(furnace), [(0, sand.clone(), 1)], "the coal is burning");
+    plot.is(furnace, "furnace[lit=true]").to(204);
+    assert_eq!(plot.items(furnace), [(0, sand, 1)]);
+    // Glass after 200 lit ticks, into the hopper below; the fire outlasts it.
+    plot.to(206);
+    assert_eq!(plot.items(furnace), []);
+    assert_eq!(plot.items([1, 0, 0]), [(0, "minecraft:glass".into(), 1)]);
+    plot.to(1605).is(furnace, "furnace[lit=true]");
+    plot.to(1606).is(furnace, "furnace[lit=false]");
+}
+
+#[test]
+fn a_crafter_makes_planks_and_shows_it_for_five_ticks() {
+    let mut plot = Plot::new(
+        "0 1 0 lever
+         1 1 0 crafter[crafting=false,orientation=east_up,triggered=false] \
+         {Items:[{Slot:0b,id:\"minecraft:oak_log\",count:2}]}
+         2 1 0 barrel[facing=up,open=false]",
+    );
+    plot.to(4).click([0, 1, 0]).to(7).is([1, 1, 0], "crafter[crafting=false,triggered=true]");
+    plot.to(8).is([1, 1, 0], "crafter[crafting=true]");
+    assert_eq!(plot.items([1, 1, 0]), [(0, "minecraft:oak_log".into(), 1)]);
+    assert_eq!(plot.items([2, 1, 0]), [(0, "minecraft:oak_planks".into(), 4)]);
+    plot.to(12).is([1, 1, 0], "crafter[crafting=true]");
+    plot.to(13).is([1, 1, 0], "crafter[crafting=false,triggered=true]");
 }

@@ -2566,3 +2566,48 @@ fn an_observer_sees_dust_change_strength() {
     }
     assert_eq!(pulses, [6, 7, 16, 17, 26, 27]);
 }
+
+/// Comparators in the graph read every block level the interpreter knows, not
+/// only containers and composters.
+#[test]
+fn comparators_read_the_same_block_levels() {
+    let sources = [
+        ("minecraft:cake[bites=3]", 8),
+        ("minecraft:respawn_anchor[charges=2]", 7),
+        ("minecraft:beehive[facing=north,honey_level=3]", 3),
+        ("minecraft:end_portal_frame[eye=true,facing=north]", 15),
+        ("minecraft:water_cauldron[level=2]", 2),
+        ("minecraft:composter[level=5]", 5),
+    ];
+    let mut scene = Vec::new();
+    for (i, (source, _)) in sources.iter().enumerate() {
+        let x = 2 + 3 * i as i32;
+        scene.extend([
+            (Pos::new(x, 2, 2), *source),
+            (Pos::new(x, 2, 3), "minecraft:comparator[facing=north,mode=subtract,powered=false]"),
+            (Pos::new(x - 1, 2, 3), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"),
+            (Pos::new(x - 2, 2, 3), "minecraft:lever[face=floor,facing=north,powered=false]"),
+        ]);
+    }
+    let mut van = build_sim(&scene);
+    let mut graph = TickGraph::compile(&van).expect("compile");
+    let mut fresh = build_sim(&scene);
+    for (i, (source, level)) in sources.iter().enumerate() {
+        let x = 2 + 3 * i as i32;
+        let comparator = Pos::new(x, 2, 3);
+        assert_eq!(sim_gate_output(&van, comparator), *level, "{source}");
+        // The lever turns the comparator off and on again.
+        for _ in 0..2 {
+            van.use_block(Pos::new(x - 2, 2, 3));
+            graph.use_block(Pos::new(x - 2, 2, 3)).unwrap();
+            for tick in 0..8 {
+                van.step();
+                graph.step();
+                graph.sync_to_sim(&mut fresh);
+                let (want, got) = (sim_gate_output(&van, comparator), sim_gate_output(&fresh, comparator));
+                assert_eq!(got, want, "{source}, tick {tick}");
+            }
+        }
+        assert_eq!(sim_gate_output(&van, comparator), *level, "{source}, back on");
+    }
+}

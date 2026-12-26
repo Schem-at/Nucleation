@@ -24,6 +24,7 @@
 mod companions;
 mod descriptor;
 mod environment;
+pub(crate) mod recipes;
 mod register;
 mod rules;
 #[cfg(test)]
@@ -259,6 +260,9 @@ pub struct VanillaRules {
     /// States whose comparator read comes from the block state itself —
     /// a composter's `level` (0-8).
     state_analog: StateTable<u8>,
+    /// Lecterns holding a book, and chiseled bookshelves: their inventory
+    /// carries the signal ([`crate::inventory::Inventory::kept_signal`]).
+    kept_signals: StateSet,
     /// Powered and activator rail metadata `(is_activator, shape, powered)` for
     /// O(1) chain traversal without parsing block descriptors.
     powered_rails: StateTable<(bool, crate::minecart::RailShape, bool)>,
@@ -269,7 +273,8 @@ pub struct VanillaRules {
     /// Dense per-state analog comparator source classification indexed by `StateId::raw()`:
     /// `0` = none, `1..=16` = static state analog (`kind - 1`), `17` = plain single-block
     /// container (slot count in `container_slots_table`), `18` = chest (lidded/double),
-    /// `19` = crafter, `20` = jukebox, `21` = detector rail.
+    /// `19` = crafter, `20` = jukebox, `21` = detector rail, `22` = lectern or chiseled
+    /// bookshelf (signal kept with the inventory).
     analog_kind: Vec<u8>,
     /// Dense per-state container slot count indexed by `StateId::raw()` (0 = non-container).
     container_slots_table: Vec<u16>,
