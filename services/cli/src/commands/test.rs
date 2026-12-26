@@ -338,7 +338,13 @@ fn run_spec(
 pub(crate) fn load_structure(path: &Path) -> Result<Structure, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let engine_err = match Structure::parse(&text) {
+    parse_structure(&text)
+}
+
+/// Read structure SNBT of either flavor: the engine's own, or the one Minecraft and
+/// `convert` write.
+pub(crate) fn parse_structure(text: &str) -> Result<Structure, String> {
+    let engine_err = match Structure::parse(text) {
         Ok(structure) => return Ok(structure),
         Err(e) => e,
     };

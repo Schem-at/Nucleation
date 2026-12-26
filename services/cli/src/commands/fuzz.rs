@@ -88,6 +88,23 @@ fn parse_grid(raw: &str) -> Result<[i32; 3], String> {
     Ok([parse(parts[0])?, parse(parts[1])?, parse(parts[2])?])
 }
 
+/// The most runs or scenarios one command takes on: they are all listed before the first starts.
+pub(super) const MAX_RUNS: usize = 10_000_000;
+
+pub(super) fn check_uses(uses: usize) -> Result<(), String> {
+    const MAX_USES: usize = 100_000;
+    if uses > MAX_USES {
+        return Err(format!("--uses is at most {MAX_USES}"));
+    }
+    Ok(())
+}
+
+/// The simulation is indexed from the schematic's minimum corner.
+pub(super) fn to_local(pos: [i32; 3], min: [i32; 3]) -> Result<[i32; 3], String> {
+    let axis = |i: usize| pos[i].checked_sub(min[i]).ok_or("--input is out of range");
+    Ok([axis(0)?, axis(1)?, axis(2)?])
+}
+
 fn parse_u64_list(raw: &str) -> Result<Vec<u64>, String> {
     let mut out = Vec::new();
     for part in raw.split(',') {
@@ -299,11 +316,7 @@ fn run_fuzz(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     let input_local = if no_input {
         None
     } else if let Some(raw_pos) = input_override {
-        Some([
-            raw_pos[0] - offset[0],
-            raw_pos[1] - offset[1],
-            raw_pos[2] - offset[2],
-        ])
+        Some(to_local(raw_pos, offset)?)
     } else {
         detect_input(&probe_sim)?
     };
@@ -319,11 +332,12 @@ fn run_fuzz(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
         }
     });
 
+    check_uses(click_count)?;
     let mut base_actions = Vec::new();
     if let Some(pos) = input_local {
         for i in 0..click_count {
             base_actions.push(TimedAction {
-                tick: (i as u64) * dwell,
+                tick: (i as u64).saturating_mul(dwell),
                 action: Action::UseBlock { pos },
             });
         }
@@ -348,6 +362,14 @@ fn run_fuzz(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
         100
     };
     let seed_count = seeds.unwrap_or(default_seeds);
+    let grid = origins.unwrap_or([1; 3]).map(|n| n as u128);
+    let clicks = spam_clicks.as_ref().map_or(1, Vec::len);
+    let runs = [seed_count.max(1) as u128, clicks.max(1) as u128, grid[0], grid[1], grid[2]]
+        .into_iter()
+        .fold(1u128, u128::saturating_mul);
+    if runs > MAX_RUNS as u128 {
+        return Err(format!("that is more than {MAX_RUNS} runs; lower --seeds, --origins or --spam-clicks"));
+    }
     if seed_count > 0 {
         axes.push(seed_sweep(seed_start, seed_count));
     }

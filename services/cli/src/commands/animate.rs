@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use mc_test::mc_tick::{
-    Cycle, CycleKind, Pos, RunTimeline, Simulation, StateRegistry, Structure, TimelineSelection,
+    Cycle, CycleKind, Pos, RunTimeline, Simulation, StateRegistry, TimelineSelection,
 };
 use mc_test::SettleMode;
 use serde_json::Value;
@@ -145,13 +145,7 @@ pub(crate) fn animate_main(args: impl Iterator<Item = String>) {
             "animate writes glb or a static usdz snapshot, not {container:?}"
         ));
     }
-    let Some(pack) = pack.or_else(super::pack::discover_pack) else {
-        fail(
-            "no resource pack found — pass --pack <zip or client jar>, set NUCLEATION_PACK, \
-             or install Minecraft"
-                .to_string(),
-        );
-    };
+    let pack = pack.or_else(super::pack::discover_pack);
     if timeline_out
         .as_ref()
         .is_some_and(|p| super::io::is_stdio(p))
@@ -167,7 +161,7 @@ pub(crate) fn animate_main(args: impl Iterator<Item = String>) {
     let result = run_export(RunConfig {
         input: &input,
         output: &output,
-        pack: &pack,
+        pack: pack.as_deref(),
         timeline_out: timeline_out.as_deref(),
         container: &container,
         ticks,
@@ -190,7 +184,7 @@ pub(crate) fn animate_main(args: impl Iterator<Item = String>) {
 struct RunConfig<'a> {
     input: &'a Path,
     output: &'a Path,
-    pack: &'a Path,
+    pack: Option<&'a Path>,
     timeline_out: Option<&'a Path>,
     container: &'a str,
     ticks: u64,
@@ -227,12 +221,8 @@ fn run_export(mut config: RunConfig<'_>) -> Result<ExportSummary, String> {
             super::io::display_name(config.input)
         )
     })?;
-    let structure = Structure::parse(text).map_err(|e| {
-        format!(
-            "{}: invalid SNBT structure: {e}",
-            super::io::display_name(config.input)
-        )
-    })?;
+    let structure = super::test::parse_structure(text)
+        .map_err(|e| format!("{}: {e}", super::io::display_name(config.input)))?;
     let extra_states: Vec<String> = config
         .actions
         .iter()
@@ -294,9 +284,11 @@ fn run_export(mut config: RunConfig<'_>) -> Result<ExportSummary, String> {
         super::io::write_output(path, &encoded)?;
     }
 
-    let source =
-        nucleation::meshing::ResourcePackSource::from_file(config.pack.display().to_string())
-            .map_err(|e| format!("loading resource pack {}: {e:?}", config.pack.display()))?;
+    let source = match config.pack {
+        Some(pack) => nucleation::meshing::ResourcePackSource::from_file(pack)
+            .map_err(|e| format!("loading resource pack {}: {e:?}", pack.display()))?,
+        None => nucleation::meshing::ResourcePackSource::builtin_procedural(),
+    };
     let (encoded, static_usdz) = match config.container {
         "usdz" => {
             let mesh = initial

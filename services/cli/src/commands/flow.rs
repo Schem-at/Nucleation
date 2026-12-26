@@ -463,7 +463,7 @@ pub(crate) fn flow_main(args: impl Iterator<Item = String>) {
             }
             Err(e) => {
                 eprintln!("nucleation flow inspect: {e}");
-                std::process::exit(1);
+                std::process::exit(2);
             }
         }
     }

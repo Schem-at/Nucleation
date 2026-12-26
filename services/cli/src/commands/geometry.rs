@@ -57,6 +57,26 @@ fn sample_curve(expression: &str, steps: usize) -> Result<Curve3D, String> {
     Curve3D::new(points, false)
 }
 
+/// Refuse an edit that would make the scene larger than any command can read back.
+fn check_bounds(scene: &UniversalSchematic, low: [i32; 3], high: [i32; 3]) -> Result<(), String> {
+    let (mut low, mut high) = (low, high);
+    let region = &scene.default_region;
+    if !region.is_empty() || !region.entities.is_empty() || !region.block_entities.is_empty() {
+        let b = region.get_bounding_box();
+        let min: [i32; 3] = b.min.into();
+        let max: [i32; 3] = b.max.into();
+        for i in 0..3 {
+            low[i] = low[i].min(min[i]);
+            high[i] = high[i].max(max[i]);
+        }
+    }
+    let dims: [i64; 3] = std::array::from_fn(|i| i64::from(high[i]) - i64::from(low[i]) + 1);
+    DecodeLimits::default()
+        .check_dimensions(dims.into())
+        .map(|_| ())
+        .map_err(|e| format!("scene bounds: {e}"))
+}
+
 impl Operation {
     pub(super) fn apply(
         self,
@@ -66,7 +86,8 @@ impl Operation {
         let radius = options.radius;
         let shape = match self {
             Self::Set([x, y, z], state) => {
-                return scene.set_block_from_string(x, y, z, &state).map(|_| ())
+                check_bounds(scene, [x, y, z], [x, y, z])?;
+                return scene.set_block_from_string(x, y, z, &state).map(|_| ());
             }
             Self::Cuboid(a, b) => ShapeEnum::Cuboid(Cuboid::new(a.into(), b.into())),
             Self::Sphere(center) => {
@@ -86,21 +107,7 @@ impl Operation {
             }
         };
         let (x, y, z, xx, yy, zz) = shape.bounds();
-        let (mut low, mut high) = ([x, y, z], [xx, yy, zz]);
-        let region = &scene.default_region;
-        if !region.is_empty() || !region.entities.is_empty() || !region.block_entities.is_empty() {
-            let b = region.get_bounding_box();
-            let min: [i32; 3] = b.min.into();
-            let max: [i32; 3] = b.max.into();
-            for i in 0..3 {
-                low[i] = low[i].min(min[i]);
-                high[i] = high[i].max(max[i]);
-            }
-        }
-        let dims: [i64; 3] = std::array::from_fn(|i| i64::from(high[i]) - i64::from(low[i]) + 1);
-        DecodeLimits::default()
-            .check_dimensions(dims.into())
-            .map_err(|e| format!("scene bounds: {e}"))?;
+        check_bounds(scene, [x, y, z], [xx, yy, zz])?;
         let brush = SolidBrush::new(BlockState::from_block_string(&options.block)?);
         BuildingTool::new(scene).fill(&shape, &brush);
         Ok(())

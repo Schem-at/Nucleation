@@ -189,6 +189,7 @@ fn port_one(
         (spec, "synthesized from test blocks")
     };
 
+    mc_test::parse_suite(&spec, &what).map_err(|e| format!("{source}: {e}"))?;
     schematic.metadata.embedded_test = Some(spec.trim().to_string());
     let bytes = nucleation::formats::litematic::to_litematic(&schematic)
         .map_err(|e| format!("writing litematic: {e:?}"))?;
