@@ -2761,7 +2761,7 @@ pub fn route_bus(
         let mut leg_routed: Vec<(usize, Vec<RPos>)> = Vec::new();
         match router.route_all(&mut ws, &leg_nets) {
             Ok(results) => {
-                for (&i, res) in active_indices.iter().zip(results.into_iter()) {
+                for (&i, res) in active_indices.iter().zip(results) {
                     record_path_support_ownership(&ws, &base_cells, &res.path, i, &mut support_owners);
                     stitch_path(&mut lane_paths[i], &res.path);
                     leg_routed.push((i, res.path));

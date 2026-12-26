@@ -3044,8 +3044,8 @@ fn emit_notify_fanout(
             let g = graph.topo.rear_bank_groups[dst as usize];
             let es = g.entries_start as usize;
             let ee = es + usize::from(g.len);
-            for i in es..ee {
-                let target_id = graph.topo.rear_bank_entries[i].dst_tagged & NODE_ID_MASK;
+            for bank_entry in &graph.topo.rear_bank_entries[es..ee] {
+                let target_id = bank_entry.dst_tagged & NODE_ID_MASK;
                 let dst_v = b.ins().iconst(types::I32, i64::from(target_id));
                 b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
             }
