@@ -239,7 +239,7 @@ pub(super) fn register(reg: &mut OpRegistry) {
                 let s = ws.sim.as_mut().ok_or("call sim.load first")?;
                 let offset = s.offset;
                 let actions = if args.get("actions").is_some() {
-                    pins(&args, "actions", offset)?
+                    pins(args, "actions", offset)?
                 } else {
                     Vec::new()
                 };
@@ -325,7 +325,7 @@ pub(super) fn register(reg: &mut OpRegistry) {
                 let s = ws.sim.as_mut().ok_or("call sim.load first")?;
                 let offset = s.offset;
                 let actions = if args.get("actions").is_some() {
-                    pins(&args, "actions", offset)?
+                    pins(args, "actions", offset)?
                 } else {
                     Vec::new()
                 };

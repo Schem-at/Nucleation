@@ -66,8 +66,8 @@ fn toggle_and_measure_gt(
 }
 
 /// 1. 64-block straight + cornered + stair `BoardRouter::path` verifying exact 15-block
-/// repeater spacing (<= 5 repeaters instead of 6+), exact measured `mc-tick` delay matching
-/// `NetTiming.delay_gt`, and clean 0->1 / 1->0 transitions.
+///    repeater spacing (<= 5 repeaters instead of 6+), exact measured `mc-tick` delay matching
+///    `NetTiming.delay_gt`, and clean 0->1 / 1->0 transitions.
 #[cfg(feature = "mc-tick")]
 #[test]
 fn path_64_straight_corner_stair_exact_timing() {
@@ -148,7 +148,7 @@ fn path_64_straight_corner_stair_exact_timing() {
 }
 
 /// 2. `glow_riser_up` (height 40, 2 parallel adjacent risers at **X pitch = 2**!) verifying
-/// zero crosstalk between the two lanes, exact delay, and clean 0->1 / 1->0 transitions.
+///    zero crosstalk between the two lanes, exact delay, and clean 0->1 / 1->0 transitions.
 #[cfg(feature = "mc-tick")]
 #[test]
 fn glow_riser_height_40_pitch_2_zero_crosstalk() {
@@ -268,7 +268,7 @@ fn glow_riser_height_40_pitch_2_zero_crosstalk() {
 }
 
 /// 3. `glass_tower_up` (height 40) and `spiral_drop_down` (drop 40) at 14-step spacing
-/// verifying clean 0->1 / 1->0, exact delay, and zero crosstalk in `mc-tick`.
+///    verifying clean 0->1 / 1->0, exact delay, and zero crosstalk in `mc-tick`.
 #[cfg(feature = "mc-tick")]
 #[test]
 fn glass_tower_up_and_spiral_drop_down_40() {
@@ -380,7 +380,7 @@ fn glass_tower_up_and_spiral_drop_down_40() {
 }
 
 /// 4. `target_corner` and `target_invert` next to an adjacent parallel bus (1 block away)
-/// verifying zero crosstalk and clean signal transfer / inversion in `mc-tick`.
+///    verifying zero crosstalk and clean signal transfer / inversion in `mc-tick`.
 #[cfg(feature = "mc-tick")]
 #[test]
 fn target_corner_and_target_invert_beside_parallel_bus() {
@@ -490,7 +490,7 @@ fn target_corner_and_target_invert_beside_parallel_bus() {
 }
 
 /// 5. `equalize_delay` verifying exact measured game-tick arrival time matching
-/// (e.g., matching a 10-gt short path to a 34-gt long path within 0 gt!).
+///    (e.g., matching a 10-gt short path to a 34-gt long path within 0 gt!).
 #[cfg(feature = "mc-tick")]
 #[test]
 fn equalize_delay_exact_wave_arrival_match() {
@@ -574,8 +574,8 @@ fn equalize_delay_exact_wave_arrival_match() {
 }
 
 /// 6. `check_crosstalk` DRC catching intentional horizontal, diagonal, torch-bleed, and
-/// target-coupling violations, returning 0 issues on valid routed circuits (plus `mirror`
-/// and `BoardPlanner` checks).
+///    target-coupling violations, returning 0 issues on valid routed circuits (plus `mirror`
+///    and `BoardPlanner` checks).
 #[test]
 fn crosstalk_drc_and_board_planner() {
     // (a) Valid circuit: two lanes separated by 1 air block, plus ceiling-cut diagonal crossing.

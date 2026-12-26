@@ -217,7 +217,7 @@ mod tests {
 
     fn one_block() -> VoxelGrid {
         let mut cells = vec![0u32; 27];
-        cells[(1 * 3 + 1) * 3 + 1] = 0xff0000;
+        cells[13] = 0xff0000;
         VoxelGrid {
             dims: (3, 3, 3),
             cells,

@@ -348,7 +348,7 @@ fn the_gpu_frame_matches_the_tui_camera_and_is_visible() {
     let bytes = std::fs::read(lit).unwrap();
     let manager = nucleation::formats::manager::get_manager();
     let schematic = manager.lock().unwrap().read(&bytes).unwrap();
-    let source = nucleation::meshing::ResourcePackSource::from_file(&jar.display().to_string())
+    let source = nucleation::meshing::ResourcePackSource::from_file(jar.display().to_string())
         .expect("pack loads");
     let mesh = schematic
         .to_mesh(&source, &nucleation::meshing::MeshConfig::default())

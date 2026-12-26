@@ -295,7 +295,7 @@ fn run_export(mut config: RunConfig<'_>) -> Result<ExportSummary, String> {
     }
 
     let source =
-        nucleation::meshing::ResourcePackSource::from_file(&config.pack.display().to_string())
+        nucleation::meshing::ResourcePackSource::from_file(config.pack.display().to_string())
             .map_err(|e| format!("loading resource pack {}: {e:?}", config.pack.display()))?;
     let (encoded, static_usdz) = match config.container {
         "usdz" => {

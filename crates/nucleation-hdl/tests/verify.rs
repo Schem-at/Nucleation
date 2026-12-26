@@ -105,7 +105,7 @@ fn uart_tx_serializes_a_frame_bit_by_bit_in_sim() {
     let name = "uart_tx";
     let c = compile_blif(&fixture(name), name).unwrap();
     let mut cases = vec![1u64 | (0xA5 << 1)];
-    cases.extend(std::iter::repeat(0xA5 << 1).take(21));
+    cases.extend(std::iter::repeat_n(0xA5 << 1, 21));
 
     // the model's own tx/busy tape across the driven steps
     let n = c.inputs.len();

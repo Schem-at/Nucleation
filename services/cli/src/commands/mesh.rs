@@ -73,7 +73,7 @@ pub(crate) fn mesh_main(args: impl Iterator<Item = String>) {
                 .map_err(|e| format!("{}: unreadable: {e:?}", super::io::display_name(&input)))?
         };
         let source = match &pack_path {
-            Some(p) => nucleation::meshing::ResourcePackSource::from_file(&p.display().to_string())
+            Some(p) => nucleation::meshing::ResourcePackSource::from_file(p.display().to_string())
                 .map_err(|e| format!("loading resource pack {}: {e:?}", p.display()))?,
             None => nucleation::meshing::ResourcePackSource::builtin_procedural(),
         };

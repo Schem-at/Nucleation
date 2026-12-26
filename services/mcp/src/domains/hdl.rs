@@ -90,9 +90,9 @@ pub(crate) fn drc_report_for_http(
     })
 }
 
-fn ensure_hdl<'a>(
-    ws: &'a mut crate::session::Workspace,
-) -> Result<&'a mut HdlBoardState, String> {
+fn ensure_hdl(
+    ws: &mut crate::session::Workspace,
+) -> Result<&mut HdlBoardState, String> {
     if ws.kind != WorkspaceKind::Hdl {
         return Err(format!(
             "workspace {:?} has kind {:?}; create an 'hdl' workspace for hdl.* ops",

@@ -391,7 +391,7 @@ pub fn top_bottom_control_fanout(
     pitch: BusPitch,
     drive: DualEndDrive,
 ) -> Result<DualFanoutEndpoints, HdlError> {
-    if width < 16 || width > 32 || width % 8 != 0 {
+    if !(16..=32).contains(&width) || !width.is_multiple_of(8) {
         return Err(err(format!(
             "top_bottom_control_fanout {name}: width must be 16, 24, or 32 (got {width})"
         )));

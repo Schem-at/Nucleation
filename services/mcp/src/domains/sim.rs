@@ -25,6 +25,7 @@ fn load_sim_into_workspace(
     // Flattening an imported schematic to block states discards inventories
     // and saved comparator strengths. Keep the original structure for mc-tick.
     // HDL workspaces already have a compiled Build and its own probe offsets.
+    #[allow(clippy::large_enum_variant)] // One short-lived value, matched right below.
     enum Source {
         Board(nucleation_hdl::Build),
         Schematic(nucleation::UniversalSchematic),

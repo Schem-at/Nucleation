@@ -190,7 +190,7 @@ impl Document {
             }
         }
         self.bin.extend_from_slice(&bytes[end + 8..]);
-        while self.bin.len() % 4 != 0 {
+        while !self.bin.len().is_multiple_of(4) {
             self.bin.push(0)
         }
         Ok(())

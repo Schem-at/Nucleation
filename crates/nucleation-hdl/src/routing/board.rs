@@ -711,7 +711,7 @@ impl BoardRouter {
     ) -> Result<u32, HdlError> {
         let dir = Dir::from_delta(dx, dz)
             .ok_or_else(|| err(format!("equalize_delay: invalid step ({dx}, {dz})")))?;
-        let target_gt = ((extra_gt + 1) / 2) * 2;
+        let target_gt = extra_gt.div_ceil(2) * 2;
         if target_gt == 0 {
             return Ok(0);
         }

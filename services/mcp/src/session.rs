@@ -1216,7 +1216,7 @@ impl Workspace {
         if let Some(ts) = val.get("updatedAtMs").and_then(Value::as_u64) {
             ws.updated_at_ms = ts;
         }
-        ws.scene = crate::domains::scene::decode(&val)?;
+        ws.scene = crate::domains::scene::decode(val)?;
         if let Some(deps) = val.get("dependencies") {
             if let Ok(parsed) = serde_json::from_value(deps.clone()) {
                 ws.dependencies = parsed;
@@ -1862,8 +1862,8 @@ impl SessionManager {
             .iter()
             .rev()
             .filter(|r| {
-                workspace_filter.map_or(true, |w| r.workspace.as_deref() == Some(w))
-                    && agent_filter.map_or(true, |a| r.agent_id == a)
+                workspace_filter.is_none_or(|w| r.workspace.as_deref() == Some(w))
+                    && agent_filter.is_none_or(|a| r.agent_id == a)
             })
             .take(limit.max(1))
             .cloned()
@@ -2012,8 +2012,8 @@ impl SessionManager {
             .iter()
             .rev()
             .filter(|note| {
-                workspace_filter.map_or(true, |w| w == "*" || note.workspace == w || note.workspace == "*")
-                    && topic_filter.map_or(true, |t| note.topic == t)
+                workspace_filter.is_none_or(|w| w == "*" || note.workspace == w || note.workspace == "*")
+                    && topic_filter.is_none_or(|t| note.topic == t)
             })
             .take(limit.max(1))
             .cloned()

@@ -224,7 +224,7 @@ fn target_tap_array_drc() {
     // 3. HorizontalUnderTap (16-bit continuing horizontal lanes at 2-block Z-pitch)
     let mut r3 = BoardRouter::new();
     for bit in 0..16 {
-        let z = 10 + 2 * (bit as i32);
+        let z = 10 + 2 * bit;
         let net = format!("hbus_{bit}");
         for x in 10..=16 {
             r3.put((x, -1, z), GLASS).unwrap();
@@ -591,7 +591,7 @@ mod mc_tick_tests {
             let mut r = BoardRouter::new();
             let mut upper_end = Vec::new();
             for bit in 0..16 {
-                let z = 10 + 2 * (bit as i32);
+                let z = 10 + 2 * bit;
                 let net = format!("hbus_{bit}");
                 for x in 10..=16 {
                     r.put((x, -1, z), GLASS).unwrap();

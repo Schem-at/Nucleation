@@ -424,7 +424,7 @@ impl Compiler {
     }
 
     /// Pack levelized prims into PLA stages: nodes go 2/slice (gi0 <= 2 terms
-    /// + gi1 1 term) where possible; rails only conduct west->east, so a
+    /// and gi1 1 term) where possible; rails only conduct west->east, so a
     /// node's slice is forced >= the slice of every producer it taps.
     pub fn stages(&self) -> Vec<Stage> {
         // Direct inputs have no fixed X coordinate until their consumers

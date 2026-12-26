@@ -327,7 +327,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         );
     }
     if ext == "mp4"
-        && (config.width % 2 != 0 || config.height % 2 != 0 || config.background.is_some())
+        && (!config.width.is_multiple_of(2) || !config.height.is_multiple_of(2) || config.background.is_some())
     {
         return Err(
             "H.264 requires even dimensions and opaque output; use WebM/MOV for transparency"

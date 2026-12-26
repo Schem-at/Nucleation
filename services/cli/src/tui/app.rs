@@ -31,6 +31,7 @@ pub(crate) enum Screen {
 /// What a screen wants after a key. (`q` is handled globally, so no screen
 /// currently emits `Quit`; the variant stays for one that needs to.)
 #[allow(dead_code)]
+#[allow(clippy::large_enum_variant)] // One value per key press, consumed at once.
 pub(crate) enum Transition {
     Stay,
     To(Screen),

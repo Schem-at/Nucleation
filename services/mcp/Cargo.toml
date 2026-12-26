@@ -51,3 +51,7 @@ http = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:http", "dep:by
 mesh = ["nucleation/meshing"]
 render = ["mesh", "nucleation/rendering"]
 tray = ["dep:tray-icon", "dep:winit"]
+
+# Record constructors that mirror wire fields.
+[lints.clippy]
+too_many_arguments = "allow"

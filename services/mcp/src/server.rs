@@ -111,12 +111,9 @@ impl McpServer {
         req: JsonRpcRequest,
         ctx: CallContext,
     ) -> Option<JsonRpcResponse> {
-        let id = req.id.clone();
-        if id.is_none() {
-            // JSON-RPC notification (e.g. `notifications/initialized`, `notifications/cancelled`)
-            return None;
-        }
-        let id = id.unwrap();
+        // Notifications (`notifications/initialized`, `notifications/cancelled`) carry no id
+        // and get no response.
+        let id = req.id.clone()?;
         let params = req.params.as_ref();
 
         let res: Result<Value, (i32, String)> = match req.method.as_str() {
@@ -448,25 +445,15 @@ impl McpServer {
             .or_else(|| if name == "workspace" { args.get("id").and_then(Value::as_str) } else { None })
             .unwrap_or("default");
 
-        let tracked_ws = if matches!(name, "catalog") {
-            None
-        } else if name == "workspace"
-            && matches!(
-                args.get("action").and_then(Value::as_str),
-                Some("list" | "list_notes")
-            )
-        {
-            None
-        } else if name == "inspect"
-            && matches!(
-                args.get("kind").and_then(Value::as_str),
-                Some("history" | "stats")
-            )
-        {
-            None
-        } else {
-            Some(ws.to_string())
+        // Calls that only read across workspaces are not attributed to one.
+        let arg = |key: &str| args.get(key).and_then(Value::as_str);
+        let untracked = match name {
+            "catalog" => true,
+            "workspace" => matches!(arg("action"), Some("list" | "list_notes")),
+            "inspect" => matches!(arg("kind"), Some("history" | "stats")),
+            _ => false,
         };
+        let tracked_ws = (!untracked).then(|| ws.to_string());
 
         let op_label: Option<String> = match name {
             "workspace" => args.get("action").and_then(Value::as_str).map(|a| format!("workspace.{a}")),

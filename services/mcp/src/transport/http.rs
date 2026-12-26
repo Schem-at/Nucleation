@@ -1400,12 +1400,10 @@ pub async fn run_http_with_options(
     let started_at_ms = crate::session::now_unix_ms();
     opts.bind_addr = Some(local.to_string());
     opts.started_at_ms = started_at_ms;
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    if opts.shutdown_tx.is_none() {
-        opts.shutdown_tx = Some(shutdown_tx);
-    } else {
-        shutdown_rx = opts.shutdown_tx.as_ref().unwrap().subscribe();
-    }
+    let shutdown_rx = opts
+        .shutdown_tx
+        .get_or_insert_with(|| tokio::sync::watch::channel(false).0)
+        .subscribe();
 
     // Record live daemon metadata in `<work_dir>/daemon.json` when persistent.
     let work_folder = opts.work_dir.as_ref().map(crate::workfolder::WorkFolder::new);
