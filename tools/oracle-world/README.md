@@ -1,14 +1,15 @@
 # Vanilla oracle driver
 
 Plays the test world in `worlds/mc-tick-oracle` through real Minecraft and
-through mc-tick, and compares every block, comparator strength and container
-slot on every tick. The [world's README](../../worlds/mc-tick-oracle/README.md)
+through mc-tick, and compares every block, comparator strength, container slot
+and minecart on every tick. The [world's README](../../worlds/mc-tick-oracle/README.md)
 describes the plots and their books.
 
 ```sh
 python3 tools/oracle-world/run_oracle.py                       # 26.2
 python3 tools/oracle-world/run_oracle.py --mc-version latest --upgrade
 python3 tools/oracle-world/run_oracle.py --engine interpreted --engine jit
+python3 tools/oracle-world/run_oracle.py --accept              # make this run the standard
 ```
 
 It needs Python 3.9+, cargo, and a JDK new enough for the Minecraft version
@@ -27,11 +28,12 @@ run.
    (`GameTestServer`, so no EULA prompt, network or login), lets the game
    upgrade it, plays every plot at once and records each tick.
 3. `oracle-world verify` holds those recordings to the books. If this fails, the
-   *book* is wrong, or the new version changed behaviour.
+   *book* is wrong, or the new version changed behaviour. `oracle-world drift`
+   then compares them with the committed recording, tick by tick.
 4. `oracle-world run` plays the same books through mc-tick.
 5. `oracle-world compare` lists the first tick at which each plot differs.
 
-The last three also work alone on folders of captures:
+`verify`, `run` and `compare` also work alone on folders of captures:
 
 ```sh
 oracle-world compare <vanilla captures> <mc-tick captures> [--json out.json]
@@ -43,10 +45,19 @@ obfuscated from 26.1 on; older versions would need mappings. It is tested on
 
 ## Known divergences
 
-`known-divergences.txt` beside the world lists plots where mc-tick differs from
-vanilla. They are still run and printed, but do not fail the run. The list
-excuses a whole plot, so a second bug in a listed plot stays hidden until the
-first is fixed. When a plot starts agreeing, `compare` says so; delete its line.
+`known-divergences.json` beside the world lists, cell by cell and tick by tick,
+where mc-tick is known to differ. Exactly that is excused; anything else fails,
+in a listed plot too. See "The ledger" in the world's README.
+
+`--accept` refuses to run if vanilla contradicts a book. Otherwise it rewrites
+`vanilla.json.gz`, the ledger (keeping each reason) and the dashboard. Read the
+diff before committing: it is the list of what changed.
+
+## Dashboard
+
+`oracle-world dashboard` runs all three engines against the committed vanilla
+recording, without Minecraft, and writes `PARITY.md` and `parity.html`. It needs
+a `--features jit` build. A test fails if the committed pages are out of date.
 
 ## Engines
 

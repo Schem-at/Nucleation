@@ -16,17 +16,21 @@ python3 tools/oracle-world/run_oracle.py              # real Minecraft against m
 | File | |
 |---|---|
 | `level.dat`, `region/`, `entities/` | the save, written by `oracle-world generate` |
-| `known-divergences.txt` | where mc-tick is known to differ, so only new differences fail |
-| `ORACLE_REPORT.md` | what those differences are and how to see them |
+| `vanilla.json.gz` | what Minecraft 26.2 did to every plot on every tick |
+| `known-divergences.json` | the ledger: exactly where mc-tick is known to differ, and why |
+| `PARITY.md`, `parity.html` | every plot on every engine, to read or to explore; open the page in a browser |
+| `ORACLE_REPORT.md` | what the differences are and what causes them |
 
-The world is generated from `crates/mc-test/src/oracle_world/catalog.rs`. Change
+The world is generated from `catalog.rs` and `edge_cases.rs` in
+`crates/mc-test/src/oracle_world`. Change
 the catalog, not the save, then run `oracle-world generate`; a test fails if the
 two disagree. Generating twice gives identical bytes.
 
 ## Layout
 
 One 16×16 cell per plot, one row along z per category, each with its own floor
-colour: dust, diodes, torches, observers, pistons, containers, misc, composites.
+colour: dust, diodes, torches, observers, pistons, containers, misc, composites,
+rails, sculk.
 `oracle-world list` prints every plot with its chest's position.
 
 ## The book
@@ -73,7 +77,7 @@ pages or several books. Both the 1.20.5+ component form and the older
 | `#id` | unique, `[a-z0-9_]+`; names captures and functions | required |
 | `#name`, `#category`, `#tags`, `#doc` | for people | |
 | `#origin` | where the plot stood when it was written | |
-| `#watch` | fields compared: `blocks`, `signals`, `inventories` | all three |
+| `#watch` | fields compared: `blocks`, `signals`, `inventories`, `carts` | all four |
 | `#settle` | how mc-tick starts the build, as in mc-test | `in-world` |
 | `#setup` | ticks run before tick 0 | `0` |
 | `#seed`, `#random_ticks` | random seed and random tick speed (mc-tick) | none, `0` |
@@ -138,8 +142,41 @@ Draft::new("lamp", "misc", "A lamp", [3, 2, 1])
 Write the checks from what Minecraft does, never from what mc-tick does:
 `run_oracle.py` holds the book against the real game first.
 
+Then record it and take mc-tick's behaviour as known:
+
+```sh
+python3 tools/oracle-world/run_oracle.py --accept
+```
+
+This rewrites `vanilla.json.gz`, the ledger and the dashboard. If mc-tick gets
+the new plot wrong, its ledger entry comes out with an empty `why`; say what is
+wrong there, then run `oracle-world dashboard` (a `--features jit` build).
+
 A plot can also be built by hand in any world, with a book like the one above;
 `oracle-world run <that world>` finds it.
+
+## The ledger
+
+`known-divergences.json` does not excuse plots. It lists facts: each check that
+fails, and each cell that differs, with the ticks, what vanilla has and what
+mc-tick has:
+
+```json
+"openables": {
+  "why": "clicking a fence gate does nothing",
+  "checks": ["tick 21: at 5,1,1: expected ..., got ..."],
+  "cells": ["21-26 | block | 5,1,1 | oak_fence_gate[open=true] | oak_fence_gate[open=false]"]
+}
+```
+
+Anything else fails, in that plot too: another cell, one tick more, a different
+wrong value. An entry without a `why` excuses nothing. `plot@jit` and
+`plot@compiled` list how those engines differ from the interpreter, and
+`declined` the plots they are known not to take, so losing one is noticed.
+
+After a fix in mc-tick, `run` says which listed facts no longer hold, and
+`oracle-world accept` removes them. One limit: when mc-tick stops partway, as in
+`powder_solidifies`, nothing after that tick can be compared.
 
 ## After a Minecraft update
 
@@ -148,5 +185,7 @@ python3 tools/oracle-world/run_oracle.py --mc-version latest --upgrade
 ```
 
 This upgrades a copy with the new game's own data fixers, checks that every book
-came through word for word, and reruns everything. To check a save you upgraded
+came through word for word, says which plots the game itself now plays
+differently, and reruns everything. If the changes are right, `--accept` makes
+the new version the standard. To check a save you upgraded
 yourself: `oracle-world upgrade-check <save>`.

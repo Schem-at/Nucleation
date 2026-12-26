@@ -1,78 +1,151 @@
 # mc-tick against vanilla
 
 mc-tick at `af65dbcf`, compared tick by tick with Minecraft 26.2 (data version
-4903) and 26.4.1 (5141) over the 77 plots of this world.
+4903) over the 140 plots of this world. [PARITY.md](PARITY.md) has the result of
+every plot on every engine, and `parity.html` the same with details.
 
 | | |
 |---|---|
-| Books that hold in vanilla, both versions | 77 of 77 |
-| Plots on which 26.2 and 26.4.1 agree | 77 of 77 |
-| Plots mc-tick can run | 75 of 77 |
-| Plots on which mc-tick matches vanilla on every tick | 62 of 75 |
-| Books intact after 26.4.1 upgrades the save on disk | 77 of 77 |
+| Books that hold in vanilla, 26.2 and 26.4.1 | 140 of 140 |
+| Plots mc-tick can run | 138 of 140 |
+| Plots on which mc-tick matches vanilla on every tick | 99 of 138 |
+| Plots on which 26.2 and 26.4.1 agree | 138 of 140 |
 
 To see any of these in full, run `python3 tools/oracle-world/run_oracle.py`. To
 look at one plot alone: `oracle-world run --only <plot>`.
 
-Observations below are recordings. Where a cause is given, it is marked as a
-guess unless mc-tick says so itself. Nothing in `crates/mc-tick` was changed.
+Observations are recordings. A cause is marked as read from the code, or as a
+guess. Nothing in `crates/mc-tick` was changed.
 
 ## Wrong results
 
-mc-tick runs these and gives a different answer, without a warning. "Tick 16"
-means the worlds first differ once 16 ticks have run.
+mc-tick runs these and gives a different answer, without a warning. "Tick" is
+how many ticks have run when the worlds first differ.
 
-| Plot | First differs | Vanilla | mc-tick |
-|---|---|---|---|
-| `comparator_fader` | tick 16 | a loop of dust through a comparator drains 9 → 3 → 0 | sticks: comparator at 9 where vanilla has 3 |
-| `dust_redirect` | tick 7 | dust placed beside a live wire takes power 13 and turns the wire off the lamp | the new dust stays at 0 and the lamp stays lit |
-| `torch_burnout` | tick 206 | a burnt-out torch relights 160 ticks later | it stays out |
-| `comparator_reads_blocks` | tick 6 | cake, respawn anchor, beehive and end portal frame read 8, 7, 3 and 15 in the plot | all read 0 (cauldron, composter and bulb are right) |
-| `comparator_reads_lectern` | tick 6 | page 3 of 5 reads 8 | 0 |
-| `dust_dot_cross` | tick 3 | clicking lone dust toggles cross and dot | the click does nothing |
-| `openables` | tick 21 | an empty hand opens a fence gate | the click does nothing (powering it works) |
-| `sand_fall`, `gravel_fall` | tick 6 | falls when its support goes | stays in the air (concrete powder does fall) |
-| `sand_pushed` | tick 9 | falls after a piston pushes it off an edge | stays in the air |
-| `water_breaks_dust` | tick 23 | flowing water washes dust away | dust stays and blocks the water |
-| `crafter_planks` | tick 8 | crafts four planks from an oak log | crafts nothing; it does not know the recipe |
-| `crafter_compact` | tick 13 | `crafting=true` lasts 5 ticks | it lasts 6; the items agree |
+### Redstone
 
-`comparator_fader` is the one most likely to matter in ordinary circuits. A
-guess at the cause: when a comparator's own scheduled tick changes its input
-through the dust, mc-tick does not schedule it again.
+| Plot | Tick | Vanilla | mc-tick |
+|---|--:|---|---|
+| `comparator_clock` | 8 | a comparator subtracting its own output blinks every 2 ticks | sticks at 15 |
+| `comparator_fader` | 16 | a loop of dust through a comparator drains 9 → 3 → 0 | sticks at 9 |
+| `torch_short_circuit` | 70 | a torch blinking every 8 ticks burns out, and starts again 160 ticks later | blinks for ever |
+| `torch_burnout` | 206 | a burnt-out torch relights 160 ticks later | stays out |
+| `dust_redirect` | 7 | dust placed beside a live wire takes power 13 and turns the wire off the lamp | the new dust stays at 0 and the lamp stays lit |
+| `dust_dot_cross` | 3 | clicking lone dust toggles cross and dot | the click does nothing |
+| `openables` | 21 | an empty hand opens a fence gate | the click does nothing (powering it works) |
+
+The two comparator plots matter most: a comparator whose own tick changes its
+input is not scheduled again (a guess; both plots fit it). Subtraction clocks
+are common, and mc-tick freezes them.
+
+`torch_short_circuit` is off by one, read from the code: vanilla forgets a toggle
+once it is *more* than 60 ticks old, and `recent_toggles` counts only those
+*less* than 60 old (`behaviour.rs`, `< window`). Eight toggles 8 ticks apart fall
+exactly on the edge when the torch is about to relight.
+
+### Comparator readings
+
+| Plot | Tick | Vanilla | mc-tick |
+|---|--:|---|---|
+| `comparator_reads_blocks` | 6 | cake, respawn anchor, beehive and end portal frame read 8, 7, 3 and 15 in the plot | all read 0 (cauldron, composter and bulb are right) |
+| `comparator_reads_lectern`, `lectern_pages` | 6 | the open page, scaled to 1 to 15 | 0 |
+| `bookshelf_last_slot` | 5 | a chiseled bookshelf reads the slot last touched | it is not a container, so the run stops |
+
+### Containers
+
+| Plot | Tick | Vanilla | mc-tick |
+|---|--:|---|---|
+| `furnace_feed` | 5 | the hopper on top fills the input, the one at the side the fuel | coal and sand end up in each other's slots, and the furnace never lights |
+| `crafter_planks` | 8 | crafts four planks from an oak log | crafts nothing; it does not know the recipe |
+| `crafter_compact` | 13 | `crafting=true` lasts 5 ticks | it lasts 6; the items agree |
+
+### Pistons and falling blocks
+
+| Plot | Tick | Vanilla | mc-tick |
+|---|--:|---|---|
+| `piston_moves_floor` | 9 | dust pops when a piston moves the block under it | the dust floats, still powered |
+| `piston_broken_in_half` | 15 | breaking the head or the base of an extended piston takes the other with it | the other half stays |
+| `sand_fall`, `gravel_fall`, `sand_column`, `sand_landings` | 6 | falls when its support goes | stays in the air (concrete powder does fall) |
+| `sand_pushed` | 9 | falls after a piston pushes it off an edge | stays in the air |
+| `sand_on_piston` | 19 | follows a retracting piston down | stays in the air |
+| `scaffolding_reach` | 13 | scaffolding set 7 out from its support falls | stays up |
+
+### Water
+
+| Plot | Tick | Vanilla | mc-tick |
+|---|--:|---|---|
+| `water_flush`, `water_breaks_dust` | 16, 23 | flowing water washes away dust, repeaters, torches and comparators | they stay and block the water |
+| `water_drain`, `observer_water` | 44, 54 | a stream that lost its source weakens step by step; in `water_drain` it is dry at tick 75 | other steps, and dry at 59 |
+
+### Rails and minecarts
+
+| Plot | Tick | Vanilla | mc-tick |
+|---|--:|---|---|
+| `chest_cart_comparator`, `chest_cart_unload`, `cart_collision` | 7, 7, 25 | a chest cart keeps 0.98 to 0.995 of its speed each tick, the emptier the more | keeps 0.96, like an empty minecart |
+| `hopper_cart_lock` | 1 | a powered activator rail stops a hopper cart from picking up | it goes on, an item a tick |
+| `rail_switch` | 5 | power flips a three-way junction | the rail does not move |
+| `cart_dispensed` | 8 | a dispenser sets the cart on the rail | the cart is used up and none appears |
+
+The cart speeds are read from the code on both sides: `applyNaturalSlowdown` in
+the game's `AbstractMinecartContainer`, and the constant 0.96 in `minecart.rs`.
+
+### Sensors
+
+| Plot | Tick | Vanilla | mc-tick |
+|---|--:|---|---|
+| `sculk_lever`, `sculk_calibrated`, `sculk_wool` | 8, 8, 64 | a sculk sensor hears a lever | it stays inactive |
+| `tripwire_item` | 5 | an item in the string trips both hooks | nothing happens |
 
 ## Refused
 
-mc-tick declines these by name rather than simulate them wrongly.
+mc-tick stops by name rather than simulate these wrongly. The last two run until
+the powder and the water meet.
 
 | Plot | Reason given |
 |---|---|
 | `comparator_reads_frame` | unsupported entity type `minecraft:item_frame` |
 | `lava_flow` | unsupported behaviour `minecraft:lava[level=0]` |
+| `powder_solidifies` | falling concrete powder left the dry air column |
+| `powder_touched` | concrete powder contacts water |
+
+## What held
+
+Dust update order, tied four ways and at two heights; repeater, torch and hopper
+ties; zero-tick and block-spitting pistons; BUDs and quasi-connectivity; a double
+extender; slime and honey flying machines, one of them across a chunk border;
+copper bulb counters; composter, cauldron, jukebox and crafter readings; and
+carts on powered and detector rails.
 
 ## Compiled engines against the interpreter
 
-These are compared with mc-tick's interpreter, so the table above does not count
+These are compared with mc-tick's interpreter, so the tables above do not count
 against them.
 
-**Compiled tick engine.** It took over 16 plots and matched the interpreter on
-all of them. On the rest it never engaged, which the runner reports as
-unsupported.
+**Compiled tick engine.** It took over 22 plots and matched the interpreter on
+all of them. On the rest it never engaged.
 
-**JIT.** 23 plots compiled, 21 matched, dust strengths aside. The other 54 were
-declined: too few logic gates, actions other than clicks, or refused above.
+**JIT.** 27 plots compiled and 25 matched, dust strengths aside. The other 113
+were declined: too few logic gates, actions other than clicks, or refused above.
 
-| Plot | First differs | Interpreter | JIT |
-|---|---|---|---|
-| `observer_dust` | tick 16 | an observer sees dust go from one non-zero strength to another | no pulse |
-| `torch_burnout` | tick 49 | the torch burns out | it never burns out |
+| Plot | Tick | Interpreter | JIT |
+|---|--:|---|---|
+| `observer_dust` | 16 | an observer sees dust go from one non-zero strength to another | no pulse |
+| `torch_burnout` | 49 | the torch burns out | it never burns out |
 
 At those ticks vanilla does what the interpreter does.
+
+## From 26.2 to 26.4.1
+
+Two plots play differently in the newer game; every book still holds.
+
+| Plot | Change |
+|---|---|
+| `furnace_feed` | the furnace lights one tick sooner |
+| `jukebox_discs` | jukeboxes have a new `playlist_mode` property |
 
 ## Not covered
 
 - Plots start at rest. Saves holding ticks already in flight are not tested.
-- One seed's worth of randomness: dispenser slot choice is not exercised.
-- Plots are far apart, so nothing here tests builds that cross chunk borders on
-  purpose, or chunk loading.
-- Entities are observed only through the blocks they affect.
+- Chance: dispenser slot choice, and anvils, which may crack when they land.
+- Chunk loading and unloading.
+- Entities other than minecarts are seen only through the blocks they affect.

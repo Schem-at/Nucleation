@@ -152,7 +152,7 @@ def fresh(path):
 
 
 def copy_save(world, universe):
-    shutil.copytree(world, fresh(universe) / "oracle", ignore=shutil.ignore_patterns("*.md", "*.txt", "datapacks"))
+    shutil.copytree(world, fresh(universe) / "oracle", ignore=shutil.ignore_patterns("*.md", "*.html", "*.json", "*.gz", "datapacks"))
     return universe / "oracle"
 
 
@@ -188,9 +188,16 @@ def main():
     )  # fmt: skip
     parser.add_argument("--upgrade", action="store_true", help="also upgrade a copy on disk and re-check its books")
     parser.add_argument("--datapack", action="store_true", help="also drive vanilla by the datapack and compare")
+    parser.add_argument(
+        "--accept", action="store_true",
+        help="make this run the standard: rewrite the world's vanilla recording, known divergences and dashboard",
+    )  # fmt: skip
     args = parser.parse_args()
 
-    engines = args.engine or ["interpreted"]
+    # The ledger and the dashboard cover every engine.
+    engines = args.engine or (["interpreted", "compiled", "jit"] if args.accept else ["interpreted"])
+    if args.accept and "jit" not in engines:
+        parser.error("--accept needs every engine; leave out --engine")
     target = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target")
     work = (args.work or target / "oracle-world").resolve()
     world = args.world.resolve()
@@ -238,6 +245,15 @@ def main():
 
     heading(f"do the books describe vanilla {name}?")
     good = oracle("verify", truth, world)
+    if args.accept:
+        if not good:
+            die("vanilla contradicts the books; fix the plots before accepting anything")
+        heading("accepting what vanilla and mc-tick do now")
+        good &= oracle("accept", world, "--vanilla", truth, "--version", f"{name}={data_version}")
+        good &= oracle("dashboard", world)
+    elif (world / "vanilla.json.gz").exists():
+        heading(f"has Minecraft changed by {name}?")
+        good &= oracle("drift", truth, world)
     for engine in engines:
         captures = fresh(runs / f"mc-tick-{engine}")
         heading(f"mc-tick, {engine}")
