@@ -1084,20 +1084,24 @@ pub fn register_all_at(
                 };
                 // `half` says which way the other half lies. Anything else is
                 // not a door state we can reason about, so leave it unregistered.
-                let (other_half, partner_half) = match descriptor.get("half") {
-                    Some("lower") => (Dir::Up, "upper"),
-                    Some("upper") => (Dir::Down, "lower"),
+                let (my_half, other_half, partner_half) = match descriptor.get("half") {
+                    Some("lower") => ("lower", Dir::Up, "upper"),
+                    Some("upper") => ("upper", Dir::Down, "lower"),
                     _ => continue,
                 };
-                // Every state of *this* door block in the opposite half. Keyed
+                // Every state of *this* door block in the opposite half, paired
+                // with the corresponding mirrored state of *this* half. Keyed
                 // on the block name, so an oak door stacked on an iron one is
                 // two broken halves rather than one tall door.
-                let partner: std::sync::Arc<[StateId]> = descriptors
+                let partner: std::sync::Arc<[(StateId, StateId)]> = descriptors
                     .iter()
                     .filter(|(_, d)| {
                         d.name == descriptor.name && d.get("half") == Some(partner_half)
                     })
-                    .map(|(sid, _)| *sid)
+                    .map(|(sid, d)| {
+                        let mirrored = registry.get(&d.with("half", my_half)).unwrap_or(*id);
+                        (*sid, mirrored)
+                    })
                     .collect();
                 table.register_vanilla(
                     *id,
@@ -1935,6 +1939,27 @@ pub fn register_all_at(
                     }),
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED | FLAG_SHAPE_WATCHES_WIRE_POWER,
                 );
+            }
+            n if n == "minecraft:candle" || n.ends_with("_candle") => {
+                if descriptor.flag("waterlogged") {
+                    table.register_vanilla(
+                        *id,
+                        Box::new(crate::fluid::WaterloggedInert {
+                            rules: rules.clone(),
+                        }),
+                        FLAG_NO_NEIGHBOR,
+                    );
+                } else {
+                    let extinguish = descriptor
+                        .flag("lit")
+                        .then(|| registry.get(&descriptor.with("lit", "false")))
+                        .flatten();
+                    table.register_vanilla(
+                        *id,
+                        Box::new(crate::components::Candle { extinguish }),
+                        FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+                    );
+                }
             }
             _ if is_material(descriptor) && descriptor.flag("waterlogged") => {
                 table.register_vanilla(

@@ -3387,7 +3387,19 @@ impl Simulation {
                                 }
                             }
                         }
-                        for &(emin, emax) in &self.item_entities.arrow_aabbs {
+                        for &(start, end) in &self.item_entities.arrow_swept_segments {
+                            let (pmin, pmax) = crate::projectiles::arrow_aabb_at(start);
+                            let (amin, amax) = crate::projectiles::arrow_aabb_at(end);
+                            let emin = [
+                                pmin[0].min(amin[0]),
+                                pmin[1].min(amin[1]),
+                                pmin[2].min(amin[2]),
+                            ];
+                            let emax = [
+                                pmax[0].max(amax[0]),
+                                pmax[1].max(amax[1]),
+                                pmax[2].max(amax[2]),
+                            ];
                             let x0 = (emin[0].floor() as i32).max(bmin.x);
                             let x1 = (emax[0].floor() as i32).min(bmax.x);
                             let y0 = (emin[1].floor() as i32).max(bmin.y);
