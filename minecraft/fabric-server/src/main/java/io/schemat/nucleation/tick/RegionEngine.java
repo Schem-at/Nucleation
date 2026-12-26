@@ -930,6 +930,7 @@ public final class RegionEngine {
             double ly = p.y - oy;
             double lz = p.z - oz;
             try {
+                EntityLimits.requireSpeed(v.x, v.y, v.z);
                 if (ent instanceof AbstractMinecart cart) {
                     String kind = BuiltInRegistries.ENTITY_TYPE.getKey(cart.getType()).toString();
                     int fuel = 0;

@@ -241,3 +241,9 @@ Server config lives at `<server>/config/nucleation/config.json` (auto-created on
    - `minecraft/fabric-server/build/libs/nucleation-tick-*.jar`
    - `minecraft/fabric-client/build/libs/nucleation-client-*.jar`
    - `minecraft/spigot-plugin/build/libs/nucleation-tick-spigot-*.jar`
+
+   To also test the plugins' native calls with broken arguments, build the library and name it (use `.dylib` on macOS and `.dll` on Windows):
+   ```bash
+   cargo build -p mc-tick-jni
+   cd minecraft && NUCLEATION_JNI_LIB="$PWD/../target/debug/libmc_tick_jni.so" ./gradlew test
+   ```

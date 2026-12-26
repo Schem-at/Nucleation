@@ -230,7 +230,7 @@ public final class NucleationBlockGrid {
         int sz = buf.getInt();
 
         long palLenUnsigned = Integer.toUnsignedLong(buf.getInt());
-        if (palLenUnsigned > Integer.MAX_VALUE) {
+        if (palLenUnsigned * 2 > buf.remaining()) { // an entry takes at least its length field
             throw new IllegalArgumentException("NBG1 palette length too large: " + palLenUnsigned);
         }
         int palLen = (int) palLenUnsigned;

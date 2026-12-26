@@ -445,6 +445,7 @@ public final class SpigotRegionEngine {
             double lz = loc.getZ() - oz;
 
             try {
+                EntityLimits.requireSpeed(v.getX(), v.getY(), v.getZ());
                 if (ent instanceof Minecart cart) {
                     String kind = cart.getType().getKey().toString();
                     int fuel = (cart instanceof PoweredMinecart pm) ? pm.getFuel() : 0;

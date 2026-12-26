@@ -111,8 +111,8 @@ jobs:
         run: sccache -s
 
   # ---------------------------------------------------------- minecraft plugins
-  # Compiles the Fabric and Spigot plugins and runs their unit tests. The native
-  # engine is left out; release.yml builds and bundles it.
+  # Compiles the Fabric and Spigot plugins and runs their unit tests, including
+  # NativeBoundaryTest against the native engine. release.yml bundles the engine.
   minecraft:
     name: minecraft (fabric + spigot)
     runs-on: ubuntu-latest
@@ -127,8 +127,16 @@ jobs:
             minecraft/gradle.properties
             minecraft/settings.gradle
             minecraft/*/build.gradle
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: minecraft-jni
+      - run: cargo build --locked -p mc-tick-jni
       - working-directory: minecraft
         run: ./gradlew build --no-daemon
+        env:
+          NUCLEATION_JNI_LIB: ${{ github.workspace }}/target/debug/libmc_tick_jni.so
 
   # --------------------------------------------------------- studio-wasm tier
   studio-wasm:
