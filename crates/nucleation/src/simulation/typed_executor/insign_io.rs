@@ -265,7 +265,7 @@ pub fn parse_io_layout_from_insign(
 ) -> Result<IoLayoutBuilder, InsignIoError> {
     // Compile Insign DSL
     let dsl_map =
-        ::insign::compile(input).map_err(|e| InsignIoError::CompileError(e.to_string()))?;
+        crate::insign::compile_signs(input).map_err(|e| InsignIoError::CompileError(e.to_string()))?;
 
     let mut builder = IoLayoutBuilder::new();
 

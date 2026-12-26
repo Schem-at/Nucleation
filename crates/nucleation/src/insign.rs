@@ -2,9 +2,10 @@
 /// Provides sign extraction and compilation for region metadata
 use crate::block_entity::BlockEntity;
 use crate::universal_schematic::UniversalSchematic;
-use insign::{compile, Error as CompileError};
+use insign::lexer::{filter_comments, split_statements};
+use insign::{DslMap, Error as CompileError, ParseError};
 use serde_json::Value as JsonValue;
-// use std::collections::HashMap;
+use std::collections::HashMap;
 
 /// Sign input for Insign compilation
 #[derive(Debug, Clone)]
@@ -103,13 +104,168 @@ pub fn extract_signs(schematic: &UniversalSchematic) -> Vec<SignInput> {
     signs
 }
 
+/// Compile sign texts with the `insign` crate, refusing first what it cannot take.
+///
+/// Sign text comes from players and from uploaded files. `insign` 0.1.1 never
+/// returns from a malformed JSON array or object, slices text at character
+/// positions as if they were byte positions, adds coordinates without checks, calls itself for every nested
+/// parenthesis and `+`, and copies a region's boxes at every mention, so that
+/// `@b=a+a`, `@c=b+b`, ... doubles with each line.
+pub fn compile_signs(signs: &[([i32; 3], String)]) -> Result<DslMap, CompileError> {
+    let mut checked = Vec::with_capacity(signs.len());
+    let mut regions = Regions::default();
+    for (pos, text) in signs {
+        if pos.iter().any(|v| v.unsigned_abs() > MAX_COORDINATE) {
+            return Err(refuse("a sign inside the world", &format!("{pos:?}"), 0));
+        }
+        let text = filter_comments(text);
+        let mut kept = String::with_capacity(text.len());
+        for statement in split_statements(&text) {
+            kept.push_str(match statement.text.trim_start().as_bytes().first() {
+                Some(b'#') => check_metadata(statement.text)?,
+                Some(b'@') => regions.check_geometry(statement.text)?,
+                _ => statement.text,
+            });
+            // `split_statements` breaks before a `#` or `@`, wherever it stands.
+            kept.push('\n');
+        }
+        checked.push((*pos, kept));
+    }
+    regions.check_growth()?;
+    insign::compile(&checked)
+}
+
+/// `insign` adds a sign's position to its coordinates: the sum of two this large fits.
+const MAX_COORDINATE: u32 = 1_000_000_000;
+
+fn refuse(expected: &'static str, found: &str, position: usize) -> CompileError {
+    let found = found.chars().take(40).collect();
+    CompileError::Parser(ParseError::Expected {
+        expected,
+        found,
+        position,
+    })
+}
+
+/// `#[target:]key=<json>`: the statement up to the end of its value. Anything may
+/// follow the value, such as a `//` comment.
+fn check_metadata(statement: &str) -> Result<&str, CompileError> {
+    let Some(equals) = statement.find('=') else {
+        return Ok(statement);
+    };
+    let (key, value) = (&statement[..equals], &statement[equals + 1..]);
+    if !key.is_ascii() || key.len() > 1024 {
+        return Err(refuse("a short ASCII metadata key", key, 0));
+    }
+    let mut values = serde_json::Deserializer::from_str(value).into_iter::<JsonValue>();
+    match values.next() {
+        Some(Ok(_)) => Ok(&statement[..equals + 1 + values.byte_offset()]),
+        _ => Err(refuse("a JSON value", value.trim(), equals + 1)),
+    }
+}
+
+/// What each region is made of, to know how large the result will be before
+/// it is built.
+#[derive(Default)]
+struct Regions {
+    boxes: HashMap<String, usize>,
+    mentions: HashMap<String, Vec<String>>,
+}
+
+impl Regions {
+    const MAX_DEPTH: usize = 64;
+    const MAX_TERMS: usize = 256;
+    const MAX_BOXES: usize = 1_000_000;
+
+    fn check_geometry<'a>(&mut self, statement: &'a str) -> Result<&'a str, CompileError> {
+        if !statement.trim_end().is_ascii() {
+            return Err(refuse("ASCII region names", statement, 0));
+        }
+        let mut depth = 0usize;
+        for (position, c) in statement.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth > Self::MAX_DEPTH {
+                return Err(refuse("at most 64 nested parentheses", "(", position));
+            }
+        }
+        for number in statement
+            .split('[')
+            .skip(1)
+            .flat_map(|v| v.split([',', ']']))
+        {
+            let far = |v: i64| v.unsigned_abs() > u64::from(MAX_COORDINATE);
+            if number.trim().parse().is_ok_and(far) {
+                return Err(refuse("a coordinate inside the world", number, 0));
+            }
+        }
+        let Some((name, body)) = statement.trim_start()[1..].split_once('=') else {
+            return Ok(statement);
+        };
+        let name = name.trim().trim_end_matches('+').trim_end();
+        let body = body.trim_start();
+        if body.starts_with("rc(") || body.starts_with("ac(") {
+            *self.boxes.entry(name.to_string()).or_default() += 1;
+            return Ok(statement);
+        }
+        let terms = body
+            .split(['+', '(', ')'])
+            .map(str::trim)
+            .filter(|term| !term.is_empty());
+        let mentions = self.mentions.entry(name.to_string()).or_default();
+        mentions.extend(terms.map(str::to_string));
+        if mentions.len() > Self::MAX_TERMS {
+            return Err(refuse("at most 256 regions in an expression", name, 0));
+        }
+        Ok(statement)
+    }
+
+    fn check_growth(&self) -> Result<(), CompileError> {
+        let mut sizes = HashMap::new();
+        let mut total = 0usize;
+        for name in self.mentions.keys() {
+            total = total.saturating_add(self.size_of(name, 0, &mut sizes)?);
+        }
+        if total > Self::MAX_BOXES {
+            return Err(refuse("regions of at most 1000000 boxes", "more", 0));
+        }
+        Ok(())
+    }
+
+    /// How many boxes a region ends up with. One that contains itself counts as empty:
+    /// `insign` reports the cycle by name.
+    fn size_of<'a>(
+        &'a self,
+        name: &'a str,
+        depth: usize,
+        sizes: &mut HashMap<&'a str, usize>,
+    ) -> Result<usize, CompileError> {
+        if let Some(&size) = sizes.get(name) {
+            return Ok(size);
+        }
+        if depth > Self::MAX_DEPTH {
+            return Err(refuse("at most 64 regions built on one another", name, 0));
+        }
+        sizes.insert(name, 0);
+        let mut size = self.boxes.get(name).copied().unwrap_or(0);
+        for mention in self.mentions.get(name).into_iter().flatten() {
+            size = size.saturating_add(self.size_of(mention, depth + 1, sizes)?);
+        }
+        sizes.insert(name, size);
+        Ok(size)
+    }
+}
+
 /// Compile Insign data from sign inputs
 /// Returns raw Insign compilation result as JSON
 pub fn compile_insign(signs: Vec<SignInput>) -> Result<JsonValue, CompileError> {
     // Convert SignInput to the tuple format expected by insign::compile
     let sign_tuples: Vec<([i32; 3], String)> = signs.into_iter().map(|s| (s.pos, s.text)).collect();
 
-    let result = compile(&sign_tuples)?;
+    let result = compile_signs(&sign_tuples)?;
     Ok(serde_json::to_value(result).expect("Failed to serialize Insign output"))
 }
 

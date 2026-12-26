@@ -793,7 +793,10 @@ impl Design {
     /// states (including `FAILED(reason)`) and runs survive, so rerouting
     /// works on the imported design.
     pub fn from_litematic_layered_bytes(data: &[u8]) -> Result<Design, String> {
-        let root = read_litematic_root(data)?;
+        // Bounded, unlike `read_litematic_root`: these bytes are somebody's file.
+        let limits = crate::formats::limits::DecodeLimits::default();
+        let root = crate::formats::limits::parse_gzip_nbt(data, &limits)
+            .map_err(|e| format!("not a litematic (gzip NBT): {e}"))?;
         let manifest = root
             .get::<_, &str>(DESIGN_MANIFEST_TAG)
             .map_err(|_| {

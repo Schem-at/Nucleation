@@ -1312,7 +1312,7 @@ pub mod ffi {
         ) -> Result<(), NucleationError> {
             let id_str = utf8(id)?.to_string();
             let snbt_str = utf8(snbt)?;
-            let compound = quartz_nbt::snbt::parse(snbt_str).map_err(|_| NucleationError::Parse)?;
+            let compound = crate::nbt::parse_snbt(snbt_str).map_err(|_| NucleationError::Parse)?;
             let nbt = crate::nbt::NbtMap::from_quartz_nbt(&compound);
             let mut be = crate::block_entity::BlockEntity::new(id_str, (x, y, z));
             be.set_nbt(nbt);
@@ -1371,7 +1371,7 @@ pub mod ffi {
         /// and `Pos`).
         pub fn add_entity_from_snbt(&mut self, snbt: &DiplomatStr) -> Result<(), NucleationError> {
             let snbt_str = utf8(snbt)?;
-            let compound = quartz_nbt::snbt::parse(snbt_str).map_err(|_| NucleationError::Parse)?;
+            let compound = crate::nbt::parse_snbt(snbt_str).map_err(|_| NucleationError::Parse)?;
             let entity =
                 crate::entity::Entity::from_nbt(&compound).map_err(|_| NucleationError::Parse)?;
             self.0.add_entity(entity);

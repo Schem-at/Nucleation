@@ -1066,6 +1066,34 @@ pub mod io {
     }
 }
 
+/// Parse one SNBT compound typed or sent by a user.
+///
+/// `quartz_nbt` calls itself for every nested list and compound, so text
+/// nested deeper than [`io::NbtReadLimits`] allows is refused before it can
+/// overflow the stack, which would end the process.
+pub fn parse_snbt(text: &str) -> Result<NbtCompound, String> {
+    let max_depth = io::NbtReadLimits::default().max_depth;
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    for c in text.chars() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            },
+        }
+        if depth > max_depth {
+            return Err(format!("nested more than {max_depth} deep"));
+        }
+    }
+    quartz_nbt::snbt::parse(text).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod snbt_roundtrip_tests {
     use super::*;
