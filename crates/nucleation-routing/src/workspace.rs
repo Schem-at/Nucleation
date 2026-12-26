@@ -106,9 +106,35 @@ impl Workspace {
         self.put(p, blocks::role_block(role))
     }
 
+    /// Ensure a sturdy support block exists at `p` for dust/repeaters.
+    ///
+    /// Unlike [`Self::stone`], this accepts existing non-conducting sturdy
+    /// blocks (glass, stained glass, glowstone, top-half slabs) without
+    /// overwriting them or raising a collision.
+    pub fn support(&mut self, p: Pos, role: &str) -> Result<(), Collision> {
+        if self.sturdy_at(p) {
+            return Ok(());
+        }
+        self.put(p, blocks::role_block(role))
+    }
+
     /// Whether the cell holds a solid conductor.
     pub fn solid_at(&self, p: Pos) -> bool {
         self.get(p).is_some_and(blocks::is_solid_block)
+    }
+
+    /// Whether the cell holds a sturdy dust support (solid conductor, glass,
+    /// glowstone, top-half slab, etc.).
+    pub fn sturdy_at(&self, p: Pos) -> bool {
+        self.get(p).is_some_and(blocks::is_sturdy_support)
+    }
+
+    /// Whether the cell holds a block whose top face can support repeaters,
+    /// comparators, or standing torches.
+    pub fn sturdy_up_at(&self, p: Pos) -> bool {
+        self.get(p)
+            .and_then(crate::blockpedia::physics::descriptor)
+            .is_some_and(|s| s.sturdy_up())
     }
 
     /// Label a cell with a net name.

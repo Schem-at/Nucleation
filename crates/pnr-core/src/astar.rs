@@ -5,6 +5,65 @@ use crate::fabric::{Fabric, RouteCtx, State};
 use crate::grid::Pos;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast deterministic non-cryptographic hasher (FxHash) for internal lookup
+/// tables (never iterated for output ordering, preserving determinism).
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.hash;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut v = 0u64;
+            for &b in rem {
+                v = (v << 8) | b as u64;
+            }
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        self.hash = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.hash = (self.hash.rotate_left(5) ^ i as u64).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// A routing request: source cell, target cell set, weighting and budget.
 #[derive(Clone, Debug)]
@@ -82,20 +141,54 @@ pub fn route<F: Fabric>(
     ctx: &RouteCtx,
     extra_cost: &dyn Fn(Pos) -> u32,
 ) -> Option<Vec<PathStep<F::Tag>>> {
+    route_with_dust_cost(fabric, req, ctx, extra_cost, &|_| 0)
+}
+
+/// Weighted A* with separate footprint (`extra_cost`) and dust-clearance
+/// (`dust_extra_cost`) penalty callbacks.
+pub fn route_with_dust_cost<F: Fabric>(
+    fabric: &F,
+    req: &RouteRequest,
+    ctx: &RouteCtx,
+    extra_cost: &dyn Fn(Pos) -> u32,
+    dust_extra_cost: &dyn Fn(Pos) -> u32,
+) -> Option<Vec<PathStep<F::Tag>>> {
     if req.dsts.is_empty() {
         return None;
     }
+    let single_dst = (req.dsts.len() == 1).then(|| *req.dsts.iter().next().unwrap());
+    let dst_vec: Vec<Pos> = if single_dst.is_none() {
+        req.dsts.iter().copied().collect()
+    } else {
+        Vec::new()
+    };
     let h = |p: Pos| -> u64 {
-        req.dsts
-            .iter()
-            .map(|q| p.manhattan(*q) as u64)
-            .min()
-            .unwrap_or(0)
+        if let Some(d) = single_dst {
+            p.manhattan(d) as u64
+        } else {
+            let mut best = u32::MAX;
+            for &q in &dst_vec {
+                let d = p.manhattan(q);
+                if d < best {
+                    best = d;
+                }
+            }
+            best as u64
+        }
+    };
+    let is_goal = |p: Pos| -> bool {
+        if let Some(d) = single_dst {
+            p == d
+        } else {
+            req.dsts.contains(&p)
+        }
     };
     // Integer weighted A*: order by eps_den*g + eps_num*h, which is
     // order-equivalent to g + (eps_num/eps_den)*h. A monotone sequence
     // number breaks ties deterministically (FIFO among equals).
-    let f = |g: u64, hp: u64| -> u64 { req.eps_den as u64 * g + req.eps_num as u64 * hp };
+    let eps_den = req.eps_den as u64;
+    let eps_num = req.eps_num as u64;
+    let f = |g: u64, hp: u64| -> u64 { eps_den * g + eps_num * hp };
 
     let start = State {
         pos: req.src,
@@ -103,7 +196,7 @@ pub fn route<F: Fabric>(
     };
     // Trivial completion: the source is already on the target net. Callers
     // joining a net must exclude the source side (see RouteRequest docs).
-    if req.dsts.contains(&req.src) {
+    if is_goal(req.src) {
         return Some(vec![PathStep {
             pos: req.src,
             tag: None,
@@ -111,16 +204,21 @@ pub fn route<F: Fabric>(
     }
 
     let mut seq: u64 = 0;
-    let mut open: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
+    let mut open: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::with_capacity(256);
     // Heap entries carry an id into `states`; states/came/gbest are parallel.
-    let mut states: Vec<State<F::Memory>> = vec![start.clone()];
-    let mut tags: Vec<Option<F::Tag>> = vec![None];
-    let mut parent: Vec<Option<usize>> = vec![None];
-    let mut gbest: HashMap<State<F::Memory>, (u64, usize)> = HashMap::new();
-    gbest.insert(start.clone(), (0, 0));
+    let mut states: Vec<State<F::Memory>> = Vec::with_capacity(256);
+    let mut tags: Vec<Option<F::Tag>> = Vec::with_capacity(256);
+    let mut parent: Vec<Option<usize>> = Vec::with_capacity(256);
+    states.push(start.clone());
+    tags.push(None);
+    parent.push(None);
+
+    let mut gbest: FastHashMap<State<F::Memory>, (u64, usize)> = FastHashMap::default();
+    gbest.insert(start, (0, 0));
     open.push(Reverse((f(0, h(req.src)), seq, 0)));
 
     let mut it = 0usize;
+    let ctx_val = *ctx;
     while let Some(Reverse((_, _, id))) = open.pop() {
         it += 1;
         if it > req.max_iter {
@@ -131,7 +229,7 @@ pub fn route<F: Fabric>(
         if best_id != id {
             continue; // stale heap entry
         }
-        if req.dsts.contains(&s.pos) {
+        if is_goal(s.pos) {
             // Reconstruct.
             let mut path = Vec::new();
             let mut cur = Some(id);
@@ -145,32 +243,23 @@ pub fn route<F: Fabric>(
             path.reverse();
             return Some(path);
         }
-        let ctx = *ctx;
-        for cand in fabric.moves(&s, &ctx) {
-            if !fabric.legal(&s, &cand, &ctx) {
-                continue;
-            }
-            let step: u64 = fabric.cost(&cand, &ctx) as u64
-                + cand
-                    .footprint
-                    .iter()
-                    .map(|p| extra_cost(*p) as u64)
-                    .sum::<u64>();
+        fabric.visit_legal_moves(&s, &ctx_val, extra_cost, dust_extra_cost, &mut |to, tag, step| {
             let ng = g + step;
-            let better = match gbest.get(&cand.to) {
+            let better = match gbest.get(&to) {
                 Some((old, _)) => ng < *old,
                 None => true,
             };
             if better {
                 seq += 1;
                 let nid = states.len();
-                states.push(cand.to.clone());
-                tags.push(Some(cand.tag.clone()));
+                let to_pos = to.pos;
+                states.push(to.clone());
+                tags.push(Some(tag));
                 parent.push(Some(id));
-                gbest.insert(cand.to.clone(), (ng, nid));
-                open.push(Reverse((f(ng, h(cand.to.pos)), seq, nid)));
+                gbest.insert(to, (ng, nid));
+                open.push(Reverse((f(ng, h(to_pos)), seq, nid)));
             }
-        }
+        });
     }
     None
 }
