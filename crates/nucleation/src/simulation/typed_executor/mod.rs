@@ -118,6 +118,8 @@ pub mod backend;
 mod compiled;
 mod executor;
 pub mod insign_io;
+#[cfg(feature = "mc-tick")]
+pub mod selftest;
 
 #[cfg(test)]
 mod tests;
@@ -134,9 +136,12 @@ pub use crate::io_contract::{
 };
 
 // Public API
-#[cfg(all(feature = "bridge", feature = "mc-tick"))]
+#[cfg(feature = "mc-tick")]
 pub use backend::McTickBackend;
-pub use backend::{standard_io_extra_states, BackendCircuitExecutor, MchprsBackend, SimBackend};
+pub use backend::{
+    standard_io_extra_states, BackendCircuitExecutor, CallTrace, MchprsBackend, PortTiming,
+    SimBackend,
+};
 pub use compiled::{COMPILED_MAGIC, COMPILED_VERSION};
 pub use executor::{
     ExecutionMode, ExecutionResult, IoLayoutInfo, LayoutInfo, OutputCondition, StateMode,
@@ -144,5 +149,10 @@ pub use executor::{
 };
 pub use insign_io::{
     create_executor_from_insign, create_executor_from_insign_with_options,
-    parse_io_layout_from_insign, InsignIoError,
+    parse_io_layout_from_insign, InsignCircuit, InsignIoError, Observe,
+};
+#[cfg(feature = "mc-tick")]
+pub use selftest::{
+    bench_circuit, run_suite, run_test, BenchOptions, BenchReport, StepReport, SuiteReport,
+    TestReport,
 };
