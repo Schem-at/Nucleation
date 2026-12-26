@@ -1495,13 +1495,58 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
 }
 
 impl<R: WireWorld + Clone + 'static> BlockBehaviour for Wire<R> {
-    /// `RedStoneWireBlock.onRemove`: with the wire gone, update the
-    /// neighbours of each of its six neighbours — the two-step sweep that
-    /// tells a torch mounted on the wire's target block that its support
-    /// went dark.
+    /// `RedStoneWireBlock.affectNeighborsAfterRemoval`: with the wire gone,
+    /// update the neighbours of each of its six neighbours — the two-step
+    /// sweep that tells a torch mounted on the wire's target block that its
+    /// support went dark — then re-evaluate the empty cell, and tell the dust
+    /// a step up or down, which the sweep does not reach as a wire.
     fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         for dir in crate::pos::ALL_DIRS {
             ctx.update_neighbors_at(pos.offset(dir));
+        }
+        if ctx.item_entities.wire_orientation.is_none() {
+            let target = self
+                .rules
+                .block_signal(ctx, pos)
+                .max(self.rules.incoming_signal(ctx.world, pos));
+            if target != self.power_level {
+                for p in java_hash_order_array(pos, self.rules.hash_origin()) {
+                    ctx.update_neighbors_at(p);
+                }
+            }
+        }
+        update_neighbours_of_neighbouring_wires(&self.rules, ctx, pos);
+    }
+
+    /// `RedStoneWireBlock.useWithoutItem`: an empty hand turns a cross into a
+    /// dot and back. Dust that has something to connect to re-derives the
+    /// shape it already had, and the click does nothing.
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        let Some((power, old)) = self.rules.wire_shape(ctx.world, pos) else {
+            return;
+        };
+        let connected = old.iter().filter(|s| s.connected()).count();
+        let wanted = match connected {
+            0 => WireSide::Side,
+            4 => WireSide::None,
+            _ => return,
+        };
+        let new = connection_state(&self.rules, ctx.world, pos, [wanted; 4]);
+        if new == old {
+            return;
+        }
+        let Some(state) = self.rules.wire_with_shape(power, new) else {
+            return;
+        };
+        ctx.set(pos, state);
+        // `updatesOnShapeChange`: a block the dust started or stopped pointing
+        // at tells its own neighbours, except back toward the dust.
+        for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
+            let i = WIRE_SIDES.iter().position(|d| *d == dir).expect("horizontal");
+            let side = pos.offset(dir);
+            if old[i].connected() != new[i].connected() && self.rules.conductor(ctx.world, side) {
+                ctx.update_neighbors_except(side, dir.opposite());
+            }
         }
     }
 

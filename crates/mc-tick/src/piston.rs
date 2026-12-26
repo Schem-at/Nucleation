@@ -1974,6 +1974,8 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 // A push breaks these outright — `setBlock(pos, AIR, 276)`,
                 // which carries UPDATE_KNOWN_SHAPE and so says nothing on its
                 // own. The notification comes from the tail pass below.
+                let mut destroyed_states: smallvec::SmallVec<[StateId; 4]> =
+                    smallvec::SmallVec::new();
                 for &pos in &plan.to_destroy {
                     // A destroyed shulker box drops itself with its slots
                     // intact — `dropResources` through the box's loot table,
@@ -2031,6 +2033,7 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                             ctx.item_entities.contents.insert(entity, carried);
                         }
                     }
+                    destroyed_states.push(destroyed);
                     ctx.set_quiet(pos, StateId::AIR);
                 }
                 let plan_bgen = ctx.world.bounds_gen();
@@ -2106,7 +2109,14 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                         }
                     }
                 }
-                for pos in plan.to_destroy.iter().rev() {
+                for (pos, old) in plan.to_destroy.iter().zip(&destroyed_states).rev() {
+                    // `affectNeighborsAfterRemoval`, held back until here.
+                    if let Some(table) = ctx.behaviours.filter(|t| t.has_on_removed(*old)) {
+                        if let Some(behaviour) = table.get(*old) {
+                            behaviour.on_removed(ctx, *pos);
+                            ctx.drain();
+                        }
+                    }
                     ctx.update_neighbors_and_drain(*pos);
                 }
                 for i in (0..push_len).rev() {

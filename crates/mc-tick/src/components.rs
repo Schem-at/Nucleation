@@ -515,6 +515,11 @@ impl<P: PowerSource> BlockBehaviour for Repeater<P> {
         ctx.update_neighbors_except(target, self.facing);
     }
 
+    /// `DiodeBlock.affectNeighborsAfterRemoval`: the same announcement.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.on_placed(ctx, pos);
+    }
+
     /// `RepeaterBlock.updateShape`: a horizontal shape update perpendicular to
     /// `FACING` recomputes `LOCKED`.
     fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
@@ -639,6 +644,12 @@ impl<P: PowerSource> BlockBehaviour for Torch<P> {
         for dir in crate::pos::JAVA_DIRECTIONS {
             ctx.update_neighbors_at(pos.offset(dir));
         }
+    }
+
+    /// `RedstoneTorchBlock.affectNeighborsAfterRemoval`: the same two-step
+    /// notify, for whatever the torch was powering through a block.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.on_placed(ctx, pos);
     }
 
     /// `RedstoneTorchBlock.onPlace` carries no `!oldState.is(block)` guard, so
@@ -858,6 +869,11 @@ impl<P: PowerSource> BlockBehaviour for Comparator<P> {
         let target = pos.offset(self.input_side().opposite());
         ctx.notify(target, self.input_side());
         ctx.update_neighbors_except(target, self.input_side());
+    }
+
+    /// `DiodeBlock.affectNeighborsAfterRemoval`: the same announcement.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.on_placed(ctx, pos);
     }
 
     /// `ComparatorBlock.checkTickOnNeighbor` — and the source of comparator priming.
@@ -2443,6 +2459,13 @@ impl<P: PowerSource> BlockBehaviour for Button<P> {
         }
     }
 
+    /// `ButtonBlock.affectNeighborsAfterRemoval`: a pressed button lets go.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.powered {
+            self.update_neighbours(ctx, pos);
+        }
+    }
+
     fn name(&self) -> &'static str {
         "button"
     }
@@ -2759,6 +2782,9 @@ pub struct Trapdoor<P: PowerSource> {
     pub powered: bool,
     /// Both-false / both-true states for `(open, powered)`.
     pub states: StatePair,
+    /// The state an empty hand leaves: `open` flipped, `powered` kept. `None`
+    /// for what no hand opens, such as iron.
+    pub by_hand: Option<StateId>,
     /// How power is read.
     pub power: P,
 }
@@ -2780,6 +2806,15 @@ impl<P: PowerSource> BlockBehaviour for Trapdoor<P> {
         }
     }
 
+    /// `TrapDoorBlock` / `FenceGateBlock.useWithoutItem`: flags 10, a quiet
+    /// write. A gate also turns to face away from the player, who has no
+    /// direction here.
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if let Some(state) = self.by_hand {
+            ctx.set_shape_only(pos, state);
+        }
+    }
+
     fn name(&self) -> &'static str {
         "trapdoor"
     }
@@ -2791,6 +2826,8 @@ impl<P: PowerSource> BlockBehaviour for Trapdoor<P> {
 pub(crate) struct WaterloggedTrapdoor<P: PowerSource + crate::fluid::FluidWorld> {
     pub powered: bool,
     pub states: StatePair,
+    /// See [`Trapdoor::by_hand`].
+    pub by_hand: Option<StateId>,
     pub rules: P,
 }
 
@@ -2801,6 +2838,13 @@ impl<P: PowerSource + crate::fluid::FluidWorld> BlockBehaviour for WaterloggedTr
             .has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
         if signal != self.powered {
             ctx.set_shape_only(pos, self.states.get(signal));
+        }
+    }
+
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if let Some(state) = self.by_hand {
+            ctx.set_shape_only(pos, state);
+            crate::fluid::schedule_fluid(ctx, pos);
         }
     }
 
@@ -2898,6 +2942,9 @@ pub struct Door<P: PowerSource> {
     pub states: StatePair,
     /// How power is read.
     pub power: P,
+    /// The states an empty hand leaves in this half and in the other one, or
+    /// `None` for a door no hand opens.
+    pub by_hand: Option<[StateId; 2]>,
     /// Every state that counts as this door's other half — the same door block
     /// in the opposite `half`. Precomputed so the check is a lookup rather than
     /// descriptor-string parsing on a hot path.
@@ -2916,6 +2963,18 @@ impl<P: PowerSource> BlockBehaviour for Door<P> {
         let signal = self.signal_at(ctx, pos) || self.signal_at(ctx, pos.offset(self.other_half));
         if signal != self.powered {
             ctx.set_shape_only(pos, self.states.get(signal));
+        }
+    }
+
+    /// `DoorBlock.useWithoutItem`: flags 10 on this half. The other half copies
+    /// it from the shape update that follows.
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if let Some([own, other]) = self.by_hand {
+            ctx.set_shape_only(pos, own);
+            let partner = pos.offset(self.other_half);
+            if self.partner.contains(&ctx.world.get(partner)) {
+                ctx.set_shape_only(partner, other);
+            }
         }
     }
 
@@ -3020,6 +3079,14 @@ impl<P: PowerSource> BlockBehaviour for PressurePlate<P> {
             ctx.schedule(pos, PLATE_RECHECK, TickPriority::Normal);
         } else {
             write_plate(ctx, pos, self.states.get(false));
+        }
+    }
+
+    /// `BasePressurePlateBlock.affectNeighborsAfterRemoval`.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.powered {
+            ctx.update_neighbors_at(pos);
+            ctx.update_neighbors_at(pos.offset(crate::pos::Dir::Down));
         }
     }
 
@@ -3160,6 +3227,14 @@ impl BlockBehaviour for WeightedPlate {
         self.apply(ctx, pos, signal);
         if signal > 0 {
             ctx.schedule(pos, WEIGHTED_PLATE_RECHECK, TickPriority::Normal);
+        }
+    }
+
+    /// `BasePressurePlateBlock.affectNeighborsAfterRemoval`.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.power != 0 {
+            ctx.update_neighbors_at(pos);
+            ctx.update_neighbors_at(pos.offset(crate::pos::Dir::Down));
         }
     }
 
@@ -4608,6 +4683,14 @@ impl crate::behaviour::BlockBehaviour for Lever {
         );
         ctx.update_neighbors_at(pos);
         ctx.update_neighbors_at(pos.offset(self.attached));
+    }
+
+    /// `LeverBlock.affectNeighborsAfterRemoval`: a lever broken while on.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.powered {
+            ctx.update_neighbors_at(pos);
+            ctx.update_neighbors_at(pos.offset(self.attached));
+        }
     }
 
     fn name(&self) -> &'static str {

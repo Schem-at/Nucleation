@@ -3684,7 +3684,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaRepeater(repeater),
-            FLAG_REGISTERED | FLAG_SIMPLE_WIRE_LISTENER,
+            FLAG_REGISTERED | FLAG_SIMPLE_WIRE_LISTENER | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3696,7 +3696,10 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaComparator(comparator),
-            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE | FLAG_SIMPLE_WIRE_LISTENER,
+            FLAG_REGISTERED
+                | FLAG_NO_SHAPE_UPDATE
+                | FLAG_SIMPLE_WIRE_LISTENER
+                | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3711,6 +3714,7 @@ impl BehaviourTable {
             FLAG_REGISTERED
                 | FLAG_NO_SHAPE_UPDATE
                 | FLAG_HAS_ON_STATE_CHANGED
+                | FLAG_HAS_ON_REMOVED
                 | FLAG_SIMPLE_WIRE_LISTENER,
         );
     }
@@ -3750,7 +3754,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaLever(lever),
-            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3762,7 +3766,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaButton(button),
-            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
         );
     }
 

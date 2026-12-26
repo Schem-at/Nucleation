@@ -100,16 +100,15 @@ fn a_hand_placed_repeater_reads_its_input() {
 }
 
 #[test]
-fn the_actuator_write_still_leaves_a_wire_as_authored() {
-    // The contrast that keeps the two paths honest: `place_block` is a state
-    // write, not a placement, and must not run the derivation.
+fn an_actuator_write_powers_a_wire_but_keeps_its_authored_shape() {
+    // The contrast that keeps the two paths honest: `place_block` is
+    // `Level.setBlock`, which runs `onPlace` (the wire takes its power, as in
+    // the oracle's `dust_redirect`) and never derives the shape.
     let (mut sim, wire) = build();
     sim.place_block(Pos::new(1, 1, 0), wire);
     sim.run_until_quiescent(50);
     let state = sim.world().get(Pos::new(1, 1, 0));
     let descriptor = sim.registry().descriptor(state).expect("a real state");
-    assert_eq!(
-        descriptor, "minecraft:redstone_wire",
-        "an actuator write is verbatim"
-    );
+    assert!(descriptor.contains("power=15"), "{descriptor}");
+    assert!(!descriptor.contains("=side"), "still a dot: {descriptor}");
 }

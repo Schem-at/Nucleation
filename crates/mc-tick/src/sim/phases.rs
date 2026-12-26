@@ -1732,6 +1732,43 @@ impl Simulation {
         }
     }
 
+    /// Run block hooks between ticks, with the behaviour table at hand.
+    fn at_boundary(&mut self, hooks: impl FnOnce(&crate::behaviour::BehaviourTable, &mut TickCtx<'_>)) {
+        // Field-disjoint borrows: `self.ctx()` would reborrow `behaviours`
+        // mutably.
+        let mut ctx = TickCtx {
+            drain: Some(crate::behaviour::Drain {
+                pending: &mut self.pending,
+                unknown_seen: &mut self.unknown_seen,
+                upd_log: self.upd_log.as_mut(),
+                phase: self.phase,
+            }),
+            behaviours: Some(&self.behaviours),
+            world: &mut self.world,
+            ticks: &mut self.ticks,
+            fluids: &mut self.fluids,
+            events: &mut self.events,
+            states: &self.registry,
+            tick: self.tick,
+            boundary: true,
+            updates: &mut self.updates,
+            moves: &mut self.moves,
+            toggles: &mut self.toggles,
+            comparator_out: &mut self.comparator_out,
+            inventories: &mut self.inventories,
+            hopper_state: &mut self.hopper_state,
+            commands: &self.commands,
+            command_powered: &mut self.command_powered,
+            tickers: &mut self.tickers,
+            item_entities: &mut self.item_entities,
+            minecarts: &mut self.minecarts,
+            conductors: &self.conductors,
+            inv_log: self.inv_log.as_mut(),
+            log: self.log.as_mut(),
+        };
+        hooks(&self.behaviours, &mut ctx);
+    }
+
     /// Place one block the way a player's hand does.
     ///
     /// Vanilla's placement derives the block's state from its surroundings
@@ -1770,6 +1807,16 @@ impl Simulation {
             });
         }
 
+        // 0. The block that was here says goodbye.
+        if self.behaviours.has_on_removed(previous) && !self.registry.same_block(previous, state) {
+            self.at_boundary(|table, ctx| {
+                if let Some(old) = table.get(previous) {
+                    old.on_removed(ctx, pos);
+                }
+            });
+            self.propagate();
+        }
+
         // 1. The placement derivation: the placed block hears a shape update
         //    from every side, in vanilla's own shape order.
         let items: Vec<(Pos, crate::pos::Dir, crate::behaviour::UpdateKind)> =
@@ -1783,38 +1830,12 @@ impl Simulation {
         // 2. `onPlace`, on whatever the derivation left in the cell.
         let state = self.world.get(pos);
         if state != StateId::AIR {
-            if let Some(behaviour) = self.behaviours.get(state) {
-                let mut ctx = TickCtx {
-                    drain: Some(crate::behaviour::Drain {
-                        pending: &mut self.pending,
-                        unknown_seen: &mut self.unknown_seen,
-                        upd_log: self.upd_log.as_mut(),
-                        phase: self.phase,
-                    }),
-                    behaviours: Some(&self.behaviours),
-                    world: &mut self.world,
-                    ticks: &mut self.ticks,
-                    fluids: &mut self.fluids,
-                    events: &mut self.events,
-                    states: &self.registry,
-                    tick: self.tick,
-                    boundary: true,
-                    updates: &mut self.updates,
-                    moves: &mut self.moves,
-                    toggles: &mut self.toggles,
-                    comparator_out: &mut self.comparator_out,
-                    inventories: &mut self.inventories,
-                    hopper_state: &mut self.hopper_state,
-                    commands: &self.commands,
-                    command_powered: &mut self.command_powered,
-                    tickers: &mut self.tickers,
-                    item_entities: &mut self.item_entities,
-                    minecarts: &mut self.minecarts,
-                    conductors: &self.conductors,
-                    inv_log: self.inv_log.as_mut(),
-                    log: self.log.as_mut(),
-                };
-                behaviour.on_placed(&mut ctx, pos);
+            if self.behaviours.get(state).is_some() {
+                self.at_boundary(|table, ctx| {
+                    if let Some(behaviour) = table.get(state) {
+                        behaviour.on_placed(ctx, pos);
+                    }
+                });
             } else {
                 self.unknown_seen.push(state);
             }
@@ -2130,47 +2151,29 @@ impl Simulation {
                 to: state,
             });
         }
-        // `LevelChunk.setBlockState` runs `onPlace` before `markAndNotifyBlock`
-        // reaches the neighbours — same as `TickCtx::set`, at the boundary.
-        // Skip `on_state_changed` for pinned external halo cells (outside
+        // `LevelChunk.setBlockState` runs the old block's
+        // `affectNeighborsAfterRemoval`, then `onPlace`, before
+        // `markAndNotifyBlock` reaches the neighbours — same as `TickCtx::set`,
+        // at the boundary. Skipped for pinned external halo cells (outside
         // `sim_bounds`) so host-owned wires/repeaters keep their exact vanilla
         // state while still notifying interior blocks via the passes below.
         if self.world.in_sim_bounds(pos) {
-            if let Some(behaviour) = self.behaviours.get(state) {
-                // Field-disjoint borrows, exactly as `use_block` builds its ctx —
-                // `self.ctx()` would reborrow `behaviours` mutably.
-                let mut ctx = TickCtx {
-                    drain: Some(crate::behaviour::Drain {
-                        pending: &mut self.pending,
-                        unknown_seen: &mut self.unknown_seen,
-                        upd_log: self.upd_log.as_mut(),
-                        phase: self.phase,
-                    }),
-                    behaviours: Some(&self.behaviours),
-                    world: &mut self.world,
-                    ticks: &mut self.ticks,
-                    fluids: &mut self.fluids,
-                    events: &mut self.events,
-                    states: &self.registry,
-                    tick: self.tick,
-                    boundary: true,
-                    updates: &mut self.updates,
-                    moves: &mut self.moves,
-                    toggles: &mut self.toggles,
-                    comparator_out: &mut self.comparator_out,
-                    inventories: &mut self.inventories,
-                    hopper_state: &mut self.hopper_state,
-                    commands: &self.commands,
-                    command_powered: &mut self.command_powered,
-                    tickers: &mut self.tickers,
-                    item_entities: &mut self.item_entities,
-                    minecarts: &mut self.minecarts,
-                    conductors: &self.conductors,
-                    inv_log: self.inv_log.as_mut(),
-                    log: self.log.as_mut(),
-                };
-                behaviour.on_state_changed(&mut ctx, pos);
-            }
+            let new_block = !self.registry.same_block(previous, state);
+            self.at_boundary(|table, ctx| {
+                if new_block && table.has_on_removed(previous) {
+                    if let Some(old) = table.get(previous) {
+                        old.on_removed(ctx, pos);
+                    }
+                }
+                let Some(new) = table.get(state) else { return };
+                // Hooks with no "is this a new block" guard in the game are
+                // `on_state_changed`; the guarded ones are `on_placed`.
+                if !new_block || table.has_on_state_changed(state) {
+                    new.on_state_changed(ctx, pos);
+                } else {
+                    new.on_placed(ctx, pos);
+                }
+            });
         }
         // markAndNotifyBlock, flag 3: the neighbour updates AND the shape pass
         // observers listen to. Sending only the neighbour half left every
@@ -2253,43 +2256,17 @@ impl Simulation {
             self.bail_compiled_to_dynamic(eng, false);
         }
         let state = self.world.get(pos);
-        let Some(behaviour) = self.behaviours.get(state) else {
+        if self.behaviours.get(state).is_none() {
             if state != StateId::AIR {
                 self.unknown_seen.push(state);
             }
             return;
-        };
-        let mut ctx = TickCtx {
-            drain: Some(crate::behaviour::Drain {
-                pending: &mut self.pending,
-                unknown_seen: &mut self.unknown_seen,
-                upd_log: self.upd_log.as_mut(),
-                phase: self.phase,
-            }),
-            behaviours: Some(&self.behaviours),
-            world: &mut self.world,
-            ticks: &mut self.ticks,
-            fluids: &mut self.fluids,
-            events: &mut self.events,
-            states: &self.registry,
-            tick: self.tick,
-            boundary: true,
-            updates: &mut self.updates,
-            moves: &mut self.moves,
-            toggles: &mut self.toggles,
-            comparator_out: &mut self.comparator_out,
-            inventories: &mut self.inventories,
-            hopper_state: &mut self.hopper_state,
-            commands: &self.commands,
-            command_powered: &mut self.command_powered,
-            tickers: &mut self.tickers,
-            item_entities: &mut self.item_entities,
-            minecarts: &mut self.minecarts,
-            conductors: &self.conductors,
-            inv_log: self.inv_log.as_mut(),
-            log: self.log.as_mut(),
-        };
-        behaviour.on_used(&mut ctx, pos);
+        }
+        self.at_boundary(|table, ctx| {
+            if let Some(behaviour) = table.get(state) {
+                behaviour.on_used(ctx, pos);
+            }
+        });
         self.propagate();
     }
 

@@ -2515,3 +2515,54 @@ fn self_loop_torch_flickers_and_burns_out() {
     assert!(went_dark.windows(2).all(|w| w[1] - w[0] == 4), "{went_dark:?}");
     assert_eq!(last, 0, "burnt out");
 }
+
+/// Dust that goes from one non-zero power to another fires the observer
+/// watching it, just as going on or off does (oracle plot `observer_dust`).
+#[test]
+fn an_observer_sees_dust_change_strength() {
+    let watched = Pos::new(4, 2, 2);
+    let levers = [Pos::new(1, 2, 2), Pos::new(4, 2, 3)];
+    let observer = Pos::new(5, 2, 2);
+    let scene = [
+        (levers[0], "minecraft:lever[face=floor,facing=north,powered=false]"),
+        (Pos::new(2, 2, 2), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (Pos::new(3, 2, 2), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (watched, "minecraft:redstone_wire[east=none,north=none,power=0,south=side,west=side]"),
+        (levers[1], "minecraft:lever[face=floor,facing=north,powered=false]"),
+        (observer, "minecraft:observer[facing=west,powered=false]"),
+        (Pos::new(6, 2, 2), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+    ];
+    let (mut van, mut fresh) = (build_sim(&scene), build_sim(&scene));
+    let mut graph = TickGraph::compile(&van).expect("compile");
+    #[cfg(feature = "native")]
+    let mut native = graph.compile_native(64).expect("compile native");
+    let mut pulses = Vec::new();
+    for tick in 0..32 {
+        // 13 from the far lever, 15 while the near one is down, 13 again.
+        if let Some(&lever) = [(4, 0), (14, 1), (24, 1)]
+            .iter()
+            .find(|(at, _)| *at == tick)
+            .map(|(_, which)| &levers[*which])
+        {
+            van.use_block(lever);
+            graph.use_block(lever).unwrap();
+            #[cfg(feature = "native")]
+            native.use_block(lever).unwrap();
+        }
+        van.step();
+        graph.step();
+        let on = sim_gate_output(&van, observer) > 0;
+        graph.sync_to_sim(&mut fresh);
+        assert_eq!(sim_gate_output(&fresh, observer) > 0, on, "graph, tick {tick}");
+        #[cfg(feature = "native")]
+        {
+            native.step();
+            native.sync_to_sim(&mut fresh);
+            assert_eq!(sim_gate_output(&fresh, observer) > 0, on, "native, tick {tick}");
+        }
+        if on {
+            pulses.push(tick + 1);
+        }
+    }
+    assert_eq!(pulses, [6, 7, 16, 17, 26, 27]);
+}

@@ -922,6 +922,18 @@ pub fn register_all_at(
                         powered: descriptor.flag("powered"),
                         other_half,
                         states,
+                        by_hand: opens_by_hand(descriptor)
+                            .then(|| {
+                                let open = flipped(descriptor, "open");
+                                Some([
+                                    registry.get(&descriptor.with("open", open))?,
+                                    registry.get(&descriptor.with_values([
+                                        ("open", open),
+                                        ("half", partner_half),
+                                    ]))?,
+                                ])
+                            })
+                            .flatten(),
                         power: rules.clone(),
                         partner,
                     }),
@@ -939,6 +951,7 @@ pub fn register_all_at(
                     Box::new(Trapdoor {
                         powered: descriptor.flag("powered"),
                         states,
+                        by_hand: None,
                         power: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,
@@ -955,6 +968,7 @@ pub fn register_all_at(
                     Box::new(Trapdoor {
                         powered: descriptor.flag("powered"),
                         states,
+                        by_hand: opened_by_hand(registry, descriptor),
                         power: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,
@@ -970,6 +984,7 @@ pub fn register_all_at(
                         Box::new(crate::components::WaterloggedTrapdoor {
                             powered: descriptor.flag("powered"),
                             states,
+                            by_hand: opened_by_hand(registry, descriptor),
                             rules: rules.clone(),
                         }),
                         0,
@@ -980,6 +995,7 @@ pub fn register_all_at(
                         Box::new(Trapdoor {
                             powered: descriptor.flag("powered"),
                             states,
+                            by_hand: opened_by_hand(registry, descriptor),
                             power: rules.clone(),
                         }),
                         FLAG_NO_SHAPE_UPDATE,
@@ -1004,7 +1020,10 @@ pub fn register_all_at(
                         senses_items: !descriptor.tagged("minecraft:stone_pressure_plates"),
                         power: rules.clone(),
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
+                    FLAG_NO_NEIGHBOR
+                        | FLAG_NO_SHAPE_UPDATE
+                        | FLAG_HAS_ENTITY_INSIDE
+                        | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:note_block" => {
@@ -1622,7 +1641,10 @@ pub fn register_all_at(
                         },
                         states,
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
+                    FLAG_NO_NEIGHBOR
+                        | FLAG_NO_SHAPE_UPDATE
+                        | FLAG_HAS_ENTITY_INSIDE
+                        | FLAG_HAS_ON_REMOVED,
                 );
             }
             _ if descriptor.kind() == "minecraft:concrete_powder" => {
@@ -1747,6 +1769,22 @@ fn trapdoor_pair(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Op
         off: both("false")?,
         on: both("true")?,
     })
+}
+
+/// `BlockSetType.canOpenByHand`: everything but iron. Gates have no such test,
+/// and there is no iron one.
+fn opens_by_hand(descriptor: &DescriptorRef<'_>) -> bool {
+    !matches!(descriptor.name, "minecraft:iron_door" | "minecraft:iron_trapdoor")
+}
+
+fn flipped(descriptor: &DescriptorRef<'_>, key: &str) -> &'static str {
+    if descriptor.flag(key) { "false" } else { "true" }
+}
+
+fn opened_by_hand(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Option<StateId> {
+    opens_by_hand(descriptor)
+        .then(|| registry.get(&descriptor.with("open", flipped(descriptor, "open"))))
+        .flatten()
 }
 
 fn triggered_pair(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Option<StatePair> {
