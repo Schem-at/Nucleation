@@ -6,6 +6,10 @@
 
 [Run tests](#run-tests) · [A test](#a-test) · [What a check can assert](#what-a-check-can-assert) · [From Rust](#from-rust) · [Full format](../mc-tick/tests/cases/README.md)
 
+<img src="../../docs/media/mctick-sim.gif" width="700" alt="A 6x6 sliding piston door closing and reopening, with a chart of blocks changed on each tick">
+
+<sub>The door tested in the <a href="#a-test">example below</a>: closed by one click, opened by the next.</sub>
+
 </div>
 
 A test is a structure, a list of player actions, and checks at chosen ticks. Checks look at results, such as "the doorway is filled at tick 40", so a faster engine that still opens the door passes the same test.

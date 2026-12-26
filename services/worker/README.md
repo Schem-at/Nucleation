@@ -4,6 +4,19 @@
 
 By default, Nucleation always runs regions locally in-process via JNI. `nucleation-worker` is purely opt-in when you want extra CPU cores or isolated compute off the main Minecraft host.
 
+```mermaid
+flowchart LR
+  G["Minecraft server: nucleation-tick"] -- "binary TCP, 25595" --> W["nucleation-worker"]
+  W --> A["Region A"]
+  W --> B["Region B"]
+  P["Prometheus, Kubernetes probes"] -- "HTTP, 9090" --> W
+```
+
+<p align="center">
+<img src="../../docs/media/mctick-sim.gif" width="700" alt="A piston door stepped tick by tick, with a chart of blocks changed on each tick">
+<br><sub>Each hosted region runs on <a href="../../crates/mc-tick/README.md">mc-tick</a>, the same engine used in-process.</sub>
+</p>
+
 ## Features
 
 - **Concurrent per-region execution** — each hosted region has its own `Arc<Mutex<FabricRegionEngine>>` running across all CPU cores with Cranelift native JIT.

@@ -6,6 +6,8 @@
 
 [Install](#install) · [Quickstart](#quickstart) · [Features](#cargo-features) · [Modules](#modules) · [Working on the crate](#working-on-the-crate) · [Project README](../../README.md)
 
+<img src="../../docs/media/gallery-montage.png" width="900" alt="A gyroid, a trefoil knot, a voxelized fox and a fractal tree, all built with this crate">
+
 </div>
 
 This is the core library. The [CLI](../../services/cli), the [MCP server](../../services/mcp/README.md), the [Minecraft mods](../../minecraft/README.md) and every [language binding](../../docs/features/bindings-and-languages.md) are built on it.
@@ -33,6 +35,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 [Basics](../../docs/features/basics.md) continues from here. [Formats and I/O](../../docs/features/formats-and-io.md) covers loading and conversion.
+
+## What you can do
+
+### Generate
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="../../docs/media/features/sdf-and-fields/sdf_mandelbulb.png" alt="A Mandelbulb fractal in blocks"></td>
+<td width="33%" align="center"><img src="../../docs/media/readme/shapes-brushes/orbital-garden.png" alt="An orbital garden made of shapes and brushes"></td>
+<td width="33%" align="center"><img src="../../docs/media/teapot-spotlight.png" alt="The Utah teapot in blocks under a spotlight"></td>
+</tr>
+<tr>
+<td align="center"><sub><a href="../../docs/features/sdf-and-fields.md">Formulas</a> to blocks</sub></td>
+<td align="center"><sub><a href="../../docs/features/shapes-and-brushes.md">Shapes and brushes</a></sub></td>
+<td align="center"><sub><a href="../../docs/features/voxelize.md">Voxelized models</a></sub></td>
+</tr>
+</table>
+
+### Color
+
+<table>
+<tr>
+<td width="44%" align="center"><img src="../../docs/media/palette-ramps.png" alt="Gradient ramps through several block palettes"></td>
+<td width="56%" align="center"><img src="../../docs/media/dither-compare.png" alt="Nearest-color matching beside ordered dithering"></td>
+</tr>
+<tr>
+<td align="center"><sub><a href="../../docs/features/palettes-and-color.md">OKLab ramps</a></sub></td>
+<td align="center"><sub>Ordered dithering</sub></td>
+</tr>
+</table>
+
+### Compare and extend
+
+<p align="center">
+<img src="../../docs/media/diff-engine.png" width="860" alt="A cottage before an edit, after it, and the difference">
+<br><sub><a href="../../docs/features/analysis.md">Structural diffs</a>, fingerprints and repeat detection.</sub>
+</p>
+
+### Animate
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="../../docs/media/readme/fast-generation/bulk-campus.gif" alt="A geometric campus assembling in batches"></td>
+<td width="50%" align="center"><img src="../../docs/media/readme/meshing-and-rendering/render-lab-turntable.gif" alt="A glass-walled room on a turntable"></td>
+</tr>
+<tr>
+<td align="center"><sub><a href="../../docs/features/fast-generation.md">Bulk writes</a>, replayed as batches</sub></td>
+<td align="center"><sub><a href="../../docs/features/meshing-and-rendering.md">Headless rendering</a></sub></td>
+</tr>
+</table>
 
 ## Cargo features
 

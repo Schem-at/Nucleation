@@ -7,7 +7,9 @@ Agents build, route, simulate and export schematics while you watch the same wor
 
 [Install](#install--uninstall-macos-linux-windows) · [Quickstart](#quickstart) · [Client setup](#client-setup-one-liners) · [Endpoints](#http-workbench--streaming-endpoints) · [Building tools](#smooth-building-tools) · [Scenes and exports](#static-scenes-and-textured-exports)
 
-<img src="../../docs/media/core-pillars.png" width="860" alt="Four renders: an SDF Mandelbulb, a voxelized duck, a torus knot before and after recoloring, and a two-bay viaduct extended to six bays">
+<img src="../../docs/media/studio-scene.png" width="900" alt="The Studio showing a ringed planet beside sliders for its radius, rings and tilt">
+
+<sub>The Studio with <a href="examples/panels/orbit.js"><code>orbit.js</code></a> loaded. The panel on the right was defined by the script.</sub>
 
 </div>
 
@@ -18,6 +20,26 @@ flowchart LR
   S --> W["Workspaces: schematic, HDL board, simulation"]
   W --> F[".schem, .litematic, .glb, .usdz"]
 ```
+
+## What it looks like
+
+### Drive hardware from a panel
+
+[`byte-stack.js`](examples/hdl/byte-stack.js) routes a 32-bit bus, then publishes switches for each byte. **Drive word** runs the circuit in `mc-tick` and reports the tick the word arrived.
+
+<p align="center">
+<img src="../../docs/media/studio-bus.png" width="900" alt="The Studio driving a 32-bit redstone bus, with byte switches and a readback">
+<br><sub>All 32 bits arrive together, six game ticks after the levers move.</sub>
+</p>
+
+### Build with the whole library
+
+The `nuc.*` tools cover SDFs, voxelizing, recoloring, repeat detection and more.
+
+<p align="center">
+<img src="../../docs/media/core-pillars.png" width="860" alt="An SDF Mandelbulb, a voxelized duck, a recolored torus knot and an extended viaduct">
+<br><sub>Rendered with the same engine the server uses.</sub>
+</p>
 
 ## Features
 - **[Workspace controls](examples/panels/README.md)** let agents define custom Studio panels with `nuc.ui.define`. Use bit editors, sliders, selectors and presets to drive mc-tick or rebuild a scene object. Try the [lamp bench](examples/panels/bus.js) and [orbital workshop](examples/panels/orbit.js) in the Playground.

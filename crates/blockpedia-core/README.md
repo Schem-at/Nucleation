@@ -19,6 +19,11 @@ fn main() {
 }
 ```
 
+<p align="center">
+<img src="../../docs/media/signal-heatmap.png" width="620" alt="Signal strength falling from 15 to 0 along a dust line">
+<br><sub>Facts like conduction and support decide how far a signal travels.</sub>
+</p>
+
 Names without a namespace mean `minecraft:`. Missing properties use the block's default. Unknown blocks return `None`.
 
 | Function | Returns |

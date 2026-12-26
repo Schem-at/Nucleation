@@ -4,6 +4,18 @@
 
 [Live wiring plans](#full-tick-simulation-with-local-wiring-plans) · [Clocked mode](#clocked-mode) · [Measurements](#measurements) · [MCP usage](#mcp-usage) · [How it works](#how-it-works)
 
+<p align="center">
+<img src="../../docs/media/typed-executor.png" width="760" alt="An 8-bit lamp bus driven to 42 and then to 178">
+<br><sub>The idea: treat a settled circuit as a function from input levers to output strengths. This picture is from the <a href="../../docs/features/redstone-simulation.md">typed circuit executor</a>, which works the same way without native code.</sub>
+</p>
+
+| | Tick by tick | Compiled |
+|---|---:|---:|
+| 264,794-block digit classifier, per image | 221.8 ms | 1.25 µs in batches of 32 |
+| 32-bit Kogge-Stone adder, live simulation | 75.1 ms | 52.8 ms with local wiring plans |
+
+The first row skips intermediate ticks, and the second keeps them all. [Measurements](#measurements) and the [live benchmark](benchmarks/live.md) have the method and limits.
+
 ```mermaid
 flowchart LR
   A["Settled mc-tick world"] --> B["Trace dust and power sources"]

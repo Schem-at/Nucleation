@@ -14,6 +14,19 @@ re-exports every generated native type, followed by the hand-written veneer
 types; this keeps package exports equally visible to Mypy and Pyright while
 preserving the native classes' type identities.
 
+<table>
+<tr>
+<td width="33%" align="center"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf_sanctuary.png" alt="A domed sanctuary built from signed distance fields"></td>
+<td width="33%" align="center"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/painting-starry-night.png" alt="The Starry Night in dithered blocks"></td>
+<td width="33%" align="center"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/textured-duck.png" alt="A textured duck model in blocks"></td>
+</tr>
+<tr>
+<td align="center"><sub>Formulas to blocks</sub></td>
+<td align="center"><sub>Images to blocks</sub></td>
+<td align="center"><sub>Models to blocks</sub></td>
+</tr>
+</table>
+
 ## Install
 
 ```bash
