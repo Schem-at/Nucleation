@@ -46,6 +46,8 @@ experiments/
 # Generated test artifacts at repo root (regenerate via `cargo run --example …`)
 /*.schem
 /*.litematic
+/crates/nucleation/*.schem
+/crates/nucleation/*.litematic
 /*.glb
 /*.schematic
 /item_model_pack.zip
