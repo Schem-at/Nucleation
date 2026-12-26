@@ -1,9 +1,21 @@
+<div align="center">
+
 # mc-tick
 
-A vanilla-accurate Minecraft tick engine. Load a build, run it the way the game
-would — tick by tick, in the game's own phase order, with pistons that push what
-vanilla pushes, comparators that read what vanilla reads, and entities that move
-the way vanilla moves them — then read the results as data.
+**A headless, vanilla-accurate Minecraft tick engine in Rust.**
+
+[What it covers](#what-it-covers) · [Validation](#how-it-is-verified) · [Using it](#using-it) · [Documentation](#documentation-map) · [Native JIT](../mc-tick-jit/README.md)
+
+<img src="../../docs/media/mctick-sim.gif" width="760" alt="A 6x6 sliding piston door closing and reopening one game tick at a time, with a bar chart of blocks changed on each tick">
+
+<sub>A 6×6 sliding door from this crate's <a href="tests/corpus/litematics/6x6_sliding_door.litematic">test corpus</a>. Each step is one mc-tick game tick; the bars count blocks changed on that tick.</sub>
+
+</div>
+
+Load a build, run it the way the game would — tick by tick, in the game's own
+phase order, with pistons that push what vanilla pushes, comparators that read
+what vanilla reads, and entities that move the way vanilla moves them — then
+read the results as data.
 
 The engine is headless and self-contained: no window, no game, no rendering.
 Rendering a run is a separate nucleation feature that consumes this engine's
@@ -44,11 +56,16 @@ quietly wrong simulation is the one failure mode this tool does not permit.
 
 Behaviour is derived from the unobfuscated Minecraft server jar and validated
 against traces captured from the real game running headless
-(`tools/gametest/`). `cargo test -p mc-tick` replays those captures and diffs
+([`minecraft/gametest/`](../../minecraft/gametest/README.md)). `cargo test -p mc-tick` replays those captures and diffs
 the engine tick by tick; when the engine and a capture disagree, the capture
-wins. Builds can also carry their own tests — a `.litematic` with an embedded
-scenario descriptor is picked up by `cargo test --test litematic_cases` with no
-Rust naming it (see [`tests/scenarios/`](../../tests/scenarios/README.md)).
+wins. Builds can also carry their own tests: a `.litematic` with an embedded
+scenario descriptor runs under the `nucleation test` command with no Rust naming
+it (see the [descriptor format](tests/cases/README.md) and the
+[scenario builds](../nucleation/tests/scenarios/)).
+
+```text
+nucleation test crates/nucleation/tests/scenarios     # from the repository root
+```
 
 The flagship conformance target is the world-record 55-block 3x3 piston door —
 a machine made of NaN minecarts, frozen fireballs and a blaze used as an entity
@@ -67,8 +84,8 @@ with the renderer.
 workspace, but constructing a fully-wired `Simulation` takes several steps
 (state interning, behaviour registration, physics/fluid/rail tables, entity
 spawning, settle mode). The canonical setup is
-[`tests/support/scenario.rs`](tests/support/scenario.rs)'s `build_sim`, and the
-bridge (`src/bridge/mc_tick.rs` in the workspace root) shows the same wiring
+`build_sim` in [`crates/mc-test/src/eval.rs`](../mc-test/src/eval.rs), and the
+bridge ([`crates/nucleation/src/bridge/mc_tick.rs`](../nucleation/src/bridge/mc_tick.rs)) shows the same wiring
 behind the `TickSimulation` API. Small self-contained tools live in
 [`examples/`](examples/):
 

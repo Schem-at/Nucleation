@@ -1,6 +1,23 @@
+<div align="center">
+
 # `nucleation-mcp`
 
-Interactive **MCP 2026-07-28** server & progressive live 3D studio for Nucleation (Redstone HDL, `mc-tick` simulation, SDF worldgen, parametric shapes/brushes, mesh voxelization, multi-agent composition, and `@openschematic/renderer` live streaming).
+**An MCP 2026-07-28 server and live 3D Studio for Nucleation.**<br>
+Agents build, route, simulate and export schematics while you watch the same workspace in the browser.
+
+[Install](#install--uninstall-macos-linux-windows) · [Quickstart](#quickstart) · [Client setup](#client-setup-one-liners) · [Endpoints](#http-workbench--streaming-endpoints) · [Building tools](#smooth-building-tools) · [Scenes and exports](#static-scenes-and-textured-exports)
+
+<img src="../../docs/media/core-pillars.png" width="860" alt="Four renders: an SDF Mandelbulb, a voxelized duck, a torus knot before and after recoloring, and a two-bay viaduct extended to six bays">
+
+</div>
+
+```mermaid
+flowchart LR
+  A["Claude Code, Codex, Antigravity"] -- "MCP: stdio or HTTP /mcp" --> S["nucleation-mcp"]
+  B["Studio in the browser"] -- "HTTP + SSE /events" --> S
+  S --> W["Workspaces: schematic, HDL board, simulation"]
+  W --> F[".schem, .litematic, .glb, .usdz"]
+```
 
 ## Features
 - **[Workspace controls](examples/panels/README.md)** let agents define custom Studio panels with `nuc.ui.define`. Use bit editors, sliders, selectors and presets to drive mc-tick or rebuild a scene object. Try the [lamp bench](examples/panels/bus.js) and [orbital workshop](examples/panels/orbit.js) in the Playground.
@@ -19,9 +36,9 @@ Everything is stored in one fixed Nucleation workfolder (`~/.nucleation` by defa
 **macOS & Linux:**
 ```sh
 # From this repo (builds release binaries + Studio UI, updates PATH, saves config.json):
-./scripts/install.sh --start --tray
+./deploy/install/install.sh --start --tray
 # Or install as a native OS background service (launchd + menu bar icon on macOS, systemd --user on Linux):
-./scripts/install.sh --service
+./deploy/install/install.sh --service
 # Uninstall (preserves workspaces/exports/library by default; pass --purge to wipe everything):
 ~/.nucleation/uninstall.sh
 ```
@@ -29,9 +46,9 @@ Everything is stored in one fixed Nucleation workfolder (`~/.nucleation` by defa
 **Windows (PowerShell):**
 ```powershell
 # From this repo (updates User PATH & NUCLEATION_HOME without Administrator):
-.\scripts\install.ps1 -Start -Tray
+.\deploy\install\install.ps1 -Start -Tray
 # Or register user-logon Scheduled Tasks (daemon + system tray icon):
-.\scripts\install.ps1 -Service
+.\deploy\install\install.ps1 -Service
 # Uninstall (preserves user data by default; pass -Purge to wipe everything):
 & "$env:USERPROFILE\.nucleation\uninstall.ps1"
 ```
@@ -87,7 +104,7 @@ Studio fetches a single compressed Litematic for the selected workspace, preserv
 
 The viewport queues SSE edits during loading and merges repeated writes to the same cell. When a patch is too large for inline SSE delivery, Studio fetches up to 64 affected sections in batches of four, nearest the camera first. Each completed batch is shown immediately. Large scenes use distance-based level of detail for display. The model and exports keep the original blocks. Larger changes, snapshot restores and reconnects refresh the packed world. Switching projects or simulation modes cancels the previous download and decoder.
 
-Run `npm run typecheck` and `npm run build` in `crates/nucleation-mcp/ui` to update the served assets. To check the loading path, open a large project with the browser network panel visible. Expect one `export?format=litematic` request for the initial terrain and no per-section requests until edits arrive.
+Run `npm run typecheck` and `npm run build` in `services/mcp/ui` to update the served assets. To check the loading path, open a large project with the browser network panel visible. Expect one `export?format=litematic` request for the initial terrain and no per-section requests until edits arrive.
 
 ## Client Setup One-Liners
 
@@ -98,7 +115,7 @@ claude mcp add --transport http nucleation http://127.0.0.1:2565/mcp
 ```
 Or standalone stdio with persistent state:
 ```sh
-claude mcp add nucleation -- cargo run -q -p nucleation-mcp --manifest-path /path/to/Nucleation-ticksim/Cargo.toml -- --state-dir ~/.nucleation-mcp-state
+claude mcp add nucleation -- cargo run -q -p nucleation-mcp --manifest-path /path/to/Nucleation/Cargo.toml -- --state-dir ~/.nucleation-mcp-state
 ```
 
 ### Codex (`~/.codex/config.toml`)
@@ -123,15 +140,15 @@ http_headers = { "X-Agent-Id" = "codex" }
   }
 }
 ```
-(For standalone stdio in Antigravity, set `"command": "cargo"` and `"args": ["run", "-q", "-p", "nucleation-mcp", "--manifest-path", "/path/to/Nucleation-ticksim/Cargo.toml", "--", "--state-dir", "/path/to/state"]`.)
+(For standalone stdio in Antigravity, set `"command": "cargo"` and `"args": ["run", "-q", "-p", "nucleation-mcp", "--manifest-path", "/path/to/Nucleation/Cargo.toml", "--", "--state-dir", "/path/to/state"]`.)
 
 ## Rebuilding the Studio UI
 ```sh
-cd crates/nucleation-mcp/ui
+cd services/mcp/ui
 npm install
 npm run build
 ```
-The Rust HTTP server auto-detects `crates/nucleation-mcp/ui/dist` (or pass `--ui-dir <PATH>`).
+The Rust HTTP server auto-detects `services/mcp/ui/dist` (or pass `--ui-dir <PATH>`).
 
 ## Smooth building tools
 
