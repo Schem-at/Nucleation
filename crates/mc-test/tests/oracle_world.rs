@@ -73,9 +73,19 @@ fn generating_twice_writes_the_same_bytes() {
         dir
     };
     let (a, b) = (write("bytes-a"), write("bytes-b"));
-    for file in ["level.dat", "region/r.0.0.mca", "entities/r.0.0.mca"] {
-        let read = |dir: &Path| std::fs::read(dir.join(file)).expect(file);
-        assert!(read(&a) == read(&b), "{file} differs between runs");
+    let mut files = vec![PathBuf::from("level.dat")];
+    for sub in ["region", "entities"] {
+        let mut names: Vec<_> = std::fs::read_dir(a.join(sub))
+            .expect(sub)
+            .map(|e| PathBuf::from(sub).join(e.expect("entry").file_name()))
+            .collect();
+        names.sort();
+        assert!(!names.is_empty(), "{sub} should not be empty");
+        files.extend(names);
+    }
+    for file in files {
+        let read = |dir: &Path| std::fs::read(dir.join(&file)).expect("file exists");
+        assert!(read(&a) == read(&b), "{file:?} differs between runs");
     }
 }
 

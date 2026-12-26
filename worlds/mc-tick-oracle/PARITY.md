@@ -6,11 +6,11 @@ shows the same with the first differing tick of each plot.
 
 | Engine | Matches | Known differences | New differences | Not run |
 |---|--:|--:|--:|--:|
-| interpreted | 191 | 31 | 0 | 12 |
-| compiled | 34 | 3 | 0 | 197 |
-| jit | 32 | 0 | 0 | 202 |
+| interpreted | 261 | 20 | 0 | 3 |
+| compiled | 48 | 1 | 0 | 235 |
+| jit | 37 | 0 | 0 | 247 |
 
-Of 234 plots. The JIT does not report dust strengths, so dust is left out of its column.
+Of 284 plots. The JIT does not report dust strengths, so dust is left out of its column.
 In the tables, ✓ matches on every tick; ▲ differs as listed in
 `known-divergences.json`, ✕ in a new way, each with the first tick that differs and how
 many do; – was not run.
@@ -36,6 +36,8 @@ many do; – was not run.
 | `dust_step_cut` | ✓ | – | – |  |
 | `dust_strong_power` | ✓ | – | ✓ |  |
 | `dust_weak_power` | ✓ | – | ✓ |  |
+| `rs_target_redirects_dust` | ✓ | ✓ | – |  |
+| `rs_transparent_redstone_blocks` | – | – | – | copper_grate block is not yet registered in mc-tick |
 
 ## Repeaters & comparators
 
@@ -63,11 +65,18 @@ many do; – was not run.
 | `repeater_priority` | ✓ | ✓ | – |  |
 | `repeater_pulse_extend` | ✓ | ✓ | – |  |
 | `repeater_tie` | ✓ | – | – |  |
+| `rs_comp_cake_bites` | ✓ | ✓ | – |  |
+| `rs_comp_decorated_pot` | ▲ 5 (152/157) | – | – | decorated_pot hopper insertion and comparator fill reading are not yet implemented |
+| `rs_comp_respawn_anchor` | ✓ | ✓ | – |  |
+| `rs_comp_subtract_container` | ✓ | ✓ | – |  |
+| `rs_repeater_lock_midpulse` | ✓ | ✓ | ✓ |  |
+| `rs_repeater_lock_off` | ✓ | ✓ | ✓ |  |
 
 ## Torches
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `rs_torch_repeater_clock_gated` | ✓ | ✓ | ✓ |  |
 | `torch_burnout` | ✓ | – | ✓ |  |
 | `torch_inverter` | ✓ | – | ✓ |  |
 | `torch_short_circuit` | ✓ | – | ✓ |  |
@@ -88,6 +97,11 @@ many do; – was not run.
 | `observer_moved` | ✓ | – | – |  |
 | `observer_placed` | ✓ | – | – |  |
 | `observer_water` | ✓ | – | – |  |
+| `rs_obs_composter_fill` | ▲ 5 (116/121) | – | – | hoppers do not yet compost items into or extract bone_meal from composters |
+| `rs_obs_copper_bulb_states` | ✓ | – | – |  |
+| `rs_obs_crafter_pulse` | ✓ | – | – |  |
+| `rs_obs_noteblock_instrument` | ▲ 35 (22/57) | – | – | note_block does not recalculate its instrument property when the block beneath changes |
+| `rs_obs_redstone_ore_lamp` | ▲ 5 (36/47) | ▲ 5 (36/47) | – | player right-click use action does not cycle repeater delay |
 
 ## Pistons
 
@@ -116,6 +130,12 @@ many do; – was not run.
 | `piston_timing` | ✓ | – | – |  |
 | `piston_unblocked` | ✓ | – | – |  |
 | `piston_zero_tick` | ✓ | – | – |  |
+| `rs_piston_1_vs_2_vs_3_tick` | ✓ | – | – |  |
+| `rs_piston_breaks_non_solid` | ▲ 6 (25/31) | – | – | piston-broken non-solid blocks do not spawn dropped item entities |
+| `rs_piston_glazed_terracotta` | ✓ | – | – |  |
+| `rs_piston_honey_slime_stack` | ✓ | – | – |  |
+| `rs_qc_piston_diagonal` | ✓ | – | – |  |
+| `rs_zero_tick_chain` | ✓ | – | – |  |
 | `sand_on_piston` | ✓ | – | – |  |
 | `slime_carries_power` | ✓ | – | – |  |
 | `slime_overload` | ✓ | – | – |  |
@@ -137,6 +157,10 @@ many do; – was not run.
 | `hopper_pickup` | ✓ | – | – |  |
 | `hopper_tie` | ✓ | – | – |  |
 | `hopper_timer` | ✓ | – | – |  |
+| `rs_crafter_bucket_retention` | ✓ | ✓ | – |  |
+| `rs_double_chest_comparator` | ▲ 39 (52/91) | – | – | double-chest comparator reads a single half instead of the combined 54-slot inventory |
+| `rs_hopper_push_vs_pull_order` | ✓ | – | – |  |
+| `rs_qc_dispenser_bud` | ✓ | – | – |  |
 
 ## Inputs, outputs & physics
 
@@ -148,7 +172,7 @@ many do; – was not run.
 | `copper_bulb` | ✓ | – | ✓ |  |
 | `gravel_fall` | ✓ | – | – |  |
 | `lamp_off_delay` | ✓ | – | ✓ |  |
-| `lava_flow` | – | – | – | lava is refused |
+| `lava_flow` | ✓ | – | – |  |
 | `note_block` | ✓ | – | – |  |
 | `openables` | ✓ | – | – |  |
 | `plates_items` | ✓ | – | – |  |
@@ -194,19 +218,19 @@ many do; – was not run.
 | `chest_cart_unload` | ✓ | – | – |  |
 | `hopper_cart_lock` | ✓ | – | – |  |
 | `hopper_fills_cart` | ✓ | – | – |  |
-| `mc_cart_activator_hopper_lock` | ▲ 27 (54/81) | – | – | hopper minecarts do not yet pull dropped item entities from the world |
-| `mc_cart_cactus_break` | – | – | – | cactus is refused |
+| `mc_cart_activator_hopper_lock` | ✓ | – | – |  |
+| `mc_cart_cactus_break` | ✓ | – | – |  |
 | `mc_cart_curve_turns` | ✓ | – | – |  |
 | `mc_cart_detector_comparator_levels` | ✓ | – | – |  |
 | `mc_cart_dispenser_slope_launch` | ✓ | – | – |  |
 | `mc_cart_furnace_push` | ✓ | – | – |  |
 | `mc_cart_head_on_collision` | ✓ | – | – |  |
-| `mc_cart_hopper_through_full_block` | ▲ 23 (48/71) | – | – | hopper minecarts do not yet pull dropped item entities through full blocks |
-| `mc_cart_hopper_through_slab` | ▲ 21 (50/71) | – | – | hopper minecarts do not yet pull dropped item entities through slabs or soul sand |
+| `mc_cart_hopper_through_full_block` | ✓ | – | – |  |
+| `mc_cart_hopper_through_slab` | ✓ | – | – |  |
 | `mc_cart_offrail_air_jump` | ✓ | – | – |  |
 | `mc_cart_offrail_ice_slide` | ✓ | – | – |  |
-| `mc_cart_offrail_soul_sand` | ▲ 17 (44/61) | – | – | off-rail minecart deceleration on soul_sand and honey_block differs from vanilla |
-| `mc_cart_offrail_water_drag` | ▲ 21 (60/81) | – | – | off-rail minecart drag and buoyancy in water differ from vanilla |
+| `mc_cart_offrail_soul_sand` | ✓ | – | – |  |
+| `mc_cart_offrail_water_drag` | ✓ | – | – |  |
 | `mc_cart_s_curve` | ✓ | – | – |  |
 | `mc_cart_slope_crest_stall` | ✓ | – | – |  |
 | `mc_cart_slope_descend` | ✓ | – | – |  |
@@ -214,6 +238,14 @@ many do; – was not run.
 | `mc_cart_t_junction_switch` | ✓ | – | – |  |
 | `mc_cart_three_car_chain` | ✓ | – | – |  |
 | `mc_cart_unpowered_brake_slope` | ✓ | – | – |  |
+| `phys_cart_armor_stand_bump` | ▲ 19 (62/81) | – | – | minecart-vs-armor_stand collision impulse and drag are not yet applied |
+| `phys_cart_ascending_turn` | ✓ | – | – |  |
+| `phys_cart_chest_vs_hopper_comp` | ✓ | – | – |  |
+| `phys_cart_double_hopper_drain` | ✓ | – | – |  |
+| `phys_cart_hopper_pull_chest_above` | ✓ | – | – |  |
+| `phys_cart_piston_launcher` | ▲ 7 (84/91) | – | – | piston extension does not break adjacent powered_rail support / spawn rail item drop |
+| `phys_cart_slime_bounce` | ▲ 23 (68/91) | – | – | minecart vertical bounce on slime_block landing is not yet implemented |
+| `phys_cart_waterlogged_rail` | ▲ 7 (94/101) | – | – | waterlogged rail water drag on minecarts is not yet applied |
 | `rail_switch` | ✓ | – | – |  |
 | `rail_unsupported` | ✓ | – | – |  |
 
@@ -221,6 +253,7 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `rs_sculk_calibrated_freq_1_vs_8` | ✓ | – | – |  |
 | `sculk_calibrated` | ✓ | – | – |  |
 | `sculk_lever` | ✓ | – | – |  |
 | `sculk_wool` | ✓ | – | – |  |
@@ -229,49 +262,61 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `arrow_cobweb_slow` | ▲ 10 (36/46) | – | – | arrow impact embed position differs by ~0.03 blocks after wall raycast |
-| `arrow_gravity_arc` | ▲ 15 (31/46) | – | – | arrow impact embed position differs by ~0.03 blocks after wall raycast |
-| `arrow_piston_retract_drop` | ▲ 13 (36/49) | – | – | arrows do not yet unstick on piston retraction or press wooden pressure plates |
+| `arrow_cobweb_slow` | ✓ | – | – |  |
+| `arrow_gravity_arc` | ✓ | – | – |  |
+| `arrow_piston_retract_drop` | ✓ | – | – |  |
 | `arrow_target_center_vs_edge` | ✓ | ✓ | – |  |
-| `arrow_tripwire_trigger` | ▲ 3 (28/31) | – | – | arrows do not yet trigger tripwire hooks |
-| `arrow_water_drag` | ▲ 4 (32/36) | – | – | arrow water-drag trajectory and embed position differ slightly from vanilla |
-| `arrow_wooden_button_hold` | ▲ 4 (63/67) | – | – | arrows do not yet activate or hold wooden buttons |
-| `arrow_wooden_pressure_plate` | ▲ 10 (26/36) | – | – | arrows do not yet activate wooden pressure plates |
-| `breeze_deflect_arrow_aim` | – | – | – | free-standing minecraft:breeze entities are currently refused by structure loader |
-| `breeze_deflect_arrow_no_owner` | – | – | – | free-standing minecraft:breeze entities are currently refused by structure loader |
-| `breeze_deflect_wind_charge` | – | – | – | free-standing minecraft:breeze entities are currently refused by structure loader |
-| `breeze_wind_charge_wide_radius` | ▲ 7 (19/26) | ▲ 7 (19/26) | – | breeze_wind_charge block-activation burst radius differs at outer edge levers |
-| `dispenser_shoots_wind_charge` | ▲ 6 (31/37) | – | – | dispensers do not yet fire wind_charge items as live projectiles |
-| `wind_charge_bell_ring` | ▲ 6 (38/46) | ▲ 6 (38/46) | – | wind_charge block activation on bells and adjacent floor buttons differs from vanilla |
-| `wind_charge_burst_radius` | ▲ 7 (19/26) | ▲ 7 (19/26) | – | player wind_charge burst radius differs on adjacent diagonal levers |
+| `arrow_tripwire_trigger` | ✓ | – | – |  |
+| `arrow_water_drag` | ✓ | – | – |  |
+| `arrow_wooden_button_hold` | ✓ | – | – |  |
+| `arrow_wooden_pressure_plate` | ✓ | – | – |  |
+| `breeze_deflect_arrow_aim` | ✓ | – | – |  |
+| `breeze_deflect_arrow_no_owner` | ✓ | – | – |  |
+| `breeze_deflect_wind_charge` | ✓ | – | – |  |
+| `breeze_wind_charge_wide_radius` | ✓ | ✓ | – |  |
+| `dispenser_shoots_wind_charge` | ▲ 7 (20/37) | – | – | dispenser wind_charge impact offset gives target[power=13] instead of vanilla 14 |
+| `phys_arrow_double_tripwire` | ▲ 5 (14/36) | – | – | arrow sweep does not trigger a second tripwire line crossed within the same tick |
+| `phys_arrow_open_vs_closed_door` | ▲ 4 (47/51) | – | – | arrows do not collide with closed doors and doors do not open on player use action |
+| `phys_arrow_slime_vs_honey` | ▲ 5 (26/31) | – | – | honey_block's narrower 14/16 arrow collision box is treated as a full 16/16 cube |
+| `phys_arrow_vertical_drop_plate` | ✓ | – | – |  |
+| `phys_arrow_waterlogged_slab` | ▲ 5 (31/36) | – | – | arrow fluid drag applies to the entire waterlogged slab cell rather than the water fluid height |
+| `phys_breeze_multi_arrow_deflect` | ✓ | – | – |  |
+| `phys_wind_charge_candle_extinguish` | – | – | – | candle block is not yet registered in mc-tick |
+| `phys_wind_charge_chain_openables` | ▲ 12 (10/46) | – | – | item released by trapdoor opened by wind_charge starts falling 1 tick later than vanilla |
+| `wind_charge_bell_ring` | ✓ | ✓ | – |  |
+| `wind_charge_burst_radius` | ✓ | ✓ | – |  |
 | `wind_charge_copper_bulb` | ✓ | – | – |  |
 | `wind_charge_lever_toggle` | ✓ | – | – |  |
-| `wind_charge_stone_button` | ▲ 26 (2/41) | – | – | wind_charge stone_button press duration is off by 1 game tick |
+| `wind_charge_stone_button` | ✓ | – | – |  |
 | `wind_charge_trapdoor_door_gate` | ✓ | – | – |  |
-| `wind_charge_wood_button` | ▲ 36 (2/51) | – | – | wind_charge oak_button press duration is off by 1 game tick |
+| `wind_charge_wood_button` | ✓ | – | – |  |
 
 ## Items, Mobs & Bodies
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `boat_pressure_plate` | ✓ | – | – |  |
-| `boat_water_buoyancy` | ▲ 15 (36/51) | – | – | boat buoyancy and horizontal drift in flowing water differ from vanilla |
+| `boat_water_buoyancy` | ✓ | – | – |  |
 | `item_blue_ice_slide` | ✓ | – | – |  |
-| `item_bubble_column_up` | ▲ 15 (36/51) | – | – | item buoyancy acceleration in soul-sand bubble columns differs slightly from vanilla |
-| `item_cactus_destroy` | – | – | – | cactus is refused |
+| `item_bubble_column_up` | ✓ | – | – |  |
+| `item_cactus_destroy` | ✓ | – | – |  |
 | `item_cobweb_slow_fall` | ✓ | – | – |  |
-| `item_honey_align` | ▲ 18 (8/71) | – | – | item stream drag/alignment against honey block and chest edges differs slightly |
+| `item_honey_align` | ✓ | – | – |  |
 | `item_hopper_through_carpet` | ✓ | – | – |  |
 | `item_hopper_through_slab` | ✓ | – | – |  |
 | `item_hopper_through_soul_sand` | ✓ | – | – |  |
-| `item_lava_destroy` | – | – | – | lava is refused |
-| `item_merge_weighted_plate` | ▲ 7 (10/61) | – | – | adjacent identical item entities do not yet merge into a single stack |
-| `item_piston_push` | ▲ 11 (35/46) | – | – | piston horizontal displacement of dropped item entities differs from vanilla |
-| `item_slime_bounce` | ▲ 11 (55/66) | – | – | slime block vertical bounce impulse on dropped item entities is not yet applied |
+| `item_lava_destroy` | ✓ | – | – |  |
+| `item_merge_weighted_plate` | ✓ | – | – |  |
+| `item_piston_push` | ✓ | – | – |  |
+| `item_slime_bounce` | ▲ 56 (10/66) | – | – | slime bounce timing differs by 3 ticks due to vanilla (tick_count + id) % 4 resting check |
 | `item_water_stream_flow` | ✓ | – | – |  |
 | `item_weighted_plate_heavy` | ✓ | – | – |  |
 | `item_weighted_plate_light` | ✓ | – | – |  |
-| `mob_chicken_egg_hopper` | ▲ 0 (81/81) | – | – | NoAI confined chicken egg-lay timer does not tick down in mc-tick |
+| `mob_chicken_egg_hopper` | ▲ 0 (60/81) | – | – | vanilla lays the egg during initial REST_TICKS before mc-tick starts ticking the chicken |
+| `phys_boat_ice_piston_launch` | ✓ | – | – |  |
+| `phys_item_ice_corner_turn` | ✓ | – | – |  |
+| `phys_item_magma_vs_soul_column` | ▲ 23 (2/56) | – | – | downward magma bubble_column drag on dropped items differs by ~0.015 blocks near floor |
+| `phys_stand_stacked_drop` | ✓ | – | – |  |
 | `stand_plate_piston_push` | ✓ | – | – |  |
 | `stand_trapdoor_drop` | ✓ | – | – |  |
 
@@ -279,24 +324,26 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `fall_anvil_lands_and_breaks` | ▲ 6 (35/41) | – | – | falling anvil placement and break-to-item physics differ from vanilla |
+| `fall_anvil_lands_and_breaks` | ✓ | – | – |  |
 | `fall_concrete_powder_midair_water` | ✓ | – | – |  |
 | `fall_red_sand_on_scaffolding` | ✓ | – | – |  |
-| `fall_sand_onto_slab_vs_torch` | ▲ 19 (22/41) | – | – | falling sand item-drop spawn height on slabs/torches differs by ~0.16 blocks |
-| `fall_sand_piston_timing` | ▲ 15 (66/81) | – | – | pistons pushing an in-flight falling block entity are currently refused |
-| `fall_sand_slime_bounce` | ▲ 12 (69/81) | – | – | pistons pushing an in-flight falling block entity onto slime are currently refused |
+| `fall_sand_onto_slab_vs_torch` | ✓ | – | – |  |
+| `fall_sand_piston_timing` | ✓ | – | – |  |
+| `fall_sand_slime_bounce` | ✓ | – | – |  |
 | `fluid_bubble_soul_vs_magma` | ✓ | – | – |  |
-| `fluid_lava_cobblestone_gen` | – | – | – | lava is refused |
-| `fluid_lava_obsidian_gen` | – | – | – | lava is refused |
-| `fluid_lava_stone_gen` | – | – | – | lava is refused |
+| `fluid_lava_cobblestone_gen` | ✓ | – | – |  |
+| `fluid_lava_obsidian_gen` | ✓ | – | – |  |
+| `fluid_lava_stone_gen` | ✓ | – | – |  |
 | `fluid_piston_blocks_water` | ✓ | – | – |  |
 | `fluid_water_downhill_reset` | ✓ | – | – |  |
 | `fluid_water_infinite_2x2` | ✓ | – | – |  |
 | `fluid_water_infinite_line` | ✓ | – | – |  |
 | `fluid_water_shortest_path` | ✓ | – | – |  |
 | `fluid_water_spares_lever_button` | ✓ | ✓ | – |  |
-| `fluid_waterlog_stairs` | ▲ 8 (37/45) | – | – | water outflow from waterlogged stairs and slabs is not yet modeled |
-| `fluid_waterlog_trapdoor` | ▲ 8 (53/61) | – | – | water outflow from waterlogged trapdoors is not yet modeled |
+| `fluid_waterlog_stairs` | ✓ | – | – |  |
+| `fluid_waterlog_trapdoor` | ✓ | – | – |  |
+| `phys_fall_sand_through_cobweb` | ▲ 33 (80/161) | – | – | falling_block does not receive cobweb slow-down and converts too early |
+| `phys_fluid_water_cauldron_trough` | ✓ | – | – |  |
 
 ## Doors & Contraptions
 
@@ -305,7 +352,7 @@ many do; – was not run.
 | `mach_abba_switch` | ✓ | ✓ | ✓ |  |
 | `mach_analog_memory_cell` | ✓ | ✓ | ✓ |  |
 | `mach_auto_crafter_iron_block` | ✓ | ✓ | – |  |
-| `mach_cobble_generator_pusher` | – | – | – | lava is refused |
+| `mach_cobble_generator_pusher` | ✓ | – | – |  |
 | `mach_comparator_pulse_extender` | ✓ | ✓ | ✓ |  |
 | `mach_copper_bulb_4bit_counter` | ✓ | ✓ | ✓ |  |
 | `mach_dropper_hopper_tff` | ✓ | ✓ | – |  |
@@ -318,3 +365,6 @@ many do; – was not run.
 | `mach_shulker_unloader_comparator` | ✓ | – | – |  |
 | `mach_two_way_flyer_return` | ✓ | – | – |  |
 | `mach_vertical_double_extender` | ✓ | ✓ | – |  |
+| `phys_mach_comparator_sub_clock` | ✓ | ✓ | ✓ |  |
+| `phys_mach_redstone_mux_4to1` | ✓ | ✓ | ✓ |  |
+| `phys_mach_triple_extender_horiz` | ✓ | ✓ | – |  |

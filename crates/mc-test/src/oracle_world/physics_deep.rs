@@ -1002,15 +1002,15 @@ fn mach_redstone_mux_4to1() -> Draft {
     // Stage 1 selector s0 (lever at [2, 3, 5]) blocking d0/d2 when s0=1, d1/d3 when s0=0.
     .col([2, 1, 1], "rep:north:1 stone")
     .col([2, 1, 7], "rep:north:1 stone")
-    .col([2, 2, 2], "dust stone*5 dust")
+    .col([2, 2, 2], "dust stone*5 dust stone")
     .col([2, 3, 3], "dust dust lever dust dust")
     .row([3, 2, 5], "wtorch:east dust")
     .row([4, 1, 4], "rep:north:1")
-    .row([4, 1, 5], "glass")
-    .row([4, 2, 6], "glass")
+    .row([4, 1, 5], "stone")
+    .row([4, 2, 6], "stone")
     .row([4, 3, 6], "dust")
-    .row([4, 1, 7], "glass")
-    .row([4, 2, 7], "dust")
+    .row([4, 1, 7], "stone")
+    .row([4, 2, 7], "dust stone")
     .row([4, 1, 8], "rep:south:1")
     // Stage 2 selector s1 (lever at [7, 2, 4]) blocking Pair A when s1=1, Pair B when s1=0.
     .col([7, 1, 3], "rep:north:1 stone wtorch:south rep:south:1")
@@ -1024,15 +1024,15 @@ fn mach_redstone_mux_4to1() -> Draft {
     // 10: assert s1 at 44 (while s0 drops), toggle d2 ON at 54.
     .click([7, 2, 4], &[44])
     .click([0, 1, 6], &[54])
-    // 11: re-assert s0 at 64, toggle d3 ON at 74.
-    .click([0, 1, 9], &[74])
+    // 11: re-assert s0 at 64, toggle d3 ON at 78.
+    .click([0, 1, 9], &[78])
     .is(3, [11, 1, 4], "redstone_lamp[lit=false]")
     .is(14, [11, 1, 4], "redstone_lamp[lit=true]")
     .is(32, [11, 1, 4], "redstone_lamp[lit=false]")
     .is(42, [11, 1, 4], "redstone_lamp[lit=true]")
-    .is(52, [11, 1, 4], "redstone_lamp[lit=false]")
+    .is(54, [11, 1, 4], "redstone_lamp[lit=false]")
     .is(62, [11, 1, 4], "redstone_lamp[lit=true]")
-    .is(72, [11, 1, 4], "redstone_lamp[lit=false]")
-    .is(84, [11, 1, 4], "redstone_lamp[lit=true]")
-    .horizon(90)
+    .is(78, [11, 1, 4], "redstone_lamp[lit=false]")
+    .is(88, [11, 1, 4], "redstone_lamp[lit=true]")
+    .horizon(92)
 }
