@@ -13,7 +13,7 @@
 //!   - Each non-air block: `dx: i32`, `dy: i32`, `dz: i32`, `palIdx: u32` (16 bytes/block, relative to origin)
 //! - `metaJsonLen`: `u32` + UTF-8 JSON metadata string
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,15 +44,29 @@ use nucleation::sdf::{
     auto_bounds, checked_sample_volume, face_mask, Channel, Condition, Field, FluidLayer, Material,
     MaterialLayer, SampleBounds, ScatterFace, ScatterRule, VoxelPipeline, MAX_SDF_SAMPLE_VOLUME,
 };
-use nucleation::selection::{
-    connected_components_collect, iter_bounds, Connectivity, Limits, NotAirMask,
-};
 use nucleation::voxelize::{MeshModel, VoxelizeOptions};
-use nucleation::{BlockState, BoundingBox, UniversalSchematic};
+use nucleation::{BlockState, UniversalSchematic};
 use serde_json::{json, Value};
 
 const NBG1_MAGIC: &[u8; 4] = b"NBG1";
 const NBG1_HEADER_BYTES: usize = 4 + 6 * 4 + 4; // magic + origin(3) + size(3) + paletteLen
+
+/// Maximum single-axis span accepted for an NBG1 grid / materialized schematic.
+const MAX_NBG1_AXIS: i64 = 4_096;
+/// Maximum total bounding-box volume (`sizeX * sizeY * sizeZ`) accepted for an
+/// NBG1 grid (matches the 64M-block capture limit in Fabric & Spigot).
+const MAX_NBG1_VOLUME: u64 = 67_108_864;
+/// Dense volume threshold above which sparse block grids must maintain a minimum
+/// occupancy density (`volume <= blocks.len() * MAX_SPARSE_VOXELS_PER_BLOCK`) so
+/// a tiny hostile payload with two far-apart blocks cannot trigger an OOM.
+const SPARSE_VOLUME_GUARD_THRESHOLD: u64 = 4_194_304;
+const MAX_SPARSE_VOXELS_PER_BLOCK: u64 = 1_024;
+/// Maximum palette entries allowed in an NBG1 payload.
+const MAX_NBG1_PALETTE: usize = 65_536;
+/// Maximum non-air block records allowed in an NBG1 payload (matches Java cap).
+const MAX_NBG1_BLOCKS: usize = 2_000_000;
+/// Maximum gradient stops accepted by `palette_gradient` (in-game callers use <= 24).
+pub const MAX_GRADIENT_STEPS: usize = 64;
 
 // ============================================================================
 // JNI Helpers
@@ -252,8 +266,48 @@ pub fn decode_nbg1(data: &[u8]) -> Result<Nbg1Grid, String> {
         read_i32_le(data, &mut cursor)?,
         read_i32_le(data, &mut cursor)?,
     ];
+    for (axis, &dim) in size.iter().enumerate() {
+        if dim < 0 || (dim as i64) > MAX_NBG1_AXIS {
+            return Err(format!(
+                "NBG1 size[{axis}]={dim} out of allowed range 0..={MAX_NBG1_AXIS}"
+            ));
+        }
+        if dim > 0 && origin[axis].checked_add(dim - 1).is_none() {
+            return Err(format!(
+                "NBG1 origin[{axis}]={} + size[{axis}]={dim} overflows i32",
+                origin[axis]
+            ));
+        }
+    }
+    let header_vol = (size[0] as u64)
+        .checked_mul(size[1] as u64)
+        .and_then(|v| v.checked_mul(size[2] as u64))
+        .ok_or_else(|| "NBG1 header volume overflow".to_string())?;
+    if header_vol > MAX_NBG1_VOLUME {
+        return Err(format!(
+            "NBG1 header volume {header_vol} exceeds limit {MAX_NBG1_VOLUME}"
+        ));
+    }
     let pal_len = read_u32_le(data, &mut cursor)? as usize;
-    let mut palette = Vec::with_capacity(pal_len.min(65536));
+    if pal_len > MAX_NBG1_PALETTE {
+        return Err(format!(
+            "NBG1 palette length {pal_len} exceeds limit {MAX_NBG1_PALETTE}"
+        ));
+    }
+    // Each palette entry requires at least 2 bytes for its u16 string length.
+    let min_pal_bytes = pal_len
+        .checked_mul(2)
+        .ok_or_else(|| "NBG1 palette byte size overflow".to_string())?;
+    if cursor
+        .checked_add(min_pal_bytes)
+        .is_none_or(|end| end > data.len())
+    {
+        return Err(format!(
+            "NBG1 palette length {pal_len} exceeds remaining payload bytes ({})",
+            data.len() - cursor
+        ));
+    }
+    let mut palette = Vec::with_capacity(pal_len);
     for _ in 0..pal_len {
         let len = read_u16_le(data, &mut cursor)? as usize;
         let end = cursor
@@ -268,6 +322,11 @@ pub fn decode_nbg1(data: &[u8]) -> Result<Nbg1Grid, String> {
         cursor = end;
     }
     let block_count = read_u32_le(data, &mut cursor)? as usize;
+    if block_count > MAX_NBG1_BLOCKS {
+        return Err(format!(
+            "NBG1 block count {block_count} exceeds limit {MAX_NBG1_BLOCKS}"
+        ));
+    }
     let blocks_bytes = block_count
         .checked_mul(16)
         .ok_or_else(|| "NBG1 block table size overflow".to_string())?;
@@ -391,26 +450,62 @@ fn encode_schematic_with_meta(
 
 fn schematic_from_nbg1_bytes(data: &[u8], name: &str) -> Result<UniversalSchematic, String> {
     let grid = decode_nbg1(data)?;
-    Ok(schematic_from_grid(&grid, name))
+    schematic_from_grid(&grid, name)
 }
 
-fn schematic_from_grid(grid: &Nbg1Grid, name: &str) -> UniversalSchematic {
+fn schematic_from_grid(grid: &Nbg1Grid, name: &str) -> Result<UniversalSchematic, String> {
     let mut schem = UniversalSchematic::new(name.to_string());
     if grid.blocks.is_empty() {
-        return schem;
+        return Ok(schem);
+    }
+    if grid.blocks.len() > MAX_NBG1_BLOCKS {
+        return Err(format!(
+            "Grid block count {} exceeds limit {MAX_NBG1_BLOCKS}",
+            grid.blocks.len()
+        ));
     }
     let mut min = [i32::MAX; 3];
     let mut max = [i32::MIN; 3];
     for b in &grid.blocks {
-        let x = grid.origin[0] + b[0];
-        let y = grid.origin[1] + b[1];
-        let z = grid.origin[2] + b[2];
+        let x = grid.origin[0]
+            .checked_add(b[0])
+            .ok_or_else(|| "Grid block X coordinate overflows i32".to_string())?;
+        let y = grid.origin[1]
+            .checked_add(b[1])
+            .ok_or_else(|| "Grid block Y coordinate overflows i32".to_string())?;
+        let z = grid.origin[2]
+            .checked_add(b[2])
+            .ok_or_else(|| "Grid block Z coordinate overflows i32".to_string())?;
         min[0] = min[0].min(x);
         min[1] = min[1].min(y);
         min[2] = min[2].min(z);
         max[0] = max[0].max(x);
         max[1] = max[1].max(y);
         max[2] = max[2].max(z);
+    }
+    let span_x = (max[0] as i64) - (min[0] as i64) + 1;
+    let span_y = (max[1] as i64) - (min[1] as i64) + 1;
+    let span_z = (max[2] as i64) - (min[2] as i64) + 1;
+    if span_x > MAX_NBG1_AXIS || span_y > MAX_NBG1_AXIS || span_z > MAX_NBG1_AXIS {
+        return Err(format!(
+            "Grid bounding extent ({span_x}x{span_y}x{span_z}) exceeds max axis limit {MAX_NBG1_AXIS}"
+        ));
+    }
+    let vol = (span_x as u64)
+        .checked_mul(span_y as u64)
+        .and_then(|v| v.checked_mul(span_z as u64))
+        .ok_or_else(|| "Grid bounding volume overflows u64".to_string())?;
+    if vol > MAX_NBG1_VOLUME {
+        return Err(format!(
+            "Grid bounding volume {vol} ({span_x}x{span_y}x{span_z}) exceeds limit {MAX_NBG1_VOLUME}"
+        ));
+    }
+    let sparse_cap = (grid.blocks.len() as u64).saturating_mul(MAX_SPARSE_VOXELS_PER_BLOCK);
+    if vol > SPARSE_VOLUME_GUARD_THRESHOLD && vol > sparse_cap {
+        return Err(format!(
+            "Grid bounding volume {vol} ({span_x}x{span_y}x{span_z}) is too sparse for {} block(s) (max {sparse_cap})",
+            grid.blocks.len()
+        ));
     }
     schem.ensure_bounds((min[0], min[1], min[2]), (max[0], max[1], max[2]));
     let parsed: Vec<BlockState> = grid
@@ -426,7 +521,7 @@ fn schematic_from_grid(grid: &Nbg1Grid, name: &str) -> UniversalSchematic {
             schem.set_block(x, y, z, bs);
         }
     }
-    schem
+    Ok(schem)
 }
 
 // ============================================================================
@@ -620,7 +715,7 @@ pub fn save_schematic_path(grid_bytes: &[u8], path: &str, format: &str) -> Resul
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("export"),
-    );
+    )?;
     let mgr_arc = get_manager();
     let mgr = mgr_arc.lock().map_err(|_| "format manager lock poisoned".to_string())?;
     let bytes = mgr
@@ -1494,8 +1589,10 @@ pub fn palette_gradient(
     palette_name: &str,
     distinct_ramp: bool,
 ) -> Result<String, String> {
-    if steps == 0 {
-        return Err("steps must be >= 1".into());
+    if steps == 0 || steps > MAX_GRADIENT_STEPS {
+        return Err(format!(
+            "steps must be in 1..={MAX_GRADIENT_STEPS} (got {steps})"
+        ));
     }
     let start = resolve_color_spec(from_spec)?;
     let end = resolve_color_spec(to_spec)?;
@@ -1744,7 +1841,7 @@ pub fn detect_autostack(grid_bytes: &[u8]) -> Result<String, String> {
     let t0 = Instant::now();
     let grid = decode_nbg1(grid_bytes)?;
     let block_count = grid.blocks.len();
-    let schem = schematic_from_grid(&grid, "autostack");
+    let schem = schematic_from_grid(&grid, "autostack")?;
     let structures = detect_structures(&schem);
     let out: Vec<Value> = structures
         .iter()
@@ -1793,7 +1890,7 @@ pub fn resize_autostack(
     let units_usize: Vec<usize> = units.iter().map(|&u| u as usize).collect();
     let grid = decode_nbg1(grid_bytes)?;
     let old_blocks = grid.blocks.len();
-    let schem = schematic_from_grid(&grid, "autostack_src");
+    let schem = schematic_from_grid(&grid, "autostack_src")?;
 
     let (chosen_json, st): (String, Structure) = if structure_json.trim().is_empty() {
         let detected = detect_structures(&schem);
@@ -1912,10 +2009,49 @@ pub fn diff_grids(
     )
 }
 
+/// Count 6-connected (face-adjacent) non-air block components in `O(N)` time
+/// over the sparse block set without iterating empty bounding-box air voxels.
+fn count_sparse_face_components(schem: &UniversalSchematic) -> usize {
+    let mut remaining: HashSet<(i32, i32, i32)> = HashSet::new();
+    for (bp, bs) in schem.iter_blocks() {
+        if !is_air_name(bs.get_name()) {
+            remaining.insert((bp.x, bp.y, bp.z));
+        }
+    }
+    let mut components = 0usize;
+    let mut queue = VecDeque::new();
+    while let Some(&start) = remaining.iter().next() {
+        remaining.remove(&start);
+        components += 1;
+        queue.push_back(start);
+        while let Some((x, y, z)) = queue.pop_front() {
+            const OFFSETS: [(i32, i32, i32); 6] = [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ];
+            for (dx, dy, dz) in OFFSETS {
+                if let (Some(nx), Some(ny), Some(nz)) =
+                    (x.checked_add(dx), y.checked_add(dy), z.checked_add(dz))
+                {
+                    let nb = (nx, ny, nz);
+                    if remaining.remove(&nb) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+    }
+    components
+}
+
 pub fn inspect_grid(grid_bytes: &[u8]) -> Result<String, String> {
     let t0 = Instant::now();
     let grid = decode_nbg1(grid_bytes)?;
-    let schem = schematic_from_grid(&grid, "inspect");
+    let schem = schematic_from_grid(&grid, "inspect")?;
     let fp = fingerprint(&schem, &FingerprintSpec::exact());
 
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -1956,30 +2092,7 @@ pub fn inspect_grid(grid_bytes: &[u8]) -> Result<String, String> {
     let component_count = if grid.blocks.is_empty() {
         0usize
     } else {
-        let mask = NotAirMask::new(&schem);
-        let bounds = BoundingBox::new(
-            (grid.origin[0], grid.origin[1], grid.origin[2]),
-            (
-                grid.origin[0] + grid.size[0] - 1,
-                grid.origin[1] + grid.size[1] - 1,
-                grid.origin[2] + grid.size[2] - 1,
-            ),
-        );
-        let vol = (grid.size[0].max(1) as u64)
-            * (grid.size[1].max(1) as u64)
-            * (grid.size[2].max(1) as u64);
-        if vol <= 4_194_304 {
-            connected_components_collect(
-                iter_bounds(&bounds),
-                &mask,
-                Connectivity::Face,
-                &Limits::unbounded(),
-            )
-            .len()
-        } else {
-            // Skip full dense bounding-box scan for huge sparse builds.
-            0
-        }
+        count_sparse_face_components(&schem)
     };
 
     Ok(json!({
@@ -2008,19 +2121,25 @@ pub fn inspect_grid(grid_bytes: &[u8]) -> Result<String, String> {
 // Pillar 6: Auto-Bus, Redstone Auto-Router & DRC
 // ============================================================================
 
-fn workspace_from_grid(grid: &Nbg1Grid) -> Workspace {
+fn workspace_from_grid(grid: &Nbg1Grid) -> Result<Workspace, String> {
     let mut ws = Workspace::new();
     for b in &grid.blocks {
+        let x = grid.origin[0]
+            .checked_add(b[0])
+            .ok_or_else(|| "Grid block X coordinate overflows i32".to_string())?;
+        let y = grid.origin[1]
+            .checked_add(b[1])
+            .ok_or_else(|| "Grid block Y coordinate overflows i32".to_string())?;
+        let z = grid.origin[2]
+            .checked_add(b[2])
+            .ok_or_else(|| "Grid block Z coordinate overflows i32".to_string())?;
         if let Some(state_str) = grid.palette.get(b[3] as usize) {
             if !is_air_name(state_str.split_once('[').map_or(state_str.as_str(), |(id, _)| id)) {
-                ws.force(
-                    RPos::new(grid.origin[0] + b[0], grid.origin[1] + b[1], grid.origin[2] + b[2]),
-                    state_str,
-                );
+                ws.force(RPos::new(x, y, z), state_str);
             }
         }
     }
-    ws
+    Ok(ws)
 }
 
 fn parse_analog_mode(opts: &Value) -> bool {
@@ -3858,7 +3977,7 @@ pub fn route_net(
     let bridge = parse_bridge_mode(&opts);
     let raw_waypoints = parse_waypoints(&opts)?;
     let grid = decode_nbg1(obstacles_grid)?;
-    let mut ws = workspace_from_grid(&grid);
+    let mut ws = workspace_from_grid(&grid)?;
     let base_cells = ws.cells().clone();
     let raw_src = RPos::new(src[0], src[1], src[2]);
     let raw_dst = RPos::new(dst[0], dst[1], dst[2]);
@@ -4050,7 +4169,7 @@ pub fn route_bus(
     let labels: Vec<String> = (0..bits).map(|i| format!("{prefix}_{i}")).collect();
 
     let grid = decode_nbg1(obstacles_grid)?;
-    let mut ws = workspace_from_grid(&grid);
+    let mut ws = workspace_from_grid(&grid)?;
     let base_cells = ws.cells().clone();
 
     let src_positions: Vec<RPos> = (0..bits)
@@ -4678,8 +4797,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
         let from_s = read_jstring(&mut env, &from_spec)?;
         let to_s = read_jstring(&mut env, &to_spec)?;
         let pal = read_jstring(&mut env, &palette_name)?;
-        if steps <= 0 {
-            return Err("steps must be >= 1".into());
+        if steps <= 0 || (steps as usize) > MAX_GRADIENT_STEPS {
+            return Err(format!(
+                "steps must be in 1..={MAX_GRADIENT_STEPS} (got {steps})"
+            ));
         }
         palette_gradient(&from_s, &to_s, steps as usize, &pal, distinct_ramp == JNI_TRUE)
     })();
@@ -5131,5 +5252,221 @@ f 4 7 8\n";
         );
         let drc_res: Value = serde_json::from_str(&run_drc(&bus_bytes).unwrap()).unwrap();
         assert_eq!(drc_res["count"], 0, "drc={drc_res}");
+    }
+
+    /// Build raw NBG1 bytes without going through `encode_nbg1` validation so
+    /// tests can craft hostile headers (negative/huge sizes, impossible counts).
+    fn craft_raw_nbg1(
+        origin: [i32; 3],
+        size: [i32; 3],
+        pal_len_override: Option<u32>,
+        palette: &[&str],
+        block_count_override: Option<u32>,
+        blocks: &[[i32; 4]],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(NBG1_MAGIC);
+        for v in origin {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in size {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let pal_len = pal_len_override.unwrap_or(palette.len() as u32);
+        out.extend_from_slice(&pal_len.to_le_bytes());
+        for s in palette {
+            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let blk_len = block_count_override.unwrap_or(blocks.len() as u32);
+        out.extend_from_slice(&blk_len.to_le_bytes());
+        for b in blocks {
+            out.extend_from_slice(&b[0].to_le_bytes());
+            out.extend_from_slice(&b[1].to_le_bytes());
+            out.extend_from_slice(&b[2].to_le_bytes());
+            out.extend_from_slice(&(b[3] as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(b"{}");
+        out
+    }
+
+    #[test]
+    fn hostile_schematic_from_grid_rejects_stray_offsets_sparse_oom_and_overflow() {
+        // 1. One stray far-away offset in a 2-block grid (small header, huge block offset).
+        let stray_grid = Nbg1Grid {
+            origin: [0, 0, 0],
+            size: [2, 1, 1],
+            palette: vec!["minecraft:stone".to_string()],
+            blocks: vec![[0, 0, 0, 0], [1_000_000, 0, 0, 0]],
+            meta_json: "{}".to_string(),
+        };
+        let err = schematic_from_grid(&stray_grid, "stray").unwrap_err();
+        assert!(
+            err.contains("exceeds max axis limit"),
+            "unexpected stray-offset error: {err}"
+        );
+        // Same hostile payload through wire entrypoints must also fail cleanly without OOM.
+        let stray_bytes = encode_nbg1(&stray_grid).unwrap();
+        assert!(inspect_grid(&stray_bytes).is_err());
+        assert!(export_schematic_bytes(&stray_bytes, "schem").is_err());
+        assert!(normalize_grid(&stray_bytes, "canonical").is_err());
+        assert!(detect_autostack(&stray_bytes).is_err());
+
+        // 2. Sparse volume bomb: 2 blocks within single-axis limit (300^3 = 27.27M voxels for 2 blocks).
+        let sparse_bomb = Nbg1Grid {
+            origin: [0, 0, 0],
+            size: [1, 1, 1],
+            palette: vec!["minecraft:stone".to_string()],
+            blocks: vec![[0, 0, 0, 0], [300, 300, 300, 0]],
+            meta_json: "{}".to_string(),
+        };
+        let err2 = schematic_from_grid(&sparse_bomb, "sparse_bomb").unwrap_err();
+        assert!(
+            err2.contains("too sparse"),
+            "unexpected sparse-bomb error: {err2}"
+        );
+
+        // 3. Coordinate arithmetic overflow (origin + dx > i32::MAX).
+        let overflow_grid = Nbg1Grid {
+            origin: [i32::MAX - 2, 0, 0],
+            size: [1, 1, 1],
+            palette: vec!["minecraft:stone".to_string()],
+            blocks: vec![[10, 0, 0, 0]],
+            meta_json: "{}".to_string(),
+        };
+        let err3 = schematic_from_grid(&overflow_grid, "overflow").unwrap_err();
+        assert!(
+            err3.contains("overflows i32"),
+            "unexpected overflow error: {err3}"
+        );
+        // workspace_from_grid must reject the same i32 overflow cleanly too.
+        assert!(workspace_from_grid(&overflow_grid).is_err());
+    }
+
+    #[test]
+    fn hostile_inspect_grid_rejects_bad_headers_and_handles_sparse_fast() {
+        // 1. Huge header dimensions that would overflow u64 volume or spin iter_bounds.
+        let huge_hdr = craft_raw_nbg1(
+            [0, 0, 0],
+            [i32::MAX, i32::MAX, i32::MAX],
+            None,
+            &["minecraft:stone"],
+            None,
+            &[[0, 0, 0, 0]],
+        );
+        let t0 = Instant::now();
+        let err_huge = inspect_grid(&huge_hdr).unwrap_err();
+        assert!(t0.elapsed().as_millis() < 100);
+        assert!(
+            err_huge.contains("out of allowed range"),
+            "unexpected huge-header error: {err_huge}"
+        );
+
+        // 2. Negative header dimensions.
+        let neg_hdr = craft_raw_nbg1(
+            [0, 0, 0],
+            [-5, 1, 1],
+            None,
+            &["minecraft:stone"],
+            None,
+            &[[0, 0, 0, 0]],
+        );
+        assert!(inspect_grid(&neg_hdr).unwrap_err().contains("out of allowed range"));
+
+        // 3. Volume > MAX_NBG1_VOLUME while each individual axis is <= MAX_NBG1_AXIS (512^3 = 134M).
+        let big_vol_hdr = craft_raw_nbg1(
+            [0, 0, 0],
+            [512, 512, 512],
+            None,
+            &["minecraft:stone"],
+            None,
+            &[[0, 0, 0, 0]],
+        );
+        assert!(
+            inspect_grid(&big_vol_hdr)
+                .unwrap_err()
+                .contains("header volume")
+        );
+
+        // 4. Origin + size overflow.
+        let origin_ovf = craft_raw_nbg1(
+            [i32::MAX - 2, 0, 0],
+            [10, 1, 1],
+            None,
+            &["minecraft:stone"],
+            None,
+            &[[0, 0, 0, 0]],
+        );
+        assert!(inspect_grid(&origin_ovf).unwrap_err().contains("overflows i32"));
+
+        // 5. Hostile palette count on tiny buffer (must fail before allocation).
+        let huge_pal = craft_raw_nbg1([0, 0, 0], [1, 1, 1], Some(u32::MAX), &[], Some(0), &[]);
+        assert!(
+            decode_nbg1(&huge_pal)
+                .unwrap_err()
+                .contains("palette length")
+        );
+        let over_buf_pal = craft_raw_nbg1([0, 0, 0], [1, 1, 1], Some(5_000), &[], Some(0), &[]);
+        assert!(
+            decode_nbg1(&over_buf_pal)
+                .unwrap_err()
+                .contains("remaining payload bytes")
+        );
+
+        // 6. Hostile block count exceeding actual buffer length.
+        let huge_blks = craft_raw_nbg1(
+            [0, 0, 0],
+            [1, 1, 1],
+            None,
+            &["minecraft:stone"],
+            Some(1_000_000),
+            &[],
+        );
+        assert!(decode_nbg1(&huge_blks).is_err());
+
+        // 7. Valid long sparse grid (4096 x 1 x 1, 3 blocks in 2 face-connected components)
+        //    must inspect in milliseconds with exact component count.
+        let sparse_valid = encode_nbg1(&Nbg1Grid {
+            origin: [0, 64, 0],
+            size: [4096, 1, 1],
+            palette: vec!["minecraft:stone".to_string()],
+            blocks: vec![[0, 0, 0, 0], [1, 0, 0, 0], [4095, 0, 0, 0]],
+            meta_json: "{}".to_string(),
+        })
+        .unwrap();
+        let t1 = Instant::now();
+        let insp: Value = serde_json::from_str(&inspect_grid(&sparse_valid).unwrap()).unwrap();
+        assert!(t1.elapsed().as_millis() < 200, "sparse inspect took too long");
+        assert_eq!(insp["blocks"], 3);
+        assert_eq!(insp["connectedComponents"], 2);
+    }
+
+    #[test]
+    fn hostile_palette_gradient_caps_step_count() {
+        // Zero steps rejected.
+        assert!(palette_gradient("stone", "white_wool", 0, "solid", false).is_err());
+        // Excessive step counts rejected instantaneously with clean error.
+        let err_over =
+            palette_gradient("stone", "white_wool", MAX_GRADIENT_STEPS + 1, "solid", false)
+                .unwrap_err();
+        assert!(
+            err_over.contains(&format!("1..={MAX_GRADIENT_STEPS}")),
+            "unexpected error: {err_over}"
+        );
+        let t0 = Instant::now();
+        assert!(palette_gradient("stone", "white_wool", 1_000_000, "solid", true).is_err());
+        assert!(palette_gradient("stone", "white_wool", usize::MAX, "solid", false).is_err());
+        assert!(t0.elapsed().as_millis() < 50);
+
+        // Valid boundaries (1, 24, MAX_GRADIENT_STEPS) all succeed.
+        for &n in &[1usize, 24, MAX_GRADIENT_STEPS] {
+            let res: Value = serde_json::from_str(
+                &palette_gradient("#FF0000", "#0000FF", n, "wool", false).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(res["steps"], n);
+            assert_eq!(res["blocks"].as_array().unwrap().len(), n);
+        }
     }
 }
