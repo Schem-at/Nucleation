@@ -27,22 +27,29 @@ pub fn neighbours(cells: &BTreeMap<Pos, String>, pos: Pos) -> Vec<Pos> {
     let Pos { x, y, z } = pos;
     let mut out = Vec::new();
     for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        let side = Pos::new(x + dx, y, z + dz);
+        let (Some(nx), Some(nz)) = (x.checked_add(dx), z.checked_add(dz)) else {
+            continue;
+        };
+        let side = Pos::new(nx, y, nz);
         if cells.get(&side).is_some_and(|b| is_dust(b)) {
             out.push(side);
         }
         // Dust one step DOWN in that direction: blocked if the cell above
         // the lower dust is solid.
-        let low = Pos::new(x + dx, y - 1, z + dz);
-        if cells.get(&low).is_some_and(|b| is_dust(b))
-            && !is_solid(cells, Pos::new(x + dx, y, z + dz))
-        {
-            out.push(low);
+        if let Some(ny) = y.checked_sub(1) {
+            let low = Pos::new(nx, ny, nz);
+            if cells.get(&low).is_some_and(|b| is_dust(b)) && !is_solid(cells, side) {
+                out.push(low);
+            }
         }
         // Dust one step UP: blocked if the cell above THIS dust is solid.
-        let high = Pos::new(x + dx, y + 1, z + dz);
-        if cells.get(&high).is_some_and(|b| is_dust(b)) && !is_solid(cells, Pos::new(x, y + 1, z)) {
-            out.push(high);
+        if let Some(ny) = y.checked_add(1) {
+            let high = Pos::new(nx, ny, nz);
+            if cells.get(&high).is_some_and(|b| is_dust(b))
+                && !is_solid(cells, Pos::new(x, ny, z))
+            {
+                out.push(high);
+            }
         }
     }
     out

@@ -1,0 +1,78 @@
+name: Live Vanilla Oracle
+
+# Runs the 140-plot oracle world through a real Mojang Minecraft server and
+# compares tick-for-tick against mc-tick (interpreted, compiled, and JIT).
+# Scheduled weekly to catch redstone/block changes in new Minecraft releases,
+# and triggerable on demand for any version >= 26.1.
+on:
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      mc_version:
+        description: "Minecraft release version (e.g. 26.2, 26.4.1, or latest)"
+        required: false
+        default: "latest"
+        type: string
+      upgrade:
+        description: "Also upgrade a copy of the save on disk and re-check its books"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: live-vanilla-oracle-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  oracle:
+    name: Vanilla Minecraft vs mc-tick (${{ inputs.mc_version || 'latest' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: oracle-vanilla
+      - name: Cache Mojang server jars
+        uses: actions/cache@v6
+        with:
+          path: target/oracle-world
+          key: ${{ runner.os }}-oracle-mc-${{ inputs.mc_version || 'latest' }}
+          restore-keys: |
+            ${{ runner.os }}-oracle-mc-
+      - name: Run live Vanilla Oracle against mc-tick (interpreted + compiled + jit)
+        env:
+          MC_VERSION: ${{ inputs.mc_version || 'latest' }}
+          DO_UPGRADE: ${{ inputs.upgrade != false && '1' || '0' }}
+        run: |
+          args=(--mc-version "$MC_VERSION" --engine interpreted --engine compiled --engine jit)
+          if [ "$DO_UPGRADE" = "1" ]; then
+            args+=(--upgrade)
+          fi
+          python3 tools/oracle-world/run_oracle.py "${args[@]}"
+      - name: Upload parity dashboard and run logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: oracle-vanilla-report-${{ inputs.mc_version || 'latest' }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            worlds/mc-tick-oracle/PARITY.md
+            worlds/mc-tick-oracle/parity.html
+            target/oracle-world/*/runs/

@@ -117,11 +117,15 @@ tier_workspace() {
           -p mc-tick-jit -p mc-lab -p mc-tick-jni -p blockpedia-core -p mc-test -p mc-tick-trace || true
       step "test: mc-tick (live-wire-plans)" \
         cargo test -p mc-tick --features live-wire-plans || true
+      step "test: vanilla 26.2 oracle parity (interpreted + compiled + jit)" \
+        cargo test -p mc-test --features jit --test oracle_world || true
+      step "test: auto-bus mc-tick simulation suite (release)" \
+        cargo test --release -p mc-tick-jni --test bus_sim_suite -- --test-threads=1 || true
       # These are clippy-clean, so keep them that way. `mc-tick` still has older
       # lints, so there clippy only fails on deny-by-default ones.
       step "clippy: core crates (-D warnings)" \
         cargo clippy --no-deps -p mc-tick-jit -p mc-lab -p mc-tick-jni -p pnr-core -p nucleation-hdl \
-          --all-targets -- -D warnings || true
+          -p nucleation-routing -p mc-test --all-targets -- -D warnings || true
       step "clippy: mc-tick (live-wire-plans)" \
         cargo clippy --no-deps -p mc-tick --features live-wire-plans --lib || true
       ;;

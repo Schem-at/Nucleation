@@ -1377,19 +1377,19 @@ impl Simulation {
     pub(crate) fn rebuild_entity_watch(&mut self) {
         self.world.begin_entity_watch();
         for cart in &self.minecarts {
-            if cart.removed {
+            if cart.removed || !cart.pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
             let (min, max) = crate::minecart::cart_aabb(cart.pos);
             let lo = Pos::new(
-                min[0].floor() as i32 - 1,
-                min[1].floor() as i32 - 2,
-                min[2].floor() as i32 - 1,
+                (min[0].floor() as i32).saturating_sub(1),
+                (min[1].floor() as i32).saturating_sub(2),
+                (min[2].floor() as i32).saturating_sub(1),
             );
             let hi = Pos::new(
-                max[0].floor() as i32 + 1,
+                (max[0].floor() as i32).saturating_add(1),
                 (cart.pos[1] + 1.5).floor().max(max[1].floor() + 1.0) as i32,
-                max[2].floor() as i32 + 1,
+                (max[2].floor() as i32).saturating_add(1),
             );
             self.world.watch_entity_box(lo, hi);
         }

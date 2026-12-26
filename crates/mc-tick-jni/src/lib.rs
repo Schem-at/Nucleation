@@ -363,6 +363,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSt
             throw_runtime(env, "null engine handle");
             return -1;
         }
+        if out_buffer.is_null() {
+            throw_runtime(env, "null output buffer");
+            return -1;
+        }
         let ptr = match env.get_direct_buffer_address(&out_buffer) {
             Ok(p) => p,
             Err(e) => {
@@ -377,7 +381,12 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSt
                 return -1;
             }
         };
-        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+        let mut empty = [];
+        let slice = if cap == 0 || ptr.is_null() {
+            &mut empty[..]
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(ptr, cap) }
+        };
         let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
         let needed = engine.step_and_write_buffer(
             ticks.max(0) as u64,

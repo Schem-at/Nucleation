@@ -3,14 +3,22 @@ name: Dev tiers
 # The everyday gates, mirroring tools/dev.sh so CI and local runs cannot drift.
 # ci.yml stays the release/publish pipeline (tags + manual only, full LTO).
 #
-#   push            -> fast + workspace-core + workspace-apps + minecraft + studio-wasm + pre-land-tests + hygiene + python-feature-subsets (all in parallel)
-#   PR into master  -> fast + workspace-core + workspace-apps + minecraft + studio-wasm + full + hygiene + python-feature-subsets (all in parallel)
+#   push            -> fast + workspace-core + workspace-apps + benchmarks-security + minecraft + studio-wasm + pre-land-tests + hygiene + python-feature-subsets (all in parallel)
+#   PR into master  -> fast + workspace-core + workspace-apps + benchmarks-security + minecraft + studio-wasm + full + hygiene + python-feature-subsets (all in parallel)
 #   nightly         -> same as PR, to catch dependency/toolchain drift
 on:
   push:
     branches: [ master ]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'LICENSE*'
   pull_request:
     branches: [ master ]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'LICENSE*'
   schedule:
     - cron: '0 14 * * *'
   workflow_dispatch:
@@ -40,17 +48,17 @@ jobs:
     name: fast (canonical check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: fast
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Cache pip downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-fast-${{ hashFiles('bindings/python/pyproject.toml') }}
@@ -75,11 +83,11 @@ jobs:
     name: workspace (core crates + mc-tick JIT/plans)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: workspace-core
@@ -93,11 +101,11 @@ jobs:
     name: workspace (cli + mcp + worker)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: workspace-apps
@@ -110,6 +118,29 @@ jobs:
         if: always()
         run: sccache -s
 
+  # ------------------------------------------ benchmarks & hostile-input gate
+  # Runs all 70 self-testing MIT benchmark schematics (105 tests / 6,953 steps),
+  # all hostile-input security regression suites, and verifies fuzz targets build.
+  benchmarks-security:
+    name: benchmarks (70 schems) + hostile-input security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: benchmarks-security
+      - name: Run 70 self-testing benchmark schematics (schem-bench)
+        run: cargo run --release --locked -p nucleation --features schem-bench --bin schem-bench -- test benchmarks/schematics
+      - name: Run hostile-input security suite
+        run: cargo test --locked -p nucleation --test hostile_input
+      - name: Verify fuzz targets compile
+        run: cargo check --manifest-path crates/nucleation/fuzz/Cargo.toml --bins
+      - name: sccache stats
+        if: always()
+        run: sccache -s
+
   # ---------------------------------------------------------- minecraft plugins
   # Compiles the Fabric and Spigot plugins and runs their unit tests, including
   # NativeBoundaryTest against the native engine. release.yml bundles the engine.
@@ -117,8 +148,8 @@ jobs:
     name: minecraft (fabric + spigot)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -128,7 +159,7 @@ jobs:
             minecraft/settings.gradle
             minecraft/*/build.gradle
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: minecraft-jni
@@ -137,28 +168,55 @@ jobs:
         run: ./gradlew build --no-daemon
         env:
           NUCLEATION_JNI_LIB: ${{ github.workspace }}/target/debug/libmc_tick_jni.so
+      - name: Dump native crash diagnostics on failure
+        if: failure()
+        run: |
+          if [ -f minecraft/spigot-plugin/build/last-native-call.txt ]; then
+            echo "=== last-native-call.txt ==="
+            cat minecraft/spigot-plugin/build/last-native-call.txt
+            echo ""
+          fi
+          for f in minecraft/spigot-plugin/hs_err_pid*.log minecraft/hs_err_pid*.log hs_err_pid*.log; do
+            if [ -f "$f" ]; then
+              echo "=== $f (first 80 lines) ==="
+              head -n 80 "$f"
+            fi
+          done
+      - name: Upload Minecraft test reports and crash logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: minecraft-failure-diagnostics
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            minecraft/*/build/reports/tests/
+            minecraft/*/build/test-results/
+            minecraft/spigot-plugin/build/last-native-call.txt
+            minecraft/**/hs_err_pid*.log
+            hs_err_pid*.log
 
   # --------------------------------------------------------- studio-wasm tier
   studio-wasm:
     name: studio + wasm32
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: studio-wasm
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: apps/eda-studio/package-lock.json
       - name: Cache Playwright headless shell
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('apps/eda-studio/package-lock.json') }}
@@ -181,17 +239,17 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: pre-land-tests
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Cache pip downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-preland-${{ hashFiles('bindings/python/pyproject.toml') }}
@@ -213,22 +271,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: full
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Cache pip downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-full-${{ hashFiles('bindings/python/pyproject.toml') }}
@@ -250,7 +308,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Cache diplomat-tool
         id: diplomat-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/diplomat-tool
           key: ${{ runner.os }}-diplomat-tool-${{ steps.diplomat-sha.outputs.sha }}
@@ -280,7 +338,7 @@ jobs:
     name: hygiene (no build output committed)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: No tracked build artifacts
         run: |
           # Anything under a target/ or dist/ dir, or a compiled object, that is
@@ -303,17 +361,17 @@ jobs:
     env:
       NUCLEATION_FEATURES: ${{ matrix.features }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: python-${{ matrix.features }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Cache pip downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-subset-${{ hashFiles('bindings/python/pyproject.toml') }}

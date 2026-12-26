@@ -24,12 +24,11 @@ impl Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.hash;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let v = u64::from_ne_bytes(*chunk);
             h = (h.rotate_left(5) ^ v).wrapping_mul(K);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut v = 0u64;
             for &b in rem {

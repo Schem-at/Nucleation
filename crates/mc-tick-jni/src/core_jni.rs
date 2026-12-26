@@ -2226,16 +2226,24 @@ fn configure_router(pins: &[RPos], opts: &Value) -> RedstoneRouter {
             .or_else(|| opts.get("y_min"))
             .and_then(Value::as_i64)
             .map(|v| v as i32)
-            .unwrap_or(mn[1] - y_margin_lo);
+            .unwrap_or_else(|| mn[1].saturating_sub(y_margin_lo));
         let y_max = opts
             .get("yMax")
             .or_else(|| opts.get("y_max"))
             .and_then(Value::as_i64)
             .map(|v| v as i32)
-            .unwrap_or(mx[1] + y_margin_hi);
+            .unwrap_or_else(|| mx[1].saturating_add(y_margin_hi));
         router.bounds = Some(nucleation::routing::Aabb::new(
-            RPos::new(mn[0] - margin, y_min, mn[2] - margin),
-            RPos::new(mx[0] + margin, y_max, mx[2] + margin),
+            RPos::new(
+                mn[0].saturating_sub(margin),
+                y_min,
+                mn[2].saturating_sub(margin),
+            ),
+            RPos::new(
+                mx[0].saturating_add(margin),
+                y_max,
+                mx[2].saturating_add(margin),
+            ),
         ));
     }
 
@@ -2801,7 +2809,11 @@ fn seed_pin_labels_and_check_spacing(
                         }],
                     ));
                 }
-                if (a.x - b.x).abs() + (a.z - b.z).abs() == 1 && (a.y - b.y).abs() <= 1 {
+                if (i64::from(a.x) - i64::from(b.x)).abs()
+                    + (i64::from(a.z) - i64::from(b.z)).abs()
+                    == 1
+                    && (i64::from(a.y) - i64::from(b.y)).abs() <= 1
+                {
                     let msg = format!(
                         "{side}{i} ({},{},{}) and {side}{j} ({},{},{}) are adjacent — space bus pins at least 2 blocks apart (1 air gap) to prevent crosstalk",
                         a.x, a.y, a.z, b.x, b.y, b.z
@@ -2961,12 +2973,12 @@ fn detect_bus_twist(src_pins: &[RPos], dst_pins: &[RPos], waypoints: &[RPos]) ->
         dst_pins.iter().map(|p| p.z as f64).sum::<f64>() / denom,
     );
     let mut spread = (
-        (src_pins[bits - 1].x - src_pins[0].x) as f64,
-        (src_pins[bits - 1].z - src_pins[0].z) as f64,
+        src_pins[bits - 1].x as f64 - src_pins[0].x as f64,
+        src_pins[bits - 1].z as f64 - src_pins[0].z as f64,
     );
     let d_span = (
-        (dst_pins[bits - 1].x - dst_pins[0].x) as f64,
-        (dst_pins[bits - 1].z - dst_pins[0].z) as f64,
+        dst_pins[bits - 1].x as f64 - dst_pins[0].x as f64,
+        dst_pins[bits - 1].z as f64 - dst_pins[0].z as f64,
     );
     let s_len = (spread.0 * spread.0 + spread.1 * spread.1).sqrt();
     let d_len = (d_span.0 * d_span.0 + d_span.1 * d_span.1).sqrt();

@@ -404,14 +404,9 @@ impl Simulation {
             spawned.no_gravity = cart.no_gravity;
             spawned.on_ground = cart.on_ground;
             if !cart.items.is_empty() {
-                let inv = spawned.inventory.as_mut().unwrap_or_else(|| {
-                    panic!(
-                        "a {} at {:?} carries Items, but that cart kind has no \
-                         container — the save is corrupt or the kind is unmodelled",
-                        cart.kind, cart.pos
-                    )
-                });
-                inv.stacks = cart.items.clone();
+                if let Some(inv) = spawned.inventory.as_mut() {
+                    inv.stacks = cart.items.clone();
+                }
             }
         }
         id

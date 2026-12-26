@@ -527,12 +527,22 @@ pub fn no_block_collision_fast(
     min: [f64; 3],
     max: [f64; 3],
 ) -> bool {
+    if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+        return true;
+    }
     let x0 = (min[0] - 1.0e-7).floor() as i32;
     let x1 = (max[0] + 1.0e-7).floor() as i32;
-    let y0 = (min[1] - 1.0e-7).floor() as i32 - 1;
+    let y0 = ((min[1] - 1.0e-7).floor() as i32).saturating_sub(1);
     let y1 = (max[1] + 1.0e-7).floor() as i32;
     let z0 = (min[2] - 1.0e-7).floor() as i32;
     let z1 = (max[2] + 1.0e-7).floor() as i32;
+    // Guard against huge hostile AABBs spinning indefinitely.
+    if (x1 as i64 - x0 as i64) > 256
+        || (y1 as i64 - y0 as i64) > 256
+        || (z1 as i64 - z0 as i64) > 256
+    {
+        return true;
+    }
     for y in y0..=y1 {
         let fy = f64::from(y);
         for z in z0..=z1 {
