@@ -253,19 +253,21 @@ public final class SchematicLoader {
         }
         // Prevent path traversal outside configured schematic dirs.
         String clean = query.trim();
-        if (clean.contains("..")) {
-            return null;
-        }
-        for (Path dir : searchDirectories()) {
-            if (!Files.isDirectory(dir)) {
+        for (Path configured : searchDirectories()) {
+            if (!Files.isDirectory(configured)) {
                 continue;
             }
-            Path exact = dir.resolve(clean);
+            Path dir = configured.toAbsolutePath().normalize();
+            // An absolute query replaces dir altogether, so check the result, not the query.
+            Path exact = dir.resolve(clean).normalize();
+            if (!exact.startsWith(dir)) {
+                return null;
+            }
             if (Files.isRegularFile(exact)) {
                 return exact;
             }
             for (String ext : SUPPORTED_EXTS) {
-                Path withExt = dir.resolve(clean + ext);
+                Path withExt = dir.resolve(clean + ext).normalize();
                 if (Files.isRegularFile(withExt)) {
                     return withExt;
                 }

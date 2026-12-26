@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
@@ -64,6 +65,7 @@ public final class NucleationPackServer {
     private static final java.util.Set<UUID> PACK_LOADED_PLAYERS = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private static HttpServer server;
+    private static ExecutorService executor;
     private static byte[] packBytes;
     private static String packSha1;
     private static String packUrl;
@@ -164,11 +166,9 @@ public final class NucleationPackServer {
                 }
             });
             LiveBridgeApi.register(http, mcServer, cfg);
-            http.setExecutor(Executors.newFixedThreadPool(2, r -> {
-                Thread t = new Thread(r, "nucleation-pack-http");
-                t.setDaemon(true);
-                return t;
-            }));
+            // Virtual threads: a few slow downloads must not block the API or other players.
+            executor = Executors.newVirtualThreadPerTaskExecutor();
+            http.setExecutor(executor);
             http.start();
             server = http;
             NucleationTickMod.LOGGER.info(
@@ -186,6 +186,8 @@ public final class NucleationPackServer {
         if (server != null) {
             server.stop(0);
             server = null;
+            executor.shutdownNow();
+            executor = null;
         }
         PACK_LOADED_PLAYERS.clear();
     }

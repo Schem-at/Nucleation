@@ -4,7 +4,6 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -67,6 +66,7 @@ public final class NucleationConfig {
     public static synchronized NucleationConfig load() {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("nucleation-tick.json");
         NucleationConfig cfg = new NucleationConfig();
+        boolean readable = true;
         if (Files.isRegularFile(path)) {
             try (Reader reader = Files.newBufferedReader(path)) {
                 NucleationConfig parsed = GSON.fromJson(reader, NucleationConfig.class);
@@ -74,12 +74,17 @@ public final class NucleationConfig {
                     cfg = parsed;
                 }
             } catch (Exception e) {
-                NucleationTickMod.LOGGER.warn(
-                        "[nucleation-tick] Failed to parse {} ({}); using defaults.", path, e.getMessage());
+                readable = false;
+                NucleationTickMod.LOGGER.error(
+                        "[nucleation-tick] Failed to parse {} ({}); using defaults until it is fixed.",
+                        path, e.getMessage());
             }
         }
         cfg.sanitize();
-        save(path, cfg);
+        // Saving adds options new in this version. After a typo it would erase every setting.
+        if (readable) {
+            save(path, cfg);
+        }
         instance = cfg;
         return cfg;
     }
@@ -106,10 +111,7 @@ public final class NucleationConfig {
 
     private static void save(Path path, NucleationConfig cfg) {
         try {
-            Files.createDirectories(path.getParent());
-            try (Writer writer = Files.newBufferedWriter(path)) {
-                GSON.toJson(cfg, writer);
-            }
+            AtomicFiles.writeString(path, GSON.toJson(cfg));
         } catch (IOException e) {
             NucleationTickMod.LOGGER.warn(
                     "[nucleation-tick] Could not write config {}: {}", path, e.getMessage());

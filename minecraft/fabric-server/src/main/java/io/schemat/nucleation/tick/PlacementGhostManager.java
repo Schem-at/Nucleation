@@ -388,6 +388,10 @@ public final class PlacementGhostManager {
                 origin.getZ() + rotated.sizeZ() - 1
         );
 
+        if (bindRegion) {
+            NucleationRegionManager.checkCanBind(regionName, level.dimension(), box);
+        }
+
         // 1. Capture pre-paste terrain snapshot for instant /nuc undo (skip for console or >8M mega-builds).
         long volume = (long) box.getXSpan() * (long) box.getYSpan() * (long) box.getZSpan();
         String undoLabel = bindRegion ? regionName : null;
