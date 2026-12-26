@@ -262,3 +262,29 @@ fn a_burnt_out_torch_tries_again_after_160_ticks() {
     plot.to(80).is([2, 1, 1], "redstone_wall_torch[lit=false]");
     plot.to(259).is([2, 1, 1], "redstone_wall_torch[lit=true]");
 }
+
+#[test]
+fn a_wind_charge_of_any_speed_ends_its_tick() {
+    for speed in [1.0e4, 1.0e9, 1.0e300, f64::MAX, f64::INFINITY, f64::NAN] {
+        for direction in [[1.0, 0.0, 0.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 0.5]] {
+            let mut plot = Plot::new("0 1 0 lever\n6 1 6 stone");
+            let velocity = direction.map(|d: f64| if d == 0.0 { 0.0 } else { d * speed });
+            let start = [3.5, 2.5, 3.5];
+            plot.sim.spawn_wind_charge("minecraft:wind_charge", start, velocity, None);
+            plot.sim.spawn_arrow(start, velocity, None);
+            plot.sim.spawn_minecart("minecraft:minecart".into(), start, velocity);
+            plot.sim.spawn_item(("minecraft:stone".into(), 1), start, velocity, 10);
+            plot.to(5);
+        }
+    }
+}
+
+#[test]
+fn a_fast_wind_charge_still_hits_what_is_in_its_way() {
+    for speed in [3.0, 1.0e6] {
+        let mut plot = Plot::new("4 1 1 lever\n5 1 1 stone");
+        let velocity = [speed, 0.0, 0.0];
+        plot.sim.spawn_wind_charge("minecraft:wind_charge", [1.5, 1.5, 1.5], velocity, None);
+        plot.to(3).is([4, 1, 1], "lever[powered=true]");
+    }
+}

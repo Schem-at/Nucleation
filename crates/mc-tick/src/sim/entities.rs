@@ -3991,6 +3991,10 @@ impl Simulation {
             let start = self.arrows[ai].pos;
             let vel = self.arrows[ai].vel;
             let mut end = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
+            if !end.iter().all(|v| v.is_finite()) {
+                self.arrows[ai].removed = true;
+                continue;
+            }
             let block_hit = crate::projectiles::clip_blocks_fast(&self.world, colliders, start, end);
             if let Some(bh) = block_hit {
                 end = bh.hit_loc;
@@ -4138,6 +4142,13 @@ impl Simulation {
             let start = self.wind_charges[wi].pos;
             let vel = self.wind_charges[wi].vel;
             let end = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
+            // Vanilla never holds a velocity that is not a number of blocks
+            // (`Entity.setDeltaMovement` drops it), so there is nowhere for
+            // this one to go.
+            if !end.iter().all(|v| v.is_finite()) {
+                self.wind_charges[wi].removed = true;
+                continue;
+            }
             let block_hit = crate::projectiles::clip_blocks_fast(&self.world, colliders, start, end);
             if let Some(bh) = block_hit {
                 self.wind_charges[wi].pos = bh.hit_loc;

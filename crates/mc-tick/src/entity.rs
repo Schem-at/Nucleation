@@ -876,6 +876,11 @@ pub trait CollisionWorld {
     fn movement_factor(&self, _pos: [f64; 3]) -> f64 {
         1.0
     }
+    /// The region anything solid lies in, if known. A sweep looks no further,
+    /// so that a step of any length ends.
+    fn solid_bounds(&self) -> Option<crate::pos::Bounds> {
+        None
+    }
     /// Whether collision queries should include shapes extending beyond a cell.
     fn has_partial_shapes(&self) -> bool {
         false
@@ -1462,9 +1467,13 @@ fn clip_block_sweep<const AXIS: usize, W: CollisionWorld + ?Sized>(
     let hi = |v: f64| (v - EPSILON).floor() as i32;
     let partial = world.has_partial_shapes();
     let halo = i32::from(partial);
-    let range = |axis: usize| {
-        lo(sweep_min[axis]).saturating_sub(halo)..=hi(sweep_max[axis]).saturating_add(halo)
-    };
+    let mut cell_min = [0, 1, 2].map(|i: usize| lo(sweep_min[i]).saturating_sub(halo));
+    let mut cell_max = [0, 1, 2].map(|i: usize| hi(sweep_max[i]).saturating_add(halo));
+    if let Some(b) = world.solid_bounds() {
+        cell_min[axis] = cell_min[axis].max([b.min.x, b.min.y, b.min.z][axis]);
+        cell_max[axis] = cell_max[axis].min([b.max.x, b.max.y, b.max.z][axis]);
+    }
+    let range = |axis: usize| cell_min[axis]..=cell_max[axis];
     for x in range(0) {
         for y in range(1) {
             for z in range(2) {

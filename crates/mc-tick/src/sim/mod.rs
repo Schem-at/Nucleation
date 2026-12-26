@@ -110,6 +110,9 @@ struct SimCollision<'a> {
 }
 
 impl crate::entity::CollisionWorld for SimCollision<'_> {
+    fn solid_bounds(&self) -> Option<crate::pos::Bounds> {
+        Some(self.world.bounds())
+    }
     fn is_solid(&self, pos: Pos) -> bool {
         let state = self.world.get(pos);
         self.solidity

@@ -470,11 +470,17 @@ pub fn build_collider_table(
         if name == "minecraft:target" {
             flags |= PROJ_FLAG_TARGET;
         }
+        // `onExplosionHit`: levers always, buttons unless pressed, and doors,
+        // trapdoors and gates only while unpowered (doors by their lower half).
+        let unpowered = !desc.contains("powered=true");
         if name == "minecraft:lever"
-            || name.ends_with("_button")
-            || name.ends_with("_fence_gate")
-            || (name.ends_with("_trapdoor") && name != "minecraft:iron_trapdoor")
-            || (name.ends_with("_door") && name != "minecraft:iron_door")
+            || (unpowered
+                && (name.ends_with("_button")
+                    || name.ends_with("_fence_gate")
+                    || (name.ends_with("_trapdoor") && name != "minecraft:iron_trapdoor")
+                    || (name.ends_with("_door")
+                        && name != "minecraft:iron_door"
+                        && !desc.contains("half=upper"))))
         {
             flags |= PROJ_FLAG_WIND_TRIGGER;
         }
@@ -573,6 +579,41 @@ pub fn no_block_collision_fast(
     true
 }
 
+/// The part of `within` (a range of the segment's own 0..1) where it lies
+/// between `lo` and `hi` on `axis`. Empty ranges come back reversed.
+fn segment_within(
+    from: [f64; 3],
+    to: [f64; 3],
+    axis: usize,
+    lo: f64,
+    hi: f64,
+    within: (f64, f64),
+) -> (f64, f64) {
+    let delta = to[axis] - from[axis];
+    if delta == 0.0 {
+        return within;
+    }
+    let (a, b) = ((lo - from[axis]) / delta, (hi - from[axis]) / delta);
+    (within.0.max(a.min(b)), within.1.min(a.max(b)))
+}
+
+/// The cells of `limit` that part of the segment comes near on `axis`, with a
+/// cell to spare on either side for rounding.
+fn cells_along(
+    from: [f64; 3],
+    to: [f64; 3],
+    axis: usize,
+    part: (f64, f64),
+    limit: (i32, i32),
+) -> (i32, i32) {
+    let delta = to[axis] - from[axis];
+    let (a, b) = (from[axis] + delta * part.0, from[axis] + delta * part.1);
+    (
+        (a.min(b).floor() as i32).saturating_sub(1).max(limit.0),
+        (a.max(b).floor() as i32).saturating_add(1).min(limit.1),
+    )
+}
+
 /// Fast zero-allocation block raycast using precomputed `StateId` colliders.
 pub fn clip_blocks_fast(
     world: &World,
@@ -580,20 +621,30 @@ pub fn clip_blocks_fast(
     from: [f64; 3],
     to: [f64; 3],
 ) -> Option<BlockRayHit> {
-    let min_x = from[0].min(to[0]).floor() as i32;
-    let max_x = from[0].max(to[0]).floor() as i32;
-    let min_y = from[1].min(to[1]).floor() as i32 - 1;
-    let max_y = from[1].max(to[1]).floor() as i32;
-    let min_z = from[2].min(to[2]).floor() as i32;
-    let max_z = from[2].max(to[2]).floor() as i32;
+    // Nothing solid lies outside the world, so a step of any length searches
+    // at most the world — and only the cells the segment comes near.
+    let bounds = world.bounds();
+    let reach = |axis: usize, lo: i32, hi: i32, below: i32| {
+        let min = from[axis].min(to[axis]).floor() as i32;
+        let max = from[axis].max(to[axis]).floor() as i32;
+        (min.saturating_sub(below).max(lo), max.min(hi))
+    };
+    let (min_x, max_x) = reach(0, bounds.min.x, bounds.max.x, 0);
+    let (min_y, max_y) = reach(1, bounds.min.y, bounds.max.y, 1);
+    let (min_z, max_z) = reach(2, bounds.min.z, bounds.max.z, 0);
 
     let mut best: Option<BlockRayHit> = None;
 
     for y in min_y..=max_y {
         let fy = f64::from(y);
-        for z in min_z..=max_z {
+        // A box can stand half a block out of its cell.
+        let in_layer = segment_within(from, to, 1, fy, fy + 2.0, (0.0, 1.0));
+        let (z0, z1) = cells_along(from, to, 2, in_layer, (min_z, max_z));
+        for z in z0..=z1 {
             let fz = f64::from(z);
-            for x in min_x..=max_x {
+            let in_row = segment_within(from, to, 2, fz, fz + 1.0, in_layer);
+            let (x0, x1) = cells_along(from, to, 0, in_row, (min_x, max_x));
+            for x in x0..=x1 {
                 let cell = Pos::new(x, y, z);
                 let state = world.get(cell);
                 if state == StateId::AIR {
@@ -920,12 +971,13 @@ pub fn clip_blocks(
     from: [f64; 3],
     to: [f64; 3],
 ) -> Option<BlockRayHit> {
-    let min_x = from[0].min(to[0]).floor() as i32;
-    let max_x = from[0].max(to[0]).floor() as i32;
-    let min_y = from[1].min(to[1]).floor() as i32 - 1;
-    let max_y = from[1].max(to[1]).floor() as i32;
-    let min_z = from[2].min(to[2]).floor() as i32;
-    let max_z = from[2].max(to[2]).floor() as i32;
+    let bounds = world.bounds();
+    let min_x = (from[0].min(to[0]).floor() as i32).max(bounds.min.x);
+    let max_x = (from[0].max(to[0]).floor() as i32).min(bounds.max.x);
+    let min_y = (from[1].min(to[1]).floor() as i32).saturating_sub(1).max(bounds.min.y);
+    let max_y = (from[1].max(to[1]).floor() as i32).min(bounds.max.y);
+    let min_z = (from[2].min(to[2]).floor() as i32).max(bounds.min.z);
+    let max_z = (from[2].max(to[2]).floor() as i32).min(bounds.max.z);
 
     let mut best: Option<BlockRayHit> = None;
 
