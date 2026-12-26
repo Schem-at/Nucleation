@@ -1544,6 +1544,7 @@ pub fn register_all_at(
                     }),
                     FLAG_NO_SHAPE_UPDATE
                         | FLAG_NON_TOPO_BOUNDARY
+                        | FLAG_HAS_ENTITY_INSIDE
                         | if enabled { 0 } else { FLAG_HOPPER_DISABLED },
                 );
             }
@@ -1605,6 +1606,13 @@ pub fn register_all_at(
                         power: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,
+                );
+            }
+            "minecraft:cactus" => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::Cactus),
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
                 );
             }
             "minecraft:dropper" | "minecraft:dispenser" => {

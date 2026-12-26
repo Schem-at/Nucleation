@@ -196,6 +196,15 @@ pub struct MinecartState {
     /// entity with no `Rotation` tag starts at 0, which is what a structure
     /// spawn gives — the structure reader does not carry rotation yet.
     pub yaw: f64,
+    /// `VehicleEntity.damage`: contact damage (e.g. cactus adds 10 per hit,
+    /// decays by 1 per tick, cart breaks into an item when `> 40.0`).
+    pub damage: f32,
+    /// `Entity.mainSupportingBlockPos`: cached support block from the last
+    /// grounded move, used by `getBlockSpeedFactor` (soul_sand / honey_block).
+    pub supporting_block: Option<Pos>,
+    /// `Entity.onGroundNoBlocks`: disables the pre-move support fallback once
+    /// a grounded move found no supporting block.
+    pub on_ground_no_blocks: bool,
 }
 
 /// `getCurrentBlockPosOrRailBelow`: the cart's block, or the block below when
@@ -333,10 +342,53 @@ fn move_cart(
     }
     cart.web_stuck = touches_cobweb(cart.pos, |pos| world.is_web(pos));
     cart.on_ground = hit[1] && movement[1] < 0.0;
+    // `Entity.checkSupportingBlock`: update `mainSupportingBlockPos` with
+    // vanilla's pre-horizontal-move fallback so a cart sliding off stone onto
+    // lower soul_sand / honey_block keeps stone's speed factor for that tick.
+    if cart.on_ground {
+        let (bmin, bmax) = cart_aabb(cart.pos);
+        let probe_min = [bmin[0], bmin[1] - 1.0e-6, bmin[2]];
+        let probe_max = [bmax[0], bmin[1], bmax[2]];
+        let found = world.find_supporting_block(cart.pos, probe_min, probe_max);
+        if found.is_some() || cart.on_ground_no_blocks {
+            cart.supporting_block = found;
+        } else {
+            let prev_min = [
+                probe_min[0] - clipped[0],
+                probe_min[1],
+                probe_min[2] - clipped[2],
+            ];
+            let prev_max = [
+                probe_max[0] - clipped[0],
+                probe_max[1],
+                probe_max[2] - clipped[2],
+            ];
+            let prev_pos = [
+                cart.pos[0] - clipped[0],
+                cart.pos[1],
+                cart.pos[2] - clipped[2],
+            ];
+            cart.supporting_block = world.find_supporting_block(prev_pos, prev_min, prev_max);
+        }
+        cart.on_ground_no_blocks = cart.supporting_block.is_none();
+    } else {
+        cart.on_ground_no_blocks = false;
+        cart.supporting_block = None;
+    }
+    // `Entity.move` runs `checkInsideBlocks` (1st cactus contact pass).
+    {
+        let (cmin, cmax) = cart_aabb(cart.pos);
+        if crate::entity::touches_cactus(cmin, cmax, world) {
+            cart.damage += 10.0;
+            if cart.damage > 40.0 {
+                cart.removed = true;
+            }
+        }
+    }
     // The 1.20 server accepts non-finite velocities here and uses
     // Mth.equal only on the horizontal axes.
     if legacy {
-        let factor = world.movement_factor(cart.pos);
+        let factor = world.movement_factor_at(cart.pos, cart.supporting_block);
         cart.vel[0] *= factor;
         cart.vel[2] *= factor;
         for axis in 0..3 {
@@ -402,8 +454,18 @@ pub fn tick_minecart_blocked(
     obstacles: &[([f64; 3], [f64; 3])],
 ) {
     let before = [cart.pos[0], cart.pos[2]];
+    // `VehicleEntity.tick`: accumulated contact damage decays by 1 per tick.
+    if cart.damage > 0.0 {
+        cart.damage = (cart.damage - 1.0).max(0.0);
+    }
+    // `Entity.baseTick` -> `isInWater`: minecart gravity drops from 0.04 to
+    // 0.005 in water (`AbstractMinecart.getDefaultGravity`), and rail slope
+    // pull is fifth'd.
+    let (wmin, wmax) = cart_aabb(cart.pos);
+    let in_water = crate::entity::water_in_box(wmin, wmax, world).0 > 0.0;
+    let gravity = if in_water { 0.005 } else { CART_GRAVITY };
     // Gravity through `set_delta` like every other velocity write. Vanilla's
-    // is `setDeltaMovement(getDeltaMovement().add(0.0, -0.04, 0.0))`, and the
+    // is `setDeltaMovement(getDeltaMovement().add(0.0, -gravity, 0.0))`, and the
     // `isFinite` guard refuses the whole vector when any component is
     // non-finite — so a NaN cart does not accumulate fall speed. The
     // `piston_entity` capture reads its nan cart's velocity as `(0, 0, NaN)`
@@ -413,16 +475,19 @@ pub fn tick_minecart_blocked(
     // The cart still moves, collides, takes drag and pushes its neighbours.
     if !cart.no_gravity {
         if world.legacy_cart_physics() {
-            cart.vel[1] -= CART_GRAVITY;
+            cart.vel[1] -= gravity;
         } else {
-            set_delta(cart, [cart.vel[0], cart.vel[1] - CART_GRAVITY, cart.vel[2]]);
+            set_delta(cart, [cart.vel[0], cart.vel[1] - gravity, cart.vel[2]]);
         }
     }
     let rail_pos = rail_block_pos(cart, world);
     match world.rail(rail_pos) {
         Some(rail) => {
             cart.on_rails = true;
-            move_along_track(cart, world, rail_pos, rail, obstacles);
+            move_along_track(cart, world, rail_pos, rail, in_water, obstacles);
+            if cart.removed {
+                return;
+            }
             if rail.activator {
                 cart.locked = rail.powered;
             }
@@ -430,6 +495,21 @@ pub fn tick_minecart_blocked(
         None => {
             cart.on_rails = false;
             come_off_track(cart, world, obstacles);
+            if cart.removed {
+                return;
+            }
+        }
+    }
+    // `AbstractMinecart.tick` runs `applyEffectsFromBlocks` after movement
+    // (2nd cactus contact pass: 0 -> 20 -> 39 -> 48 > 40 over 3 ticks).
+    {
+        let (cmin, cmax) = cart_aabb(cart.pos);
+        if crate::entity::touches_cactus(cmin, cmax, world) {
+            cart.damage += 10.0;
+            if cart.damage > 40.0 {
+                cart.removed = true;
+                return;
+            }
         }
     }
     // `yRot = atan2(zo - z, xo - x)`, but only once the tick's travel clears
@@ -610,6 +690,7 @@ fn move_along_track(
     world: &dyn CollisionWorld,
     rail_pos: Pos,
     rail: Rail,
+    in_water: bool,
     obstacles: &[([f64; 3], [f64; 3])],
 ) {
     let x = cart.pos[0];
@@ -620,9 +701,12 @@ fn move_along_track(
     let powered = rail.powered_rail && rail.powered;
     let braking = rail.powered_rail && !rail.powered;
 
-    // Water fifths the slope pull; carts in water are not captured yet, so the
-    // dry constant stands alone here.
-    let slope = SLOPE_ACCELERATION;
+    // Water fifths the slope pull (`OldMinecartBehavior.moveAlongTrack`).
+    let slope = if in_water {
+        SLOPE_ACCELERATION * 0.2
+    } else {
+        SLOPE_ACCELERATION
+    };
     match rail.shape {
         RailShape::AscendingEast => {
             cart.vel[0] -= slope;
@@ -694,6 +778,9 @@ fn move_along_track(
         ],
         obstacles,
     );
+    if cart.removed {
+        return;
+    }
 
     // Corner fixups: the cart crossed onto a sloped exit's block.
     if first[1] != 0
@@ -1156,6 +1243,9 @@ mod tests {
             fuse: None,
             locked: false,
             yaw: 0.0,
+            damage: 0.0,
+            supporting_block: None,
+            on_ground_no_blocks: false,
         };
         // The first tick seats the cart on the rail chord — vanilla writes that
         // position unconditionally, whatever the velocity — so stability is
@@ -1196,6 +1286,9 @@ mod tests {
             fuse: None,
             locked: false,
             yaw: 0.0,
+            damage: 0.0,
+            supporting_block: None,
+            on_ground_no_blocks: false,
         };
         tick_minecart(&mut cart, &RailOnly);
         assert!(cart.pos[0] > 0.5, "a finite cart moves along the rail");
@@ -1230,6 +1323,9 @@ mod tests {
             fuse: None,
             locked: false,
             yaw,
+            damage: 0.0,
+            supporting_block: None,
+            on_ground_no_blocks: false,
         }
     }
 

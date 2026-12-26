@@ -3046,11 +3046,16 @@ impl Simulation {
                     }));
                 }
                 let mut any_cart_pos_changed = false;
+                // Snapshot existing item count before carts tick so a cart
+                // broken by a cactus this tick spawns its dropped item for the
+                // *next* tick's entity pass (matching `Level.addFreshEntity`).
+                let items_ticked_len = self.item_entities.items.len();
                 for index in 0..self.minecarts.len() {
                     if self.minecarts[index].removed {
                         continue;
                     }
                     let pos_before = self.minecarts[index].pos;
+                    let was_removed = self.minecarts[index].removed;
                     // Riders follow vehicles that already moved this phase.
                     obstacles.truncate(prefix);
                     let cart_id = self.minecarts[index].id;
@@ -3074,13 +3079,27 @@ impl Simulation {
                         // moving, before the next cart ticks. That interleaving is
                         // observable — in `cart_collide` the pushed cart travels on
                         // its own tick, later the same tick it did the pushing.
-                        crate::minecart::push_neighbours_versioned(
-                            &mut self.minecarts,
-                            index,
-                            !self.shapes.is_empty(),
-                        );
+                        if !self.minecarts[index].removed {
+                            crate::minecart::push_neighbours_versioned(
+                                &mut self.minecarts,
+                                index,
+                                !self.shapes.is_empty(),
+                            );
+                        }
                     }
                     let pos_after = self.minecarts[index].pos;
+                    if !was_removed && self.minecarts[index].removed {
+                        let drop_kind = self.minecarts[index].kind.clone();
+                        let drop_vel = match self.item_entities.rng.as_mut() {
+                            Some(rng) => [
+                                rng.next_double() * 0.2 - 0.1,
+                                0.2,
+                                rng.next_double() * 0.2 - 0.1,
+                            ],
+                            None => [0.0, 0.2, 0.0],
+                        };
+                        self.item_entities.spawn((drop_kind, 1), pos_after, drop_vel, 10);
+                    }
                     if pos_after[0].to_bits() != pos_before[0].to_bits()
                         || pos_after[1].to_bits() != pos_before[1].to_bits()
                         || pos_after[2].to_bits() != pos_before[2].to_bits()
@@ -3149,7 +3168,8 @@ impl Simulation {
                                 any_body_moved = true;
                             }
                         }
-                        crate::entity::BodyPhysics::Ballistic { .. } => {
+                        crate::entity::BodyPhysics::Ballistic { .. }
+                        | crate::entity::BodyPhysics::Boat { .. } => {
                             need_body_tick = true;
                         }
                         crate::entity::BodyPhysics::Chick { .. } => {
@@ -3189,46 +3209,81 @@ impl Simulation {
                 if self.refusal().is_some() {
                     return Some(StopReason::Unsupported);
                 }
-                if items_before_falling > 0 {
-                    let collision = SimCollision {
-                        world: &self.world,
-                        solidity: &self.solidity,
-                        frictions: &self.frictions,
-                        heights: &self.heights,
-                        shapes: &self.shapes,
-                        physics_origin: self.physics_origin,
-                        webs: &self.webs,
-                        water_kinds: &self.water_kinds,
-                        lava_kinds: &self.lava_kinds,
-                        bubble_kinds: &self.bubble_kinds,
-                        rails: &self.rails,
-                        conductors: &self.conductors,
-                    };
-                    for index in 0..items_before_falling {
+                let items_to_tick = items_ticked_len.min(items_before_falling);
+                if items_to_tick > 0 {
+                    for index in 0..items_to_tick {
                         if self.item_entities.items[index].removed {
                             continue;
                         }
                         let before = self.item_entities.items[index].pos;
+                        self.item_entities.items[index].prev_pos = before;
                         let id = self.item_entities.items[index].id;
-                        let escape_rng =
-                            matches!(self.data_version, Some(3465..=3700 | 3953 | 4058)).then(
-                                || {
-                                    self.item_entities
-                                        .escape_rng
-                                        .get_or_insert_with(|| crate::rng::JavaRandom::new(0))
-                                },
+                        let alive = {
+                            let collision = SimCollision {
+                                world: &self.world,
+                                solidity: &self.solidity,
+                                frictions: &self.frictions,
+                                heights: &self.heights,
+                                shapes: &self.shapes,
+                                physics_origin: self.physics_origin,
+                                webs: &self.webs,
+                                water_kinds: &self.water_kinds,
+                                lava_kinds: &self.lava_kinds,
+                                bubble_kinds: &self.bubble_kinds,
+                                rails: &self.rails,
+                                conductors: &self.conductors,
+                            };
+                            let escape_rng =
+                                matches!(self.data_version, Some(3465..=3700 | 3953 | 4058)).then(
+                                    || {
+                                        self.item_entities
+                                            .escape_rng
+                                            .get_or_insert_with(|| crate::rng::JavaRandom::new(0))
+                                    },
+                                );
+                            let alive = crate::entity::tick_item_versioned(
+                                &mut self.item_entities.items[index],
+                                &collision,
+                                self.data_version,
+                                self.item_entities.rest_phase.get(&id).copied(),
+                                escape_rng,
                             );
-                        let alive = crate::entity::tick_item_versioned(
-                            &mut self.item_entities.items[index],
-                            &collision,
-                            self.data_version,
-                            self.item_entities.rest_phase.get(&id).copied(),
-                            escape_rng,
-                        );
+                            if alive {
+                                let (emin, emax) =
+                                    crate::entity::item_aabb(self.item_entities.items[index].pos);
+                                if crate::entity::touches_cactus(emin, emax, &collision) {
+                                    let item = &mut self.item_entities.items[index];
+                                    item.health = item.health.saturating_sub(1);
+                                    if item.health <= 0 {
+                                        item.removed = true;
+                                    }
+                                }
+                            }
+                            alive && !self.item_entities.items[index].removed
+                        };
                         if !alive {
                             continue;
                         }
                         let after = self.item_entities.items[index].pos;
+                        if self.behaviours.any_entity_inside {
+                            let (pmin, pmax) = crate::entity::item_aabb(before);
+                            let (amin, amax) = crate::entity::item_aabb(after);
+                            let smin = [
+                                pmin[0].min(amin[0]),
+                                pmin[1].min(amin[1]),
+                                pmin[2].min(amin[2]),
+                            ];
+                            let smax = [
+                                pmax[0].max(amax[0]),
+                                pmax[1].max(amax[1]),
+                                pmax[2].max(amax[2]),
+                            ];
+                            self.notify_entity_inside(smin, smax);
+                            if self.item_entities.items[index].removed {
+                                continue;
+                            }
+                        }
+                        self.item_entities.items[index].prev_pos = after;
                         let crossed = before[0].floor() != after[0].floor()
                             || before[1].floor() != after[1].floor()
                             || before[2].floor() != after[2].floor();
@@ -3265,7 +3320,10 @@ impl Simulation {
                 // block in this world implements `on_entity_inside`.
                 if self.behaviours.any_entity_inside {
                     let mut cells: smallvec::SmallVec<[Pos; 16]> = smallvec::SmallVec::new();
-                    for item in &self.item_entities.items {
+                    // Items already ticked above ran `notify_entity_inside` in
+                    // Vanilla's per-entity order; only items spawned later in
+                    // this phase (e.g. a newly laid egg) haven't notified yet.
+                    for item in self.item_entities.items.iter().skip(items_ticked_len) {
                         if item.removed {
                             continue;
                         }

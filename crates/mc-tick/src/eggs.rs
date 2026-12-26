@@ -263,45 +263,94 @@ impl Simulation {
         }
     }
 
-    /// MinecartHopper.suckInItems falls back to item entities in its
-    /// horizontally expanded bounds. Player pickup delay is immaterial.
-    pub(super) fn collect_loose_eggs(&mut self, cart: usize) {
-        let (min, max) = crate::minecart::cart_aabb(self.minecarts[cart].pos);
-        let Some(index) = self.item_entities.items.iter().position(|item| {
-            if item.removed || !matches!(item.item.0.as_str(), "egg" | "minecraft:egg") {
-                return false;
-            }
-            let (lo, hi) = crate::entity::item_aabb(item.pos);
-            (0..3).all(|axis| {
-                let expand = if axis == 1 { 0.0 } else { 0.25 };
-                lo[axis] < max[axis] + expand && hi[axis] > min[axis] - expand
-            })
-        }) else {
+    /// `MinecartHopper.suckInItems`:
+    /// 1. When `try_above` is true (no container block/cart above), checks
+    ///    `HopperBlockEntity.getItemsAtAndAbove` with `SUCK_AABB` translated
+    ///    to `(x - 0.5, y, z - 0.5)` — pulling cleanly through full blocks,
+    ///    slabs, and soul sand because `MinecartHopper.isGridAligned()` is false.
+    /// 2. Falls back to `getBoundingBox().inflate(0.25, 0.0, 0.25)` for any
+    ///    dropped `ItemEntity`. Player pickup delay is immaterial.
+    pub(super) fn suck_cart_items(&mut self, cart: usize, try_above: bool) {
+        if self.item_entities.items.is_empty() {
             return;
-        };
-        let (id, mut left) = self.item_entities.items[index].item.clone();
-        let mut ctx = self.ctx();
-        for slot in 0..5 {
-            let count = match ctx.cart_slot(cart, slot) {
-                None => 0,
-                Some((existing, n)) if existing == id => n,
-                _ => continue,
+        }
+        let pos = self.minecarts[cart].pos;
+        if try_above {
+            let suck_min = [pos[0] - 0.5, pos[1] + 0.6875, pos[2] - 0.5];
+            let suck_max = [pos[0] + 0.5, pos[1] + 2.0, pos[2] + 0.5];
+            if self.try_suck_cart_items_in_box(cart, suck_min, suck_max) {
+                return;
+            }
+        }
+        let (min, max) = crate::minecart::cart_aabb(pos);
+        let fallback_min = [min[0] - 0.25, min[1], min[2] - 0.25];
+        let fallback_max = [max[0] + 0.25, max[1], max[2] + 0.25];
+        self.try_suck_cart_items_in_box(cart, fallback_min, fallback_max);
+    }
+
+    fn try_suck_cart_items_in_box(
+        &mut self,
+        cart: usize,
+        box_min: [f64; 3],
+        box_max: [f64; 3],
+    ) -> bool {
+        let count_items = self.item_entities.items.len();
+        for index in 0..count_items {
+            let (id, orig_count) = {
+                let item = &self.item_entities.items[index];
+                if item.removed {
+                    continue;
+                }
+                let (lo, hi) = crate::entity::item_aabb(item.pos);
+                let hit = lo[0] < box_max[0]
+                    && hi[0] > box_min[0]
+                    && lo[1] < box_max[1]
+                    && hi[1] > box_min[1]
+                    && lo[2] < box_max[2]
+                    && hi[2] > box_min[2];
+                if !hit {
+                    continue;
+                }
+                item.item.clone()
             };
-            let inserted = left.min(crate::vanilla::max_stack(&id).saturating_sub(count));
-            if inserted > 0 {
-                ctx.set_cart_slot(cart, slot, Some((id.clone(), count + inserted)));
-                left -= inserted;
-                if left == 0 {
-                    break;
+            let mut left = orig_count;
+            let mut landed_slot = None;
+            let mut ctx = self.ctx();
+            for slot in 0..5 {
+                let count = match ctx.cart_slot(cart, slot) {
+                    None => 0,
+                    Some((existing, n)) if existing == id => n,
+                    _ => continue,
+                };
+                let inserted = left.min(crate::vanilla::max_stack(&id).saturating_sub(count));
+                if inserted > 0 {
+                    ctx.set_cart_slot(cart, slot, Some((id.clone(), count + inserted)));
+                    landed_slot = Some(slot);
+                    left -= inserted;
+                    if left == 0 {
+                        break;
+                    }
                 }
             }
+            if left == 0 {
+                let entity_id = ctx.item_entities.items[index].id;
+                ctx.item_entities.items[index].removed = true;
+                if let Some(carried) = ctx.item_entities.contents.remove(&entity_id) {
+                    if let Some(slot) = landed_slot {
+                        ctx.set_cart_slot_contents(cart, slot, Some(carried));
+                    }
+                }
+                drop(ctx);
+                self.propagate();
+                return true;
+            } else if left < orig_count {
+                ctx.item_entities.items[index].item.1 = left;
+                drop(ctx);
+                self.propagate();
+                return true;
+            }
         }
-        let item = &mut ctx.item_entities.items[index];
-        if left == 0 {
-            item.removed = true;
-        } else {
-            item.item.1 = left;
-        }
+        false
     }
 }
 

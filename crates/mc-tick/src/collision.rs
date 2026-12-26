@@ -13,6 +13,7 @@ use crate::vanilla::Descriptor;
 pub(crate) struct Shape {
     pub(crate) parts: Vec<ShapeBox>,
     pub(crate) slow: bool,
+    pub(crate) cactus: bool,
     /// True if any part extends outside `[0.0, 1.0]^3` (e.g. fence height 1.5
     /// or non-short piston head arm `-0.25..1.25`). Only protruding shapes can
     /// collide from the 1-cell halo outside the core swept box.
@@ -170,6 +171,14 @@ impl Shape {
                 s.slow = true;
                 s.add([0, 0, 0, 16, 14, 16]);
                 grid[1] = eighths;
+            }
+            "minecraft:honey_block" => {
+                s.slow = true;
+                s.add([1, 0, 1, 15, 15, 15]);
+            }
+            "minecraft:cactus" => {
+                s.cactus = true;
+                s.add([1, 0, 1, 15, 15, 15]);
             }
             "minecraft:chest" | "minecraft:trapped_chest" if d.get("type") == Some("single") => {
                 s.add([1, 0, 1, 15, 14, 15])

@@ -1488,12 +1488,110 @@ impl<P: PowerSource> BlockBehaviour for Hopper<P> {
         }
     }
 
+    /// `HopperBlockEntity.entityInside`: an item entity inside the hopper's own
+    /// bowl (`y + 11/16 .. y + 1`) is sucked directly without being blocked by a
+    /// full cube placed above the hopper (e.g. a confined chicken laying an egg
+    /// inside a glass-covered hopper).
+    fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if !self.enabled || ctx.item_entities.items.is_empty() {
+            return;
+        }
+        let on_cooldown = ctx
+            .hopper_state
+            .get(&pos)
+            .is_some_and(|s| s.cooldown > 0);
+        if on_cooldown || self.is_full(ctx, pos) {
+            return;
+        }
+        let bowl_min = [
+            f64::from(pos.x),
+            f64::from(pos.y) + 0.6875,
+            f64::from(pos.z),
+        ];
+        let bowl_max = [
+            f64::from(pos.x) + 1.0,
+            f64::from(pos.y) + 1.0,
+            f64::from(pos.z) + 1.0,
+        ];
+        for index in 0..ctx.item_entities.items.len() {
+            let (item_id, count) = {
+                let entity = &ctx.item_entities.items[index];
+                if entity.removed {
+                    continue;
+                }
+                // `ItemEntity.tick` only runs `move()` -> `applyEffectsFromBlocks()`
+                // on non-resting ticks (`!onGround || horizontalVel > 1e-5 || (tickCount + id) % 4 == 0`).
+                let h_sqr = entity.vel[0] * entity.vel[0] + entity.vel[2] * entity.vel[2];
+                let awake = !entity.on_ground
+                    || entity.pos != entity.prev_pos
+                    || h_sqr > 1.0e-5
+                    || (entity.tick_count + entity.id) % 4 == 0;
+                if !awake {
+                    continue;
+                }
+                let (emin, emax) = crate::entity::item_aabb(entity.pos);
+                let intersects = emin[0] < bowl_max[0]
+                    && emax[0] > bowl_min[0]
+                    && emin[1] < bowl_max[1]
+                    && emax[1] > bowl_min[1]
+                    && emin[2] < bowl_max[2]
+                    && emax[2] > bowl_min[2];
+                if !intersects {
+                    continue;
+                }
+                (entity.item.0.clone(), entity.item.1)
+            };
+            let mut absorbed = 0u8;
+            let mut landed_slot = None;
+            while absorbed < count {
+                let Some(slot) = insert_one(
+                    ctx,
+                    &self.power,
+                    None,
+                    pos,
+                    u32::from(HOPPER_SLOTS),
+                    Dir::Up,
+                    &item_id,
+                ) else {
+                    break;
+                };
+                landed_slot = Some(slot);
+                absorbed += 1;
+            }
+            if absorbed == count {
+                let entity_id = ctx.item_entities.items[index].id;
+                ctx.item_entities.items[index].removed = true;
+                if let Some(carried) = ctx.item_entities.contents.remove(&entity_id) {
+                    if let Some(slot) = landed_slot {
+                        ctx.set_slot_contents(pos, slot, Some(carried));
+                    }
+                }
+                ctx.hopper_state.entry(pos).or_default().cooldown = HOPPER_COOLDOWN;
+                return;
+            } else if absorbed > 0 {
+                ctx.item_entities.items[index].item.1 = count - absorbed;
+                return;
+            }
+        }
+    }
+
     fn ticks_as_block_entity(&self) -> bool {
         true
     }
 
     fn name(&self) -> &'static str {
         "hopper"
+    }
+}
+
+/// `minecraft:cactus` (`CactusBlock`): 14/16 × 15/16 × 14/16 collision shape
+/// (in `collision.rs`), damages touching item entities and minecarts in
+/// `Phase::Entities` / `minecart::tick_minecart_blocked`.
+pub struct Cactus;
+
+impl BlockBehaviour for Cactus {
+    fn name(&self) -> &'static str {
+        "cactus"
     }
 }
 
@@ -1711,7 +1809,7 @@ impl TripWire {
         crate::tripwire::update_source(ctx, pos, state);
     }
 
-    fn occupied(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
+    fn occupied_swept(&self, ctx: &TickCtx<'_>, pos: Pos, swept: bool) -> bool {
         // TripWireBlock.SHAPE_ATTACHED and SHAPE_NOT_ATTACHED. Entering
         // the cell only triggers the check. It does not guarantee contact.
         let (base, top) = if self.attached { (1.0 / 16.0, 2.5 / 16.0) } else { (0.0, 0.5) };
@@ -1726,7 +1824,17 @@ impl TripWire {
             .items
             .iter()
             .filter(|item| !item.removed)
-            .map(|item| crate::entity::item_aabb(item.pos));
+            .map(|item| {
+                let (mut emin, mut emax) = crate::entity::item_aabb(item.pos);
+                if swept {
+                    let (pmin, pmax) = crate::entity::item_aabb(item.prev_pos);
+                    for axis in 0..3 {
+                        emin[axis] = emin[axis].min(pmin[axis]);
+                        emax[axis] = emax[axis].max(pmax[axis]);
+                    }
+                }
+                (emin, emax)
+            });
         let others = ctx
             .item_entities
             .others
@@ -1742,7 +1850,7 @@ impl TripWire {
 
 impl BlockBehaviour for TripWire {
     fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        if !self.powered && self.occupied(ctx, pos) {
+        if !self.powered && self.occupied_swept(ctx, pos, true) {
             self.press(ctx, pos, true);
             ctx.schedule(pos, 10, TickPriority::Normal);
         }
@@ -1752,7 +1860,7 @@ impl BlockBehaviour for TripWire {
         if !self.powered {
             return;
         }
-        if self.occupied(ctx, pos) {
+        if self.occupied_swept(ctx, pos, false) {
             ctx.schedule(pos, 10, TickPriority::Normal);
         } else {
             self.press(ctx, pos, false);
