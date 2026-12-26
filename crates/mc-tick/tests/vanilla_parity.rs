@@ -636,3 +636,95 @@ fn a_stream_without_its_source_weakens_step_by_step() {
     }
     assert_eq!(seen, ["432345", "434345", "454545", "656565", "676767", ".7.7..", "......", "......"]);
 }
+
+#[test]
+fn an_item_in_a_tripwire_works_both_hooks_until_the_string_is_cut() {
+    let mut plot = Plot::with(
+        "0 1 0 stone\n1 1 0 tripwire_hook[attached=true,facing=east,powered=false]\n\
+         2 1 0 tripwire[attached=true,disarmed=false,east=true,north=false,powered=false,south=false,west=true]\n\
+         3 1 0 tripwire[attached=true,disarmed=false,east=true,north=false,powered=false,south=false,west=true]\n\
+         4 1 0 tripwire[attached=true,disarmed=false,east=true,north=false,powered=false,south=false,west=true]\n\
+         5 1 0 tripwire_hook[attached=true,facing=west,powered=false]\n6 1 0 stone\n7 1 0 lamp",
+        "{pos:[3.5,1.0,0.5],blockPos:[3,1,0],nbt:{id:\"minecraft:item\",\
+         Item:{id:\"minecraft:stone\",count:1}}}",
+        &[],
+    );
+    plot.to(3).is([3, 1, 0], "tripwire[powered=true]");
+    for hook in [[1, 1, 0], [5, 1, 0]] {
+        plot.is(hook, "tripwire_hook[attached=true,powered=true]");
+    }
+    // A hook powers the block it hangs on.
+    plot.is([7, 1, 0], "redstone_lamp[lit=true]").to(40);
+    plot.place([3, 1, 0], "air").is([2, 1, 0], "tripwire[attached=true,east=false]");
+    plot.is([5, 1, 0], "tripwire_hook[powered=true]");
+    // The hooks let go ten ticks later.
+    plot.to(52);
+    for hook in [[1, 1, 0], [5, 1, 0]] {
+        plot.is(hook, "tripwire_hook[attached=false,powered=false]");
+    }
+    plot.is([4, 1, 0], "tripwire[attached=false,west=false]");
+    plot.to(56).is([7, 1, 0], "redstone_lamp[lit=false]");
+}
+
+const SENSOR: &str = "sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]";
+
+#[test]
+fn a_sculk_sensor_hears_a_lever_a_block_a_tick() {
+    let mut plot = Plot::new(&format!("0 1 0 lever\n4 1 0 {SENSOR}\n5 1 0 comp:west\n6 1 0 dust"));
+    plot.to(4).click([0, 1, 0]);
+    plot.to(7).is([4, 1, 0], "sculk_sensor[sculk_sensor_phase=inactive]");
+    plot.to(8).is([4, 1, 0], "sculk_sensor[power=8,sculk_sensor_phase=active]");
+    // On is frequency 10 and off is 9; the sensor is deaf until it has cooled.
+    plot.to(10).is([6, 1, 0], "redstone_wire[power=10]").click([0, 1, 0]);
+    plot.to(37).is([4, 1, 0], "sculk_sensor[power=8]");
+    plot.to(38).is([4, 1, 0], "sculk_sensor[power=0,sculk_sensor_phase=cooldown]");
+    plot.to(47).is([4, 1, 0], "sculk_sensor[sculk_sensor_phase=cooldown]");
+    plot.to(48).is([4, 1, 0], "sculk_sensor[sculk_sensor_phase=inactive]");
+    plot.to(60).click([0, 1, 0]).to(110).click([0, 1, 0]);
+    plot.to(116).is([6, 1, 0], "redstone_wire[power=9]");
+}
+
+#[test]
+fn a_calibrated_sensor_hears_only_what_it_is_tuned_to() {
+    let mut plot = Plot::with(
+        "0 1 1 lever\n2 1 0 composter[level=8]\n3 1 0 comp:west\n\
+         4 1 0 calibrated_sculk_sensor[facing=east,power=0,sculk_sensor_phase=inactive,waterlogged=false]\n\
+         5 1 0 dust",
+        "",
+        &["cake[bites=2]"],
+    );
+    plot.to(6).click([0, 1, 1]);
+    plot.to(30).is([4, 1, 0], "calibrated_sculk_sensor[sculk_sensor_phase=inactive]");
+    plot.click([0, 1, 1]).place([2, 1, 0], "cake[bites=2]").to(40).click([0, 1, 1]);
+    // The square root of 17 blocks away, out of 16.
+    plot.to(44).is([4, 1, 0], "calibrated_sculk_sensor[power=12,sculk_sensor_phase=active]");
+    plot.is([5, 1, 0], "redstone_wire[power=12]");
+    plot.to(54).is([4, 1, 0], "calibrated_sculk_sensor[sculk_sensor_phase=cooldown]");
+}
+
+#[test]
+fn wool_in_the_way_keeps_a_vibration_from_a_sensor() {
+    let mut plot = Plot::new(&format!("0 1 0 lever\n2 1 0 white_wool\n4 1 0 {SENSOR}"));
+    plot.to(4).click([0, 1, 0]);
+    plot.to(20).is([4, 1, 0], "sculk_sensor[sculk_sensor_phase=inactive]");
+    plot.place([2, 1, 0], "air").to(30).click([0, 1, 0]);
+    plot.to(34).is([4, 1, 0], "sculk_sensor[sculk_sensor_phase=active]");
+}
+
+#[test]
+fn sculk_sensors_hear_pistons_and_doors() {
+    for (heard, frequency) in [
+        ("piston[extended=false,facing=up]", 10),
+        ("oak_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]", 10),
+        ("iron_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]", 10),
+    ] {
+        // Out of earshot itself, the lever works the block through dust.
+        let line: String = (1..10).map(|x| format!("{x} 1 0 dust\n")).collect();
+        let mut plot = Plot::new(&format!(
+            "0 1 0 lever\n{line}10 1 0 {heard}\n12 1 0 {SENSOR}\n13 1 0 comp:west\n14 1 0 dust"
+        ));
+        plot.to(4).click([0, 1, 0]).to(14);
+        plot.is([12, 1, 0], "sculk_sensor[power=12,sculk_sensor_phase=active]");
+        plot.is([14, 1, 0], &format!("redstone_wire[power={frequency}]"));
+    }
+}

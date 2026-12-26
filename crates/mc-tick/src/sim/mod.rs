@@ -1527,6 +1527,7 @@ impl Simulation {
             && self.world.jukebox_ticks.is_empty()
             && self.item_entities.eggs.is_empty()
             && self.item_entities.falling.is_empty()
+            && self.world.working.is_empty()
             && self.refusal().is_none()
             && !self.bodies.iter().any(|body| matches!(
                 body.physics,
@@ -1633,6 +1634,29 @@ impl Simulation {
         use crate::components::PowerSource;
         let rules = self.behaviours.vanilla_rules()?;
         rules.analog_signal(&self.world, &self.inventories, &self.minecarts, pos)
+    }
+
+    /// Whether the build has a sculk sensor, which hears what blocks do.
+    pub fn has_sculk_sensor(&self) -> bool {
+        self.behaviours.any_listeners
+            && self.world.iter_non_air().any(|(_, state)| {
+                self.behaviours.get(state).is_some_and(|b| b.hears_vibrations())
+            })
+    }
+
+    /// The plain rails that turn with their power: those with three others
+    /// around them.
+    pub fn rail_switches(&self) -> Vec<Pos> {
+        let Some(rules) = self.behaviours.vanilla_rules() else {
+            return Vec::new();
+        };
+        let rails = self.world.iter_non_air().filter(|&(_, state)| {
+            self.behaviours.get(state).is_some_and(|b| b.name() == "rail")
+        });
+        rails
+            .map(|(pos, _)| pos)
+            .filter(|&pos| crate::rail_shape::is_switch(&rules, &self.world, pos))
+            .collect()
     }
 
     /// Every cell water could still run into, blocks it washes away included.

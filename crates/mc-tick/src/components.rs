@@ -1685,13 +1685,12 @@ fn cart_insert_one<P: PowerSource>(
     None
 }
 
-/// A tripwire string, without its hooks: `TripWireBlock`'s entity side.
+/// A tripwire string.
 ///
 /// `entityInside` powers the wire and schedules a 10-tick recheck; the
 /// recheck holds it powered while anything still touches the string's box
-/// (the bottom half of the cell, unattached) and releases it after. Hook
-/// circuits are not modelled — the corpus reads the wire itself, through an
-/// observer.
+/// (the bottom half of the cell, unattached) and releases it after. Either
+/// way the hooks at its ends look again.
 pub struct TripWire {
     /// Whether this state is powered.
     pub powered: bool,
@@ -1699,9 +1698,19 @@ pub struct TripWire {
     pub attached: bool,
     /// Unpowered/powered states.
     pub states: StatePair,
+    /// Whether it runs on to each of [`crate::wall::SIDES`].
+    pub joined: [bool; 4],
+    /// This state with one side changed.
+    pub toggled: [Option<StateId>; 4],
 }
 
 impl TripWire {
+    fn press(&self, ctx: &mut TickCtx<'_>, pos: Pos, powered: bool) {
+        let state = self.states.get(powered);
+        ctx.set(pos, state);
+        crate::tripwire::update_source(ctx, pos, state);
+    }
+
     fn occupied(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
         // TripWireBlock.SHAPE_ATTACHED and SHAPE_NOT_ATTACHED. Entering
         // the cell only triggers the check. It does not guarantee contact.
@@ -1732,7 +1741,7 @@ impl TripWire {
 impl BlockBehaviour for TripWire {
     fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if !self.powered && self.occupied(ctx, pos) {
-            ctx.set(pos, self.states.on);
+            self.press(ctx, pos, true);
             ctx.schedule(pos, 10, TickPriority::Normal);
         }
     }
@@ -1744,8 +1753,29 @@ impl BlockBehaviour for TripWire {
         if self.occupied(ctx, pos) {
             ctx.schedule(pos, 10, TickPriority::Normal);
         } else {
-            ctx.set(pos, self.states.off);
+            self.press(ctx, pos, false);
         }
+    }
+
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        let Some(side) = crate::wall::SIDES.iter().position(|&dir| dir == from) else {
+            return;
+        };
+        let neighbour = ctx.world.get(pos.offset(from));
+        if crate::tripwire::string_joins(ctx, neighbour, from) != self.joined[side] {
+            if let Some(state) = self.toggled[side] {
+                ctx.set_shape_only(pos, state);
+            }
+        }
+    }
+
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        crate::tripwire::update_source(ctx, pos, ctx.world.get(pos));
+    }
+
+    /// Cut string counts as pressed, one last time.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        crate::tripwire::update_source(ctx, pos, self.states.on);
     }
 
     fn name(&self) -> &'static str {
@@ -1906,6 +1936,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
             (0..slots).find(|s| ctx.inventory_slot(pos, *s).is_some())
         };
         let Some(slot) = chosen else {
+            ctx.vibrate(pos, crate::sculk::OPENS);
             return; // empty: vanilla just clicks
         };
         let Some((id, count)) = ctx.inventory_slot(pos, slot) else {
@@ -2588,6 +2619,7 @@ impl<P: PowerSource> Tnt<P> {
     fn check_ignite(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos) {
             ctx.set(pos, StateId::AIR);
+            ctx.vibrate(pos, crate::sculk::OPENS);
             ctx.item_entities
                 .pending_spawns
                 .push(crate::entity::PendingSpawn::Tnt {
@@ -2742,12 +2774,14 @@ impl<P: PowerSource> BlockBehaviour for Button<P> {
         ctx.set(pos, self.states.get(true));
         self.update_neighbours(ctx, pos);
         ctx.schedule(pos, self.duration, TickPriority::Normal);
+        ctx.vibrate(pos, crate::sculk::OPENS);
     }
 
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if self.powered {
             ctx.set(pos, self.states.get(false));
             self.update_neighbours(ctx, pos);
+            ctx.vibrate(pos, crate::sculk::CLOSES);
         }
     }
 
@@ -3061,6 +3095,35 @@ impl BlockBehaviour for SnowyBlock {
     }
 }
 
+/// The frequency of something that opens or turns on, or the reverse.
+fn opens(on: bool) -> u8 {
+    if on { crate::sculk::OPENS } else { crate::sculk::CLOSES }
+}
+
+/// Write a door, trapdoor or gate quietly. A sculk sensor hears it if it
+/// swings, but not again from the second half of a door.
+fn swing(ctx: &mut TickCtx<'_>, pos: Pos, state: StateId) {
+    let listened = ctx.behaviours.is_some_and(|table| table.any_listeners);
+    let before = ctx.world.get(pos);
+    ctx.set_shape_only(pos, state);
+    if !listened {
+        return;
+    }
+    let read = |id: StateId| {
+        ctx.states.descriptor(id).map(|text| (crate::state::block_name(text), text.contains("open=true")))
+    };
+    let (Some((_, was)), Some((name, now))) = (read(before), read(state)) else {
+        return;
+    };
+    let second = name.ends_with("_door")
+        && [Dir::Up, Dir::Down].iter().any(|&dir| {
+            read(ctx.world.get(pos.offset(dir))) == Some((name, now))
+        });
+    if was != now && !second {
+        ctx.vibrate(pos, opens(now));
+    }
+}
+
 /// A trapdoor — any wood variant or iron.
 ///
 /// `TrapDoorBlock.neighborChanged`, from bytecode: `hasNeighborSignal` (plain —
@@ -3094,7 +3157,7 @@ impl<P: PowerSource> BlockBehaviour for Trapdoor<P> {
         if signal != self.powered {
             // Flag 2 preserves shape notifications, including the observer
             // watching this trapdoor in the horizontal plot-door fixture.
-            ctx.set_shape_only(pos, self.states.get(signal));
+            swing(ctx, pos, self.states.get(signal));
         }
     }
 
@@ -3103,7 +3166,7 @@ impl<P: PowerSource> BlockBehaviour for Trapdoor<P> {
     /// direction here.
     fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if let Some(state) = self.by_hand {
-            ctx.set_shape_only(pos, state);
+            swing(ctx, pos, state);
         }
     }
 
@@ -3129,13 +3192,13 @@ impl<P: PowerSource + crate::fluid::FluidWorld> BlockBehaviour for WaterloggedTr
             .rules
             .has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
         if signal != self.powered {
-            ctx.set_shape_only(pos, self.states.get(signal));
+            swing(ctx, pos, self.states.get(signal));
         }
     }
 
     fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if let Some(state) = self.by_hand {
-            ctx.set_shape_only(pos, state);
+            swing(ctx, pos, state);
             crate::fluid::schedule_fluid(ctx, pos);
         }
     }
@@ -3254,7 +3317,7 @@ impl<P: PowerSource> BlockBehaviour for Door<P> {
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
         let signal = self.signal_at(ctx, pos) || self.signal_at(ctx, pos.offset(self.other_half));
         if signal != self.powered {
-            ctx.set_shape_only(pos, self.states.get(signal));
+            swing(ctx, pos, self.states.get(signal));
         }
     }
 
@@ -3262,7 +3325,7 @@ impl<P: PowerSource> BlockBehaviour for Door<P> {
     /// it from the shape update that follows.
     fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if let Some([own, other]) = self.by_hand {
-            ctx.set_shape_only(pos, own);
+            swing(ctx, pos, own);
             let partner = pos.offset(self.other_half);
             if self.partner.contains(&ctx.world.get(partner)) {
                 ctx.set_shape_only(partner, other);
@@ -3358,6 +3421,7 @@ impl<P: PowerSource> BlockBehaviour for PressurePlate<P> {
     fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if !self.powered && self.pressed_by_item(ctx, pos) {
             write_plate(ctx, pos, self.states.get(true));
+            ctx.vibrate(pos, crate::sculk::OPENS);
             ctx.schedule(pos, PLATE_RECHECK, TickPriority::Normal);
         }
     }
@@ -3371,6 +3435,7 @@ impl<P: PowerSource> BlockBehaviour for PressurePlate<P> {
             ctx.schedule(pos, PLATE_RECHECK, TickPriority::Normal);
         } else {
             write_plate(ctx, pos, self.states.get(false));
+            ctx.vibrate(pos, crate::sculk::CLOSES);
         }
     }
 
@@ -3507,6 +3572,7 @@ impl BlockBehaviour for WeightedPlate {
         if signal > 0 {
             self.apply(ctx, pos, signal);
             ctx.schedule(pos, WEIGHTED_PLATE_RECHECK, TickPriority::Normal);
+            ctx.vibrate(pos, crate::sculk::OPENS);
         }
     }
 
@@ -3519,6 +3585,8 @@ impl BlockBehaviour for WeightedPlate {
         self.apply(ctx, pos, signal);
         if signal > 0 {
             ctx.schedule(pos, WEIGHTED_PLATE_RECHECK, TickPriority::Normal);
+        } else {
+            ctx.vibrate(pos, crate::sculk::CLOSES);
         }
     }
 
@@ -3703,6 +3771,7 @@ impl<P: PowerSource> NoteBlock<P> {
     fn play(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if ctx.get(pos.offset(Dir::Up)) == StateId::AIR {
             ctx.queue_event(pos, 0, 0);
+            ctx.vibrate(pos, crate::sculk::OPENS);
         }
     }
 }
@@ -4975,6 +5044,7 @@ impl crate::behaviour::BlockBehaviour for Lever {
         );
         ctx.update_neighbors_at(pos);
         ctx.update_neighbors_at(pos.offset(self.attached));
+        ctx.vibrate(pos, opens(!self.powered));
     }
 
     /// `LeverBlock.affectNeighborsAfterRemoval`: a lever broken while on.

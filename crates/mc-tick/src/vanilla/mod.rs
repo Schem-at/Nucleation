@@ -204,6 +204,12 @@ pub struct VanillaRules {
     sturdy_up: StateSet,
     /// Blocks dust can lie on (`RedStoneWireBlock.canSurviveOn`).
     wire_floors: StateSet,
+    /// Wool, which no vibration passes.
+    muffling: StateSet,
+    /// Amethyst, which passes on what a sensor beside it hears.
+    resonators: StateSet,
+    /// Sculk sensors.
+    sensors: StateSet,
     /// Blocks flowing water destroys.
     washable: StateSet,
     /// `PushReaction.DESTROY`: broken by a push rather than carried.

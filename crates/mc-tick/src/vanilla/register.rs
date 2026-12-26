@@ -87,7 +87,6 @@ const INERT: &[&str] = &[
     "minecraft:birch_wall_sign",
     "minecraft:player_wall_head",
     "minecraft:lightning_rod",
-    "minecraft:tripwire_hook",
 ];
 
 /// Register vanilla behaviour for every state currently in `registry`.
@@ -322,6 +321,15 @@ pub fn register_all_at(
         if is_full_cube(descriptor) {
             rules.full_cubes.push(*id);
         }
+        if descriptor.name.ends_with("_wool") {
+            rules.muffling.push(*id);
+        }
+        if descriptor.name == "minecraft:amethyst_block" {
+            rules.resonators.push(*id);
+        }
+        if is_sensor(descriptor.name) {
+            rules.sensors.push(*id);
+        }
         if washes_away(descriptor) {
             rules.washable.push(*id);
         }
@@ -471,14 +479,17 @@ pub fn register_all_at(
             }
             // A weighted plate carries `power`, not `powered`, and emits that
             // number rather than a flat 15 — see `analog_emission`.
-            n if descriptor.kind() == "minecraft:weighted_pressure_plate" || n == "minecraft:target" => {
+            n if descriptor.kind() == "minecraft:weighted_pressure_plate"
+                || n == "minecraft:target"
+                || is_sensor(n) =>
+            {
                 analog_power(descriptor).is_some_and(|power| power > 0)
             }
             _ if matches!(descriptor.kind(), "minecraft:button" | "minecraft:pressure_plate") => {
                 descriptor.flag("powered")
             }
             // `DetectorRailBlock.getSignal` answers 15 whenever POWERED.
-            "minecraft:detector_rail" => descriptor.flag("powered"),
+            "minecraft:detector_rail" | "minecraft:tripwire_hook" => descriptor.flag("powered"),
             "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => descriptor.flag("lit"),
             "minecraft:lever" => descriptor.flag("powered"),
             "minecraft:jukebox" => descriptor.flag("has_record"),
@@ -564,8 +575,21 @@ pub fn register_all_at(
             // `face`, so Down is their only attachment.
             if matches!(descriptor.kind(), "minecraft:pressure_plate" | "minecraft:weighted_pressure_plate")
                 || descriptor.name == "minecraft:detector_rail"
+                || is_sensor(descriptor.name)
             {
                 rules.strong_into.insert(*id, Dir::Down);
+            }
+            // A calibrated sensor listens to its back and gives it nothing.
+            if descriptor.name == "minecraft:calibrated_sculk_sensor" {
+                if let Some(facing) = descriptor.facing() {
+                    rules.emit_except.insert(*id, facing.opposite());
+                }
+            }
+            // `TripWireHookBlock.getDirectSignal`: into the block it hangs on.
+            if descriptor.name == "minecraft:tripwire_hook" {
+                if let Some(facing) = descriptor.facing() {
+                    rules.strong_into.insert(*id, facing.opposite());
+                }
             }
             // A button strongly powers whatever it hangs on, in every one of
             // its orientations — `ButtonBlock.getDirectSignal` answers 15 for
@@ -736,6 +760,7 @@ pub fn register_all_at(
     // Behaviours only read the completed rules. Share that immutable table
     // instead of deep-cloning every map into every registered state.
     let rules = Arc::new(rules);
+    table.installed_rules = Some(rules.clone());
     // Register all canonical wire states first on the direct fast path.
     for &(id, power) in &fast_wires {
         table.register_vanilla_wire(
@@ -1637,14 +1662,49 @@ pub fn register_all_at(
             "minecraft:chain_command_block" | "minecraft:repeating_command_block" => {
                 table.register_inert(*id, Inert::new("command_block"));
             }
-            // Inactive sculk sensors without vibration events stay at their fixed point.
-            "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor"
-                if descriptor.get("sculk_sensor_phase") == Some("inactive") =>
-            {
-                table.register_inert(*id, Inert::new("sculk_sensor"));
+            name if is_sensor(name) => {
+                use crate::sculk::{Phase, Sensor};
+                let state = |phase: &str, power: usize| {
+                    registry.get(&descriptor.with_values([
+                        ("sculk_sensor_phase", phase),
+                        ("power", &power.to_string()),
+                    ]))
+                };
+                let (Some(inactive), Some(cooldown)) = (state("inactive", 0), state("cooldown", 0))
+                else {
+                    continue;
+                };
+                let active: Vec<StateId> = (0..16).filter_map(|p| state("active", p)).collect();
+                let Ok(active) = active.try_into() else {
+                    continue;
+                };
+                table.register_vanilla(
+                    *id,
+                    Box::new(Sensor {
+                        phase: match descriptor.get("sculk_sensor_phase") {
+                            Some("active") => Phase::Active,
+                            Some("cooldown") => Phase::Cooldown,
+                            _ => Phase::Inactive,
+                        },
+                        calibrated: descriptor
+                            .facing()
+                            .filter(|_| name == "minecraft:calibrated_sculk_sensor"),
+                        inactive,
+                        cooldown,
+                        active,
+                        rules: rules.clone(),
+                    }),
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
+                );
             }
-            // Tripwire is pressed by entities intersecting it. An unpressed
-            // string in an entity-free world stays unpressed.
+            "minecraft:tripwire_hook" => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::tripwire::Hook { state: descriptor.to_owned() }),
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
+                );
+            }
+            // Tripwire is pressed by entities intersecting it.
             "minecraft:tripwire" => {
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
@@ -1655,8 +1715,13 @@ pub fn register_all_at(
                         attached: descriptor.flag("attached"),
                         powered: descriptor.flag("powered"),
                         states,
+                        joined: crate::wall::SIDES.map(|dir| descriptor.flag(dir.name())),
+                        toggled: crate::wall::SIDES.map(|dir| {
+                            let joined = if descriptor.flag(dir.name()) { "false" } else { "true" };
+                            registry.get(&descriptor.with(dir.name(), joined))
+                        }),
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
+                    FLAG_NO_NEIGHBOR | FLAG_HAS_ENTITY_INSIDE | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:target" => {
@@ -1769,8 +1834,15 @@ pub fn register_all_at(
 }
 
 /// The `power` property of an analog emitter.
+fn is_sensor(name: &str) -> bool {
+    matches!(name, "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor")
+}
+
 fn analog_power(descriptor: &DescriptorRef<'_>) -> Option<u8> {
-    if descriptor.kind() != "minecraft:weighted_pressure_plate" && descriptor.name != "minecraft:target" {
+    if descriptor.kind() != "minecraft:weighted_pressure_plate"
+        && descriptor.name != "minecraft:target"
+        && !is_sensor(descriptor.name)
+    {
         return None;
     }
     descriptor.get("power").and_then(|p| p.parse().ok())

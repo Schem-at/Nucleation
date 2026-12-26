@@ -126,13 +126,15 @@ pub const DEFAULT_GROWTH_LIMIT: u64 = 128_000_000;
 /// that to one reallocation per 16 blocks travelled.
 const GROWTH_STEP: i32 = 16;
 
-/// The timers of a container's block entity, in ticks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a block entity is in the middle of, with timers in ticks.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Working {
     /// A furnace that burns, cooks or is about to.
     Furnace { lit: i32, cooked: i32, cook_time: i32 },
     /// A crafter that just crafted, and how long it still shows it.
     Crafter { left: u8 },
+    /// A sculk sensor with something to hear.
+    Sculk(crate::sculk::Listening),
 }
 
 /// The simulated region's blocks.

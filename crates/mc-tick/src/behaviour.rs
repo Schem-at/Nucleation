@@ -3205,6 +3205,15 @@ pub trait BlockBehaviour: Send + Sync {
         false
     }
 
+    /// Whether this block listens for vibrations. It must tick as a block
+    /// entity too.
+    fn hears_vibrations(&self) -> bool {
+        false
+    }
+
+    /// Something at `origin` made a vibration of `frequency`.
+    fn on_vibration(&self, _ctx: &mut TickCtx<'_>, _pos: Pos, _origin: [f64; 3], _frequency: u8) {}
+
     /// An entity is inside this block's cell — vanilla's `entityInside`,
     /// dispatched after entity movement for every cell an item overlaps.
     fn on_entity_inside(&self, _ctx: &mut TickCtx<'_>, _pos: Pos) {}
@@ -3532,6 +3541,10 @@ pub struct BehaviourTable {
     power_emit_mask: Vec<u32>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
+    /// The rules `register_all` read off this build.
+    pub(crate) installed_rules: Option<std::sync::Arc<crate::vanilla::VanillaRules>>,
+    /// Whether any registered state implements `hears_vibrations`.
+    pub(crate) any_listeners: bool,
     /// States that react to random ticks: ice, and anything custom.
     random_tickers: Vec<StateId>,
     /// Whether any registered state implements `on_entity_inside`.
@@ -3557,6 +3570,8 @@ impl BehaviourTable {
             chunk_meta_version: 1,
             power_emit_mask: Vec::new(),
             any_tickers: false,
+            installed_rules: None,
+            any_listeners: false,
             random_tickers: Vec::new(),
             any_entity_inside: false,
             unknown: BTreeSet::new(),
@@ -3650,6 +3665,9 @@ impl BehaviourTable {
                 _ => SHAPE_ACT_OTHER,
             }
         };
+        if matches!(&behaviour, RegisteredBehaviour::Dynamic(b) if b.hears_vibrations()) {
+            self.any_listeners = true;
+        }
         self.random_tickers.retain(|&s| s != state);
         if matches!(&behaviour, RegisteredBehaviour::Dynamic(b) if b.ticks_randomly()) {
             self.random_tickers.push(state);
@@ -3929,7 +3947,7 @@ impl BehaviourTable {
                 _ => {}
             }
         }
-        None
+        self.installed_rules.clone()
     }
 
     #[cfg(feature = "live-wire-plans")]

@@ -218,6 +218,8 @@ impl VanillaRules {
                 19
             } else if self.detector_rails.contains(&id) {
                 21
+            } else if self.sensors.contains(&id) {
+                23
             } else if self.lidded_chests.contains(&id) || self.chest_halves.contains_key(&id) {
                 18
             } else if container_slots_table[raw] > 0 {
@@ -1713,6 +1715,16 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
 }
 
 impl VanillaRules {
+    /// Whether vibrations stop at `state` (`occludes_vibration_signals`).
+    pub(crate) fn muffles(&self, state: StateId) -> bool {
+        self.muffling.contains(&state)
+    }
+
+    /// Whether `state` is in the `vibration_resonators` tag.
+    pub(crate) fn resonates(&self, state: StateId) -> bool {
+        self.resonators.contains(&state)
+    }
+
     /// Every dust in `world` that has no floor.
     pub(crate) fn floating_dust(
         &self,
@@ -2030,6 +2042,16 @@ impl VanillaRules {
     }
 }
 
+/// `SculkSensorBlock.getAnalogOutputSignal`: the frequency of the vibration
+/// that set it off.
+fn sensor_signal(world: &World, pos: Pos) -> u8 {
+    use crate::{sculk::Listening, world::Working};
+    match world.working.get(&pos) {
+        Some(Working::Sculk(Listening::Active { frequency })) => *frequency,
+        _ => 0,
+    }
+}
+
 impl PowerSource for VanillaRules {
     fn analog_signal(
         &self,
@@ -2097,6 +2119,7 @@ impl PowerSource for VanillaRules {
                             .map_or(0, crate::inventory::Inventory::kept_signal),
                     );
                 }
+                23 => return Some(sensor_signal(world, pos)),
                 _ => {} // 18 (chest) and 21 (detector rail) fall through below.
             }
         }
@@ -2110,6 +2133,9 @@ impl PowerSource for VanillaRules {
                     .get(&pos)
                     .map_or(0, crate::inventory::Inventory::kept_signal),
             );
+        }
+        if self.sensors.contains(&state) {
+            return Some(sensor_signal(world, pos));
         }
         // JukeboxBlock.getAnalogOutputSignal depends on the disc, even
         // after playback ends. Ordinary container fullness does not apply.

@@ -2634,3 +2634,21 @@ fn water_that_can_reach_a_circuit_is_left_to_the_interpreter() {
     open.place_block(Pos::new(3, 2, 4), water);
     assert!(TickGraph::compile(&open).is_err());
 }
+
+#[test]
+fn sculk_sensors_and_rail_switches_are_left_to_the_interpreter() {
+    let scene = |extra: &[(Pos, &'static str)]| {
+        let mut blocks =
+            vec![(Pos::new(2, 2, 2), "minecraft:lever[face=floor,facing=north,powered=false]")];
+        blocks.extend_from_slice(extra);
+        TickGraph::compile(&build_sim(&blocks))
+    };
+    let along = "minecraft:rail[shape=east_west,waterlogged=false]";
+    let across = "minecraft:rail[shape=north_south,waterlogged=false]";
+    let track = [(Pos::new(8, 2, 8), along), (Pos::new(9, 2, 8), along), (Pos::new(10, 2, 8), along)];
+    assert!(scene(&track).is_ok(), "a plain line of rails never turns");
+    let junction = [track[0], track[1], track[2], (Pos::new(9, 2, 9), across)];
+    assert!(scene(&junction).is_err());
+    let sensor = "minecraft:sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]";
+    assert!(scene(&[(Pos::new(8, 2, 8), sensor)]).is_err());
+}

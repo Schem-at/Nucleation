@@ -475,12 +475,39 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             }
             "minecraft:comparator"
             | "minecraft:observer"
-            | "minecraft:lever"
-            | "minecraft:tripwire" => {
+            | "minecraft:lever" => {
                 vec![
                     descriptor.with("powered", "false"),
                     descriptor.with("powered", "true"),
                 ]
+            }
+            // String loses and gains its sides, and shows whether hooks hold it.
+            "minecraft:tripwire" => (0..64u8)
+                .map(|bits| {
+                    let on = |bit: u8| if bits & (1 << bit) != 0 { "true" } else { "false" };
+                    descriptor.with_values([
+                        ("attached", on(0)),
+                        ("powered", on(1)),
+                        ("north", on(2)),
+                        ("south", on(3)),
+                        ("east", on(4)),
+                        ("west", on(5)),
+                    ])
+                })
+                .collect(),
+            "minecraft:tripwire_hook" => [("false", "false"), ("false", "true"), ("true", "false"), ("true", "true")]
+                .map(|(attached, powered)| {
+                    descriptor.with_values([("attached", attached), ("powered", powered)])
+                })
+                .to_vec(),
+            "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor" => {
+                let state = |phase: &str, power: &str| {
+                    descriptor.with_values([("sculk_sensor_phase", phase), ("power", power)])
+                };
+                [state("inactive", "0"), state("cooldown", "0")]
+                    .into_iter()
+                    .chain(POWER_STRS.iter().map(|power| state("active", power)))
+                    .collect()
             }
             "minecraft:chiseled_bookshelf" => (0..1u8 << crate::inventory::SHELF_SLOTS)
                 .map(|books| crate::components::bookshelf_with(text, books))

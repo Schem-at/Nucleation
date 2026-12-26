@@ -1831,111 +1831,9 @@ impl Piston<std::sync::Arc<crate::vanilla::VanillaRules>, std::sync::Arc<crate::
     }
 }
 
-impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
-    /// `PistonBaseBlock.onPlace` runs `checkIfExtend` — a piston that is
-    /// already powered when it is put down queues its extend immediately,
-    /// without waiting for any neighbour to change.
-    ///
-    /// This is what starts a community build that was saved mid-cycle: under
-    /// `knownShape` placement, where the game dispatches no neighbour or shape
-    /// updates at all, the tick-0 activity comes entirely from here.
-    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        self.on_neighbor_changed(ctx, pos, self.facing);
-    }
-
-    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
-        if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
-            self.trace_neighbor_power(ctx, pos);
-        }
-        // An unextended base can only request extension. If that precise
-        // event is already pending, neither a fresh power lookup nor another
-        // push plan can affect the queue. Dispatch still rechecks the world.
-        // Retractions can change kind mid-stroke and must always reevaluate.
-        // EventQueue::contains is O(1) via 256-bit bloom + hash-set spill, so
-        // duplicate extend notifications skip power + structure resolution even
-        // during large multi-hundred-piston bursts.
-        if !self.extended
-            && ctx.events.contains(&crate::schedule::BlockEvent {
-                pos,
-                id: TRIGGER_EXTEND,
-                param: self.facing as u8,
-                block: self.states.get(false),
-            })
-            && !crate::diagnostics::trace_events_enabled()
-            && crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_none()
-        {
-            return;
-        }
-        let powered = self.is_powered(ctx.world, ctx.comparator_out, pos);
-        if powered == self.extended {
-            if !crate::diagnostics::tracing() {
-                if let Some(idx) = ctx.world.index(pos) {
-                    if ctx.world.has_memo_piston(idx, self.facing) {
-                        ctx.world.mark_piston_noop(idx);
-                    }
-                }
-            }
-            return;
-        }
-        // Straight to a block event, exactly as PistonBaseBlock does — no scheduled
-        // tick. This is why a piston notified in phase 3 moves in phase 7 of the
-        // same tick rather than the next one.
-        let trigger = if powered {
-            // `checkIfExtend` resolves the structure **before** queueing:
-            // an extend that could not move anything is never queued at all.
-            // Queueing it and letting dispatch refuse it looks equivalent only
-            // while refused events are dropped — once they are rescheduled the
-            // way the game reschedules them, a phantom event queued here
-            // survives and fires a tick later.
-            if !ctx.events.is_empty() && crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_none()
-            {
-                if let Some(table) = self.movability.flags_table() {
-                    if !can_push_flags(ctx.world, table, pos, self.facing) {
-                        return;
-                    }
-                    TRIGGER_EXTEND
-                } else {
-                    let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
-                    if !plan.possible {
-                        return;
-                    }
-                    TRIGGER_EXTEND
-                }
-            } else {
-                let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
-                if !plan.possible {
-                    if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
-                        self.trace_refused_push(ctx, pos, &plan);
-                    }
-                    return;
-                }
-                ctx.world.cache_push_plan(pos, self.facing, plan);
-                TRIGGER_EXTEND
-            }
-        } else {
-            // `checkIfExtend` retracts with TRIGGER_DROP instead of
-            // TRIGGER_CONTRACT when the block beyond the head is still mid-flight
-            // toward it — that is the short-pulse drop: the retraction refuses to
-            // pull a block whose extension it interrupted.
-            let target = pos.offset(self.facing).offset(self.facing);
-            let target_in_flight = if ctx.moves.is_empty() {
-                false
-            } else if let Some(table) = self.movability.flags_table() {
-                (mov_flags(ctx.world, table, target) & MOV_MOVING_PISTON != 0)
-                    && ctx.find_move_at(target).is_some()
-            } else {
-                ctx.find_move_at(target).is_some()
-            };
-            if target_in_flight {
-                TRIGGER_DROP
-            } else {
-                TRIGGER_CONTRACT
-            }
-        };
-        ctx.queue_event(pos, trigger, self.facing as u8);
-    }
-
-    fn on_block_event(&self, ctx: &mut TickCtx<'_>, pos: Pos, id: u8, _param: u8) -> bool {
+impl<P: PowerSource, M: Movability> Piston<P, M> {
+    /// `PistonBaseBlock.triggerEvent`.
+    fn trigger(&self, ctx: &mut TickCtx<'_>, pos: Pos, id: u8) -> bool {
         match id {
             TRIGGER_EXTEND => {
                 // `triggerEvent` re-reads the signal at dispatch: an extend whose
@@ -2053,6 +1951,7 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     }
                     destroyed_states.push(destroyed);
                     ctx.set_quiet(pos, StateId::AIR);
+                    ctx.vibrate(pos, crate::sculk::DESTROYED);
                 }
                 let plan_bgen = ctx.world.bounds_gen();
                 let use_idx = plan.interior;
@@ -2399,6 +2298,120 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
             }
             _ => false,
         }
+    }
+}
+
+impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
+    /// `PistonBaseBlock.onPlace` runs `checkIfExtend` — a piston that is
+    /// already powered when it is put down queues its extend immediately,
+    /// without waiting for any neighbour to change.
+    ///
+    /// This is what starts a community build that was saved mid-cycle: under
+    /// `knownShape` placement, where the game dispatches no neighbour or shape
+    /// updates at all, the tick-0 activity comes entirely from here.
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.on_neighbor_changed(ctx, pos, self.facing);
+    }
+
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
+            self.trace_neighbor_power(ctx, pos);
+        }
+        // An unextended base can only request extension. If that precise
+        // event is already pending, neither a fresh power lookup nor another
+        // push plan can affect the queue. Dispatch still rechecks the world.
+        // Retractions can change kind mid-stroke and must always reevaluate.
+        // EventQueue::contains is O(1) via 256-bit bloom + hash-set spill, so
+        // duplicate extend notifications skip power + structure resolution even
+        // during large multi-hundred-piston bursts.
+        if !self.extended
+            && ctx.events.contains(&crate::schedule::BlockEvent {
+                pos,
+                id: TRIGGER_EXTEND,
+                param: self.facing as u8,
+                block: self.states.get(false),
+            })
+            && !crate::diagnostics::trace_events_enabled()
+            && crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_none()
+        {
+            return;
+        }
+        let powered = self.is_powered(ctx.world, ctx.comparator_out, pos);
+        if powered == self.extended {
+            if !crate::diagnostics::tracing() {
+                if let Some(idx) = ctx.world.index(pos) {
+                    if ctx.world.has_memo_piston(idx, self.facing) {
+                        ctx.world.mark_piston_noop(idx);
+                    }
+                }
+            }
+            return;
+        }
+        // Straight to a block event, exactly as PistonBaseBlock does — no scheduled
+        // tick. This is why a piston notified in phase 3 moves in phase 7 of the
+        // same tick rather than the next one.
+        let trigger = if powered {
+            // `checkIfExtend` resolves the structure **before** queueing:
+            // an extend that could not move anything is never queued at all.
+            // Queueing it and letting dispatch refuse it looks equivalent only
+            // while refused events are dropped — once they are rescheduled the
+            // way the game reschedules them, a phantom event queued here
+            // survives and fires a tick later.
+            if !ctx.events.is_empty() && crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_none()
+            {
+                if let Some(table) = self.movability.flags_table() {
+                    if !can_push_flags(ctx.world, table, pos, self.facing) {
+                        return;
+                    }
+                    TRIGGER_EXTEND
+                } else {
+                    let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
+                    if !plan.possible {
+                        return;
+                    }
+                    TRIGGER_EXTEND
+                }
+            } else {
+                let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
+                if !plan.possible {
+                    if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
+                        self.trace_refused_push(ctx, pos, &plan);
+                    }
+                    return;
+                }
+                ctx.world.cache_push_plan(pos, self.facing, plan);
+                TRIGGER_EXTEND
+            }
+        } else {
+            // `checkIfExtend` retracts with TRIGGER_DROP instead of
+            // TRIGGER_CONTRACT when the block beyond the head is still mid-flight
+            // toward it — that is the short-pulse drop: the retraction refuses to
+            // pull a block whose extension it interrupted.
+            let target = pos.offset(self.facing).offset(self.facing);
+            let target_in_flight = if ctx.moves.is_empty() {
+                false
+            } else if let Some(table) = self.movability.flags_table() {
+                (mov_flags(ctx.world, table, target) & MOV_MOVING_PISTON != 0)
+                    && ctx.find_move_at(target).is_some()
+            } else {
+                ctx.find_move_at(target).is_some()
+            };
+            if target_in_flight {
+                TRIGGER_DROP
+            } else {
+                TRIGGER_CONTRACT
+            }
+        };
+        ctx.queue_event(pos, trigger, self.facing as u8);
+    }
+
+    fn on_block_event(&self, ctx: &mut TickCtx<'_>, pos: Pos, id: u8, _param: u8) -> bool {
+        let moved = self.trigger(ctx, pos, id);
+        if moved {
+            let out = id == TRIGGER_EXTEND;
+            ctx.vibrate(pos, if out { crate::sculk::OPENS } else { crate::sculk::CLOSES });
+        }
+        moved
     }
 
     fn name(&self) -> &'static str {

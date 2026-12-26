@@ -550,6 +550,10 @@ impl HybridTickGraph {
             )));
         }
 
+        // A sensor hears levers and buttons, which a graph would work in silence.
+        if sim.has_sculk_sensor() {
+            return Err(CompileError::Other("a sculk sensor may hear any gate".into()));
+        }
         let mut dyn_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
         let mut wide_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
         let mut mover_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
@@ -613,6 +617,7 @@ impl HybridTickGraph {
 
         // Water may yet run here, and wash away what is in its path.
         dyn_seeds.extend(sim.water_reach());
+        dyn_seeds.extend(sim.rail_switches());
 
         // Mark cells occupied by live entities as wide dynamic seeds.
         let mut mark_entity_pos = |x: f64, y: f64, z: f64| {

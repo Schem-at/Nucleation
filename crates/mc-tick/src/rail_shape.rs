@@ -131,6 +131,15 @@ fn write(ctx: &mut TickCtx<'_>, pos: Pos, shape: RailShape) {
     }
 }
 
+/// Whether exactly three sides of `pos` have a rail.
+pub(crate) fn is_switch<P: PowerSource>(power: &P, world: &World, pos: Pos) -> bool {
+    let near = |dir: Dir| {
+        let at = pos.offset(dir);
+        [at, at.offset(Dir::Up), at.offset(Dir::Down)].into_iter().any(|at| is_rail(power, world, at))
+    };
+    [Dir::North, Dir::South, Dir::West, Dir::East].into_iter().filter(|&d| near(d)).count() == 3
+}
+
 /// `RailBlock.updateState`: a plain rail with exactly three rails around it is
 /// a switch, and turns with its power.
 pub(crate) fn update_switch<P: PowerSource>(
@@ -139,14 +148,7 @@ pub(crate) fn update_switch<P: PowerSource>(
     pos: Pos,
     current: RailShape,
 ) {
-    let near = |dir: Dir| {
-        let at = pos.offset(dir);
-        [at, at.offset(Dir::Up), at.offset(Dir::Down)]
-            .into_iter()
-            .any(|at| is_rail(power, ctx.world, at))
-    };
-    let count = [Dir::North, Dir::South, Dir::West, Dir::East].into_iter().filter(|&d| near(d)).count();
-    if count != 3 {
+    if !is_switch(power, ctx.world, pos) {
         return;
     }
     let sides = Sides::of(|dir| {

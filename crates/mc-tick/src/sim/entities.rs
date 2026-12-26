@@ -1087,6 +1087,7 @@ impl Simulation {
     /// (`BlockTags.RAILS` in both overrides). A block-drop TNT passes
     /// `false`.
     pub fn explode(&mut self, center: [f64; 3], power: f32, rail_shielded: bool) {
+        self.ctx().vibrate_from(center, crate::sculk::EXPLODES);
         // Phase A: read-only sweeps.
         let collision = SimCollision {
             world: &self.world,

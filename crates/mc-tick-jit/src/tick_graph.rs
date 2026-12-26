@@ -1089,6 +1089,11 @@ impl TickGraph {
                 "water that can wash blocks away requires mc-tick".into(),
             ));
         }
+        if sim.has_sculk_sensor() || !sim.rail_switches().is_empty() {
+            return Err(CompileError::UnsupportedComponent(
+                "a sculk sensor or rail switch requires mc-tick".into(),
+            ));
+        }
         extract_tick_graph(sim)
     }
 
