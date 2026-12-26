@@ -37,9 +37,14 @@ winit = "0.30"
 [profile.bench]
 debug = true
 
+# Measured 2026-12-26 on the CLI with its MCP server (aarch64 macOS): fat LTO gives
+# 29.3 MB, thin LTO 36.2 MB in the same build time, and one codegen unit 27.3 MB in
+# nearly twice the time. Stripping symbols brings fat LTO down to 23.8 MB. Panics
+# still name their file and line; only the function names in backtraces are lost.
 [profile.release]
 lto = true
 opt-level = 3
+strip = "symbols"
 
 # Size-optimized profile for browser WebAssembly builds (`tools/package-npm.sh`).
 [profile.wasm-release]

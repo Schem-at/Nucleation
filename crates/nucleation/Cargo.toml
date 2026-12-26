@@ -73,7 +73,7 @@ routing = ["dep:nucleation-routing", "dep:pnr-core"]
 # verify/bake path lights up (nucleation-hdl?/mc-tick above).
 hdl = ["dep:nucleation-hdl"]
 
-# The `nucleation` CLI lives in crates/nucleation-cli (binary name
+# The `nucleation` CLI lives in services/cli (binary name
 # `nucleation`, run with `cargo run -p nucleation-cli -- ...`). No feature
 # here: the published library carries no CLI dependencies.
 
@@ -96,17 +96,18 @@ simulation = [
     "mchprs_world",
     "mchprs_blocks",
     "dep:hematite-nbt",
+    "dep:log",
 ]
 # Auto-stack: detect repeating structures + resize them (pure-voxel core)
 autostack = []
 # World segmentation: voxel world -> discrete builds (pure, deterministic core)
 world-segment = ["dep:tar", "dep:zstd"]
 # Mesh voxelization: GLB/OBJ models -> building Shapes + textured schematics
-voxelize = ["dep:gltf", "dep:image"]
+voxelize = ["dep:gltf", "dep:image", "dep:log"]
 # Meshing support - generate 3D meshes from schematics
 meshing = ["schematic-mesher", "dep:base64"]
 # GPU rendering support - render schematics to images
-rendering = ["meshing", "dep:font8x8", "dep:wgpu", "dep:image", "image?/gif", "image?/hdr", "image?/exr", "dep:pollster"]
+rendering = ["meshing", "dep:bytemuck", "dep:font8x8", "dep:wgpu", "dep:image", "image?/gif", "image?/hdr", "image?/exr", "dep:pollster"]
 # Embedded scripting engines
 scripting-lua = ["mlua"]
 scripting-js = ["rquickjs"]
@@ -126,7 +127,7 @@ cesu8 = "1.1"
 flate2.workspace = true
 tar = { version = "0.4", optional = true }
 zstd = { version = "0.13", optional = true }
-log = "0.4.22"
+log = { version = "0.4.22", optional = true }
 insign = "0.1.1"
 palette = "0.7"
 anyhow = "1.0"
@@ -167,7 +168,7 @@ rquickjs = { workspace = true, features = ["macro", "classes", "properties"], op
 bincode = "1"
 blake3.workspace = true
 ron = "0.8"
-bytemuck.workspace = true
+bytemuck = { workspace = true, optional = true }
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 # Storage backend dependencies - optional, behind store-* features.
