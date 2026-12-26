@@ -20,6 +20,7 @@ pub mod insign_ext;
 pub mod io_layout_builder;
 pub mod io_mapping;
 pub mod io_type;
+pub mod codegen;
 mod json;
 pub mod layout_function;
 pub mod physical;
