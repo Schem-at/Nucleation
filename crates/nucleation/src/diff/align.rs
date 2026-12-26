@@ -1,150 +1,218 @@
 //! Alignment: find the translation that best maps A-cells onto B-cells.
 
-use std::collections::HashMap;
+use crate::diff::cells::CellSet;
+use crate::diff::{AlignOptions, IVec3};
+use crate::universal_schematic::state_cells::bounds;
+use crate::utils::fft::{fft_3d, fft_3d_padded, Complex32};
+use rustc_hash::FxHashMap;
 
-use crate::diff::{AlignOptions, Cell, IVec3};
-use crate::utils::fft::{fft_3d, Complex32};
+/// Deterministic preference among equally good offsets: the shortest move,
+/// then the lexicographically smallest.
+fn tie_key(t: IVec3) -> (u64, IVec3) {
+    let len = |v: i32| v.unsigned_abs() as u64;
+    (len(t.0) + len(t.1) + len(t.2), t)
+}
 
 /// Hough anchor-voting. Returns (best translation, peak/runner-up margin).
 /// margin is `f32::INFINITY` for a single candidate, `0.0` when there are no
 /// shared anchor tokens (caller may fall back to FFT).
-pub fn hough_translate(a: &[Cell], b: &[Cell], opts: &AlignOptions) -> (IVec3, f32) {
-    let mut a_count: HashMap<&str, usize> = HashMap::new();
-    for c in a {
-        *a_count.entry(c.1.as_str()).or_default() += 1;
-    }
-    let mut b_count: HashMap<&str, usize> = HashMap::new();
-    let mut b_by_token: HashMap<&str, Vec<IVec3>> = HashMap::new();
-    for c in b {
-        *b_count.entry(c.1.as_str()).or_default() += 1;
-        b_by_token.entry(c.1.as_str()).or_default().push(c.0);
-    }
+pub(crate) fn hough_translate(a: &CellSet, b: &CellSet, opts: &AlignOptions) -> (IVec3, f32) {
+    let tokens = a.token_limit().max(b.token_limit());
+    let count = |set: &CellSet| {
+        let mut counts = vec![0usize; tokens];
+        for &tok in set.tokens() {
+            counts[tok as usize] += 1;
+        }
+        counts
+    };
+    let (a_count, b_count) = (count(a), count(b));
+    let is_anchor = |tok: u32| {
+        let tok = tok as usize;
+        (1..=opts.anchor_max_count).contains(&a_count[tok])
+            && (1..=opts.anchor_max_count).contains(&b_count[tok])
+    };
 
-    let mut votes: HashMap<IVec3, u32> = HashMap::new();
-    for c in a {
-        let tok = c.1.as_str();
-        if a_count[tok] > opts.anchor_max_count {
-            continue;
+    let mut b_by_token: FxHashMap<u32, Vec<IVec3>> = FxHashMap::default();
+    for (&p, &tok) in b.positions().iter().zip(b.tokens()) {
+        if is_anchor(tok) {
+            b_by_token.entry(tok).or_default().push(p);
         }
-        if b_count.get(tok).copied().unwrap_or(usize::MAX) > opts.anchor_max_count {
-            continue;
-        }
-        if let Some(bs) = b_by_token.get(tok) {
-            for bp in bs {
-                let t = (bp.0 - c.0 .0, bp.1 - c.0 .1, bp.2 - c.0 .2);
-                *votes.entry(t).or_default() += 1;
+    }
+    let mut votes: FxHashMap<IVec3, u32> = FxHashMap::default();
+    for (&p, &tok) in a.positions().iter().zip(a.tokens()) {
+        if is_anchor(tok) {
+            for q in &b_by_token[&tok] {
+                *votes.entry((q.0 - p.0, q.1 - p.1, q.2 - p.2)).or_default() += 1;
             }
         }
     }
 
-    if votes.is_empty() {
-        return ((0, 0, 0), 0.0);
+    let mut best: Option<(IVec3, u32)> = None;
+    let mut runner_up = 0u32;
+    for (t, n) in votes {
+        match best {
+            Some((_, top)) if n < top => runner_up = runner_up.max(n),
+            Some((bt, top)) if n == top => {
+                runner_up = top;
+                if tie_key(t) < tie_key(bt) {
+                    best = Some((t, n));
+                }
+            }
+            _ => {
+                runner_up = best.map_or(0, |(_, top)| top);
+                best = Some((t, n));
+            }
+        }
     }
-    let mut ranked: Vec<(IVec3, u32)> = votes.into_iter().collect();
-    ranked.sort_unstable_by(|x, y| y.1.cmp(&x.1));
-    let best = ranked[0];
-    let margin = match ranked.get(1) {
-        Some(second) if second.1 > 0 => best.1 as f32 / second.1 as f32,
-        _ => f32::INFINITY,
-    };
-    (best.0, margin)
+    match best {
+        None => ((0, 0, 0), 0.0),
+        Some((t, _)) if runner_up == 0 => (t, f32::INFINITY),
+        Some((t, n)) => (t, n as f32 / runner_up as f32),
+    }
 }
 
-/// Dense occupancy grid (1.0 = occupied) from cell positions, plus its (fine)
-/// min corner. Cells are block-pooled by `stride` (≥1): a coarse cell is
-/// occupied if any fine cell falls in it. None if empty or, after pooling,
-/// larger than `limit` on any axis.
-fn occupancy(cells: &[Cell], limit: usize, stride: usize) -> Option<([usize; 3], Vec<f32>, IVec3)> {
-    if cells.is_empty() {
-        return None;
+/// Bounding box of a cell set, block-pooled by `stride`: a coarse cell is
+/// occupied if any fine cell falls in it.
+struct Pooled {
+    min: IVec3,
+    dims: [usize; 3],
+    stride: usize,
+}
+
+impl Pooled {
+    /// None if empty or, after pooling, larger than `limit` on any axis.
+    fn new(cells: &CellSet, limit: usize, stride: usize) -> Option<Self> {
+        let (min, max) = bounds(cells.positions())?;
+        let dims = [
+            (max.0 as i64 - min.0 as i64) as usize / stride + 1,
+            (max.1 as i64 - min.1 as i64) as usize / stride + 1,
+            (max.2 as i64 - min.2 as i64) as usize / stride + 1,
+        ];
+        (dims.iter().all(|&d| d <= limit)).then_some(Self { min, dims, stride })
     }
-    let stride = stride.max(1);
-    let mn = cells.iter().fold((i32::MAX, i32::MAX, i32::MAX), |m, c| {
-        (m.0.min(c.0 .0), m.1.min(c.0 .1), m.2.min(c.0 .2))
-    });
-    let mx = cells.iter().fold((i32::MIN, i32::MIN, i32::MIN), |m, c| {
-        (m.0.max(c.0 .0), m.1.max(c.0 .1), m.2.max(c.0 .2))
-    });
-    let dims = [
-        (mx.0 - mn.0) as usize / stride + 1,
-        (mx.1 - mn.1) as usize / stride + 1,
-        (mx.2 - mn.2) as usize / stride + 1,
-    ];
-    if dims.iter().any(|&d| d > limit) {
-        return None;
+
+    fn for_each(&self, cells: &CellSet, mut visit: impl FnMut([usize; 3])) {
+        for p in cells.positions() {
+            visit([
+                (p.0 - self.min.0) as usize / self.stride,
+                (p.1 - self.min.1) as usize / self.stride,
+                (p.2 - self.min.2) as usize / self.stride,
+            ]);
+        }
     }
-    let mut data = vec![0.0f32; dims[0] * dims[1] * dims[2]];
-    for c in cells {
-        let (i, j, k) = (
-            (c.0 .0 - mn.0) as usize / stride,
-            (c.0 .1 - mn.1) as usize / stride,
-            (c.0 .2 - mn.2) as usize / stride,
-        );
-        data[i + dims[0] * (j + dims[1] * k)] = 1.0;
+}
+
+/// Turn the spectrum `z` of `a + i*b` (both real) into that of the
+/// cross-correlation of `a` with `b`, pairing each bin with its mirror.
+#[inline]
+fn cross_spectrum(z: Complex32, mirror: Complex32) -> Complex32 {
+    let a = Complex32::new((z.re + mirror.re) * 0.5, (z.im - mirror.im) * 0.5);
+    let b = Complex32::new((z.im + mirror.im) * 0.5, (mirror.re - z.re) * 0.5);
+    a.conj().mul(b)
+}
+
+/// Combine plane `z` with its mirror plane `n - z` (distinct buffers).
+fn combine_planes(plane: &mut [Complex32], mirror: &mut [Complex32], [nx, ny]: [usize; 2]) {
+    for j in 0..ny {
+        let mj = (ny - j) % ny;
+        for i in 0..nx {
+            let (at, m) = (i + nx * j, (nx - i) % nx + nx * mj);
+            let p = cross_spectrum(plane[at], mirror[m]);
+            plane[at] = p;
+            // The correlation is real, so its spectrum is conjugate-symmetric.
+            mirror[m] = p.conj();
+        }
     }
-    Some((dims, data, mn))
+}
+
+/// Combine a plane that is its own mirror (`z == 0` or `n / 2`).
+fn combine_self_plane(plane: &mut [Complex32], [nx, ny]: [usize; 2]) {
+    for j in 0..ny {
+        let mj = (ny - j) % ny;
+        for i in 0..nx {
+            let (at, m) = (i + nx * j, (nx - i) % nx + nx * mj);
+            if at <= m {
+                let p = cross_spectrum(plane[at], plane[m]);
+                plane[at] = p;
+                if at != m {
+                    plane[m] = p.conj();
+                }
+            }
+        }
+    }
 }
 
 /// Cross-correlate two occupancy grids and return the integer shift (in grid
-/// cells) that best maps `a` onto `b` (peak of the FFT cross-correlation).
-fn correlate(da: [usize; 3], ga: &[f32], db: [usize; 3], gb: &[f32]) -> IVec3 {
-    let n = [
-        (2 * da[0].max(db[0])).next_power_of_two(),
-        (2 * da[1].max(db[1])).next_power_of_two(),
-        (2 * da[2].max(db[2])).next_power_of_two(),
-    ];
+/// cells) that overlaps the most occupied cells of `a` with `b`.
+///
+/// Both grids are real, so they travel as the two halves of one complex
+/// buffer: one forward transform and one buffer instead of two and three.
+fn correlate(a: &CellSet, pa: &Pooled, b: &CellSet, pb: &Pooled) -> IVec3 {
+    let (da, db) = (pa.dims, pb.dims);
+    // Every shift in `-(da - 1)..db` needs a slot of its own.
+    let n = [0, 1, 2].map(|axis| (da[axis] + db[axis] - 1).next_power_of_two());
     let total = n[0] * n[1] * n[2];
-    let mut ca = vec![Complex32::new(0.0, 0.0); total];
-    let mut cb = vec![Complex32::new(0.0, 0.0); total];
-    let idx = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
-    for k in 0..da[2] {
-        for j in 0..da[1] {
-            for i in 0..da[0] {
-                ca[idx(i, j, k)] = Complex32::new(ga[i + da[0] * (j + da[1] * k)], 0.0);
-            }
+    let mut cube = vec![Complex32::default(); total];
+    let at = |[i, j, k]: [usize; 3]| i + n[0] * (j + n[1] * k);
+    pa.for_each(a, |c| cube[at(c)].re = 1.0);
+    pb.for_each(b, |c| cube[at(c)].im = 1.0);
+
+    let used = [0, 1, 2].map(|axis| da[axis].max(db[axis]));
+    fft_3d_padded(&mut cube, n, used, false);
+
+    let (plane, face) = (n[0] * n[1], [n[0], n[1]]);
+    let (first, rest) = cube.split_at_mut(plane);
+    combine_self_plane(first, face);
+    if n[2] > 1 {
+        let (low, high) = rest.split_at_mut((n[2] / 2 - 1) * plane);
+        let (middle, high) = high.split_at_mut(plane);
+        combine_self_plane(middle, face);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            low.par_chunks_exact_mut(plane)
+                .zip(high.par_chunks_exact_mut(plane).rev())
+                .for_each(|(p, m)| combine_planes(p, m, face));
+        }
+        #[cfg(target_arch = "wasm32")]
+        for (p, m) in low
+            .chunks_exact_mut(plane)
+            .zip(high.chunks_exact_mut(plane).rev())
+        {
+            combine_planes(p, m, face);
         }
     }
-    for k in 0..db[2] {
-        for j in 0..db[1] {
-            for i in 0..db[0] {
-                cb[idx(i, j, k)] = Complex32::new(gb[i + db[0] * (j + db[1] * k)], 0.0);
-            }
-        }
-    }
-    fft_3d(&mut ca, n, false);
-    fft_3d(&mut cb, n, false);
-    let mut prod: Vec<Complex32> = ca.iter().zip(&cb).map(|(x, y)| x.conj().mul(*y)).collect();
-    fft_3d(&mut prod, n, true);
-    let mut best = (0usize, f32::MIN);
-    for (i, v) in prod.iter().enumerate() {
-        if v.re > best.1 {
-            best = (i, v.re);
-        }
-    }
-    let li = best.0 % n[0];
-    let lj = (best.0 / n[0]) % n[1];
-    let lk = best.0 / (n[0] * n[1]);
-    let unwrap = |v: usize, m: usize| {
-        if v > m / 2 {
-            v as i32 - m as i32
-        } else {
+    fft_3d(&mut cube, n, true);
+
+    // Each bin is `total` times a whole number of overlapping cells: treat
+    // peaks within half a cell as equal, so rounding noise never decides.
+    let peak = cube.iter().fold(f32::MIN, |m, c| m.max(c.re));
+    let cut = peak - 0.5 * total as f32;
+    let shift = |v: usize, axis: usize| {
+        if v < db[axis] {
             v as i32
+        } else {
+            v as i32 - n[axis] as i32
         }
     };
-    (unwrap(li, n[0]), unwrap(lj, n[1]), unwrap(lk, n[2]))
+    cube.iter()
+        .enumerate()
+        .filter(|(_, c)| c.re >= cut)
+        .map(|(i, _)| {
+            (
+                shift(i % n[0], 0),
+                shift(i / n[0] % n[1], 1),
+                shift(i / plane, 2),
+            )
+        })
+        .min_by_key(|&s| tie_key(s))
+        .unwrap_or((0, 0, 0))
 }
 
 /// FFT cross-correlation: exact translation aligning A-cells onto B-cells, or
 /// None if either is empty / larger than `limit` on any axis.
-pub fn fft_translate(a: &[Cell], b: &[Cell], limit: usize) -> Option<IVec3> {
-    let (da, ga, mn_a) = occupancy(a, limit, 1)?;
-    let (db, gb, mn_b) = occupancy(b, limit, 1)?;
-    let s = correlate(da, &ga, db, &gb);
-    Some((
-        mn_b.0 - mn_a.0 + s.0,
-        mn_b.1 - mn_a.1 + s.1,
-        mn_b.2 - mn_a.2 + s.2,
-    ))
+pub(crate) fn fft_translate(a: &CellSet, b: &CellSet, limit: usize) -> Option<IVec3> {
+    fft_translate_pooled(a, b, limit, 1)
 }
 
 /// Coarse FFT alignment for builds too large for the exact grid: block-pool the
@@ -153,29 +221,32 @@ pub fn fft_translate(a: &[Cell], b: &[Cell], limit: usize) -> Option<IVec3> {
 /// within ±stride to snap to the exact translation. None if either is empty.
 ///
 /// Peak memory is bounded: each pooled grid is ≤ `limit` on every axis.
-pub fn fft_translate_downsampled(a: &[Cell], b: &[Cell], limit: usize) -> Option<(IVec3, usize)> {
-    if a.is_empty() || b.is_empty() || limit < 2 {
+pub(crate) fn fft_translate_downsampled(
+    a: &CellSet,
+    b: &CellSet,
+    limit: usize,
+) -> Option<(IVec3, usize)> {
+    if limit < 2 {
         return None;
     }
-    let span = |cells: &[Cell]| -> i32 {
-        let mn = cells.iter().fold((i32::MAX, i32::MAX, i32::MAX), |m, c| {
-            (m.0.min(c.0 .0), m.1.min(c.0 .1), m.2.min(c.0 .2))
-        });
-        let mx = cells.iter().fold((i32::MIN, i32::MIN, i32::MIN), |m, c| {
-            (m.0.max(c.0 .0), m.1.max(c.0 .1), m.2.max(c.0 .2))
-        });
-        (mx.0 - mn.0).max(mx.1 - mn.1).max(mx.2 - mn.2)
+    let span = |cells: &CellSet| {
+        let (lo, hi) = bounds(cells.positions())?;
+        let len = |lo: i32, hi: i32| (hi as i64 - lo as i64) as usize;
+        Some(len(lo.0, hi.0).max(len(lo.1, hi.1)).max(len(lo.2, hi.2)))
     };
-    let m = span(a).max(span(b)).max(0) as usize;
     // stride so that span/stride + 1 <= limit on every axis.
-    let stride = (m / limit) + 1;
-    let (da, ga, mn_a) = occupancy(a, limit, stride)?;
-    let (db, gb, mn_b) = occupancy(b, limit, stride)?;
-    let s = correlate(da, &ga, db, &gb);
-    let off = (
-        mn_b.0 - mn_a.0 + s.0 * stride as i32,
-        mn_b.1 - mn_a.1 + s.1 * stride as i32,
-        mn_b.2 - mn_a.2 + s.2 * stride as i32,
-    );
-    Some((off, stride))
+    let stride = span(a)?.max(span(b)?) / limit + 1;
+    Some((fft_translate_pooled(a, b, limit, stride)?, stride))
+}
+
+fn fft_translate_pooled(a: &CellSet, b: &CellSet, limit: usize, stride: usize) -> Option<IVec3> {
+    let pa = Pooled::new(a, limit, stride)?;
+    let pb = Pooled::new(b, limit, stride)?;
+    let s = correlate(a, &pa, b, &pb);
+    let stride = stride as i32;
+    Some((
+        pb.min.0 - pa.min.0 + s.0 * stride,
+        pb.min.1 - pa.min.1 + s.1 * stride,
+        pb.min.2 - pa.min.2 + s.2 * stride,
+    ))
 }

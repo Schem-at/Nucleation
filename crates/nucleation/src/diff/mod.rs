@@ -1,7 +1,8 @@
 //! Structural diff + edit distance between two builds. See
 //! docs/superpowers/specs/2026-06-01-diff-engine-design.md
 
-pub mod align;
+mod align;
+mod cells;
 #[cfg(feature = "meshing")]
 mod overlay;
 pub mod regions;
@@ -135,167 +136,57 @@ pub struct Diff {
     pub support: f32,
 }
 
-/// A tokenized cell: B-frame position, its token, and the (rotated) blockstate.
-pub(crate) type Cell = (IVec3, Token, BlockState);
-
-use std::collections::HashMap;
+use cells::{CellSet, Indexed, RawDiff, Source, Tokens};
+use std::collections::BTreeMap;
 
 use crate::universal_schematic::UniversalSchematic;
 
-/// Tokenize a build under a rotation: B-frame positions + tokens + rotated blocks.
-pub(crate) fn cells(schem: &UniversalSchematic, g: &RigidOp, spec: &FingerprintSpec) -> Vec<Cell> {
-    // Memoize block-entity NBT serializations by NBT identity so
-    // entities sharing one NBT payload are hashed once, not once per cell.
-    let mut nbt_memo: HashMap<*const crate::utils::NbtMap, Option<Token>> = HashMap::new();
-    // Only content-exact specs fold block-entity NBT into the token; the fuzzy
-    // presets deliberately ignore block identity. Rotation-tolerant specs also
-    // drop facing/rotation NBT keys, which the group element does not rotate.
-    let fold_nbt = spec.block_entities;
-    let ignore_directional = spec.symmetry != crate::fingerprint::symmetry::Symmetry::None;
-    schem
-        .iter_blocks()
-        // Air is absence, not a block: never tokenize it as a present cell in the
-        // diff path. Done here (rather than per-policy) so it is preset-independent
-        // and consistent across all bindings.
-        .filter(|(_, b)| !crate::fingerprint::is_air(b.get_name()))
-        .filter_map(|(pos, b)| {
-            let rb = g.apply_block(b);
-            spec.blocks.tokenize(&rb).map(|tok| {
-                // Cells differing only in tile-entity NBT (sign text, chest
-                // contents) must not compare equal: fold the entity's stable
-                // NBT token into the cell token.
-                let tok = match schem.get_block_entity(pos).filter(|_| fold_nbt) {
-                    Some(be) => {
-                        let key = std::sync::Arc::as_ptr(&be.nbt);
-                        match nbt_memo.entry(key).or_insert_with(|| {
-                            crate::fingerprint::stable_nbt_token(&be.nbt, ignore_directional)
-                        }) {
-                            Some(nbt) => crate::fingerprint::token_with_nbt(&tok, nbt),
-                            None => tok,
-                        }
-                    }
-                    None => tok,
-                };
-                (g.apply_pos((pos.x, pos.y, pos.z)), tok, rb)
-            })
-        })
-        .collect()
-}
+/// Changed cells split by palette swaps: (swaps, residual changes, cells
+/// covered by a swap).
+type SwapSplit = (Vec<(Token, Token)>, Vec<(u32, u32)>, Vec<(u32, u32)>);
 
-/// Raw cell diff (before palette-swap collapsing).
-pub(crate) struct RawDiff {
-    pub added: Vec<(IVec3, BlockState)>,
-    pub removed: Vec<(IVec3, BlockState)>,
-    pub changed: Vec<(IVec3, BlockState, BlockState)>,
-    pub matched: usize,
-}
-
-/// Compare A-cells (shifted by `t`) against B-cells.
-pub(crate) fn compare(a: &[Cell], t: IVec3, b: &[Cell]) -> RawDiff {
-    let bmap: HashMap<IVec3, &Cell> = b.iter().map(|c| (c.0, c)).collect();
-    let mut amap: HashMap<IVec3, &Cell> = HashMap::new();
-    for c in a {
-        amap.insert((c.0 .0 + t.0, c.0 .1 + t.1, c.0 .2 + t.2), c);
-    }
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut changed = Vec::new();
-    let mut matched = 0usize;
-    for (p, ac) in &amap {
-        match bmap.get(p) {
-            Some(bc) => {
-                if ac.1 == bc.1 {
-                    matched += 1;
-                } else {
-                    changed.push((*p, ac.2.clone(), bc.2.clone()));
-                }
-            }
-            None => removed.push((*p, ac.2.clone())),
-        }
-    }
-    for (p, bc) in &bmap {
-        if !amap.contains_key(p) {
-            added.push((*p, bc.2.clone()));
-        }
-    }
-    RawDiff {
-        added,
-        removed,
-        changed,
-        matched,
-    }
-}
-
-/// Collapse changed cells whose A-token maps consistently (≥80%) to one B-token
-/// into palette swaps. Returns (swaps, residual_changes).
-/// (palette swaps, residual changes, cells covered by a swap).
-type SwapSplit = (
-    Vec<(Token, Token)>,
-    Vec<(IVec3, BlockState, BlockState)>,
-    Vec<(IVec3, BlockState, BlockState)>,
-);
-
-pub(crate) fn collapse_swaps(
-    a: &[Cell],
-    t: IVec3,
-    b: &[Cell],
-    changed: Vec<(IVec3, BlockState, BlockState)>,
+/// Collapse changed cells whose A-token maps consistently (≥`threshold_pct`)
+/// to one B-token into palette swaps.
+fn collapse_swaps(
+    a: &CellSet,
+    b: &CellSet,
+    tokens: &Tokens,
+    changed: Vec<(u32, u32)>,
     threshold_pct: u32,
 ) -> SwapSplit {
-    let bmap: HashMap<IVec3, Token> = b.iter().map(|c| (c.0, c.1.clone())).collect();
-    let mut a_tok: HashMap<IVec3, Token> = HashMap::new();
-    for c in a {
-        a_tok.insert((c.0 .0 + t.0, c.0 .1 + t.1, c.0 .2 + t.2), c.1.clone());
+    let pair = |&(ac, bc): &(u32, u32)| (a.tokens()[ac as usize], b.tokens()[bc as usize]);
+    let mut counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for cell in &changed {
+        *counts.entry(pair(cell)).or_default() += 1;
     }
-    let mut confusion: HashMap<Token, HashMap<Token, usize>> = HashMap::new();
-    for (p, _, _) in &changed {
-        if let (Some(at), Some(bt)) = (a_tok.get(p), bmap.get(p)) {
-            // Tokens carrying block-entity NBT are per-cell content edits, not
-            // re-skins: never collapse them into a palette swap (their hashes
-            // would otherwise each form a spurious 100%-dominant "swap").
-            if crate::fingerprint::token_has_nbt(at) || crate::fingerprint::token_has_nbt(bt) {
-                continue;
-            }
-            *confusion
-                .entry(at.clone())
-                .or_default()
-                .entry(bt.clone())
-                .or_default() += 1;
-        }
-    }
-    let mut swaps = Vec::new();
-    let mut swapped: std::collections::HashSet<(Token, Token)> = std::collections::HashSet::new();
-    // Iterate sources in a deterministic order (HashMap iteration order is
-    // randomized per instance, which would otherwise leak into `swaps`).
-    let mut sources: Vec<(&Token, &HashMap<Token, usize>)> = confusion.iter().collect();
-    sources.sort_unstable_by(|x, y| x.0.cmp(y.0));
-    for (at, bts) in sources {
-        let total: usize = bts.values().sum();
-        // Dominant target: highest count; ties broken by lexicographically
-        // smallest target token (deterministic).
-        let mut targets: Vec<(&Token, usize)> = bts.iter().map(|(t, &c)| (t, c)).collect();
-        targets.sort_unstable_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
-        if let Some(&(bt, cnt)) = targets.first() {
-            if cnt * 100 >= total * threshold_pct as usize {
-                swaps.push((at.clone(), bt.clone()));
-                swapped.insert((at.clone(), bt.clone()));
-            }
-        }
-    }
-    swaps.sort_unstable();
-    let (residual, swapped_cells): (Vec<_>, Vec<_>) =
-        changed
-            .into_iter()
-            .partition(|(p, _, _)| match (a_tok.get(p), bmap.get(p)) {
-                (Some(at), Some(bt)) => !swapped.contains(&(at.clone(), bt.clone())),
-                _ => true,
-            });
-    (swaps, residual, swapped_cells)
-}
+    // Tokens carrying block-entity NBT are per-cell content edits, not
+    // re-skins: never collapse them into a palette swap (their hashes
+    // would otherwise each form a spurious 100%-dominant "swap").
+    let has_nbt = |id: u32| crate::fingerprint::token_has_nbt(tokens.name(id));
+    counts.retain(|&(at, bt), _| !has_nbt(at) && !has_nbt(bt));
 
-/// Number of unaligned/edited cells in a raw diff (lower = better fit).
-fn raw_score(raw: &RawDiff) -> usize {
-    raw.added.len() + raw.removed.len() + raw.changed.len()
+    // Per source token: total, and the dominant target (highest count, ties to
+    // the lexicographically smallest token so the choice is deterministic).
+    let mut sources: BTreeMap<u32, (usize, u32, usize)> = BTreeMap::new();
+    for (&(at, bt), &count) in &counts {
+        let (total, target, best) = sources.entry(at).or_insert((0, bt, 0));
+        *total += count;
+        if count > *best || (count == *best && tokens.name(bt) < tokens.name(*target)) {
+            (*target, *best) = (bt, count);
+        }
+    }
+    sources.retain(|_, (total, _, best)| *best * 100 >= *total * threshold_pct as usize);
+
+    let mut swaps: Vec<(Token, Token)> = sources
+        .iter()
+        .map(|(&at, &(_, bt, _))| (tokens.name(at).clone(), tokens.name(bt).clone()))
+        .collect();
+    swaps.sort_unstable();
+    let (swapped, residual) = changed.into_iter().partition(|cell| {
+        let (at, bt) = pair(cell);
+        sources.get(&at).is_some_and(|&(_, target, _)| target == bt)
+    });
+    (swaps, residual, swapped)
 }
 
 /// Hard cap on the candidates in a single refinement grid (7³ — the
@@ -304,7 +195,7 @@ fn raw_score(raw: &RawDiff) -> usize {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const REFINE_MAX_PASSES: usize = 343;
 
-/// Hard cap on total `compare` passes for a whole `refine_offset` call: the
+/// Hard cap on total scoring passes for a whole `refine_offset` call: the
 /// coarse grid plus, when that grid was strided, one exhaustive sweep of the
 /// gap around its winner. Asserted in tests.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -347,179 +238,180 @@ pub(crate) fn refinement_offsets(base: IVec3, window: usize) -> Vec<IVec3> {
 
 /// Snap a coarse (downsampled-FFT) offset to the exact translation by a small
 /// local search within ±`window` on each axis, minimizing the residual. The
-/// search is bounded to [`REFINE_MAX_PASSES`] `compare` passes (see
-/// [`refinement_offsets`]). Returns the chosen offset together with its
-/// `RawDiff`, so the caller reuses that comparison instead of recomputing it.
-fn refine_offset(
-    a_cells: &[Cell],
-    b_cells: &[Cell],
-    base: IVec3,
-    window: usize,
-) -> (IVec3, RawDiff) {
-    let mut best = base;
-    let mut best_raw = compare(a_cells, base, b_cells);
-    let mut best_r = raw_score(&best_raw);
-
+/// search is bounded to [`REFINE_MAX_PASSES`] scoring passes (see
+/// [`refinement_offsets`]). Returns the chosen offset and its score.
+fn refine_offset(a: &CellSet, b: &Indexed, base: IVec3, window: usize) -> (IVec3, usize) {
+    let score = b
+        .score_below(a, base, usize::MAX / 2)
+        .expect("score is below the maximum");
     // Coarse pass over the (possibly strided) grid spanning ±window, then —
     // when the grid was strided — an exhaustive sweep of the gap around the
     // coarse winner, so the true offset can't hide between grid samples.
-    let step = refinement_step(window);
-    let sweep = |candidates: Vec<IVec3>,
-                 anchor: IVec3,
-                 best: &mut IVec3,
-                 best_raw: &mut RawDiff,
-                 best_r: &mut usize| {
-        for t in candidates {
-            if t == anchor {
-                continue;
-            }
-            let raw = compare(a_cells, t, b_cells);
-            let r = raw_score(&raw);
-            if r < *best_r {
-                *best_r = r;
-                *best = t;
-                *best_raw = raw;
-            }
+    let coarse = sweep(a, b, refinement_offsets(base, window), (base, score));
+    match refinement_step(window) {
+        1 => coarse,
+        step => sweep(a, b, refinement_offsets(coarse.0, step - 1), coarse),
+    }
+}
+
+/// The first of `best` and `candidates` with the lowest score.
+fn sweep(
+    a: &CellSet,
+    b: &Indexed,
+    candidates: Vec<IVec3>,
+    mut best: (IVec3, usize),
+) -> (IVec3, usize) {
+    for t in candidates {
+        if best.1 == 0 {
+            break;
         }
+        if let Some(score) = b.score_below(a, t, best.1) {
+            best = (t, score);
+        }
+    }
+    best
+}
+
+/// Choose the translation for already-rotated A-cells and compare there.
+fn align(a: &CellSet, b: &Indexed, opts: &AlignOptions) -> (IVec3, RawDiff) {
+    const FFT_LIMIT: usize = 96;
+    let (t, margin) = align::hough_translate(a, &b.cells, opts);
+    let raw = b.compare(a, t);
+    if !opts.fft_fallback || margin >= opts.ambiguous_margin || raw.score() == 0 {
+        return (t, raw);
+    }
+    let better = if let Some(ft) = align::fft_translate(a, &b.cells, FFT_LIMIT) {
+        // Exact FFT fit: keep whichever offset yields fewer residual changes.
+        b.score_below(a, ft, raw.score()).map(|_| ft)
+    } else if let Some((coarse, stride)) =
+        align::fft_translate_downsampled(a, &b.cells, FFT_LIMIT)
+    {
+        // Build too large for the exact grid: align coarsely on a pooled grid,
+        // then refine within ±stride to recover the exact translation.
+        let (refined, score) = refine_offset(a, b, coarse, stride);
+        (score < raw.score()).then_some(refined)
+    } else {
+        None
     };
-
-    sweep(
-        refinement_offsets(base, window),
-        base,
-        &mut best,
-        &mut best_raw,
-        &mut best_r,
-    );
-    if step > 1 {
-        let coarse = best;
-        sweep(
-            refinement_offsets(coarse, step - 1),
-            coarse,
-            &mut best,
-            &mut best_raw,
-            &mut best_r,
-        );
+    match better {
+        Some(t) => (t, b.compare(a, t)),
+        None => (t, raw),
     }
-    (best, best_raw)
 }
 
-fn diff_for_rotation(
-    a: &UniversalSchematic,
-    b_cells: &[Cell],
-    g: &RigidOp,
-    spec: &DiffSpec,
-) -> Diff {
-    let a_cells = cells(a, g, &spec.fingerprint);
-    let (mut t, margin) = crate::diff::align::hough_translate(&a_cells, b_cells, &spec.align);
-    let mut raw = compare(&a_cells, t, b_cells);
-    if spec.align.fft_fallback && margin < spec.align.ambiguous_margin {
-        if let Some(ft) = crate::diff::align::fft_translate(&a_cells, b_cells, 96) {
-            // Exact FFT fit: keep whichever offset yields fewer residual changes.
-            let raw_ft = compare(&a_cells, ft, b_cells);
-            if raw_score(&raw_ft) < raw_score(&raw) {
-                t = ft;
-                raw = raw_ft;
-            }
-        } else if let Some((coarse, stride)) =
-            crate::diff::align::fft_translate_downsampled(&a_cells, b_cells, 96)
-        {
-            // Build too large for the exact grid: align coarsely on a pooled grid,
-            // then refine within ±stride to recover the exact translation.
-            let (refined, raw_r) = refine_offset(&a_cells, b_cells, coarse, stride);
-            if raw_score(&raw_r) < raw_score(&raw) {
-                t = refined;
-                raw = raw_r;
-            }
+/// A diff at a fixed transform, still in cell numbers.
+struct Candidate {
+    rotate: RigidOp,
+    translate: IVec3,
+    a_cells: CellSet,
+    added: Vec<u32>,
+    removed: Vec<u32>,
+    changed: Vec<(u32, u32)>,
+    swapped: Vec<(u32, u32)>,
+    swaps: Vec<(Token, Token)>,
+    matched: usize,
+    distance: u64,
+}
+
+impl Candidate {
+    fn new(
+        a_cells: CellSet,
+        b: &Indexed,
+        tokens: &Tokens,
+        g: &RigidOp,
+        (translate, raw): (IVec3, RawDiff),
+        costs: &CostModel,
+    ) -> Self {
+        let (swaps, changed, swapped) = collapse_swaps(
+            &a_cells,
+            &b.cells,
+            tokens,
+            raw.changed,
+            costs.swap_dominance_pct,
+        );
+        let distance = costs.add as u64 * raw.added.len() as u64
+            + costs.delete as u64 * raw.removed.len() as u64
+            + costs.change as u64 * changed.len() as u64
+            + costs.swap as u64 * swaps.len() as u64;
+        Self {
+            rotate: g.clone(),
+            translate,
+            a_cells,
+            added: raw.added,
+            removed: raw.removed,
+            changed,
+            swapped,
+            swaps,
+            matched: raw.matched,
+            distance,
         }
     }
-    // Reuse the winning offset's comparison — no extra `compare` pass in diff_at.
-    diff_at_raw(raw, &a_cells, b_cells, g, t, spec)
-}
 
-/// Diff A-cells against B-cells at a FIXED translation `t` (no alignment
-/// search). Used by `diff_for_rotation` after choosing `t`, and by
-/// `diff_identity` with `t = (0, 0, 0)`.
-fn diff_at(a_cells: &[Cell], b_cells: &[Cell], g: &RigidOp, t: IVec3, spec: &DiffSpec) -> Diff {
-    let raw = compare(a_cells, t, b_cells);
-    diff_at_raw(raw, a_cells, b_cells, g, t, spec)
-}
-
-/// Like [`diff_at`] but takes a precomputed [`RawDiff`] for `t`, avoiding a
-/// redundant `compare` pass when the caller already has it.
-fn diff_at_raw(
-    raw: RawDiff,
-    a_cells: &[Cell],
-    b_cells: &[Cell],
-    g: &RigidOp,
-    t: IVec3,
-    spec: &DiffSpec,
-) -> Diff {
-    let matched = raw.matched;
-    let mut added = raw.added;
-    let mut removed = raw.removed;
-    let (swaps, mut changed, mut swapped) = collapse_swaps(
-        a_cells,
-        t,
-        b_cells,
-        raw.changed,
-        spec.costs.swap_dominance_pct,
-    );
-    // Canonicalize the per-cell vectors so the whole Diff is deterministic
-    // (positions are unique per vector → this is a total order).
-    added.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-    removed.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-    changed.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-    swapped.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-    let max_cells = a_cells.len().max(b_cells.len()).max(1);
-    let distance = spec.costs.add as u64 * added.len() as u64
-        + spec.costs.delete as u64 * removed.len() as u64
-        + spec.costs.change as u64 * changed.len() as u64
-        + spec.costs.swap as u64 * swaps.len() as u64;
-    // Alignment confidence: every cell that found a counterpart at the chosen
-    // transform counts as aligned (matched + changed + swapped), regardless of
-    // block equivalence. Only added/removed (no counterpart) are unaligned.
-    let support = (matched + changed.len() + swapped.len()) as f32 / max_cells as f32;
-    Diff {
-        transform: Transform {
-            rotate: g.clone(),
-            translate: t,
-        },
-        distance,
-        added,
-        removed,
-        changed,
-        swapped,
-        palette_swaps: swaps,
-        support,
+    /// Materialize the public result, with every cell list sorted by position
+    /// (positions are unique per list, so this is a total order).
+    fn into_diff(self, b: &Indexed) -> Diff {
+        let (a, b, t) = (&self.a_cells, &b.cells, self.translate);
+        let in_a = |c: u32| {
+            let p = a.positions()[c as usize];
+            (p.0 + t.0, p.1 + t.1, p.2 + t.2)
+        };
+        let in_b = |c: u32| b.positions()[c as usize];
+        let singles = |mut cells: Vec<u32>, side: &CellSet, at: &dyn Fn(u32) -> IVec3| {
+            cells.sort_unstable_by_key(|&c| at(c));
+            cells
+                .into_iter()
+                .map(|c| (at(c), side.block(c).clone()))
+                .collect::<Vec<_>>()
+        };
+        let pairs = |mut cells: Vec<(u32, u32)>| {
+            cells.sort_unstable_by_key(|&(_, bc)| in_b(bc));
+            cells
+                .into_iter()
+                .map(|(ac, bc)| (in_b(bc), a.block(ac).clone(), b.block(bc).clone()))
+                .collect::<Vec<_>>()
+        };
+        // Alignment confidence: every cell that found a counterpart at the chosen
+        // transform counts as aligned (matched + changed + swapped), regardless of
+        // block equivalence. Only added/removed (no counterpart) are unaligned.
+        let aligned = self.matched + self.changed.len() + self.swapped.len();
+        let support = aligned as f32 / a.len().max(b.len()).max(1) as f32;
+        Diff {
+            transform: Transform {
+                rotate: self.rotate,
+                translate: t,
+            },
+            distance: self.distance,
+            added: singles(self.added, b, &in_b),
+            removed: singles(self.removed, a, &in_a),
+            changed: pairs(self.changed),
+            swapped: pairs(self.swapped),
+            palette_swaps: self.swaps,
+            support,
+        }
     }
 }
 
 pub fn diff(a: &UniversalSchematic, b: &UniversalSchematic, spec: &DiffSpec) -> Diff {
-    let b_cells = cells(b, &RigidOp::identity(), &spec.fingerprint);
-    let mut best: Option<Diff> = None;
+    let mut tokens = Tokens::default();
+    let identity = RigidOp::identity();
+    let b = Source::new(b, &spec.fingerprint).rotated(&identity, &spec.fingerprint, &mut tokens);
+    let b = Indexed::new(b);
+    let a = Source::new(a, &spec.fingerprint);
+    let mut best: Option<Candidate> = None;
     for g in spec.fingerprint.symmetry.elements() {
-        let d = diff_for_rotation(a, &b_cells, &g, spec);
-        if best
-            .as_ref()
-            .map(|bd| d.distance < bd.distance)
-            .unwrap_or(true)
-        {
-            best = Some(d);
+        let a_cells = a.rotated(&g, &spec.fingerprint, &mut tokens);
+        let aligned = align(&a_cells, &b, &spec.align);
+        let candidate = Candidate::new(a_cells, &b, &tokens, &g, aligned, &spec.costs);
+        if best.as_ref().is_none_or(|b| candidate.distance < b.distance) {
+            let done = candidate.distance == 0;
+            best = Some(candidate);
+            if done {
+                break;
+            }
         }
     }
-    best.unwrap_or_else(|| Diff {
-        transform: Transform {
-            rotate: RigidOp::identity(),
-            translate: (0, 0, 0),
-        },
-        distance: 0,
-        added: Vec::new(),
-        removed: Vec::new(),
-        changed: Vec::new(),
-        swapped: Vec::new(),
-        palette_swaps: Vec::new(),
-        support: 0.0,
-    })
+    best.expect("every symmetry group contains the identity")
+        .into_diff(&b)
 }
 
 /// Diff two schematics that share an absolute coordinate frame: no
@@ -529,9 +421,13 @@ pub fn diff(a: &UniversalSchematic, b: &UniversalSchematic, spec: &DiffSpec) -> 
 /// where both worlds use the same world coordinates).
 pub fn diff_identity(a: &UniversalSchematic, b: &UniversalSchematic, spec: &DiffSpec) -> Diff {
     let id = RigidOp::identity();
-    let a_cells = cells(a, &id, &spec.fingerprint);
-    let b_cells = cells(b, &id, &spec.fingerprint);
-    diff_at(&a_cells, &b_cells, &id, (0, 0, 0), spec)
+    let mut tokens = Tokens::default();
+    let mut cells = |s| Source::new(s, &spec.fingerprint).rotated(&id, &spec.fingerprint, &mut tokens);
+    let a_cells = cells(a);
+    let b_cells = Indexed::new(cells(b));
+    let raw = b_cells.compare(&a_cells, (0, 0, 0));
+    Candidate::new(a_cells, &b_cells, &tokens, &id, ((0, 0, 0), raw), &spec.costs)
+        .into_diff(&b_cells)
 }
 
 impl Diff {
@@ -1206,14 +1102,14 @@ mod tests {
         let a = filled_box((0, 0, 0), (6, 4, 5), "minecraft:stone");
         let b = filled_box((1, 0, 0), (7, 4, 5), "minecraft:stone");
         let g = RigidOp::identity();
-        let a_cells = cells(&a, &g, &spec);
-        let b_cells = cells(&b, &g, &spec);
+        let mut tokens = Tokens::default();
+        let a_cells = Source::new(&a, &spec).rotated(&g, &spec, &mut tokens);
+        let b_cells = Indexed::new(Source::new(&b, &spec).rotated(&g, &spec, &mut tokens));
 
-        let (off, raw) = refine_offset(&a_cells, &b_cells, (0, 0, 0), 12);
+        let (off, score) = refine_offset(&a_cells, &b_cells, (0, 0, 0), 12);
         assert_eq!(off, (1, 0, 0), "exact offset recovered from a strided grid");
         assert_eq!(
-            raw_score(&raw),
-            0,
+            score, 0,
             "the recovered offset aligns the builds perfectly"
         );
     }
