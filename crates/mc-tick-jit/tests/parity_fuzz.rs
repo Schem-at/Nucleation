@@ -381,12 +381,14 @@ fn native_tick_graph_matches_interpreter() {
     sweep(100, Mix::Logic, native_tick_graph);
 }
 
-fn hybrid(b: &Board, sync_every: u64) -> Result<bool, String> {
+type Compile = fn(&Simulation, usize) -> Result<HybridTickGraph, mc_tick_jit::CompileError>;
+
+fn hybrid(b: &Board, compile: Compile) -> Result<bool, String> {
     let Some(mut want) = settled(b) else {
         return Ok(false);
     };
     let mut got = settled(b).expect("settles the same way twice");
-    let Ok(mut engine) = HybridTickGraph::compile(&got, 4096) else {
+    let Ok(mut engine) = compile(&got, 4096) else {
         return Ok(false);
     };
     for (t, presses) in b.script.iter().enumerate() {
@@ -397,14 +399,12 @@ fn hybrid(b: &Board, sync_every: u64) -> Result<bool, String> {
         want.step();
         let outcome = engine.run_sim(&mut got, 1, false);
         let bailed = matches!(outcome, HybridStepOutcome::Bailed(_));
-        if bailed || (t as u64 + 1).is_multiple_of(sync_every) {
-            engine.sync_to_sim(&mut got);
-            if let Some(d) = first_difference(&want, &got, true) {
-                return Err(format!(
-                    "tick {t}{}: {d}",
-                    if bailed { " (bailed)" } else { "" }
-                ));
-            }
+        engine.sync_to_sim(&mut got);
+        if let Some(d) = first_difference(&want, &got, true) {
+            return Err(format!(
+                "tick {t}{}: {d}",
+                if bailed { " (bailed)" } else { "" }
+            ));
         }
         if bailed {
             // The caller carries on in the plain simulation from here.
@@ -473,7 +473,18 @@ fn hybrid_machines_match_interpreter() {
         if shares_a_net(b) {
             Ok(false)
         } else {
-            hybrid(b, 1)
+            hybrid(b, HybridTickGraph::compile)
+        }
+    });
+}
+
+#[test]
+fn native_hybrid_machines_match_interpreter() {
+    sweep(100, Mix::Machines, |b| {
+        if shares_a_net(b) {
+            Ok(false)
+        } else {
+            hybrid(b, HybridTickGraph::compile_native)
         }
     });
 }

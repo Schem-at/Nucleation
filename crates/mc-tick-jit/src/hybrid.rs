@@ -16,10 +16,10 @@
 //!    around other dynamic seeds), and flood-fills any wire network touching
 //!    dynamic seeds/gates so mechanical/observer pockets stay 100% inside
 //!    vanilla `mc-tick`.
-//! 2. **Static Logic Domain (`NativeTickGraph` / Cranelift JIT):** compiles all
+//! 2. **Static Logic Domain ([`TickGraph`], or Cranelift on request):** compiles all
 //!    remaining repeaters, comparators, static ROM containers, torches, lamps,
-//!    levers, buttons, and static wire networks straight to native x86_64/ARM64
-//!    machine code, preserving full solid-block conductivity across the seam
+//!    levers, buttons, and static wire networks into an event-driven gate graph,
+//!    preserving full solid-block conductivity across the seam
 //!    and coupling to the dynamic domain across exact directional/analog seam
 //!    ports:
 //!    - `DynInPort` (Dynamic → Static): flat-indexed O(1) LUT / `VanillaRules`
@@ -46,11 +46,9 @@ use crate::tick_graph::{
 };
 use crate::{CompileError, FxBuildHasher, FxHashMap, FxHashSet};
 
-/// Upper static-node threshold for choosing Cranelift per-gate native JIT over the
-/// L1-I-cache-resident compact [`TickGraph`] engine. Compact circuits (`<= 2048` static
-/// nodes) fit completely inside L1 instruction cache (~100-400 KB) under Cranelift JIT,
-/// while larger circuits (e.g. 74K-83K gate CPUs/computers) run 3-4× faster with zero
-/// compile/lazy-promotion stalls on the compact L1-resident engine.
+/// Largest static circuit that [`NativeTickGraph::compile`] is recommended for: its machine code
+/// still fits the L1 instruction cache. The compact [`TickGraph`] is worth measuring below it
+/// too; it is what [`HybridTickGraph::compile`] uses at every size.
 pub const NATIVE_JIT_NODE_THRESHOLD: usize = 2_048;
 
 #[allow(clippy::large_enum_variant)] // One per engine, never moved around.
@@ -354,8 +352,22 @@ pub struct HybridTickGraph {
 
 impl HybridTickGraph {
     /// Analyze `sim`, partition it automatically into Dynamic Pockets + Static
-    /// Logic Islands, and compile the static islands to Cranelift native code.
-    pub fn compile(sim: &Simulation, max_jit_nodes: usize) -> Result<Self, CompileError> {
+    /// Logic Islands, and compile the static islands to a compact [`TickGraph`].
+    ///
+    /// `_max_jit_nodes` only matters to [`compile_native`](Self::compile_native).
+    pub fn compile(sim: &Simulation, _max_jit_nodes: usize) -> Result<Self, CompileError> {
+        Self::partition(sim, None)
+    }
+
+    /// [`compile`](Self::compile) with the static islands in Cranelift native code.
+    ///
+    /// This takes 12-16x longer to compile and usually runs slower: the compact engine updates
+    /// whole banks of gates with SIMD. Comparator feedback clocks are the measured exception.
+    pub fn compile_native(sim: &Simulation, max_jit_nodes: usize) -> Result<Self, CompileError> {
+        Self::partition(sim, Some(max_jit_nodes))
+    }
+
+    fn partition(sim: &Simulation, native: Option<usize>) -> Result<Self, CompileError> {
         if !sim.is_quiescent() {
             return Err(CompileError::Other(
                 "hybrid JIT requires quiescent snapshot".into(),
@@ -1336,18 +1348,14 @@ impl HybridTickGraph {
         let num_wire_nets = wire_sync.net_offsets.len().saturating_sub(1);
         let wire_power_scratch = vec![0u8; wire_sync.cells.len()];
 
-        // 10. Select optimal static execution backend:
-        //     - Compact circuits (`<= NATIVE_JIT_NODE_THRESHOLD` static nodes) compile to
-        //       L1-I-cache-resident Cranelift native machine code.
-        //     - Large circuits (`> NATIVE_JIT_NODE_THRESHOLD`, e.g. 74K-83K gate CPUs/computers)
-        //       run on the L1-I-cache-resident compact `TickGraph` engine with zero compile stalls.
+        // 10. Build the static execution backend.
         let mut watched_outport_nodes = Vec::new();
         for nid in 0..n_nodes {
             if node_out_offsets[nid] != node_out_offsets[nid + 1] {
                 watched_outport_nodes.push(nid as u32);
             }
         }
-        let mut jit = if n_nodes <= NATIVE_JIT_NODE_THRESHOLD && max_jit_nodes > 0 {
+        let mut jit = if let Some(max_jit_nodes) = native {
             let mut native = NativeTickGraph::compile(graph, max_jit_nodes)?;
             native.set_hybrid_outport_watch(&watched_outport_nodes);
             StaticEngine::Native(native)
@@ -2449,7 +2457,7 @@ mod tests {
         let mut hybrid_sim = make_logic_chain_driving_piston();
 
         let mut hybrid =
-            HybridTickGraph::compile(&hybrid_sim, 4096).expect("compile hybrid partition");
+            HybridTickGraph::compile_native(&hybrid_sim, 4096).expect("compile hybrid partition");
         assert!(
             hybrid.stats().static_nodes >= 1 && hybrid.stats().code_bytes > 0,
             "expected compiled static JIT nodes, got {:?}",
