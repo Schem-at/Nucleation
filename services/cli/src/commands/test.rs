@@ -92,7 +92,7 @@ pub(crate) fn test_main(args: impl Iterator<Item = String>) {
         }
     }
 
-    let files = discover(&options.paths, &options.filter);
+    let files = discover_or_exit(&options.paths, &options.filter);
     let mut rows: Vec<(PathBuf, FileOutcome)> = Vec::new();
     for (root, file) in files {
         rows.push((file.clone(), run_file_caught(&root, &file, &options)));
@@ -119,6 +119,21 @@ pub(crate) fn run_file_caught(root: &Path, file: &Path, options: &Options) -> Fi
             .unwrap_or("the harness panicked");
         FileOutcome::Broken(why.to_string())
     })
+}
+
+/// [`discover`], exiting with status 2 when a path does not exist or nothing
+/// matched. A mistyped path in CI must not read as "0 failures".
+pub(crate) fn discover_or_exit(paths: &[PathBuf], filter: &str) -> Vec<(PathBuf, PathBuf)> {
+    if let Some(missing) = paths.iter().find(|p| !p.exists()) {
+        eprintln!("no such file or directory: {}", missing.display());
+        std::process::exit(2);
+    }
+    let files = discover(paths, filter);
+    if files.is_empty() {
+        eprintln!("no test files matched");
+        std::process::exit(2);
+    }
+    files
 }
 
 /// Walk each path; a directory yields its files recursively (sorted), a file

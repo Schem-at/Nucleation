@@ -249,10 +249,14 @@ fn run_evolve(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     let input_pos = if no_input {
         None
     } else if let Some(p) = input_override {
-        Some(p)
+        // The simulation is indexed from the schematic's minimum corner.
+        Some([p[0] - bb.min.0, p[1] - bb.min.1, p[2] - bb.min.2])
     } else {
         detect_input(&probe_sim)?
     };
+    if input_pos.is_none() && !no_input {
+        eprintln!("warning: no lever or button found, so nothing drives the build; pass --input X,Y,Z, or --no-input if that is intended");
+    }
     let num_uses = uses.unwrap_or_else(|| {
         if preset.eq_ignore_ascii_case("door") {
             2

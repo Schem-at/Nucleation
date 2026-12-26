@@ -307,6 +307,9 @@ fn run_fuzz(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     } else {
         detect_input(&probe_sim)?
     };
+    if input_local.is_none() && !no_input {
+        eprintln!("warning: no lever or button found, so nothing drives the build; pass --input X,Y,Z, or --no-input if that is intended");
+    }
 
     let click_count = uses.unwrap_or_else(|| {
         if preset.eq_ignore_ascii_case("storage") || preset.eq_ignore_ascii_case("items") {
