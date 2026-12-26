@@ -368,9 +368,23 @@ final class SpigotAutoBusWand {
             addPinInternal(p, world, sess, kind, targetBlock.getX(), targetBlock.getY(), targetBlock.getZ());
             float pitch = Math.min(2.0f, 0.8f + idx * 0.06f);
             SpigotPlacementManager.playSound(p, Sound.BLOCK_NOTE_BLOCK_PLING, 0.6f, pitch);
+            String supportHint = "";
+            if (snapUp) {
+                Material clickedMat = clicked.getType();
+                String matKey = clickedMat.getKey().getKey();
+                if (clicked.getBlockData() instanceof org.bukkit.block.data.type.Slab slab
+                        && slab.getType() == org.bukkit.block.data.type.Slab.Type.BOTTOM) {
+                    supportHint = ChatColor.YELLOW + " [⚠ bottom slab cannot hold dust]";
+                } else if (!clickedMat.isOccluding() && (matKey.contains("glass") || matKey.equals("glowstone")
+                        || matKey.equals("sea_lantern") || clicked.getBlockData() instanceof org.bukkit.block.data.type.Slab)) {
+                    supportHint = ChatColor.AQUA + " [" + matKey + " diode]";
+                } else {
+                    supportHint = " [above floor]";
+                }
+            }
             SpigotPlacementManager.sendActionBar(p, color + "⚡ " + prefix + idx + ChatColor.GRAY
                     + " (" + targetBlock.getX() + "," + targetBlock.getY() + "," + targetBlock.getZ() + ")"
-                    + (snapUp ? " [above floor]" : "")
+                    + supportHint
                     + ChatColor.DARK_GRAY + " · " + sess.sources.size() + "S·"
                     + sess.waypoints.size() + "W·" + sess.dests.size() + "D");
         } else {
@@ -933,6 +947,28 @@ final class SpigotAutoBusWand {
         }
         player.spigot().sendMessage(optsRow.create());
 
+        // Row 2b: Floor Painting & Anti-Twist
+        ComponentBuilder smartRow = new ComponentBuilder("  Floor: ").color(ChatColor.DARK_GRAY)
+                .append(SpigotPlacementManager.clickBtn(
+                        "AUTO", "/nuc bus set paintfloor auto",
+                        "Paint floor for wool/concrete/terracotta families",
+                        cfg.paintFloor == null ? ChatColor.AQUA : ChatColor.GRAY))
+                .append(" ").append(SpigotPlacementManager.clickBtn(
+                        "ON", "/nuc bus set paintfloor on",
+                        "Always paint solid floor under routed lanes",
+                        Boolean.TRUE.equals(cfg.paintFloor) ? ChatColor.GREEN : ChatColor.GRAY))
+                .append(" ").append(SpigotPlacementManager.clickBtn(
+                        "OFF", "/nuc bus set paintfloor off",
+                        "Air-only bridging (keep existing floor blocks)",
+                        Boolean.FALSE.equals(cfg.paintFloor) ? ChatColor.RED : ChatColor.GRAY))
+                .append("  Anti-Twist: ").color(ChatColor.DARK_GRAY)
+                .append(SpigotPlacementManager.clickBtn(
+                        cfg.antiTwist ? "ON" : "OFF",
+                        "/nuc bus set antitwist " + (cfg.antiTwist ? "off" : "on"),
+                        "Auto-untwist crossed bus endpoints",
+                        cfg.antiTwist ? ChatColor.GREEN : ChatColor.YELLOW));
+        player.spigot().sendMessage(smartRow.create());
+
         // Row 3: Waypoint list + quick actions
         ChatColor wpCol = colorFor(PinKind.WP);
         ComponentBuilder wpRow = new ComponentBuilder("  Path: ").color(ChatColor.DARK_GRAY);
@@ -1116,7 +1152,7 @@ final class SpigotAutoBusWand {
                 Math.max(world.getMinHeight(), minY - Math.max(4, margin / 2)),
                 minZ - margin,
                 maxX + margin,
-                Math.min(world.getMaxHeight() - 1, maxY + Math.max(6, margin)),
+                Math.min(world.getMaxHeight() - 1, maxY + Math.max(8, margin)),
                 maxZ + margin
         );
 
@@ -1143,6 +1179,17 @@ final class SpigotAutoBusWand {
                         : NucleationCoreBridge.nativeRouteBus(obstaclesBytes, srcPins, dstPins, optsJson);
                 NucleationBlockGrid delta = NucleationBlockGrid.decode(outBytes);
                 NucleationCoreUi.AutoBusReport report = parseRouteReport(delta.metaJson(), bits, equalize);
+                boolean twisted = false;
+                boolean untwisted = false;
+                try {
+                    if (NucleationCoreUi.parseJson(delta.metaJson()) instanceof Map<?, ?> mm) {
+                        twisted = Boolean.TRUE.equals(mm.get("twisted"));
+                        untwisted = Boolean.TRUE.equals(mm.get("untwisted"));
+                    }
+                } catch (IllegalArgumentException ignored) {
+                }
+                final boolean wasTwisted = twisted;
+                final boolean wasUntwisted = untwisted;
 
                 SpigotPlacementManager.runOnMain(() -> {
                     if (!player.isOnline()) return;
@@ -1169,6 +1216,18 @@ final class SpigotAutoBusWand {
                                 (report.failedBits() == 0 ? ChatColor.GREEN : ChatColor.YELLOW) + report.actionBar());
                         for (String line : report.chatLines()) {
                             player.sendMessage(ChatColor.GRAY + formatFriendlyRouteError(line));
+                        }
+                        if (wasTwisted && !wasUntwisted) {
+                            player.spigot().sendMessage(new ComponentBuilder("  ⚠ Bus pins appear crossed — ")
+                                    .color(ChatColor.YELLOW)
+                                    .append(SpigotPlacementManager.clickBtn("⇄ Swap D", "/nuc route swap",
+                                            "Reverse destination order to untwist", ChatColor.GOLD))
+                                    .append(" ")
+                                    .append(SpigotPlacementManager.clickBtn("Anti-Twist ON", "/nuc bus set antitwist on",
+                                            "Auto-align crossed bus lanes", ChatColor.AQUA))
+                                    .create());
+                        } else if (wasUntwisted) {
+                            player.sendMessage(ChatColor.AQUA + "  ✓ Auto-untwisted crossed destination pins for flat routing.");
                         }
                         SpigotPlacementManager.sendConfirmBar(
                                 player,
@@ -1268,12 +1327,13 @@ final class SpigotAutoBusWand {
             return List.of("add", "pop", "clear", "list");
         }
         if (args.length == 3 && "set".equals(sub)) {
-            return List.of("block", "equalize", "margin", "refresh", "staircap");
+            return List.of("block", "equalize", "margin", "refresh", "staircap", "paintfloor", "antitwist");
         }
         if (args.length == 4 && "set".equals(sub)) {
             return switch (args[2].toLowerCase(Locale.ROOT)) {
                 case "block", "support", "supportblock" -> BusSettings.BLOCK_PRESETS;
-                case "equalize", "eq" -> List.of("on", "off");
+                case "equalize", "eq", "antitwist", "anti_twist", "twist" -> List.of("on", "off");
+                case "paintfloor", "paint_floor", "floor" -> List.of("auto", "on", "off");
                 case "margin" -> List.of("4", "8", "12", "16", "24");
                 case "refresh" -> List.of("8", "11", "13", "14");
                 case "staircap", "stairs" -> List.of("2", "4", "6", "8");

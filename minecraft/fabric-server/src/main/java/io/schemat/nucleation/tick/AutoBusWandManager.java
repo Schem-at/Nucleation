@@ -425,6 +425,24 @@ public final class AutoBusWandManager {
         }
         player.sendSystemMessage(refStairRow);
 
+        // Row 3b: Floor Painting & Anti-Twist
+        MutableComponent smartRow = Component.literal("  Floor: ").withStyle(ChatFormatting.GRAY)
+                .append(NucleationUi.pill("AUTO", "/nuc bus set paintfloor auto", "Paint floor for wool/concrete/terracotta",
+                        cfg.paintFloor == null ? ChatFormatting.AQUA : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("ON", "/nuc bus set paintfloor on", "Always paint solid floor under routed lanes",
+                        Boolean.TRUE.equals(cfg.paintFloor) ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set paintfloor off", "Air-only bridging (keep existing floor blocks)",
+                        Boolean.FALSE.equals(cfg.paintFloor) ? ChatFormatting.RED : ChatFormatting.DARK_GRAY))
+                .append(Component.literal("  |  Anti-Twist: ").withStyle(ChatFormatting.GRAY))
+                .append(NucleationUi.pill("ON", "/nuc bus set antitwist on", "Auto-untwist crossed bus endpoints",
+                        cfg.antiTwist ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set antitwist off", "Preserve exact S→D pairing (3D crossovers)",
+                        !cfg.antiTwist ? ChatFormatting.RED : ChatFormatting.DARK_GRAY));
+        player.sendSystemMessage(smartRow);
+
         // Row 4: Waypoints + actions
         MutableComponent wpRow = Component.literal("  Waypoints: ").withStyle(ChatFormatting.GRAY)
                 .append(formatWaypointChain(wps));
@@ -547,6 +565,25 @@ public final class AutoBusWandManager {
         float pitch = 0.9f + Math.min(idx, 12) * 0.06f;
         level.playSound(null, pos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, pitch);
         NucleationHudManager.refreshWandToolbar(player);
+
+        // Immediate support hint when pinning above a non-sturdy or transparent block.
+        BlockState atState = level.getBlockState(pos);
+        if (atState.isAir()) {
+            BlockPos belowPos = pos.below();
+            BlockState belowState = level.getBlockState(belowPos);
+            if (!belowState.isAir()) {
+                boolean sturdyTop = belowState.isFaceSturdy(level, belowPos, Direction.UP);
+                if (!sturdyTop) {
+                    String blkName = BuiltInRegistries.BLOCK.getKey(belowState.getBlock()).getPath();
+                    showMiniToast(player, HudKit.AMBER, NucleationHudAssets.ICON_WARN,
+                            prefix + idx + " on " + blkName + " (not sturdy for dust)");
+                } else if (!belowState.isRedstoneConductor(level, belowPos)) {
+                    String blkName = BuiltInRegistries.BLOCK.getKey(belowState.getBlock()).getPath();
+                    showMiniToast(player, isSource ? SRC_COLOR_RGB : DST_COLOR_RGB, NucleationHudAssets.ICON_BOLT,
+                            prefix + idx + " on " + blkName + " (uphill diode)");
+                }
+            }
+        }
     }
 
     private static void autoScanAndAdd(

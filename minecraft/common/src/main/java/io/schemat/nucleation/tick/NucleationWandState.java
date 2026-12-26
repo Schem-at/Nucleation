@@ -188,6 +188,10 @@ public final class NucleationWandState {
         public int margin = DEFAULT_MARGIN;
         public int refresh = DEFAULT_REFRESH;
         public int stairCap = DEFAULT_STAIR_CAP;
+        /** {@code null} = auto (paints floor for wool/concrete/terracotta families), {@code true} = always paint solid floor, {@code false} = air-only bridging. */
+        public Boolean paintFloor = null;
+        /** Auto-reverse destination pins when bus ribbon is crossed/twisted. */
+        public boolean antiTwist = false;
 
         public BusSettings() {}
 
@@ -206,6 +210,8 @@ public final class NucleationWandState {
             copy.margin = this.margin;
             copy.refresh = this.refresh;
             copy.stairCap = this.stairCap;
+            copy.paintFloor = this.paintFloor;
+            copy.antiTwist = this.antiTwist;
             return copy;
         }
 
@@ -215,6 +221,13 @@ public final class NucleationWandState {
             this.margin = DEFAULT_MARGIN;
             this.refresh = DEFAULT_REFRESH;
             this.stairCap = DEFAULT_STAIR_CAP;
+            this.paintFloor = null;
+            this.antiTwist = false;
+        }
+
+        public String paintFloorLabel() {
+            if (paintFloor == null) return "AUTO";
+            return paintFloor ? "ON" : "OFF";
         }
 
         public String shortBlockLabel() {
@@ -323,6 +336,18 @@ public final class NucleationWandState {
                     this.stairCap = clamp(parsed, MIN_STAIR_CAP, MAX_STAIR_CAP);
                     yield formatIntUpdate("Stair cap", this.stairCap, parsed, MIN_STAIR_CAP, MAX_STAIR_CAP);
                 }
+                case "paintfloor", "paint_floor", "paint-floor", "floor" -> {
+                    if (normVal.equalsIgnoreCase("auto") || normVal.equalsIgnoreCase("default")) {
+                        this.paintFloor = null;
+                        yield "Floor painting set to auto (paints for wool/concrete/terracotta)";
+                    }
+                    this.paintFloor = parseBooleanOption(normVal);
+                    yield "Floor painting set to " + (this.paintFloor ? "on" : "off");
+                }
+                case "antitwist", "anti_twist", "anti-twist", "twist" -> {
+                    this.antiTwist = parseBooleanOption(normVal);
+                    yield "Anti-twist set to " + (this.antiTwist ? "on" : "off");
+                }
                 default -> throw new IllegalArgumentException(
                         "Unknown bus option '" + key.trim() + "'. " + validOptionsHint()
                 );
@@ -331,7 +356,8 @@ public final class NucleationWandState {
 
         /**
          * Serializes routing options matching {@code crates/mc-tick-jni/src/core_jni.rs}.
-         * Omits {@code waypoints} when null or empty.
+         * Omits {@code waypoints} when null or empty, and omits optional overrides
+         * ({@code paintFloor}, {@code antiTwist}) when left at their defaults.
          */
         public String toRouteOptsJson(String prefix, List<int[]> waypoints) {
             String safePrefix = (prefix == null || prefix.isBlank()) ? "bus" : prefix.trim();
@@ -340,13 +366,19 @@ public final class NucleationWandState {
             int safeRefresh = clamp(refresh, MIN_REFRESH, MAX_REFRESH);
             int safeStairCap = clamp(stairCap, MIN_STAIR_CAP, MAX_STAIR_CAP);
 
-            StringBuilder sb = new StringBuilder(160);
+            StringBuilder sb = new StringBuilder(192);
             sb.append("{\"equalize\":").append(equalize)
                     .append(",\"margin\":").append(safeMargin)
                     .append(",\"refresh\":").append(safeRefresh)
                     .append(",\"stairCap\":").append(safeStairCap)
                     .append(",\"prefix\":\"").append(escapeJson(safePrefix)).append('"')
                     .append(",\"supportBlock\":\"").append(escapeJson(safeSupport)).append('"');
+            if (paintFloor != null) {
+                sb.append(",\"paintFloor\":").append(paintFloor);
+            }
+            if (antiTwist) {
+                sb.append(",\"antiTwist\":true");
+            }
 
             if (waypoints != null && !waypoints.isEmpty()) {
                 boolean wroteAny = false;
@@ -402,12 +434,14 @@ public final class NucleationWandState {
                     && margin == other.margin
                     && refresh == other.refresh
                     && stairCap == other.stairCap
+                    && antiTwist == other.antiTwist
+                    && java.util.Objects.equals(paintFloor, other.paintFloor)
                     && java.util.Objects.equals(supportBlock, other.supportBlock);
         }
 
         @Override
         public int hashCode() {
-            return java.util.Objects.hash(supportBlock, equalize, margin, refresh, stairCap);
+            return java.util.Objects.hash(supportBlock, equalize, margin, refresh, stairCap, paintFloor, antiTwist);
         }
 
         @Override
@@ -416,7 +450,9 @@ public final class NucleationWandState {
                     + "', equalize=" + equalize
                     + ", margin=" + margin
                     + ", refresh=" + refresh
-                    + ", stairCap=" + stairCap + '}';
+                    + ", stairCap=" + stairCap
+                    + ", paintFloor=" + paintFloor
+                    + ", antiTwist=" + antiTwist + '}';
         }
 
         private static String validOptionsHint() {
@@ -424,7 +460,8 @@ public final class NucleationWandState {
                     + ", rainbow, or <block_id>), equalize (on|off), margin ("
                     + MIN_MARGIN + ".." + MAX_MARGIN + "), refresh ("
                     + MIN_REFRESH + ".." + MAX_REFRESH + "), stairCap ("
-                    + MIN_STAIR_CAP + ".." + MAX_STAIR_CAP + ").";
+                    + MIN_STAIR_CAP + ".." + MAX_STAIR_CAP
+                    + "), paintFloor (auto|on|off), antiTwist (on|off).";
         }
 
         private static boolean isPerLaneFamily(String value) {

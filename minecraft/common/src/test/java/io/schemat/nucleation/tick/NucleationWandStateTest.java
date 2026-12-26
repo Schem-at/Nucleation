@@ -168,6 +168,21 @@ public final class NucleationWandStateTest {
         s.setOption("stairCap", "50");
         assertEquals(12, s.stairCap, "stairCap max clamp");
 
+        assertEquals(null, s.paintFloor, "default paintFloor auto");
+        assertEquals("AUTO", s.paintFloorLabel(), "default paintFloorLabel");
+        assertTrue(s.setOption("paintfloor", "on").contains("on"), "paintFloor on");
+        assertEquals(Boolean.TRUE, s.paintFloor, "paintFloor true");
+        s.setOption("floor", "off");
+        assertEquals(Boolean.FALSE, s.paintFloor, "paintFloor false");
+        s.setOption("paint_floor", "auto");
+        assertEquals(null, s.paintFloor, "paintFloor auto");
+
+        assertEquals(false, s.antiTwist, "default antiTwist");
+        assertTrue(s.setOption("antitwist", "on").contains("on"), "antiTwist on");
+        assertEquals(true, s.antiTwist, "antiTwist true");
+        s.setOption("twist", "off");
+        assertEquals(false, s.antiTwist, "antiTwist false");
+
         assertThrows(() -> s.setOption("bogus", "1"), "unknown key");
         assertThrows(() -> s.setOption("", "1"), "blank key");
         assertThrows(() -> s.setOption("block", "bad block!"), "invalid block id");
@@ -198,12 +213,16 @@ public final class NucleationWandStateTest {
         s.supportBlock = "wool";
         s.equalize = false;
         s.margin = 99;
+        s.paintFloor = Boolean.TRUE;
+        s.antiTwist = true;
         String withWp = s.toRouteOptsJson("alu\"1", List.of(new int[]{1, 64, -2}, new int[]{10, 66, 3}));
         Map<?, ?> parsed = (Map<?, ?>) NucleationCoreUi.parseJson(withWp);
         assertEquals(Boolean.FALSE, parsed.get("equalize"), "equalize");
         assertEquals(32L, parsed.get("margin"), "margin clamped in json");
         assertEquals("alu\"1", parsed.get("prefix"), "escaped prefix");
         assertEquals("wool", parsed.get("supportBlock"), "supportBlock");
+        assertEquals(Boolean.TRUE, parsed.get("paintFloor"), "paintFloor");
+        assertEquals(Boolean.TRUE, parsed.get("antiTwist"), "antiTwist");
         List<?> wps = (List<?>) parsed.get("waypoints");
         assertEquals(2, wps.size(), "waypoint count");
         assertEquals(List.of(1L, 64L, -2L), wps.get(0), "wp 0");
