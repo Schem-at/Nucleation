@@ -153,6 +153,6 @@ pub use insign_io::{
 };
 #[cfg(feature = "mc-tick")]
 pub use selftest::{
-    bench_circuit, run_suite, run_test, BenchOptions, BenchReport, StepReport, SuiteReport,
-    TestReport,
+    bench_circuit, run_step, run_suite, run_test, BenchOptions, BenchReport, Quartiles,
+    StepReport, SuiteReport, TestReport,
 };

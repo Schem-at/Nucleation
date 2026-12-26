@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 /// What one step did.
 #[derive(Debug, Clone, Serialize)]
 pub struct StepReport {
+    /// The step's own name, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Ticks from the stimulus to the last output change.
     pub settle_ticks: u32,
     /// Ticks simulated.
@@ -41,9 +44,13 @@ impl TestReport {
     /// Every failure, prefixed with the step it happened in.
     pub fn failures(&self) -> Vec<String> {
         let label = |(i, step): (usize, &StepReport)| {
+            let at = match &step.note {
+                Some(note) => format!("{note} (step {i})"),
+                None => format!("step {i}"),
+            };
             step.failures
                 .iter()
-                .map(|f| format!("step {i}: {f}"))
+                .map(|f| format!("{at}: {f}"))
                 .collect::<Vec<_>>()
         };
         self.steps.iter().enumerate().flat_map(label).collect()
@@ -61,6 +68,7 @@ impl SuiteReport {
     /// Report for a circuit that failed before any test could run.
     pub fn unrunnable(circuit: &str, error: String) -> Self {
         let step = StepReport {
+            note: None,
             settle_ticks: 0,
             ticks: 0,
             skew: 0,
@@ -121,8 +129,12 @@ fn pulse_levels(step: &TestStep, level: bool) -> PortValues {
         .collect()
 }
 
-/// Apply one step to the running world and check every claim it makes.
-fn run_step(executor: &mut BackendCircuitExecutor, step: &TestStep) -> Result<StepReport, String> {
+/// Apply one step to the running world, without resetting it, and check every
+/// claim it makes.
+pub fn run_step(
+    executor: &mut BackendCircuitExecutor,
+    step: &TestStep,
+) -> Result<StepReport, String> {
     let index = |name: &String| {
         executor
             .outputs()
@@ -236,6 +248,7 @@ fn run_step(executor: &mut BackendCircuitExecutor, step: &TestStep) -> Result<St
     }
 
     Ok(StepReport {
+        note: step.note.clone(),
         settle_ticks: trace.settle_ticks,
         ticks: trace.ticks,
         skew: trace.timing.values().map(|t| t.skew).max().unwrap_or(0),
@@ -289,7 +302,7 @@ pub fn run_suite(circuit: &InsignCircuit) -> Result<SuiteReport, String> {
 /// How long to measure.
 #[derive(Debug, Clone)]
 pub struct BenchOptions {
-    /// Timed samples; the report uses their median.
+    /// Timed samples; the report gives their median and quartiles.
     pub samples: usize,
     /// Minimum measured time per sample. Short horizons repeat until reached.
     pub min_sample: Duration,
@@ -298,9 +311,42 @@ pub struct BenchOptions {
 impl Default for BenchOptions {
     fn default() -> Self {
         BenchOptions {
-            samples: 7,
-            min_sample: Duration::from_millis(60),
+            samples: 11,
+            min_sample: Duration::from_millis(40),
         }
+    }
+}
+
+/// Quartiles of repeated measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Quartiles {
+    pub q1: f64,
+    pub median: f64,
+    pub q3: f64,
+}
+
+impl Quartiles {
+    /// Linear interpolation between ranks. `None` for an empty list.
+    pub fn of(values: &[f64]) -> Option<Self> {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let last = sorted.len().checked_sub(1)?;
+        let at = |fraction: f64| {
+            let rank = fraction * last as f64;
+            let (low, high) = (sorted[rank.floor() as usize], sorted[rank.ceil() as usize]);
+            low + (high - low) * rank.fract()
+        };
+        Some(Quartiles {
+            q1: at(0.25),
+            median: at(0.5),
+            q3: at(0.75),
+        })
+    }
+
+    /// Interquartile range as a share of the median: the spread of the middle
+    /// half of the samples, which a single disturbed sample cannot move.
+    pub fn relative_iqr(&self) -> f64 {
+        (self.q3 - self.q1) / self.median
     }
 }
 
@@ -312,12 +358,14 @@ pub struct BenchReport {
     pub blocks: usize,
     /// Build the simulation from the parsed schematic.
     pub load_ms: f64,
-    /// Simulated game ticks per wall second (median sample).
-    pub ticks_per_sec: f64,
-    /// Relative spread of the samples: (max - min) / median.
-    pub spread: f64,
+    /// Timed samples behind each rate.
+    pub samples: usize,
+    /// Simulated game ticks per wall second.
+    pub ticks_per_sec: Quartiles,
+    /// `ticks_per_sec` interquartile range over its median.
+    pub iqr: f64,
     /// Typed calls per second, when the load is made of calls.
-    pub calls_per_sec: Option<f64>,
+    pub calls_per_sec: Option<Quartiles>,
     /// Wall latency of one typed call: drive, settle, read.
     pub call_us_p50: Option<f64>,
     pub call_us_p95: Option<f64>,
@@ -381,15 +429,6 @@ fn call(
         executor.settle(left);
     }
     executor.read_outputs()
-}
-
-fn median(sorted: &[f64]) -> f64 {
-    sorted[sorted.len() / 2]
-}
-
-fn sorted(mut values: Vec<f64>) -> Vec<f64> {
-    values.sort_by(f64::total_cmp);
-    values
 }
 
 /// Measure the load the circuit declares in `bench.*`.
@@ -483,9 +522,8 @@ pub fn bench_circuit(
         }
     }
 
-    let rates = sorted(rates);
-    let latencies = sorted(latencies);
-    let ticks_per_sec = median(&rates);
+    latencies.sort_by(f64::total_cmp);
+    let ticks_per_sec = Quartiles::of(&rates).ok_or("no samples")?;
     let air = |name: &str| crate::universal_schematic::is_air(name);
     Ok(BenchReport {
         circuit: circuit.name().to_string(),
@@ -496,11 +534,29 @@ pub fn bench_circuit(
             .filter(|(_, b)| !air(&b.name))
             .count(),
         load_ms,
+        samples,
         ticks_per_sec,
-        spread: (rates[rates.len() - 1] - rates[0]) / ticks_per_sec,
-        calls_per_sec: (!calls_per_sec.is_empty()).then(|| median(&sorted(calls_per_sec))),
-        call_us_p50: (!latencies.is_empty()).then(|| median(&latencies)),
+        iqr: ticks_per_sec.relative_iqr(),
+        calls_per_sec: Quartiles::of(&calls_per_sec),
+        call_us_p50: latencies.get(latencies.len() / 2).copied(),
         call_us_p95: latencies.get(latencies.len() * 95 / 100).copied(),
         settle_ticks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quartiles_interpolate_and_ignore_an_outlier() {
+        let q = Quartiles::of(&[5.0, 1.0, 3.0, 2.0, 4.0]).unwrap();
+        assert_eq!((q.q1, q.median, q.q3), (2.0, 3.0, 4.0));
+        let even = Quartiles::of(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        assert_eq!((even.q1, even.median, even.q3), (1.75, 2.5, 3.25));
+        // One stalled sample leaves the middle half alone.
+        let stalled = Quartiles::of(&[1.0, 100.0, 100.0, 100.0, 100.0]).unwrap();
+        assert_eq!(stalled.relative_iqr(), 0.0);
+        assert_eq!(Quartiles::of(&[]), None);
+    }
 }
