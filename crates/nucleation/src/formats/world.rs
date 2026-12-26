@@ -13,7 +13,8 @@ use flate2::Compression;
 use quartz_nbt::io::Flavor;
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -782,75 +783,26 @@ pub fn to_world(
         .as_millis() as i64;
     files.insert("session.lock".to_string(), timestamp.to_be_bytes().to_vec());
 
-    // Collect all blocks from all regions
-    let all_regions = schematic.get_all_regions();
+    // Keyed by (chunk_x, chunk_z), in order, so equal input gives equal files.
+    let mut chunk_columns = collect_sections(schematic, opts.offset);
+    let mut chunk_block_entities: BTreeMap<(i32, i32), Vec<BlockEntity>> = BTreeMap::new();
+    let mut chunk_entities: BTreeMap<(i32, i32), Vec<crate::entity::Entity>> = BTreeMap::new();
 
-    // Group blocks into chunk columns, then into sections
-    // Key: (chunk_x, chunk_z) -> Key: section_y -> blocks
-    let mut chunk_columns: HashMap<(i32, i32), HashMap<i8, SectionBuilder>> = HashMap::new();
-    let mut chunk_block_entities: HashMap<(i32, i32), Vec<BlockEntity>> = HashMap::new();
-
-    for region in all_regions.values() {
-        let bb = region.get_bounding_box();
-        let (min_x, min_y, min_z) = bb.min;
-        let (max_x, max_y, max_z) = bb.max;
-
-        for y in min_y..=max_y {
-            for z in min_z..=max_z {
-                for x in min_x..=max_x {
-                    if let Some(block) = region.get_block(x, y, z) {
-                        if is_air(&block.name) {
-                            continue;
-                        }
-
-                        let world_x = x + opts.offset.0;
-                        let world_y = y + opts.offset.1;
-                        let world_z = z + opts.offset.2;
-
-                        let chunk_x = floor_div(world_x, 16);
-                        let chunk_z = floor_div(world_z, 16);
-                        let section_y = floor_div(world_y, 16) as i8;
-
-                        let local_x = floor_mod(world_x, 16);
-                        let local_y = floor_mod(world_y, 16);
-                        let local_z = floor_mod(world_z, 16);
-
-                        let section = chunk_columns
-                            .entry((chunk_x, chunk_z))
-                            .or_default()
-                            .entry(section_y)
-                            .or_insert_with(|| SectionBuilder::new(section_y));
-
-                        let idx = (local_y * 16 * 16 + local_z * 16 + local_x) as usize;
-                        section.set_block(idx, block);
-                    }
-                }
-            }
-        }
-
-        // Collect block entities
+    for region in schematic.regions_by_name() {
         for (pos, be) in region.block_entities.iter() {
             let world_x = pos.0 + opts.offset.0;
             let world_y = pos.1 + opts.offset.1;
             let world_z = pos.2 + opts.offset.2;
 
-            let chunk_x = floor_div(world_x, 16);
-            let chunk_z = floor_div(world_z, 16);
-
             let mut be_copy = be.clone();
             be_copy.position = (world_x, world_y, world_z);
 
             chunk_block_entities
-                .entry((chunk_x, chunk_z))
+                .entry((floor_div(world_x, 16), floor_div(world_z, 16)))
                 .or_default()
                 .push(be_copy);
         }
-    }
 
-    // Collect entities and group by chunk
-    let mut chunk_entities: HashMap<(i32, i32), Vec<crate::entity::Entity>> = HashMap::new();
-
-    for region in all_regions.values() {
         for entity in &region.entities {
             let world_x = entity.position.0 + opts.offset.0 as f64;
             let world_y = entity.position.1 + opts.offset.1 as f64;
@@ -869,72 +821,51 @@ pub fn to_world(
         }
     }
 
-    // Build ChunkData for each chunk column and group by region file
-    let mut region_chunks: HashMap<(i32, i32), Vec<ChunkData>> = HashMap::new();
+    // Build ChunkData for each chunk column, in its slot of its region file
+    let mut region_files: BTreeMap<(i32, i32), Vec<Option<ChunkData>>> = BTreeMap::new();
 
-    for ((chunk_x, chunk_z), sections_map) in &chunk_columns {
-        let mut sections: Vec<ChunkSection> = sections_map
-            .values()
-            .map(|builder| builder.build())
-            .collect();
+    for (&(chunk_x, chunk_z), sections) in &mut chunk_columns {
+        let mut sections = std::mem::take(sections);
         sections.sort_by_key(|s| s.y);
 
         // World-default biome for freshly built sections (none carry biome data).
         for section in &mut sections {
-            if section.biomes.is_none() {
-                section.biomes = Some(crate::formats::anvil::single_biome_compound(&opts.biome));
-            }
+            section.biomes = Some(crate::formats::anvil::single_biome_compound(&opts.biome));
         }
 
         let block_entities = chunk_block_entities
-            .remove(&(*chunk_x, *chunk_z))
+            .remove(&(chunk_x, chunk_z))
             .unwrap_or_default();
 
-        let chunk = ChunkData {
-            x: *chunk_x,
-            z: *chunk_z,
+        let slots = region_files
+            .entry((floor_div(chunk_x, 32), floor_div(chunk_z, 32)))
+            .or_insert_with(|| (0..1024).map(|_| None).collect());
+        slots[(floor_mod(chunk_x, 32) + floor_mod(chunk_z, 32) * 32) as usize] = Some(ChunkData {
+            x: chunk_x,
+            z: chunk_z,
             data_version: opts.data_version,
             status: "minecraft:full".to_string(),
             sections,
             block_entities,
             entities: Vec::new(),
             y_pos: -4,
-        };
-
-        let region_x = floor_div(*chunk_x, 32);
-        let region_z = floor_div(*chunk_z, 32);
-
-        region_chunks
-            .entry((region_x, region_z))
-            .or_default()
-            .push(chunk);
+        });
     }
 
     // Write each block region as an MCA file
-    for ((rx, rz), chunks) in &region_chunks {
-        let mut mca_chunks: Vec<Option<ChunkData>> = (0..1024).map(|_| None).collect();
-
-        for chunk in chunks {
-            let local_x = floor_mod(chunk.x, 32) as u32;
-            let local_z = floor_mod(chunk.z, 32) as u32;
-            let index = (local_x + local_z * 32) as usize;
-            mca_chunks[index] = Some(chunk.clone());
-        }
-
+    for ((region_x, region_z), chunks) in region_files {
         let mca = McaFile {
-            chunks: mca_chunks,
-            region_x: *rx,
-            region_z: *rz,
+            chunks,
+            region_x,
+            region_z,
         };
-
-        let mca_bytes = mca.to_bytes()?;
-        let path = format!("region/r.{}.{}.mca", rx, rz);
-        files.insert(path, mca_bytes);
+        let path = format!("region/r.{region_x}.{region_z}.mca");
+        files.insert(path, mca.to_bytes()?);
     }
 
     // Write entity region files (1.17+ format)
     if !chunk_entities.is_empty() {
-        let mut entity_region_chunks: HashMap<(i32, i32), Vec<EntityChunkData>> = HashMap::new();
+        let mut entity_region_chunks: BTreeMap<(i32, i32), Vec<EntityChunkData>> = BTreeMap::new();
 
         for ((chunk_x, chunk_z), entities) in chunk_entities {
             let region_x = floor_div(chunk_x, 32);
@@ -980,60 +911,87 @@ pub fn save_world(
     Ok(())
 }
 
-// ─── Section Builder ────────────────────────────────────────────────────────
+// ─── Sections ────────────────────────────────────────────────────────
 
-struct SectionBuilder {
-    y: i8,
-    palette: Vec<BlockState>,
-    palette_map: HashMap<String, u16>,
-    block_states: Vec<u16>,
-}
+/// The non-air blocks of `schematic`, moved by `offset`, as chunk sections
+/// grouped by chunk column. Where blocks of several regions overlap, the one
+/// of the first region wins (default region, then by name). A region's air
+/// never hides another region's block here, unlike in
+/// [`UniversalSchematic::get_block`].
+fn collect_sections(
+    schematic: &UniversalSchematic,
+    offset: (i32, i32, i32),
+) -> BTreeMap<(i32, i32), Vec<ChunkSection>> {
+    let cells = schematic.state_cells();
 
-impl SectionBuilder {
-    fn new(y: i8) -> Self {
-        let air = BlockState::new("minecraft:air".to_string());
-        let mut palette_map = HashMap::new();
-        palette_map.insert(Self::block_key(&air), 0);
-        SectionBuilder {
-            y,
-            palette: vec![air],
-            palette_map,
-            block_states: vec![0; 4096],
-        }
+    // Per state: None for air, else the first state equal to it whatever the
+    // order of its properties. Sections number their palettes by that.
+    let mut by_sorted_properties: FxHashMap<BlockState, u32> = FxHashMap::default();
+    let canonical: Vec<Option<u32>> = (0u32..)
+        .zip(&cells.states)
+        .map(|(id, state)| {
+            if is_air(&state.name) {
+                return None;
+            }
+            let mut sorted = BlockState::clone(state);
+            sorted.properties.sort_unstable();
+            Some(*by_sorted_properties.entry(sorted).or_insert(id))
+        })
+        .collect();
+
+    struct Builder {
+        column: (i32, i32),
+        section: ChunkSection,
+        palette_ids: FxHashMap<u32, u16>,
     }
-
-    fn block_key(block: &BlockState) -> String {
-        if block.properties.is_empty() {
-            block.name.to_string()
-        } else {
-            let mut props: Vec<_> = block.properties.iter().collect();
-            props.sort_by_key(|(k, _)| (*k).clone());
-            let prop_str: Vec<String> = props.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-            format!("{}[{}]", block.name, prop_str.join(","))
-        }
-    }
-
-    fn set_block(&mut self, idx: usize, block: &BlockState) {
-        let key = Self::block_key(block);
-        let palette_idx = if let Some(&idx) = self.palette_map.get(&key) {
-            idx
-        } else {
-            let idx = self.palette.len() as u16;
-            self.palette.push(block.clone());
-            self.palette_map.insert(key, idx);
-            idx
+    let mut builders: Vec<Builder> = Vec::new();
+    let mut builder_ids: FxHashMap<(i32, i8, i32), usize> = FxHashMap::default();
+    // Cells come in rows: neighbors mostly share a section and a state.
+    let mut last_section = ((0, 0, 0), usize::MAX);
+    cells.for_each(|(x, y, z), id| {
+        let Some(state) = canonical[id as usize] else {
+            return;
         };
-        self.block_states[idx] = palette_idx;
-    }
-
-    fn build(&self) -> ChunkSection {
-        ChunkSection {
-            y: self.y,
-            palette: self.palette.clone(),
-            block_states: self.block_states.clone(),
-            biomes: None,
+        let (x, y, z) = (x + offset.0, y + offset.1, z + offset.2);
+        let key = (floor_div(x, 16), floor_div(y, 16) as i8, floor_div(z, 16));
+        if last_section.0 != key || last_section.1 == usize::MAX {
+            let builder = *builder_ids.entry(key).or_insert_with(|| {
+                builders.push(Builder {
+                    column: (key.0, key.2),
+                    section: ChunkSection {
+                        y: key.1,
+                        palette: vec![BlockState::new("minecraft:air")],
+                        block_states: vec![0; 4096],
+                        biomes: None,
+                    },
+                    palette_ids: FxHashMap::default(),
+                });
+                builders.len() - 1
+            });
+            last_section = (key, builder);
         }
+        let Builder {
+            section,
+            palette_ids,
+            ..
+        } = &mut builders[last_section.1];
+        let cell = (floor_mod(y, 16) * 256 + floor_mod(z, 16) * 16 + floor_mod(x, 16)) as usize;
+        if section.block_states[cell] == 0 {
+            section.block_states[cell] = *palette_ids.entry(state).or_insert_with(|| {
+                section.palette.push(cells.states[state as usize].clone());
+                (section.palette.len() - 1) as u16
+            });
+        }
+    });
+
+    let mut columns: BTreeMap<(i32, i32), Vec<ChunkSection>> = BTreeMap::new();
+    for builder in builders {
+        columns
+            .entry(builder.column)
+            .or_default()
+            .push(builder.section);
     }
+    columns
 }
 
 // ─── level.dat Generation ───────────────────────────────────────────────────
@@ -1270,6 +1228,51 @@ mod tests {
         assert_eq!(opts.game_mode, 0);
         // Defaults for unspecified fields
         assert!(opts.void_world);
+    }
+
+    #[test]
+    fn overlapping_regions_export_the_first_regions_block() {
+        let build = || {
+            let mut schematic = UniversalSchematic::new("Test".to_string());
+            for x in -20..20 {
+                schematic.set_block(x, 64, 0, &BlockState::new("minecraft:stone"));
+            }
+            for (i, name) in ["d", "a", "c", "b"].into_iter().enumerate() {
+                let block = BlockState::new(format!("minecraft:{name}_block"));
+                for x in 0..30 + i as i32 {
+                    schematic.set_block_in_region(name, x, 64, 0, &block);
+                    schematic.set_block_in_region(name, x, 65, i as i32, &block);
+                }
+            }
+            schematic
+        };
+        let regions = |schematic: &UniversalSchematic| {
+            let mut files = to_world(schematic, None).unwrap();
+            files.retain(|path, _| path.starts_with("region/"));
+            files
+        };
+        let schematic = build();
+        let files = regions(&schematic);
+        assert_eq!(files.len(), 2);
+        // Region maps iterate in a different order in every instance.
+        for _ in 0..8 {
+            assert!(regions(&build()) == files);
+        }
+        let mut seen = 0;
+        for mca in files.values() {
+            for (pos, block) in from_mca(mca).unwrap().iter_blocks() {
+                if !is_air(&block.name) {
+                    seen += 1;
+                    let first = schematic
+                        .regions_by_name()
+                        .into_iter()
+                        .filter_map(|r| r.get_block(pos.x, pos.y, pos.z))
+                        .find(|b| !is_air(&b.name));
+                    assert_eq!(first, Some(block));
+                }
+            }
+        }
+        assert_eq!(seen, 40 + 13 + 30 + 31 + 32 + 33);
     }
 
     #[test]

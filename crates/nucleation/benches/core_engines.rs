@@ -325,7 +325,9 @@ fn format_cases(r: &mut Runner) {
         r.case(&format!("io/{name}_decode"), || (), |_| decode(&bytes), |o, _| digest_ordered(o));
     }
     r.case("io/world_encode", || (), |_| world::to_world(&big, None).unwrap(), |o, _| {
-        hash_of(o.keys().filter(|k| k.contains("region")).count())
+        let mut regions: Vec<_> = o.iter().filter(|(k, _)| k.contains("region")).collect();
+        regions.sort();
+        hash_of(regions)
     });
     let zip = world::to_world_zip(&big, None).unwrap();
     r.case("io/world_decode", || (), |_| world::from_world_zip(&zip).unwrap(), |o, _| digest(o));

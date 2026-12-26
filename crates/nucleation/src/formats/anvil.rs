@@ -700,66 +700,21 @@ pub fn write_entity_mca(
     _region_z: i32,
     data_version: i32,
 ) -> Result<Vec<u8>> {
-    let mut chunk_data_parts: Vec<(u32, Vec<u8>)> = Vec::new();
-
-    for chunk in chunks {
-        let local_x = floor_mod(chunk.chunk_x, 32) as u32;
-        let local_z = floor_mod(chunk.chunk_z, 32) as u32;
-        let index = local_x + local_z * 32;
-
-        let nbt = build_entity_chunk_nbt(chunk, data_version);
-        let mut nbt_bytes = Vec::new();
-        quartz_nbt::io::write_nbt(&mut nbt_bytes, None, &nbt, Flavor::Uncompressed)?;
-
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&nbt_bytes)?;
-        let compressed = encoder.finish()?;
-
-        chunk_data_parts.push((index, compressed));
-    }
+    let mut parts = chunks
+        .iter()
+        .map(|chunk| {
+            let local_x = floor_mod(chunk.chunk_x, 32) as u32;
+            let local_z = floor_mod(chunk.chunk_z, 32) as u32;
+            compress_chunk(
+                local_x + local_z * 32,
+                &build_entity_chunk_nbt(chunk, data_version),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // Sort by index for deterministic output
-    chunk_data_parts.sort_by_key(|(idx, _)| *idx);
-
-    // Build MCA file (same format as block region files)
-    let mut location_table = vec![0u8; 4096];
-    let timestamp_table = vec![0u8; 4096];
-    let mut data_sectors = Vec::new();
-
-    let mut current_sector: u32 = 2;
-
-    for (index, compressed) in &chunk_data_parts {
-        let chunk_payload_len = compressed.len() as u32 + 1;
-        let total_len = 4 + chunk_payload_len;
-        let sector_count = (total_len as usize).div_ceil(4096);
-
-        let loc_offset = *index as usize * 4;
-        location_table[loc_offset] = ((current_sector >> 16) & 0xFF) as u8;
-        location_table[loc_offset + 1] = ((current_sector >> 8) & 0xFF) as u8;
-        location_table[loc_offset + 2] = (current_sector & 0xFF) as u8;
-        location_table[loc_offset + 3] = sector_count as u8;
-
-        let mut chunk_sector = Vec::new();
-        chunk_sector.push(((chunk_payload_len >> 24) & 0xFF) as u8);
-        chunk_sector.push(((chunk_payload_len >> 16) & 0xFF) as u8);
-        chunk_sector.push(((chunk_payload_len >> 8) & 0xFF) as u8);
-        chunk_sector.push((chunk_payload_len & 0xFF) as u8);
-        chunk_sector.push(2); // zlib
-        chunk_sector.extend_from_slice(compressed);
-
-        let padded_len = sector_count * 4096;
-        chunk_sector.resize(padded_len, 0);
-
-        data_sectors.extend_from_slice(&chunk_sector);
-        current_sector += sector_count as u32;
-    }
-
-    let mut result = Vec::new();
-    result.extend_from_slice(&location_table);
-    result.extend_from_slice(&timestamp_table);
-    result.extend_from_slice(&data_sectors);
-
-    Ok(result)
+    parts.sort_by_key(|(idx, _)| *idx);
+    assemble_mca(&parts)
 }
 
 // ─── Write Path ─────────────────────────────────────────────────────────────
@@ -767,72 +722,54 @@ pub fn write_entity_mca(
 impl McaFile {
     /// Write the MCA file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let mut chunk_data_parts: Vec<(u32, Vec<u8>)> = Vec::new(); // (index, compressed_nbt)
-
-        for (i, chunk_opt) in self.chunks.iter().enumerate() {
-            if let Some(chunk) = chunk_opt {
-                let nbt = build_chunk_nbt(chunk);
-                let mut nbt_bytes = Vec::new();
-                quartz_nbt::io::write_nbt(&mut nbt_bytes, None, &nbt, Flavor::Uncompressed)?;
-
-                // Compress with zlib
-                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(&nbt_bytes)?;
-                let compressed = encoder.finish()?;
-
-                chunk_data_parts.push((i as u32, compressed));
-            }
-        }
-
-        // Build the file: 8KiB header + chunk sectors
-        let mut location_table = vec![0u8; 4096];
-        let timestamp_table = vec![0u8; 4096];
-        let mut data_sectors = Vec::new();
-
-        let mut current_sector: u32 = 2; // First two sectors are headers
-
-        for (index, compressed) in &chunk_data_parts {
-            // Chunk header: 4-byte length (including compression byte) + 1-byte compression type
-            let chunk_payload_len = compressed.len() as u32 + 1; // +1 for compression byte
-            let total_len = 4 + chunk_payload_len; // 4-byte length prefix + payload
-
-            let sector_count = (total_len as usize).div_ceil(4096);
-
-            // Write location table entry
-            let loc_offset = *index as usize * 4;
-            location_table[loc_offset] = ((current_sector >> 16) & 0xFF) as u8;
-            location_table[loc_offset + 1] = ((current_sector >> 8) & 0xFF) as u8;
-            location_table[loc_offset + 2] = (current_sector & 0xFF) as u8;
-            location_table[loc_offset + 3] = sector_count as u8;
-
-            // Build chunk sector data
-            let mut chunk_sector = Vec::new();
-            // 4-byte length (big-endian)
-            chunk_sector.push(((chunk_payload_len >> 24) & 0xFF) as u8);
-            chunk_sector.push(((chunk_payload_len >> 16) & 0xFF) as u8);
-            chunk_sector.push(((chunk_payload_len >> 8) & 0xFF) as u8);
-            chunk_sector.push((chunk_payload_len & 0xFF) as u8);
-            // Compression type (2 = zlib)
-            chunk_sector.push(2);
-            // Compressed data
-            chunk_sector.extend_from_slice(compressed);
-
-            // Pad to 4KiB boundary
-            let padded_len = sector_count * 4096;
-            chunk_sector.resize(padded_len, 0);
-
-            data_sectors.extend_from_slice(&chunk_sector);
-            current_sector += sector_count as u32;
-        }
-
-        // Assemble the file
-        let mut result = Vec::new();
-        result.extend_from_slice(&location_table);
-        result.extend_from_slice(&timestamp_table);
-        result.extend_from_slice(&data_sectors);
-
-        Ok(result)
+        let present: Vec<(u32, &ChunkData)> = (0u32..)
+            .zip(&self.chunks)
+            .filter_map(|(i, chunk)| Some((i, chunk.as_ref()?)))
+            .collect();
+        let compress = |&(i, chunk): &(u32, &ChunkData)| compress_chunk(i, &build_chunk_nbt(chunk));
+        #[cfg(not(target_arch = "wasm32"))]
+        let chunks: Result<Vec<_>> = {
+            use rayon::prelude::*;
+            present.par_iter().map(compress).collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let chunks: Result<Vec<_>> = present.iter().map(compress).collect();
+        assemble_mca(&chunks?)
     }
+}
+
+/// A chunk's slot and its zlib-compressed NBT.
+type CompressedChunk = (u32, Vec<u8>);
+
+fn compress_chunk(index: u32, nbt: &NbtCompound) -> Result<CompressedChunk> {
+    let mut nbt_bytes = Vec::new();
+    quartz_nbt::io::write_nbt(&mut nbt_bytes, None, nbt, Flavor::Uncompressed)?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&nbt_bytes)?;
+    Ok((index, encoder.finish()?))
+}
+
+/// Lay chunks out as a region file: 8 KiB of tables, then 4 KiB sectors.
+fn assemble_mca(chunks: &[CompressedChunk]) -> Result<Vec<u8>> {
+    // Location table, then the (zero) timestamp table.
+    let mut file = vec![0u8; 8192];
+    for (index, compressed) in chunks {
+        let first_sector = (file.len() / 4096) as u32;
+        // 4-byte length prefix + compression type + payload
+        let sector_count = (5 + compressed.len()).div_ceil(4096);
+        let sector_count = u8::try_from(sector_count)
+            .map_err(|_| format!("chunk {index} is too large for a region file"))?;
+
+        let entry = *index as usize * 4;
+        file[entry..entry + 3].copy_from_slice(&first_sector.to_be_bytes()[1..]);
+        file[entry + 3] = sector_count;
+
+        file.extend_from_slice(&(compressed.len() as u32 + 1).to_be_bytes());
+        file.push(2); // zlib
+        file.extend_from_slice(compressed);
+        file.resize(file.len().next_multiple_of(4096), 0);
+    }
+    Ok(file)
 }
 
 fn build_chunk_nbt(chunk: &ChunkData) -> NbtCompound {
