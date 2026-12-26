@@ -104,6 +104,16 @@ let result = executor.execute(
 )?;
 ```
 
+To run the same annotated schematic on `mc-tick`, the vanilla-accurate engine,
+use `TypedCircuitExecutor::mc_tick_from_insign(&schematic)` (feature `mc-tick`).
+Inputs must then be real levers, buttons or containers, and times are game ticks.
+
+Annotations can also live in written books in a chest, barrel or lectern, which
+leaves room for embedded unit tests and a benchmark profile. See
+[`benchmarks/schematics`](https://github.com/Schem-at/Nucleation/tree/master/benchmarks/schematics)
+for the vocabulary, a tested corpus, and the `cargo schem-bench` runner, which can
+also write typed Python, TypeScript or JSON Schema clients for a schematic.
+
 ### 3. Direct Region Import (Advanced)
 
 If you just want to populate the schematic's `definition_regions` from signs (e.g., for later use or serialization), use `import_insign_regions()`:

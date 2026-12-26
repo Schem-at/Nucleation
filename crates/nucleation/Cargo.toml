@@ -476,6 +476,17 @@ name = "embedded_cases"
 name = "meta_overlay_poc"
 required-features = ["bridge", "mc-tick"]
 
+# Rebuilds and verifies benchmarks/schematics/ (see its README).
+[[example]]
+name = "gen_benchmark_schematics"
+path = "examples/gen_benchmark_schematics/main.rs"
+required-features = ["schem-bench", "hdl"]
+
+# Every schematic in benchmarks/schematics/ must pass the tests it carries.
+[[test]]
+name = "benchmark_schematics"
+required-features = ["schem-bench"]
+
 [[example]]
 name = "run_tick_adapter"
 required-features = ["mc-tick"]

@@ -33,7 +33,9 @@ rustc-wrapper = "tools/rustc-wrapper.sh"
 ck = "check -p nucleation --features bridge-full,routing,hdl,meshing --all-targets"
 ct = "test -p nucleation --features bridge-full,routing,hdl,meshing"
 #   cargo schem-bench — test, benchmark or call a self-testing schematic
+#   cargo gen-schems  — rebuild benchmarks/schematics from source
 schem-bench = "run --release -q -p nucleation --features schem-bench --bin schem-bench --"
+gen-schems = "run --release -q -p nucleation --features schem-bench,hdl --example gen_benchmark_schematics --"
 
 # NOTE ON LINKERS (measured, 2026-08-09): no alternative linker is configured
 # on purpose. Xcode's default on this machine is ld-prime (ld-1167.4.1), which

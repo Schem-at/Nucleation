@@ -189,3 +189,6 @@ minecraft/*/build/
 minecraft/*/run/
 minecraft/*/natives/
 dist/
+
+# Third-party circuits fetched by benchmarks/schematics/import_lra.py.
+/benchmarks/schematics/external/
