@@ -62,6 +62,9 @@ bridge-full = [
 # also stays a dev-dependency for examples/tests, which is fine — the two
 # declarations are independent.
 mc-tick = ["dep:mc-tick", "mc-tick/live-wire-plans", "nucleation-hdl?/mc-tick"]
+# Typed execution and embedded tests for Insign-annotated schematics: what the
+# `schem-bench` runner and the benchmark corpus generator need.
+schem-bench = ["simulation", "mc-tick"]
 # Kept as a convenient entry point for the door benchmark.
 live-wire-plans = ["mc-tick"]
 
@@ -259,6 +262,13 @@ required-features = ["mc-data-refresh"]
 name = "refresh-bedrock-mappings"
 path = "../../tools/mc-data/refresh-bedrock-mappings.rs"
 required-features = ["mc-data-refresh"]
+
+# Headless runner for self-testing schematics (benchmarks/schematics).
+# `cargo schem-bench ...` is the alias that names the features.
+[[bin]]
+name = "schem-bench"
+path = "src/bin/schem-bench.rs"
+required-features = ["schem-bench"]
 
 [[bin]]
 name = "segment_world"
