@@ -620,7 +620,7 @@ pub fn create_executor_from_insign(
     let (machine, layout) = machine_and_layout(schematic)?;
     let world =
         MchprsWorld::new(machine).map_err(|e| InsignIoError::SchematicError(e.to_string()))?;
-    Ok(TypedCircuitExecutor::from_layout(world, layout))
+    ready(TypedCircuitExecutor::from_layout(world, layout))
 }
 
 /// Create a TypedCircuitExecutor from Insign annotations with custom simulation options
@@ -632,9 +632,16 @@ pub fn create_executor_from_insign_with_options(
     let world = MchprsWorld::with_options(machine, options.clone())
         .map_err(|e| InsignIoError::SchematicError(e.to_string()))?;
     // Same options again, so reset() preserves them.
-    Ok(TypedCircuitExecutor::from_layout_with_options(
+    ready(TypedCircuitExecutor::from_layout_with_options(
         world, layout, options,
     ))
+}
+
+/// Rebuild the world with the ports registered. The first one was compiled
+/// before they were known, and a stateful executor never rebuilds it.
+fn ready(mut executor: TypedCircuitExecutor) -> Result<TypedCircuitExecutor, InsignIoError> {
+    executor.reset().map_err(InsignIoError::SchematicError)?;
+    Ok(executor)
 }
 
 /// The ports, and the schematic without its annotation blocks (MCHPRS cannot
