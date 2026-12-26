@@ -2611,3 +2611,26 @@ fn comparators_read_the_same_block_levels() {
         assert_eq!(sim_gate_output(&van, comparator), *level, "{source}, back on");
     }
 }
+
+/// Water that can reach a circuit washes it away, so no graph may own it.
+#[test]
+fn water_that_can_reach_a_circuit_is_left_to_the_interpreter() {
+    let scene = |wall: &'static str| {
+        build_sim(&[
+            (Pos::new(2, 2, 2), "minecraft:lever[face=floor,facing=north,powered=false]"),
+            (Pos::new(3, 2, 2), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"),
+            (Pos::new(3, 2, 3), wall),
+            (Pos::new(2, 2, 3), "minecraft:stone"),
+            (Pos::new(3, 0, 4), "minecraft:stone"),
+            (Pos::new(3, 1, 4), "minecraft:water[level=0]"),
+            (Pos::new(3, 2, 4), "minecraft:stone"),
+        ])
+    };
+    // Sunk into the floor and covered, it stays where it is.
+    assert!(TickGraph::compile(&scene("minecraft:stone")).is_ok());
+    let mut open = scene("minecraft:stone");
+    let water = open.registry().get("minecraft:water[level=0]").unwrap();
+    open.place_block(Pos::new(3, 2, 3), StateId::AIR);
+    open.place_block(Pos::new(3, 2, 4), water);
+    assert!(TickGraph::compile(&open).is_err());
+}

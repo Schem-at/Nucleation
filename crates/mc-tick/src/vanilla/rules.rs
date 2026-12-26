@@ -252,8 +252,8 @@ impl VanillaRules {
                 b |= crate::fluid::FLUID_WATERLOGGABLE;
                 wet_table[raw] = wet;
             }
-            if id == StateId::AIR {
-                b |= crate::fluid::FLUID_AIR;
+            if id == StateId::AIR || self.washable.contains(&id) {
+                b |= crate::fluid::FLUID_OPEN;
             }
             *slot = b;
         }
@@ -1541,9 +1541,7 @@ impl crate::fluid::FluidWorld for VanillaRules {
     }
 
     fn can_flow_into(&self, world: &World, pos: Pos) -> bool {
-        // Air only; vanilla also floods replaceable plants, which this engine
-        // does not model yet.
-        world.get(pos) == StateId::AIR
+        self.can_flow_into_state(world, pos, world.get(pos))
     }
 
     fn is_solid(&self, world: &World, pos: Pos) -> bool {
@@ -1588,7 +1586,7 @@ impl crate::fluid::FluidWorld for VanillaRules {
 
     #[inline]
     fn can_flow_into_state(&self, _world: &World, _pos: Pos, state: StateId) -> bool {
-        state == StateId::AIR
+        state == StateId::AIR || self.washable.contains(&state)
     }
 
     #[inline]

@@ -42,7 +42,7 @@ pub use environment::{
     has_dynamic_shape, instrument_below, is_collision_full_cube, is_simulation_component,
     lava_table, max_stack, physics_tables, rail_tables,
 };
-pub(crate) use environment::legacy_minecart_seat;
+pub(crate) use environment::{legacy_minecart_seat, washed_item};
 pub use register::{register_all, register_all_at};
 
 use crate::blockpedia::physics::Physics;
@@ -204,6 +204,8 @@ pub struct VanillaRules {
     sturdy_up: StateSet,
     /// Blocks dust can lie on (`RedStoneWireBlock.canSurviveOn`).
     wire_floors: StateSet,
+    /// Blocks flowing water destroys.
+    washable: StateSet,
     /// `PushReaction.DESTROY`: broken by a push rather than carried.
     destroyed_by_push: StateSet,
     /// A leaf state's `distance`, and the log states that count as distance 0.
@@ -243,7 +245,7 @@ pub struct VanillaRules {
     /// Compact 1-byte packed fluid metadata indexed by `StateId::raw()`:
     /// bits 0..=3 = water code (0=none, 1..=7=Flowing(1..=7), 8=Source, 9=Falling),
     /// bit 4 = `FLUID_SOLID`, bit 5 = `FLUID_FLOOR`, bit 6 = `FLUID_WATERLOGGABLE`,
-    /// bit 7 = `FLUID_AIR`.
+    /// bit 7 = `FLUID_OPEN`.
     fluid_info: Vec<u8>,
     /// The plain `minecraft:water` state for each legacy `level` value (0..16).
     water_levels: [Option<StateId>; 16],

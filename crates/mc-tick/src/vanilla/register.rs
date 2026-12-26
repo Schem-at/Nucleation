@@ -1,5 +1,5 @@
 use super::descriptor::{cross_state, DescriptorRef};
-use super::environment::{is_conductor, is_full_cube, is_material, slots_for};
+use super::environment::{is_conductor, is_full_cube, is_material, slots_for, washes_away};
 use super::{wire_shape_index, VanillaRules, WireFaces, WIRE_SIDE_VALUES};
 use crate::behaviour::{
     BehaviourTable, Inert, FLAG_HAS_ENTITY_INSIDE, FLAG_HAS_ON_REMOVED,
@@ -231,6 +231,7 @@ pub fn register_all_at(
             if wire_signal_source {
                 rules.signal_sources.push(id);
             }
+            rules.washable.push(id);
             rules.wire_faces[raw] = wire_faces_const;
             if wire_sturdy_up {
                 rules.sturdy_up.push(id);
@@ -320,6 +321,9 @@ pub fn register_all_at(
         }
         if is_full_cube(descriptor) {
             rules.full_cubes.push(*id);
+        }
+        if washes_away(descriptor) {
+            rules.washable.push(*id);
         }
         if is_conductor(descriptor) {
             rules.conductors.push(*id);

@@ -1083,6 +1083,12 @@ impl TickGraph {
                 "a block that smelts, crafts or falls by itself requires mc-tick".into(),
             ));
         }
+        let world = sim.world();
+        if sim.water_reach().iter().any(|&pos| world.get(pos) != StateId::AIR) {
+            return Err(CompileError::UnsupportedComponent(
+                "water that can wash blocks away requires mc-tick".into(),
+            ));
+        }
         extract_tick_graph(sim)
     }
 

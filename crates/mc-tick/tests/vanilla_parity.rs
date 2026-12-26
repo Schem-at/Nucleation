@@ -587,3 +587,52 @@ fn a_dispenser_sets_a_cart_on_the_rail_in_front() {
     assert_eq!(plot.sim.minecarts()[0].pos, [2.625, 1.0625, 0.5]);
     assert_eq!(plot.items([1, 1, 0]), []);
 }
+
+/// A walled channel along x at z = 1 with a source at x = 1.
+fn channel(cells: &str) -> String {
+    let walls: String = (0..8)
+        .flat_map(|x| [format!("{x} 1 0 stone\n"), format!("{x} 1 2 stone\n")])
+        .collect();
+    format!("{walls}0 1 1 stone\n1 1 1 water[level=0]\n7 1 1 stone\n{cells}")
+}
+
+#[test]
+fn water_washes_redstone_off_the_floor() {
+    let mut plot = Plot::new(&channel(
+        "2 1 1 stone\n3 1 1 dust\n4 1 1 repeater[delay=1,facing=east,locked=false,powered=false]\n\
+         5 1 1 redstone_torch[lit=true]\n6 1 1 lever",
+    ));
+    // The stream takes one cell every five ticks.
+    plot.to(6).place([2, 1, 1], "air");
+    plot.to(15).is([2, 1, 1], "water[level=1]").is([3, 1, 1], "redstone_wire");
+    plot.to(16).is([3, 1, 1], "water[level=2]").is([4, 1, 1], "repeater");
+    plot.to(21).is([4, 1, 1], "water[level=3]").is([5, 1, 1], "redstone_torch");
+    plot.to(26).is([5, 1, 1], "water[level=4]").is([6, 1, 1], "lever");
+    plot.to(31).is([6, 1, 1], "water[level=5]");
+    let mut dropped: Vec<_> =
+        plot.sim.item_entities().iter().map(|item| item.item.0.clone()).collect();
+    dropped.sort();
+    assert_eq!(
+        dropped,
+        ["lever", "redstone", "redstone_torch", "repeater"].map(|i| format!("minecraft:{i}"))
+    );
+}
+
+#[test]
+fn a_stream_without_its_source_weakens_step_by_step() {
+    let mut plot = Plot::new(&channel("2 1 1 stone"));
+    plot.to(4).place([2, 1, 1], "air").to(40).place([1, 1, 1], "air");
+    // The level in each cell, `.` for none, after each step of five ticks.
+    let mut seen = Vec::new();
+    for tick in (44..81).step_by(5) {
+        plot.to(tick + 1);
+        let levels: String = (1..7)
+            .map(|x| match plot.at([x, 1, 1]).split_once("level=") {
+                Some((_, level)) => level.trim_end_matches(']').to_string(),
+                None => ".".to_string(),
+            })
+            .collect();
+        seen.push(levels);
+    }
+    assert_eq!(seen, ["432345", "434345", "454545", "656565", "676767", ".7.7..", "......", "......"]);
+}

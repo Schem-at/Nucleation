@@ -1635,6 +1635,12 @@ impl Simulation {
         rules.analog_signal(&self.world, &self.inventories, &self.minecarts, pos)
     }
 
+    /// Every cell water could still run into, blocks it washes away included.
+    pub fn water_reach(&self) -> Vec<Pos> {
+        let rules = self.behaviours.vanilla_rules();
+        rules.map_or_else(Vec::new, |rules| crate::fluid::reach(rules.as_ref(), &self.world))
+    }
+
     /// Whether the container at `pos` changes by itself: a furnace with
     /// something to do, or a crafter still showing its last craft.
     pub fn container_is_working(&self, pos: Pos) -> bool {

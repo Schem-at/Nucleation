@@ -611,6 +611,9 @@ impl HybridTickGraph {
             }
         }
 
+        // Water may yet run here, and wash away what is in its path.
+        dyn_seeds.extend(sim.water_reach());
+
         // Mark cells occupied by live entities as wide dynamic seeds.
         let mut mark_entity_pos = |x: f64, y: f64, z: f64| {
             let p = Pos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
