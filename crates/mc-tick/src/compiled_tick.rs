@@ -3970,6 +3970,8 @@ impl CompiledTickEngine {
         for di in start..end {
             let nid = self.due_buf[di].node;
             let i = nid as usize;
+            // Before it runs: see `TickQueue::starting`.
+            self.running[i] = 0;
             match self.nodes[i].kind {
                 NodeKind::Repeater { delay, .. } => {
                     if self.locked[i] == 0 {
@@ -4098,7 +4100,6 @@ impl CompiledTickEngine {
                 | NodeKind::DynamicEmitter { .. }
                 | NodeKind::Boundary => {}
             }
-            self.running[i] = 0;
             if !self.boundary_hits.is_empty() {
                 return di + 1;
             }

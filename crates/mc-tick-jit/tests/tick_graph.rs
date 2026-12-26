@@ -2414,13 +2414,12 @@ fn stale_unsettled_torch_wakes_on_dominated_const_and_floor_edges() {
     }
 }
 
-/// Regression test for Bycl's t=2996..10060 self-looping torch at `(107, 139, 165)`:
-/// in vanilla Minecraft (`is_pending_or_running(pos)`), a redstone torch that powers
-/// its own support block through an overhead block + wire does NOT self-schedule
-/// during its own `on_scheduled_tick`, so it stays steadily `lit=true` instead of
-/// oscillating `true/true/false/false`.
+/// A torch that powers its own support block, through the block above it and a wire, is a
+/// short circuit: its own tick already queues the next (`LevelTicks` forgets a tick before
+/// running it), so it flickers until it burns out. Having cut its own power, it gets an ordinary
+/// look 2 ticks later instead of the restart after 160, and stays dark until something updates it.
 #[test]
-fn self_loop_torch_suppresses_self_schedule_matching_vanilla() {
+fn self_loop_torch_flickers_and_burns_out() {
     let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(12, 8, 12));
     let mut sim = Simulation::new(bounds);
     let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
@@ -2481,16 +2480,22 @@ fn self_loop_torch_suppresses_self_schedule_matching_vanilla() {
         mc_tick_jit::NativeTickGraph::compile(TickGraph::compile(&sim).unwrap(), 4096)
             .expect("compile self-loop torch native");
 
-    // Turn external lever OFF: torch lights at t=2 and MUST stay steadily lit (never oscillate!).
+    // The lever held the support powered; without it only the torch does.
     sim.use_block(lever);
     tg.use_block(lever).unwrap();
     #[cfg(feature = "native")]
     nj.use_block(lever).unwrap();
 
-    for t in 1..=40 {
+    let mut went_dark = Vec::new();
+    let mut last = 0;
+    for t in 1..=400 {
         sim.step();
         tg.step();
         let want = sim_gate_output(&sim, torch);
+        if want < last {
+            went_dark.push(t);
+        }
+        last = want;
         assert_eq!(
             tg.read_pos(torch).unwrap(),
             want,
@@ -2506,5 +2511,7 @@ fn self_loop_torch_suppresses_self_schedule_matching_vanilla() {
             );
         }
     }
-    assert_eq!(sim_gate_output(&sim, torch), 15, "torch should remain steadily lit");
+    assert_eq!(went_dark.len(), 8, "{went_dark:?}");
+    assert!(went_dark.windows(2).all(|w| w[1] - w[0] == 4), "{went_dark:?}");
+    assert_eq!(last, 0, "burnt out");
 }

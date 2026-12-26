@@ -4007,6 +4007,16 @@ impl BehaviourTable {
     }
 
     #[inline]
+    pub(crate) fn comparator_at(
+        &self,
+        state: StateId,
+    ) -> Option<&crate::components::Comparator<std::sync::Arc<crate::vanilla::VanillaRules>>> {
+        match self.entries.get(state.raw() as usize)?.as_ref()? {
+            RegisteredBehaviour::VanillaComparator(c) => Some(c),
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_random_tickers(&self) -> bool {
         !self.random_tickers.is_empty()
     }

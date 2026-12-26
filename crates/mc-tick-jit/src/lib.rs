@@ -108,9 +108,10 @@ pub struct Snapshot {
     registry: mc_tick::StateRegistry,
 }
 impl Snapshot {
-    /// Copy the topology only. A live tick scheduler is never transferred.
+    /// Copy the topology only. A live tick scheduler is never transferred, so nothing may be
+    /// about to switch; comparators changing strength while they stay on are fine.
     pub fn capture(sim: &Simulation) -> Result<Self, CompileError> {
-        if !sim.is_quiescent() {
+        if !sim.is_settled() {
             return Err(CompileError::NotQuiescent);
         }
         if !sim.minecarts().is_empty()

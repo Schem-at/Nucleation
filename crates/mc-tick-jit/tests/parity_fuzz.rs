@@ -37,6 +37,8 @@ enum Mix {
     Static,
     /// `Static` plus pistons.
     Machines,
+    /// Circuits that keep running by themselves.
+    Clocks,
 }
 
 #[derive(Clone)]
@@ -47,6 +49,9 @@ struct Board {
 }
 
 fn board(seed: u64, mix: Mix) -> Board {
+    if matches!(mix, Mix::Clocks) {
+        return clocks(seed);
+    }
     let mut rng = Rng(seed);
     let mut blocks = Vec::new();
     let mut levers = Vec::new();
@@ -565,6 +570,62 @@ fn fixed(rows: &[(i32, i32, &str)], presses: impl IntoIterator<Item = (usize, i3
     }
 }
 
+/// One or three clocks, each a repeater ring with a pulse going round or a comparator subtracting its own
+/// output, driving a tail of repeaters that ends in a lamp or a torch. The comparator's 4 tick
+/// clock burns torches out and catches lamps on the tick they are due, given a tail that passes it.
+fn clocks(seed: u64) -> Board {
+    let mut rng = Rng(seed ^ 0xC10C);
+    let mut rows: Vec<(i32, i32, String)> = Vec::new();
+    let mut presses = Vec::new();
+    // Unrelated clocks take very long to repeat together.
+    let rows_used = if rng.next(2) == 0 { 1 } else { 3 };
+    for z in [0, 3, 6].into_iter().take(rows_used) {
+        let fast = rng.next(2) == 0;
+        let mut repeater = |facing: &str| {
+            let delay = if fast && facing == "west" {
+                1
+            } else {
+                rng.next(4) + 1
+            };
+            format!("repeater[delay={delay},facing={facing},locked=false,powered=false]")
+        };
+        rows.push((0, z, LEVER.into()));
+        for x in 6..=8 {
+            rows.push((x, z, repeater("west")));
+        }
+        for (x, z) in [(2, z), (2, z + 1), (5, z)] {
+            rows.push((x, z, WIRE.into()));
+        }
+        let ring = [repeater("west"), repeater("west"), repeater("west")];
+        let back = [repeater("east"), repeater("east")];
+        let start = rng.next(40) as usize;
+        presses.push((start, 0, z));
+        if rng.next(3) == 0 {
+            let comparator = "comparator[facing=west,mode=subtract,powered=false]";
+            rows.push((1, z, comparator.into()));
+            rows.push((1, z + 1, WIRE.into()));
+            rows.extend([(3, z, WIRE.into()), (4, z, WIRE.into())]);
+        } else {
+            for (x, d) in [1, 3, 4].into_iter().zip(ring) {
+                rows.push((x, z, d));
+            }
+            for (x, d) in [3, 4].into_iter().zip(back) {
+                rows.push((x, z + 1, d));
+            }
+            rows.push((5, z + 1, WIRE.into()));
+            presses.push((start + 2 + rng.next(6) as usize, 0, z));
+        }
+        if rng.next(2) == 0 {
+            rows.push((9, z, "redstone_lamp[lit=false]".into()));
+        } else {
+            rows.push((9, z, "stone".into()));
+            rows.push((10, z, "redstone_wall_torch[facing=east,lit=true]".into()));
+        }
+    }
+    let rows: Vec<_> = rows.iter().map(|(x, z, d)| (*x, *z, d.as_str())).collect();
+    fixed(&rows, presses)
+}
+
 fn every_static_engine_agrees(b: &Board) {
     assert_eq!(tick_graph(b), Ok(true), "TickGraph");
     #[cfg(feature = "native")]
@@ -782,4 +843,44 @@ fn ice_melts_beside_a_compiled_clock() {
         "only {} blocks of ice melted",
         melted.len()
     );
+}
+
+#[test]
+fn clocks_match_interpreter() {
+    sweep(60, Mix::Clocks, tick_graph);
+    sweep(60, Mix::Clocks, sim_run);
+}
+
+/// A comparator subtracting its own output is a clock: its tick changes its own side input, and
+/// the game has already forgotten the running tick by then, so it queues the next one.
+#[test]
+fn a_comparator_subtracting_itself_keeps_going() {
+    let comparator = "comparator[facing=west,mode=subtract,powered=false]";
+    let ring = [
+        (0, 2, LEVER),
+        (1, 2, comparator),
+        (2, 2, WIRE),
+        (2, 3, WIRE),
+        (1, 3, WIRE),
+    ];
+    let b = fixed(&ring, []);
+    for compiled in [false, true] {
+        let mut sim = settled(&b).unwrap();
+        sim.set_compiled_tick_suppressed(!compiled);
+        sim.use_block(Pos::new(0, 1, 2));
+        let out: Vec<u8> = (0..14)
+            .map(|_| {
+                sim.run(1);
+                sim.comparator_outputs()
+                    .get(&Pos::new(1, 1, 2))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect();
+        assert_eq!(
+            out,
+            [0, 15, 15, 2, 2, 15, 15, 2, 2, 15, 15, 2, 2, 15],
+            "compiled: {compiled}"
+        );
+    }
 }

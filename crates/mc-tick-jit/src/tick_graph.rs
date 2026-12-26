@@ -1116,12 +1116,10 @@ impl TickGraph {
 
     /// Comparators the graph may answer up to one comparator delay late.
     ///
-    /// Two shapes qualify, both caused by the graph seeing only settled dust:
-    /// - One gate feeds both the rear and a side. Vanilla walks a dust network
-    ///   cell by cell and wakes the comparator at every step, so it can be
-    ///   scheduled by a rear/side pair that only exists halfway through.
-    /// - The comparator reads its own output. It ignores the change it causes
-    ///   and rests out of balance until any block update nearby wakes it.
+    /// One gate feeds both the rear and a side. Vanilla walks a dust network
+    /// cell by cell and wakes the comparator at every step, so it can be
+    /// scheduled by a rear/side pair that only exists halfway through; the
+    /// graph sees only settled dust.
     pub fn shared_net_comparator_count(&self) -> usize {
         self.topo.shared_net_comparators
     }
@@ -6837,10 +6835,9 @@ fn extract_tick_graph_with_exclusions(
         .enumerate()
         .filter(|&(i, rn)| {
             let shared = |r: &(u32, u8)| rn.side_edges.iter().any(|s| r.0 == s.0);
-            let mut inputs = rn.rear_edges.iter().chain(&rn.side_edges);
             const_val[i].is_none()
                 && matches!(rn.kind, TickNodeKind::Comparator { .. })
-                && (rn.rear_edges.iter().any(shared) || inputs.any(|e| e.0 == i as u32))
+                && rn.rear_edges.iter().any(shared)
         })
         .count();
 
@@ -6944,9 +6941,8 @@ fn extract_tick_graph_with_exclusions(
             let mut side = std::mem::take(&mut raw_nodes[i].side_edges);
             normalize_edges(&mut rear, &rep_of, &raw_nodes, bool_rear);
             normalize_edges(&mut side, &rep_of, &raw_nodes, bool_side);
-            // Never merge a self-looping gate (`i` reads its own output) with a
-            // non-self-looping gate: vanilla suppresses self-notifications during
-            // `on_scheduled_tick` (`is_pending_or_running`), which only applies to `i`.
+            // Never merge a gate that reads its own output with one that does not: their
+            // edges look alike once the source is merged, but only one drives itself.
             if matches!(
                 raw_nodes[i].kind,
                 TickNodeKind::Torch
@@ -7455,24 +7451,13 @@ fn extract_tick_graph_with_exclusions(
         let new_id = new_idx as u32;
         let rn = &raw_nodes[old_u32 as usize];
 
-        // Vanilla `RedstoneTorchBlock`, `DiodeBlock`, and `ComparatorBlock` all
-        // guard `on_neighbor_changed` with `is_pending_or_running(pos)`, so a
-        // gate firing its own scheduled tick never self-schedules via its own
-        // neighbor-update fanout. Keep the self-edge in `rear_edges`/`side_edges`
-        // (external neighbors still evaluate it) while omitting it from `fanout`.
-        let suppress_self_notify = matches!(
-            rn.kind,
-            TickNodeKind::Torch | TickNodeKind::Repeater { .. } | TickNodeKind::Comparator { .. }
-        );
         let rear_start = rear_edges.len() as u32;
         for &(old_src, loss) in &rn.rear_edges {
             let ns = old_to_new[old_src as usize];
             debug_assert_ne!(ns, u32::MAX);
             rear_edges.push(TickEdge { src: ns, loss });
             rear_edges_packed.push((ns << 4) | u32::from(loss & 15));
-            if !(suppress_self_notify && ns == new_id) {
-                fanout_lists[ns as usize].push(new_id);
-            }
+            fanout_lists[ns as usize].push(new_id);
         }
         let rear_len = rear_edges.len() as u32 - rear_start;
 
@@ -7482,9 +7467,7 @@ fn extract_tick_graph_with_exclusions(
             debug_assert_ne!(ns, u32::MAX);
             side_edges.push(TickEdge { src: ns, loss });
             side_edges_packed.push((ns << 4) | u32::from(loss & 15));
-            if !(suppress_self_notify && ns == new_id) {
-                fanout_lists[ns as usize].push(new_id);
-            }
+            fanout_lists[ns as usize].push(new_id);
         }
         let side_len = side_edges.len() as u32 - side_start;
 

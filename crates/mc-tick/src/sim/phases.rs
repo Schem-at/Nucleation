@@ -490,6 +490,7 @@ impl Simulation {
 
     #[cfg(feature = "live-wire-plans")]
     fn run_one_dynamic_tick(&mut self, entry: crate::schedule::ScheduledTick) {
+        self.ticks.starting(entry.pos);
         let state = self.world.get(entry.pos);
         let mut ctx = TickCtx {
             drain: Some(crate::behaviour::Drain {
@@ -527,7 +528,6 @@ impl Simulation {
         {
             self.unknown_seen.push(state);
         }
-        self.ticks.finished(entry.pos);
         self.propagate();
     }
 
@@ -791,7 +791,7 @@ impl Simulation {
                 if bailed {
                     eng.requeue_due_range(ci, total_c);
                     for entry in &dyn_due_vec[di..total_d] {
-                        self.ticks.finished(entry.pos);
+                        self.ticks.starting(entry.pos);
                         self.ticks.schedule(
                             entry.pos,
                             self.tick,
@@ -2368,6 +2368,7 @@ impl Simulation {
                         log: self.log.as_mut(),
                     };
                     for entry in due.iter().copied() {
+                        ctx.ticks.starting(entry.pos);
                         let state = ctx.world.get(entry.pos);
                         if !self.behaviours.dispatch_scheduled_tick(state, &mut ctx, entry.pos) {
                             if let Some(d) = ctx.drain.as_mut() {
@@ -2386,9 +2387,6 @@ impl Simulation {
                         {
                             ctx.drain();
                         }
-                        // Off the "will tick this tick" set only once it has run,
-                        // so the ticks still queued behind it stay visible.
-                        ctx.ticks.finished(entry.pos);
                     }
                 }
                 due.clear();

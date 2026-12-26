@@ -579,7 +579,7 @@ impl TickQueue {
     }
 
     /// Take everything due, keeping it visible to
-    /// [`Self::will_tick_this_tick`] until it has actually run.
+    /// [`Self::will_tick_this_tick`] until its turn comes.
     pub fn collect_due(&mut self, tick: u64) -> Vec<ScheduledTick> {
         let mut due = Vec::new();
         self.collect_due_into(tick, &mut due);
@@ -603,9 +603,14 @@ impl TickQueue {
         }
     }
 
-    /// One collected tick has now run, so it stops counting as pending.
+    /// One collected tick is about to run, so it stops counting as pending.
+    ///
+    /// `LevelTicks.runCollectedTicks` drops a tick from `toRunThisTickSet`
+    /// *before* running it. A component whose own tick changes its inputs can
+    /// therefore queue itself again, which is what keeps a comparator
+    /// subtracting its own output going.
     #[inline]
-    pub fn finished(&mut self, pos: Pos) {
+    pub fn starting(&mut self, pos: Pos) {
         if !self.running_set.is_empty() {
             self.running_set.remove(pos);
         } else if let Some(index) = self.running.iter().position(|entry| *entry == pos) {
@@ -1083,7 +1088,7 @@ mod tests {
         queue.schedule(pos(1), 11, 1, TickPriority::Normal);
         assert_eq!(queue.pending(), vec![(12, pos(1))]);
 
-        queue.finished(pos(1));
+        queue.starting(pos(1));
         assert!(!queue.will_tick_this_tick(pos(1)));
     }
 

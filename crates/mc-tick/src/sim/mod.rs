@@ -1482,9 +1482,29 @@ impl Simulation {
             .map_or(true, |eng| eng.is_quiescent());
         #[cfg(not(feature = "live-wire-plans"))]
         let compiled_quiet = true;
-        compiled_quiet
-            && self.ticks.is_empty()
-            && self.fluids.is_empty()
+        compiled_quiet && self.ticks.is_empty() && self.only_block_ticks_left()
+    }
+
+    /// Whether no gate is about to switch: [quiescent](Self::is_quiescent), or
+    /// all that is scheduled are comparators that change strength and stay on.
+    ///
+    /// A comparator subtracting its own output does that for ever, so a build
+    /// containing one never becomes quiescent.
+    pub fn is_settled(&self) -> bool {
+        self.is_quiescent()
+            || self.only_block_ticks_left()
+                && self.pending_ticks().iter().all(|&(_, pos)| {
+                    self.comparator_out.get(&pos).is_some_and(|&v| v > 0)
+                        && self.behaviours.comparator_at(self.world.get(pos)).is_some_and(|c| {
+                            let (world, outs) = (&self.world, &self.comparator_out);
+                            c.output_strength(world, outs, &self.inventories, &self.minecarts, pos)
+                                > 0
+                        })
+                })
+    }
+
+    fn only_block_ticks_left(&self) -> bool {
+        self.fluids.is_empty()
             && self.events.is_empty()
             && self.moves.is_empty()
             && self.world.jukebox_ticks.is_empty()
