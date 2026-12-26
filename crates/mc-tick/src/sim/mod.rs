@@ -104,6 +104,7 @@ struct SimCollision<'a> {
     physics_origin: [f64; 3],
     webs: &'a [bool],
     water_kinds: &'a [Option<crate::fluid::WaterKind>],
+    lava_kinds: &'a [Option<crate::fluid::WaterKind>],
     bubble_kinds: &'a [Option<bool>],
     rails: &'a [Option<crate::minecart::Rail>],
     conductors: &'a [bool],
@@ -130,6 +131,13 @@ impl crate::entity::CollisionWorld for SimCollision<'_> {
     fn water(&self, pos: Pos) -> Option<crate::fluid::WaterKind> {
         let state = self.world.get(pos);
         self.water_kinds
+            .get(state.raw() as usize)
+            .copied()
+            .flatten()
+    }
+    fn lava(&self, pos: Pos) -> Option<crate::fluid::WaterKind> {
+        let state = self.world.get(pos);
+        self.lava_kinds
             .get(state.raw() as usize)
             .copied()
             .flatten()

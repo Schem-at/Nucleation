@@ -3193,6 +3193,7 @@ impl<P: PowerSource + crate::fluid::FluidWorld> BlockBehaviour for WaterloggedTr
             .has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
         if signal != self.powered {
             swing(ctx, pos, self.states.get(signal));
+            crate::fluid::schedule_fluid(ctx, pos);
         }
     }
 

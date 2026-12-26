@@ -57,6 +57,8 @@ pub struct ItemEntityState {
     pub tick_count: u32,
     /// `ItemEntity.age`; despawn at [`ITEM_LIFETIME`].
     pub age: u32,
+    /// `ItemEntity.health`; starts at 5, damaged by lava/fire.
+    pub health: i32,
     /// Player-pickup delay. Tracked for fidelity; hoppers ignore it.
     pub pickup_delay: u32,
     /// Set when discarded; removed (and reported) at end of tick.
@@ -839,6 +841,7 @@ impl ItemEntities {
             on_ground: false,
             tick_count: 0,
             age: 0,
+            health: 5,
             pickup_delay,
             removed: false,
             stuck: None,
@@ -855,6 +858,10 @@ pub trait CollisionWorld {
     /// The water at `pos`, if any (`getFluidState`) — waterlogged blocks and
     /// bubble columns included.
     fn water(&self, _pos: Pos) -> Option<crate::fluid::WaterKind> {
+        None
+    }
+    /// The lava at `pos`, if any (`minecraft:lava`).
+    fn lava(&self, _pos: Pos) -> Option<crate::fluid::WaterKind> {
         None
     }
     /// The bubble column at `pos`: `Some(drag_down)` — `true` pulls entities
@@ -1043,6 +1050,36 @@ fn apply_bubble_columns(entity: &mut ItemEntityState, world: &dyn CollisionWorld
     }
 }
 
+/// Lava height overlapping an item's deflated AABB (`Entity.updateFluidHeightAndDoFluidPushing`).
+fn lava_height(entity: &ItemEntityState, world: &dyn CollisionWorld) -> f64 {
+    let (bmin, bmax) = item_aabb(entity.pos);
+    let min = [bmin[0] + 0.001, bmin[1] + 0.001, bmin[2] + 0.001];
+    let max = [bmax[0] - 0.001, bmax[1] - 0.001, bmax[2] - 0.001];
+    let mut height = 0.0f64;
+    for x in (min[0].floor() as i32)..=(max[0].ceil() as i32).saturating_sub(1) {
+        for y in (min[1].floor() as i32)..=(max[1].ceil() as i32).saturating_sub(1) {
+            for z in (min[2].floor() as i32)..=(max[2].ceil() as i32).saturating_sub(1) {
+                let cell = Pos::new(x, y, z);
+                let Some(kind) = world.lava(cell) else {
+                    continue;
+                };
+                let above = world.lava(cell.offset(crate::pos::Dir::Up)).is_some();
+                let surface = f64::from(y) + f64::from(crate::fluid::surface_height(kind, above));
+                if surface < min[1] {
+                    continue;
+                }
+                height = height.max(surface - bmin[1]);
+            }
+        }
+    }
+    height
+}
+
+fn is_fire_resistant_item(id: &str) -> bool {
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    name.starts_with("netherite_") || matches!(name, "ancient_debris" | "nether_star")
+}
+
 /// Advance one item entity by one tick. Returns `true` while it lives.
 pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bool {
     tick_item_versioned(entity, world, None, None, None)
@@ -1074,12 +1111,28 @@ pub(crate) fn tick_item_versioned(
     // both, exactly).
     let (water_height, flow_sum) = water_interaction(entity, world);
     apply_water_current(entity, flow_sum);
+    let lava_h = lava_height(entity, world);
+    if lava_h > 0.0 && !is_fire_resistant_item(&entity.item.0) {
+        // `Entity.baseTick` -> `Entity.lavaHurt`: 4 fire damage against item health 5.
+        entity.health -= 4;
+        if entity.health <= 0 {
+            entity.removed = true;
+            return false;
+        }
+    }
 
     if water_height > f64::from(0.1f32) {
         // setUnderwaterMovement: horizontal drag 0.99f, and a nudge of 5e-4f
         // upward while rising slower than 0.06f — items float, slowly.
         entity.vel[0] *= f64::from(0.99f32);
         entity.vel[2] *= f64::from(0.99f32);
+        if entity.vel[1] < f64::from(0.06f32) {
+            entity.vel[1] += f64::from(5.0e-4f32);
+        }
+    } else if lava_h > f64::from(0.1f32) {
+        // setUnderLavaMovement: horizontal drag 0.95f, gentle upward drift.
+        entity.vel[0] *= f64::from(0.95f32);
+        entity.vel[2] *= f64::from(0.95f32);
         if entity.vel[1] < f64::from(0.06f32) {
             entity.vel[1] += f64::from(5.0e-4f32);
         }
@@ -1157,6 +1210,14 @@ pub(crate) fn tick_item_versioned(
     // position, and the current push applied again.
     let (_, flow_sum) = water_interaction(entity, world);
     apply_water_current(entity, flow_sum);
+    if lava_height(entity, world) > 0.0 && !is_fire_resistant_item(&entity.item.0) {
+        // `LavaFluid.entityInside` / `checkInsideBlocks` post-move lava hurt.
+        entity.health -= 4;
+        if entity.health <= 0 {
+            entity.removed = true;
+            return false;
+        }
+    }
 
     entity.age += 1;
     if entity.age >= ITEM_LIFETIME {
@@ -1656,6 +1717,7 @@ mod tests {
             on_ground: false,
             tick_count: 0,
             age: 0,
+            health: 5,
             pickup_delay: 0,
             removed: false,
             stuck: None,

@@ -336,6 +336,67 @@ pub fn register_all_at(
         if is_conductor(descriptor) {
             rules.conductors.push(*id);
         }
+        let mut blocked_faces = 0u8;
+        if is_full_cube(descriptor) {
+            blocked_faces = 0x3F;
+        } else if descriptor.kind() == "minecraft:slab" {
+            blocked_faces = match descriptor.get("type") {
+                Some("bottom") => 1 << (Dir::Down as u8),
+                Some("top") => 1 << (Dir::Up as u8),
+                Some("double") => 0x3F,
+                _ => 0,
+            };
+        } else if descriptor.trapdoor() {
+            if descriptor.flag("open") {
+                if let Some(facing) = descriptor.facing() {
+                    blocked_faces = 1 << (facing.opposite() as u8);
+                }
+            } else if descriptor.get("half") == Some("top") {
+                blocked_faces = 1 << (Dir::Up as u8);
+            } else {
+                blocked_faces = 1 << (Dir::Down as u8);
+            }
+        } else if descriptor.kind() == "minecraft:stair" {
+            blocked_faces |= if descriptor.get("half") == Some("top") {
+                1 << (Dir::Up as u8)
+            } else {
+                1 << (Dir::Down as u8)
+            };
+            if let Some(facing) = descriptor.facing() {
+                let cw = match facing {
+                    Dir::North => Dir::East,
+                    Dir::East => Dir::South,
+                    Dir::South => Dir::West,
+                    Dir::West => Dir::North,
+                    other => other,
+                };
+                let ccw = match facing {
+                    Dir::North => Dir::West,
+                    Dir::West => Dir::South,
+                    Dir::South => Dir::East,
+                    Dir::East => Dir::North,
+                    other => other,
+                };
+                match descriptor.get("shape") {
+                    Some("straight") | None => blocked_faces |= 1 << (facing as u8),
+                    Some("inner_left") => {
+                        blocked_faces |= (1 << (facing as u8)) | (1 << (ccw as u8));
+                    }
+                    Some("inner_right") => {
+                        blocked_faces |= (1 << (facing as u8)) | (1 << (cw as u8));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let raw_idx = id.raw() as usize;
+        if rules.fluid_blocked_faces.len() <= raw_idx {
+            rules.fluid_blocked_faces.resize(raw_idx + 1, 0);
+        }
+        rules.fluid_blocked_faces[raw_idx] = blocked_faces;
+        if blocked_faces != 0 && blocked_faces != 0x3F {
+            rules.has_partial_fluid_walls = true;
+        }
         match descriptor.name {
             "minecraft:water" => {
                 let level = descriptor
@@ -348,6 +409,36 @@ pub fn register_all_at(
                 if usize::from(level) < rules.water_levels.len() {
                     rules.water_levels[usize::from(level)] = Some(*id);
                 }
+            }
+            "minecraft:lava" => {
+                let level = descriptor
+                    .get("level")
+                    .and_then(|l| l.parse().ok())
+                    .unwrap_or(0);
+                rules
+                    .lavas
+                    .insert(*id, crate::fluid::WaterKind::from_level(level));
+                if usize::from(level) < rules.lava_levels.len() {
+                    rules.lava_levels[usize::from(level)] = Some(*id);
+                }
+            }
+            "minecraft:cobblestone" => {
+                rules.cobblestone_state = Some(*id);
+            }
+            "minecraft:obsidian" => {
+                rules.obsidian_state = Some(*id);
+            }
+            "minecraft:stone" => {
+                rules.stone_state = Some(*id);
+            }
+            "minecraft:basalt" => {
+                rules.basalt_state = Some(*id);
+            }
+            "minecraft:soul_soil" => {
+                rules.soul_soil_state = Some(*id);
+            }
+            "minecraft:blue_ice" => {
+                rules.blue_ice_state = Some(*id);
             }
             "minecraft:bubble_column" => {
                 // A bubble column's fluid state is a full water source.
@@ -797,7 +888,17 @@ pub fn register_all_at(
         }
 
         if INERT.contains(&name) || descriptor.kind() == "minecraft:shulker_box" {
-            table.register_inert(*id, Inert::new("vanilla"));
+            if descriptor.flag("waterlogged") {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::fluid::WaterloggedInert {
+                        rules: rules.clone(),
+                    }),
+                    FLAG_NO_NEIGHBOR,
+                );
+            } else {
+                table.register_inert(*id, Inert::new("vanilla"));
+            }
             continue;
         }
 
@@ -1595,6 +1696,20 @@ pub fn register_all_at(
                     flags,
                 );
             }
+            "minecraft:lava" => {
+                let level = descriptor
+                    .get("level")
+                    .and_then(|l| l.parse().ok())
+                    .unwrap_or(0);
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::fluid::Lava {
+                        kind: crate::fluid::WaterKind::from_level(level),
+                        rules: rules.clone(),
+                    }),
+                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED,
+                );
+            }
             // Bubble columns (`BubbleColumnBlock`): vertical column-integrity
             // ticks (5-tick check, flag-2 column update triggering side observers)
             // plus water source fluid spreading. Does not override neighborChanged.
@@ -1774,7 +1889,15 @@ pub fn register_all_at(
                 );
             }
             _ if descriptor.kind() == "minecraft:concrete_powder"
-                || matches!(name, "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel") =>
+                || matches!(
+                    name,
+                    "minecraft:sand"
+                        | "minecraft:red_sand"
+                        | "minecraft:gravel"
+                        | "minecraft:anvil"
+                        | "minecraft:chipped_anvil"
+                        | "minecraft:damaged_anvil"
+                ) =>
             {
                 let sets_as = name.strip_suffix("_powder").and_then(|solid| registry.get(solid));
                 table.register_vanilla(
@@ -1784,6 +1907,15 @@ pub fn register_all_at(
                         rules: rules.clone(),
                     }),
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED | FLAG_SHAPE_WATCHES_WIRE_POWER,
+                );
+            }
+            _ if is_material(descriptor) && descriptor.flag("waterlogged") => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::fluid::WaterloggedInert {
+                        rules: rules.clone(),
+                    }),
+                    FLAG_NO_NEIGHBOR,
                 );
             }
             _ if is_material(descriptor) => {

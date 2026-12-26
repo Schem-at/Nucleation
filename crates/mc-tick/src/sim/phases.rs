@@ -859,6 +859,7 @@ impl Simulation {
                         physics_origin: self.physics_origin,
                         webs: &self.webs,
                         water_kinds: &self.water_kinds,
+                        lava_kinds: &self.lava_kinds,
                         bubble_kinds: &self.bubble_kinds,
                         rails: &self.rails,
                         conductors: &self.conductors,
@@ -3007,6 +3008,7 @@ impl Simulation {
                     physics_origin: self.physics_origin,
                     webs: &self.webs,
                     water_kinds: &self.water_kinds,
+                    lava_kinds: &self.lava_kinds,
                     bubble_kinds: &self.bubble_kinds,
                     rails: &self.rails,
                     conductors: &self.conductors,
@@ -3177,13 +3179,17 @@ impl Simulation {
                 if tnt_or_body_changed {
                     any_body_moved = true;
                 }
+                // Items spawned by a falling block breaking during this entity
+                // phase first tick on the next server tick, matching vanilla's
+                // EntityTickList snapshot semantics.
+                let items_before_falling = self.item_entities.items.len();
                 if !self.item_entities.falling.is_empty() {
                     self.tick_falling();
                 }
                 if self.refusal().is_some() {
                     return Some(StopReason::Unsupported);
                 }
-                if !self.item_entities.items.is_empty() {
+                if items_before_falling > 0 {
                     let collision = SimCollision {
                         world: &self.world,
                         solidity: &self.solidity,
@@ -3193,11 +3199,12 @@ impl Simulation {
                         physics_origin: self.physics_origin,
                         webs: &self.webs,
                         water_kinds: &self.water_kinds,
+                        lava_kinds: &self.lava_kinds,
                         bubble_kinds: &self.bubble_kinds,
                         rails: &self.rails,
                         conductors: &self.conductors,
                     };
-                    for index in 0..self.item_entities.items.len() {
+                    for index in 0..items_before_falling {
                         if self.item_entities.items[index].removed {
                             continue;
                         }

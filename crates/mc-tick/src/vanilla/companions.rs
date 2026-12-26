@@ -717,6 +717,11 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                         }
                     }
                 }
+                if descriptor.get("waterlogged") == Some("true") {
+                    for l in 0u8..=8 {
+                        variants.push(format!("minecraft:water[level={l}]"));
+                    }
+                }
                 variants
             }
             "minecraft:jukebox" => {
@@ -796,6 +801,16 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 v.push("minecraft:bubble_column[drag=true]".into());
                 v
             }
+            "minecraft:lava" => {
+                let mut v: Vec<String> = (0u8..=8)
+                    .map(|l| format!("minecraft:lava[level={l}]"))
+                    .collect();
+                v.push("minecraft:cobblestone".into());
+                v.push("minecraft:obsidian".into());
+                v.push("minecraft:stone".into());
+                v.push("minecraft:basalt".into());
+                v
+            }
             "minecraft:soul_sand" | "minecraft:magma_block" => vec![
                 "minecraft:bubble_column[drag=false]".into(),
                 "minecraft:bubble_column[drag=true]".into(),
@@ -836,7 +851,11 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             }
             _ => {
                 if descriptor.get("waterlogged") == Some("true") {
-                    vec![descriptor.with("waterlogged", "false")]
+                    let mut v = vec![descriptor.with("waterlogged", "false")];
+                    for l in 0u8..=8 {
+                        v.push(format!("minecraft:water[level={l}]"));
+                    }
+                    v
                 } else {
                     Vec::new()
                 }

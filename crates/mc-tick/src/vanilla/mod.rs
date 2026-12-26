@@ -253,8 +253,25 @@ pub struct VanillaRules {
     /// bit 4 = `FLUID_SOLID`, bit 5 = `FLUID_FLOOR`, bit 6 = `FLUID_WATERLOGGABLE`,
     /// bit 7 = `FLUID_OPEN`.
     fluid_info: Vec<u8>,
+    /// Per-state 6-bit mask of full collision faces (`1 << dir as u8`) that
+    /// block fluid flow (`FlowingFluid.canPassThroughWall`).
+    fluid_blocked_faces: Vec<u8>,
+    /// True when any registered state has a partial (non-full-cube) blocked face
+    /// such as a slab, stair, or trapdoor.
+    has_partial_fluid_walls: bool,
     /// The plain `minecraft:water` state for each legacy `level` value (0..16).
     water_levels: [Option<StateId>; 16],
+    /// Lava per state (`minecraft:lava[level=0..=8]`).
+    lavas: StateTable<crate::fluid::WaterKind>,
+    /// The plain `minecraft:lava` state for each legacy `level` value (0..16).
+    lava_levels: [Option<StateId>; 16],
+    /// Pre-interned lava-water/ice reaction target states.
+    cobblestone_state: Option<StateId>,
+    obsidian_state: Option<StateId>,
+    stone_state: Option<StateId>,
+    basalt_state: Option<StateId>,
+    soul_soil_state: Option<StateId>,
+    blue_ice_state: Option<StateId>,
     /// Bubble columns: `Some(drag_down)`.
     bubbles: StateTable<bool>,
     /// Pre-interned `minecraft:bubble_column[drag=false]` (0) and `[drag=true]` (1).

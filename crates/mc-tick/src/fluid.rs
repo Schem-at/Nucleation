@@ -43,14 +43,20 @@ use crate::world::World;
 
 /// `WaterFluid.getTickDelay`.
 pub const WATER_TICK_DELAY: u64 = 5;
+/// `LavaFluid.getTickDelay` in the Overworld.
+pub const LAVA_TICK_DELAY: u64 = 30;
 /// `BubbleColumnBlock.CHECK_PERIOD`.
 pub const BUBBLE_COLUMN_CHECK_PERIOD: u64 = 5;
 /// `LiquidBlock.BUBBLE_COLUMN_CHECK_DELAY`.
 pub const BUBBLE_COLUMN_SOURCE_DELAY: u64 = 20;
 /// `WaterFluid.getDropOff`.
 pub const WATER_DROP_OFF: u8 = 1;
+/// `LavaFluid.getDropOff` in the Overworld.
+pub const LAVA_DROP_OFF: u8 = 2;
 /// `WaterFluid.getSlopeFindDistance`.
 pub const SLOPE_FIND_DISTANCE: u8 = 4;
+/// `LavaFluid.getSlopeFindDistance` in the Overworld.
+pub const LAVA_SLOPE_FIND_DISTANCE: u8 = 2;
 
 /// Packed 1-byte fluid metadata flags indexed by `StateId::raw()`.
 /// Low nibble (`0x0F`): `0`=none, `1..=7`=Flowing(1..=7), `8`=Source, `9`=Falling.
@@ -188,13 +194,90 @@ pub trait FluidWorld: Send + Sync {
     fn is_plain_water_source(&self, _state: StateId) -> bool {
         false
     }
+
+    /// `FlowingFluid.canPassThroughWall`: whether fluid can flow across the
+    /// shared face between `from` and `to` in direction `dir`.
+    #[inline]
+    fn can_pass_wall(&self, _world: &World, _from: Pos, _to: Pos, _dir: Dir) -> bool {
+        true
+    }
+
+    /// Whether any registered state has partial (non-full-cube) blocked faces
+    /// such as slabs, stairs, or trapdoors.
+    #[inline]
+    fn has_partial_fluid_walls(&self) -> bool {
+        false
+    }
+
+    /// The lava at `pos`, if any (`minecraft:lava`).
+    #[inline]
+    fn lava(&self, _world: &World, _pos: Pos) -> Option<WaterKind> {
+        None
+    }
+
+    /// The `minecraft:lava` state with the given legacy `level`.
+    #[inline]
+    fn lava_state(&self, _level: u8) -> Option<StateId> {
+        None
+    }
+
+    /// Pre-interned `minecraft:cobblestone` state for flowing lava + water.
+    #[inline]
+    fn cobblestone_state(&self) -> Option<StateId> {
+        None
+    }
+
+    /// Pre-interned `minecraft:obsidian` state for source lava + water.
+    #[inline]
+    fn obsidian_state(&self) -> Option<StateId> {
+        None
+    }
+
+    /// Pre-interned `minecraft:stone` state for falling lava onto water.
+    #[inline]
+    fn stone_state(&self) -> Option<StateId> {
+        None
+    }
+
+    /// Pre-interned `minecraft:basalt` state for lava on soul soil + blue ice.
+    #[inline]
+    fn basalt_state(&self) -> Option<StateId> {
+        None
+    }
+
+    /// Returns `true` iff `state` is `minecraft:soul_soil`.
+    #[inline]
+    fn is_soul_soil(&self, _state: StateId) -> bool {
+        false
+    }
+
+    /// Returns `true` iff `state` is `minecraft:blue_ice`.
+    #[inline]
+    fn is_blue_ice(&self, _state: StateId) -> bool {
+        false
+    }
+
+    /// Returns `true` iff `state` is plain `minecraft:water` (any level).
+    #[inline]
+    fn is_plain_water(&self, _state: StateId) -> bool {
+        false
+    }
 }
 
-/// Whether flow can pass into `pos`: not solid, not a source, and either
-/// already flowing water or replaceable — vanilla's `canPassThrough`
-/// (`canMaybePassThrough` + `!isSourceBlockOfThisType` + `canHoldFluid`).
+/// Whether flow can pass from `from` into `pos` in direction `dir`: not blocked
+/// by a wall face, not solid, not a source, and either already flowing water or
+/// replaceable — vanilla's `canPassThrough`.
 #[inline]
-fn can_pass_through<R: FluidWorld + ?Sized>(rules: &R, world: &World, pos: Pos) -> bool {
+fn can_pass_through<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    from: Pos,
+    pos: Pos,
+    dir: Dir,
+) -> bool {
+    if !rules.can_pass_wall(world, from, pos, dir) {
+        return false;
+    }
     let state = world.get(pos);
     if state == StateId::AIR {
         return true;
@@ -209,9 +292,12 @@ fn can_pass_through<R: FluidWorld + ?Sized>(rules: &R, world: &World, pos: Pos) 
 }
 
 /// `isWaterHole`: the cell below a candidate can swallow flow — same fluid or
-/// a cell water could enter.
+/// a cell water could enter, with no solid face blocking downward passage.
 #[inline]
-fn is_hole<R: FluidWorld + ?Sized>(rules: &R, world: &World, below: Pos) -> bool {
+fn is_hole<R: FluidWorld + ?Sized>(rules: &R, world: &World, from: Pos, below: Pos) -> bool {
+    if !rules.can_pass_wall(world, from, below, Dir::Down) {
+        return false;
+    }
     let state = world.get(below);
     if state == StateId::AIR {
         return true;
@@ -229,9 +315,9 @@ fn source_neighbour_count<R: FluidWorld + ?Sized>(rules: &R, world: &World, pos:
     HORIZONTALS
         .iter()
         .filter(|dir| {
-            rules
-                .water(world, pos.offset(**dir))
-                .is_some_and(WaterKind::is_source)
+            let n = pos.offset(**dir);
+            rules.can_pass_wall(world, pos, n, **dir)
+                && rules.water(world, n).is_some_and(WaterKind::is_source)
         })
         .count()
 }
@@ -247,7 +333,11 @@ pub fn new_liquid<R: FluidWorld + ?Sized>(
     let mut strongest = 0u8;
     let mut sources = 0usize;
     for dir in HORIZONTALS {
-        if let Some(kind) = rules.water(world, pos.offset(dir)) {
+        let n = pos.offset(dir);
+        if !rules.can_pass_wall(world, pos, n, dir) {
+            continue;
+        }
+        if let Some(kind) = rules.water(world, n) {
             if kind.is_source() {
                 sources += 1;
             }
@@ -263,8 +353,9 @@ pub fn new_liquid<R: FluidWorld + ?Sized>(
             return Some(WaterKind::Source);
         }
     }
-    // Any water directly above makes this cell falling, full strength.
-    if rules.water(world, pos.offset(Dir::Up)).is_some() {
+    // Any water directly above (when not blocked by a face) makes this cell falling.
+    let above = pos.offset(Dir::Up);
+    if rules.can_pass_wall(world, pos, above, Dir::Up) && rules.water(world, above).is_some() {
         return Some(WaterKind::Falling);
     }
     let amount = strongest.saturating_sub(WATER_DROP_OFF);
@@ -327,10 +418,10 @@ fn slope_distance<R: FluidWorld + ?Sized>(
             continue;
         }
         let target = pos.offset(dir);
-        if !can_pass_through(rules, world, target) {
+        if !can_pass_through(rules, world, pos, target, dir) {
             continue;
         }
-        if is_hole(rules, world, target.offset(Dir::Down)) {
+        if is_hole(rules, world, target, target.offset(Dir::Down)) {
             return u16::from(depth);
         }
         if depth < limit {
@@ -587,23 +678,25 @@ fn spread_directions<R: FluidWorld + ?Sized>(
     world: &World,
     pos: Pos,
 ) -> smallvec::SmallVec<[(Dir, WaterKind); 4]> {
-    if let Some(finfo) = rules.fluid_info_table() {
-        let b = world.bounds();
-        if pos.x >= b.min.x + 5
-            && pos.x <= b.max.x - 5
-            && pos.z >= b.min.z + 5
-            && pos.z <= b.max.z - 5
-            && pos.y > b.min.y
-            && pos.y < b.max.y
-        {
-            if let Some(base) = world.index(pos) {
-                return spread_directions_fast(
-                    world.states_slice(),
-                    finfo,
-                    base,
-                    world.size_x() as isize,
-                    world.layer_stride() as isize,
-                );
+    if !rules.has_partial_fluid_walls() {
+        if let Some(finfo) = rules.fluid_info_table() {
+            let b = world.bounds();
+            if pos.x >= b.min.x + 5
+                && pos.x <= b.max.x - 5
+                && pos.z >= b.min.z + 5
+                && pos.z <= b.max.z - 5
+                && pos.y > b.min.y
+                && pos.y < b.max.y
+            {
+                if let Some(base) = world.index(pos) {
+                    return spread_directions_fast(
+                        world.states_slice(),
+                        finfo,
+                        base,
+                        world.size_x() as isize,
+                        world.layer_stride() as isize,
+                    );
+                }
             }
         }
     }
@@ -611,6 +704,9 @@ fn spread_directions<R: FluidWorld + ?Sized>(
     let mut chosen: smallvec::SmallVec<[(Dir, WaterKind); 4]> = smallvec::SmallVec::new();
     for dir in HORIZONTALS {
         let target = pos.offset(dir);
+        if !rules.can_pass_wall(world, pos, target, dir) {
+            continue;
+        }
         let t_state = world.get(target);
         let (target_water, can_replace, can_waterlog) = if t_state == StateId::AIR {
             (None, true, false)
@@ -629,7 +725,7 @@ fn spread_directions<R: FluidWorld + ?Sized>(
             }
             (tw, replace, wl)
         };
-        let target_is_hole = is_hole(rules, world, target.offset(Dir::Down));
+        let target_is_hole = is_hole(rules, world, target, target.offset(Dir::Down));
         if best == 0 && !target_is_hole {
             // Another direction already drops into a hole at distance 0;
             // any non-hole direction has distance >= 1 and cannot tie or win.
@@ -693,7 +789,8 @@ pub fn spread<R: FluidWorld + ?Sized>(
 ) {
     // Fast flat-slice interior path covering Source, Falling, and Flowing cells
     // with zero `world.get` bounds checks for the below/horizontal checks.
-    if let Some(finfo) = rules.fluid_info_table() {
+    if !rules.has_partial_fluid_walls() {
+        if let Some(finfo) = rules.fluid_info_table() {
         let b = ctx.world.bounds();
         if pos.x > b.min.x
             && pos.x < b.max.x
@@ -768,9 +865,13 @@ pub fn spread<R: FluidWorld + ?Sized>(
                 return;
             }
         }
+        }
     }
     let below = pos.offset(Dir::Down);
-    if !rules.is_solid(ctx.world, below) && rules.water(ctx.world, below).is_none() {
+    if rules.can_pass_wall(ctx.world, pos, below, Dir::Down)
+        && !rules.is_solid(ctx.world, below)
+        && rules.water(ctx.world, below).is_none()
+    {
         let below_landing = if rules.can_flow_into(ctx.world, below) {
             Some(WaterKind::Falling)
         } else if rules.waterlogged_counterpart(ctx.world, below).is_some()
@@ -788,7 +889,7 @@ pub fn spread<R: FluidWorld + ?Sized>(
             return;
         }
     }
-    if kind.is_source() || !is_hole(rules, ctx.world, below) {
+    if kind.is_source() || !is_hole(rules, ctx.world, pos, below) {
         spread_to_sides(rules, ctx, pos, kind);
     }
 }
@@ -993,23 +1094,27 @@ impl<R: FluidWorld + 'static> BlockBehaviour for Water<R> {
     fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         let mut kind = self.kind;
         if !kind.is_source() {
-            let computed = if let Some(finfo) = self.rules.fluid_info_table() {
-                let b = ctx.world.bounds();
-                if pos.x > b.min.x
-                    && pos.x < b.max.x
-                    && pos.z > b.min.z
-                    && pos.z < b.max.z
-                    && pos.y > b.min.y
-                    && pos.y < b.max.y
-                {
-                    if let Some(base) = ctx.world.index(pos) {
-                        new_liquid_fast(
-                            ctx.world.states_slice(),
-                            finfo,
-                            base,
-                            ctx.world.size_x() as isize,
-                            ctx.world.layer_stride() as isize,
-                        )
+            let computed = if !self.rules.has_partial_fluid_walls() {
+                if let Some(finfo) = self.rules.fluid_info_table() {
+                    let b = ctx.world.bounds();
+                    if pos.x > b.min.x
+                        && pos.x < b.max.x
+                        && pos.z > b.min.z
+                        && pos.z < b.max.z
+                        && pos.y > b.min.y
+                        && pos.y < b.max.y
+                    {
+                        if let Some(base) = ctx.world.index(pos) {
+                            new_liquid_fast(
+                                ctx.world.states_slice(),
+                                finfo,
+                                base,
+                                ctx.world.size_x() as isize,
+                                ctx.world.layer_stride() as isize,
+                            )
+                        } else {
+                            new_liquid(&self.rules, ctx.world, pos)
+                        }
                     } else {
                         new_liquid(&self.rules, ctx.world, pos)
                     }
@@ -1041,6 +1146,317 @@ impl<R: FluidWorld + 'static> BlockBehaviour for Water<R> {
 
     fn name(&self) -> &'static str {
         "water"
+    }
+}
+
+/// An otherwise-inert waterlogged block (stairs, slabs, chains, etc.):
+/// schedules water spread on shape updates and spreads source water on fluid ticks.
+pub struct WaterloggedInert<R: FluidWorld> {
+    /// The world rules.
+    pub rules: R,
+}
+
+impl<R: FluidWorld + 'static> BlockBehaviour for WaterloggedInert<R> {
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        schedule_fluid(ctx, pos);
+    }
+
+    fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        spread(&self.rules, ctx, pos, WaterKind::Source);
+    }
+
+    fn name(&self) -> &'static str {
+        "waterlogged"
+    }
+}
+
+/// A lava block state (`minecraft:lava`, Overworld rules: 30-tick delay, drop-off 2,
+/// slope find distance 2, no infinite source conversion, water/ice reactions).
+pub struct Lava<R: FluidWorld> {
+    /// What this state holds.
+    pub kind: WaterKind,
+    /// The world rules.
+    pub rules: R,
+}
+
+/// `LiquidBlock.shouldSpreadLiquid` for lava: checks UP and the four horizontals
+/// (`POSSIBLE_FLOW_DIRECTIONS` opposites) for water (source -> obsidian, flowing ->
+/// cobblestone) or blue ice over soul soil (-> basalt). Returns `false` if converted.
+fn should_spread_lava<R: FluidWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    kind: WaterKind,
+) -> bool {
+    let is_soul_soil = rules.is_soul_soil(ctx.world.get(pos.offset(Dir::Down)));
+    for dir in [Dir::Up, Dir::North, Dir::South, Dir::West, Dir::East] {
+        let neighbor = pos.offset(dir);
+        if rules.water(ctx.world, neighbor).is_some() {
+            let target = if kind.is_source() {
+                rules.obsidian_state()
+            } else {
+                rules.cobblestone_state()
+            };
+            if let Some(solid) = target {
+                ctx.set(pos, solid);
+            }
+            return false;
+        }
+        if is_soul_soil && rules.is_blue_ice(ctx.world.get(neighbor)) {
+            if let Some(basalt) = rules.basalt_state() {
+                ctx.set(pos, basalt);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn can_lava_pass_through<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    from: Pos,
+    pos: Pos,
+    dir: Dir,
+) -> bool {
+    if !rules.can_pass_wall(world, from, pos, dir) {
+        return false;
+    }
+    let state = world.get(pos);
+    if state == StateId::AIR {
+        return true;
+    }
+    if rules.is_solid_state(world, pos, state) {
+        return false;
+    }
+    match rules.lava(world, pos) {
+        Some(kind) => !kind.is_source(),
+        None => rules.can_flow_into_state(world, pos, state),
+    }
+}
+
+#[inline]
+fn is_lava_hole<R: FluidWorld + ?Sized>(rules: &R, world: &World, from: Pos, below: Pos) -> bool {
+    if !rules.can_pass_wall(world, from, below, Dir::Down) {
+        return false;
+    }
+    let state = world.get(below);
+    if state == StateId::AIR {
+        return true;
+    }
+    if rules.is_solid_state(world, below, state) {
+        return false;
+    }
+    rules.lava(world, below).is_some() || rules.can_flow_into_state(world, below, state)
+}
+
+#[inline]
+fn lava_source_neighbour_count<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    pos: Pos,
+) -> usize {
+    HORIZONTALS
+        .iter()
+        .filter(|dir| {
+            let n = pos.offset(**dir);
+            rules.can_pass_wall(world, pos, n, **dir)
+                && rules.lava(world, n).is_some_and(WaterKind::is_source)
+        })
+        .count()
+}
+
+fn new_lava_liquid<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    pos: Pos,
+) -> Option<WaterKind> {
+    let mut strongest = 0u8;
+    for dir in HORIZONTALS {
+        let n = pos.offset(dir);
+        if !rules.can_pass_wall(world, pos, n, dir) {
+            continue;
+        }
+        if let Some(kind) = rules.lava(world, n) {
+            strongest = strongest.max(kind.amount());
+        }
+    }
+    let above = pos.offset(Dir::Up);
+    if rules.can_pass_wall(world, pos, above, Dir::Up) && rules.lava(world, above).is_some() {
+        return Some(WaterKind::Falling);
+    }
+    let amount = strongest.saturating_sub(LAVA_DROP_OFF);
+    (amount > 0).then_some(WaterKind::Flowing(amount))
+}
+
+fn lava_slope_distance<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    pos: Pos,
+    depth: u8,
+    excluding: Dir,
+    max_depth: u8,
+) -> u16 {
+    let mut best = 1000u16;
+    let mut limit = max_depth;
+    for dir in HORIZONTALS {
+        if dir == excluding {
+            continue;
+        }
+        let target = pos.offset(dir);
+        if !can_lava_pass_through(rules, world, pos, target, dir) {
+            continue;
+        }
+        if is_lava_hole(rules, world, target, target.offset(Dir::Down)) {
+            return u16::from(depth);
+        }
+        if depth < limit {
+            let sub = lava_slope_distance(rules, world, target, depth + 1, dir.opposite(), limit);
+            if sub < best {
+                best = sub;
+                if best <= u16::from(depth) {
+                    return best;
+                }
+                limit = limit.min((best - 1) as u8);
+            }
+        }
+    }
+    best
+}
+
+fn spread_lava_directions<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    pos: Pos,
+) -> smallvec::SmallVec<[(Dir, WaterKind); 4]> {
+    let mut best = 1000u16;
+    let mut chosen: smallvec::SmallVec<[(Dir, WaterKind); 4]> = smallvec::SmallVec::new();
+    for dir in HORIZONTALS {
+        let target = pos.offset(dir);
+        if !can_lava_pass_through(rules, world, pos, target, dir) {
+            continue;
+        }
+        let target_is_hole = is_lava_hole(rules, world, target, target.offset(Dir::Down));
+        if best == 0 && !target_is_hole {
+            continue;
+        }
+        let Some(landing) = new_lava_liquid(rules, world, target) else {
+            continue;
+        };
+        let distance = if target_is_hole {
+            0
+        } else {
+            let limit = best.min(u16::from(LAVA_SLOPE_FIND_DISTANCE)) as u8;
+            lava_slope_distance(rules, world, target, 1, dir.opposite(), limit)
+        };
+        if distance < best {
+            chosen.clear();
+        }
+        if distance <= best {
+            best = distance;
+            chosen.push((dir, landing));
+        }
+    }
+    chosen
+}
+
+fn spread_lava_to_sides<R: FluidWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    kind: WaterKind,
+) {
+    let spread_amount = kind.amount().saturating_sub(LAVA_DROP_OFF);
+    if spread_amount == 0 {
+        return;
+    }
+    for (dir, landing) in spread_lava_directions(rules, ctx.world, pos) {
+        let target = pos.offset(dir);
+        if rules.lava(ctx.world, target).is_some() {
+            continue;
+        }
+        if let Some(state) = rules.lava_state(landing.legacy_level()) {
+            ctx.set(target, state);
+        }
+    }
+}
+
+fn spread_lava<R: FluidWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    kind: WaterKind,
+) {
+    let below = pos.offset(Dir::Down);
+    if rules.can_pass_wall(ctx.world, pos, below, Dir::Down) {
+        if rules.water(ctx.world, below).is_some() {
+            // `LavaFluid.spreadTo` flowing DOWN onto water: turns plain water into stone.
+            if rules.is_plain_water(ctx.world.get(below)) {
+                if let Some(stone) = rules.stone_state() {
+                    ctx.set(below, stone);
+                }
+            }
+            return;
+        }
+        if !rules.is_solid(ctx.world, below)
+            && rules.lava(ctx.world, below).is_none()
+            && rules.can_flow_into(ctx.world, below)
+        {
+            if let Some(state) = rules.lava_state(WaterKind::Falling.legacy_level()) {
+                ctx.set(below, state);
+            }
+            if lava_source_neighbour_count(rules, ctx.world, pos) >= 3 {
+                spread_lava_to_sides(rules, ctx, pos, kind);
+            }
+            return;
+        }
+    }
+    if kind.is_source() || !is_lava_hole(rules, ctx.world, pos, below) {
+        spread_lava_to_sides(rules, ctx, pos, kind);
+    }
+}
+
+impl<R: FluidWorld + 'static> BlockBehaviour for Lava<R> {
+    fn on_state_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if should_spread_lava(&self.rules, ctx, pos, self.kind) {
+            ctx.schedule_fluid(pos, LAVA_TICK_DELAY);
+        }
+    }
+
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        if should_spread_lava(&self.rules, ctx, pos, self.kind) {
+            ctx.schedule_fluid(pos, LAVA_TICK_DELAY);
+        }
+    }
+
+    fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        let mut kind = self.kind;
+        if !kind.is_source() {
+            match new_lava_liquid(&self.rules, ctx.world, pos) {
+                None => {
+                    ctx.set(pos, StateId::AIR);
+                    return;
+                }
+                Some(new_kind) if new_kind != kind => {
+                    if let Some(state) = self.rules.lava_state(new_kind.legacy_level()) {
+                        ctx.set(pos, state);
+                        // If `on_state_changed` immediately converted this cell
+                        // into cobblestone/obsidian/basalt, do not spread further.
+                        if ctx.world.get(pos) != state {
+                            return;
+                        }
+                        kind = new_kind;
+                    }
+                }
+                _ => {}
+            }
+        }
+        spread_lava(&self.rules, ctx, pos, kind);
+    }
+
+    fn name(&self) -> &'static str {
+        "lava"
     }
 }
 
