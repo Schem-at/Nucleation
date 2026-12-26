@@ -15,6 +15,7 @@ pub mod anvil;
 pub mod book;
 pub mod capture;
 pub mod catalog;
+pub mod dashboard;
 mod edge_cases;
 pub mod export;
 pub mod generate;

@@ -324,6 +324,22 @@ fn the_export_covers_every_plot() {
     }
 }
 
+/// Dust and all, the page a person reads agrees with the tests above.
+#[cfg(feature = "jit")]
+#[test]
+fn the_committed_dashboard_is_current() {
+    use mc_test::oracle_world::dashboard::Dashboard;
+    let runs = runs();
+    let page = Dashboard::from_runs(&runs.scan, &runs.truth, &ledger(), &runs.audits);
+    for (file, want) in [("PARITY.md", page.markdown()), ("parity.html", page.html())] {
+        let got = std::fs::read_to_string(world_dir().join(file)).expect(file);
+        assert!(
+            got == want,
+            "{file} is out of date; run `oracle-world dashboard`"
+        );
+    }
+}
+
 #[cfg(feature = "jit")]
 #[test]
 fn the_compiled_engines_stray_only_as_the_ledger_says() {

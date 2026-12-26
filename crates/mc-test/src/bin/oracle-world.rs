@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mc_test::oracle_world::capture::{compare, render, verify, Capture};
+use mc_test::oracle_world::dashboard::{Dashboard, Status};
 use mc_test::oracle_world::ledger::{
     audit_all, short_name, Entry, Findings, Ledger, Truth, LEDGER_FILE,
 };
@@ -94,6 +95,15 @@ enum Command {
         captures: PathBuf,
         #[arg(default_value = WORLD)]
         world: PathBuf,
+    },
+    /// Run every plot on every engine and write PARITY.md and parity.html.
+    /// Needs a build with `--features jit`.
+    Dashboard {
+        #[arg(default_value = WORLD)]
+        world: PathBuf,
+        /// Where to write them; the world's own folder if omitted.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Hold recordings, normally vanilla's, to what the books expect.
     Verify {
@@ -216,6 +226,7 @@ fn run(command: Command) -> Result<bool, String> {
             json,
         } => compare_dirs(&vanilla, &mctick, &Ledger::load(&world)?, json.as_deref()),
         Command::Drift { captures, world } => drift(&captures, &world),
+        Command::Dashboard { world, out } => dashboard(&world, out.as_deref().unwrap_or(&world)),
         Command::Verify { captures, world } => verify_books(&captures, &world),
         Command::UpgradeCheck { upgraded, original } => upgrade_check(&upgraded, &original),
     }
@@ -547,6 +558,32 @@ fn drift(captures: &Path, world: &Path) -> Result<bool, String> {
     println!("{} of {total} plots behave differently:\n", diffs.len());
     print!("{}", render(&diffs));
     Ok(false)
+}
+
+fn dashboard(world: &Path, out: &Path) -> Result<bool, String> {
+    if !built_in(Engine::Compiled) || !built_in(Engine::Jit) {
+        return Err("the dashboard shows every engine; build with `--features jit`".to_string());
+    }
+    let scan = scan(world)?;
+    let truth = Truth::load(world)?.ok_or("no vanilla.json.gz to compare with")?;
+    let ledger = Ledger::load(world)?;
+    let page = quietly(|| Dashboard::build(&scan, &truth, &ledger))?;
+    page.write(out)?;
+    println!(
+        "{} and {}: {} plots",
+        out.join("PARITY.md").display(),
+        out.join("parity.html").display(),
+        page.rows.len()
+    );
+    let new = page
+        .rows
+        .iter()
+        .filter(|row| row.cells.iter().any(|cell| cell.status == Status::New));
+    let new: Vec<&str> = new.map(|row| row.id.as_str()).collect();
+    if !new.is_empty() {
+        println!("new differences in: {}", new.join(", "));
+    }
+    Ok(report_broken(&scan) && new.is_empty())
 }
 
 fn verify_books(captures: &Path, world: &Path) -> Result<bool, String> {
