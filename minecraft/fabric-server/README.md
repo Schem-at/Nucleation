@@ -21,6 +21,33 @@
 
 ---
 
+## What It Looks Like
+
+### Every region has its own clock
+
+<p align="center">
+<img src="../../docs/media/region-clocks.webp" width="820" alt="The same piston door in two regions, one at 5 TPS and one at 20 TPS">
+<br><sub>Rendered from mc-tick, not captured in game.</sub>
+</p>
+
+### Build from formulas
+
+`/nuc sdf <preset>` previews any of these as a ghost you can aim and confirm. [More building commands](../README.md#build-in-the-world).
+
+<p align="center">
+<img src="../../docs/media/sdf-presets.png" width="820" alt="The 12 SDF presets, from gyroid to pillars">
+</p>
+
+### Route a bus
+
+`/nuc bus` connects two rows of pins and matches the delay of every lane. [Auto-Bus guide](../README.md#auto-bus-router).
+
+<p align="center">
+<img src="../../docs/media/autobus-route.gif" width="720" alt="An 8-bit redstone bus placed lane by lane around a tower, then lighting eight lamps">
+</p>
+
+---
+
 ## Requirements & Installation
 
 - **Minecraft:** `26.3` (Java `25`)
@@ -122,9 +149,9 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 
 ### Omni-Wand, Building and Routing
 
-<div align="center">
+<p align="center">
 <img src="../../docs/media/omni-wand-dock.png" width="820" alt="The five Omni-Wand modes with their in-game models, controls, and the glass toolbar shown above the hotbar">
-</div>
+</p>
 
 | Command | Description |
 |---|---|

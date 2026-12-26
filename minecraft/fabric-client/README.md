@@ -6,6 +6,10 @@
 
 [Why install it](#why-install-it) · [Install](#requirements--installation) · [Build](#building-from-source) · [All modules](../README.md)
 
+<img src="../../docs/media/region-clocks.webp" width="820" alt="The same piston door in two regions, one at 5 TPS and one at 20 TPS, each on its own clock">
+
+<sub>Two regions, two clocks. Rendered from mc-tick to show the idea, not captured in game.</sub>
+
 </div>
 
 An **optional, lightweight Fabric 26.3 client mod** that pairs with [`nucleation-tick`](../fabric-server/README.md) and **G4mespeed** to give every bound Nucleation region its own isolated client-side tick clock.
@@ -28,6 +32,13 @@ flowchart LR
   C --> B["Inside region B: 200 TPS clock"]
   C --> W["Everywhere else: normal 20 TPS clock"]
 ```
+
+| | Without this mod | With it |
+|---|---|---|
+| Client clocks | One for the whole world | One per bound region |
+| HUD, shaders, probes, scope, ghosts | Yes, from the server's resource pack | The same |
+| Region at 2 TPS | Correct, but motion updates in steps, or slows everything if G4mespeed slows the client | Smooth, and only inside the region |
+| Sounds in a slowed region | Normal pitch | Lowered with the region's speed, if G4mespeed's pitch setting is on |
 
 ## Requirements & Installation
 

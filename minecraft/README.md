@@ -5,18 +5,18 @@
 **Run one 3D region of a live server at 0.2 TPS or thousands of TPS while everything else stays at 20.**<br>
 Fabric 26.3 · Paper / Spigot 1.21+ · optional Fabric client companion
 
-[Install](#quick-install) · [Quickstart](#60-second-quickstart) · [Omni-Wand](#omni-wand) · [Auto-Bus](#auto-bus-router) · [Workbench](#web-workbench) · [Commands](#command-reference) · [Config](#configuration) · [Build](#building-from-source)
+[Install](#quick-install) · [Quickstart](#60-second-quickstart) · [Control time](#control-time) · [Build](#build-in-the-world) · [Auto-Bus](#auto-bus-router) · [Commands](#command-reference) · [New tools](#new-and-still-evolving) · [Config](#configuration) · [From source](#building-from-source)
 
-<img src="../docs/media/mctick-sim.gif" width="760" alt="A 6x6 sliding piston door closing and reopening one game tick at a time, with a bar chart of blocks changed on each tick">
+<img src="../docs/media/region-clocks.webp" width="820" alt="The same 6x6 piston door in two regions, one running at 5 TPS and one at 20 TPS">
 
-<sub>A 6×6 sliding door stepped through <a href="../crates/mc-tick/README.md">mc-tick</a>, the engine every bound region runs on.</sub>
+<sub>One door, two regions, two speeds. Rendered from <a href="../crates/mc-tick/README.md">mc-tick</a>, the engine every bound region runs on.</sub>
 
 </div>
 
 - **Vanilla-accurate ticks.** Redstone, pistons, observers, hoppers, comparators, containers, minecarts, items, arrows and flying machines, checked against captures of the real game.
 - **Nothing extra to install.** Release JARs bundle the native engine for Linux `x86_64`, macOS `arm64` and Windows `x86_64`. On other platforms, [build it from source](#building-from-source).
 - **Debugging in the world.** Glass HUD, 3D pinned panels, probes, a floating oscilloscope, hardware breakpoints and time-travel scrubbing.
-- **Building in the world.** SDF shapes, mesh voxelizing, OKLab recoloring, auto-stacking, and a multi-bit redstone bus router, all from `/nuc` or the Omni-Wand.
+- **Building in the world.** SDF shapes, mesh voxelizing, OKLab recoloring, auto-stacking, and a multi-bit redstone bus router, all from `/nuc`.
 
 ---
 
@@ -78,38 +78,84 @@ Everything lives under **`/nuc`** (alias `/nucleation`). Run it bare for a click
 
 ---
 
-## Omni-Wand
+## Control Time
 
-<div align="center">
-<img src="../docs/media/omni-wand-dock.png" width="860" alt="The five Omni-Wand modes with their in-game models, controls, and the glass toolbar shown above the hotbar">
-</div>
+A bound region runs on `mc-tick` instead of the server's own loop, so its speed is yours to set. Freeze it, step it one game tick at a time, or let it run far ahead.
 
-`/nuc wand` gives you one tool with five modes. Press **`F`** for the next mode and **`Shift+F`** for the previous one. `/nuc wand <bus|path|probe|stack|inspect>` jumps straight to a mode.
+<p align="center">
+<img src="../docs/media/mctick-sim.gif" width="760" alt="A 6x6 sliding piston door closing and reopening one game tick at a time, with a chart of blocks changed on each tick">
+<br><sub>Stepping a door tick by tick. The bars count blocks changed on each tick.</sub>
+</p>
 
-| Mode | Controls |
+| You want to | Use |
 |---|---|
-| **Bus** | Left-click adds a source pin, right-click adds a destination. Hold Shift to scan a whole row of pins. Right-click air to route. |
-| **Waypoints** | Left-click adds a waypoint, right-click removes the last one, Shift+right-click picks the bus block. |
-| **Probe** | Click toggles a probe on a block. Shift+click sets a breakpoint. |
-| **Auto-Stack** | Left-click sets corner 1, right-click corner 2. Right-click air to detect the repeating unit. |
-| **Inspect** | Left-click shows block info. Right-click inspects the region and runs the design-rule check. |
+| Watch every piston move | `/nuc tps 2`, or `/nuc pause` and `/nuc step 1` |
+| Skip the wait | `/nuc warp idle`, or `/nuc warp 50000` |
+| Go back | `/nuc save` then `/nuc rewind`, or record and `/nuc scrub <frame>` |
+| Stop on the exact tick something happens | `/nuc break` on a probe |
+| Find rare failures | `/nuc fuzz`, which tries seeds, positions and input timings |
 
-The dock above your hotbar shows the active mode and its settings. Clients without the resource pack see a plain-text version.
+---
+
+## Build in the World
+
+Generated builds appear as a 3D ghost first. Aim, `/nuc rotate`, then `/nuc confirm`. `/nuc undo` takes the last one back.
+
+### Shapes from formulas
+
+`/nuc sdf` comes with 12 presets. You can also type your own [expression](../docs/features/sdf-and-fields.md#infix-expression-language-fieldexpr).
+
+<p align="center">
+<img src="../docs/media/sdf-presets.png" width="860" alt="The 12 SDF presets: gyroid, torus, torus knot, terrain, arch, dome, island, cave, helix, wave, mandelbulb and pillars">
+<br><sub>The 12 presets at their default size and material, rendered with Nucleation.</sub>
+</p>
+
+```text
+/nuc sdf gyroid                                      # a preset
+/nuc sdf torus 18 minecraft:prismarine               # a preset in another material
+/nuc sdf "smin(torus(p, 9, 3), sphere(p, 6), 3)" 14  # your own formula, 14 blocks each way
+/nuc shape sphere 12                                 # a plain primitive
+```
+
+### Models, color and repetition
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="../docs/media/textured-duck.png" alt="A textured duck model turned into blocks"></td>
+<td width="33%" align="center"><img src="../docs/media/gradient-torus.png" alt="A torus colored with a rainbow gradient of blocks"></td>
+<td width="33%" align="center"><img src="../docs/media/autostack.png" alt="A two-unit wall extended to six units"></td>
+</tr>
+<tr>
+<td align="center"><sub><code>/nuc voxelize</code> turns a GLB, glTF or OBJ model into blocks</sub></td>
+<td align="center"><sub><code>/nuc palette</code> and <code>/nuc recolor</code> work in OKLab</sub></td>
+<td align="center"><sub><code>/nuc stack</code> finds the repeating unit and changes its length</sub></td>
+</tr>
+</table>
+
+```text
+/nuc voxelize duck.glb 44              # put models in <server>/meshes/
+/nuc palette #2b5876 #ff9a44 6         # six blocks from blue to orange
+/nuc recolor concrete                  # recolor your selection or region
+/nuc stack detect                      # list what repeats
+/nuc stack resize 6                    # make it six units long
+```
+
+The images above come from the library behind these commands, not from in-game screenshots.
 
 ---
 
 ## Auto-Bus Router
 
-<div align="center">
+<p align="center">
 <img src="../docs/media/autobus-route.gif" width="760" alt="An 8-bit color-coded redstone bus being placed lane by lane around an obstacle, then carrying a signal to eight lamps">
-</div>
+</p>
 
-Pick source and destination pins, and Nucleation routes every bit, places repeaters, and matches the lanes' delay so the bits arrive together. When something blocks the direct path of a wide bus, add a waypoint or two: without them, some lanes may not find a way around.
+Pick source and destination pins, and Nucleation routes every bit, places repeaters, and matches the lanes' delay so the bits arrive together. It finds its own way around walls and towers. Add waypoints only when you want the bus to take a particular path.
 
 ```text
 /nuc wand bus                     # click sources, then destinations
 /nuc bus set block wool           # one wool color per lane
-/nuc bus wp add                   # steer around an obstacle
+/nuc bus wp add                   # optional: steer the path
 /nuc bus go                       # route, check and show a ghost preview
 /nuc confirm                      # place it; /nuc undo takes it back
 ```
@@ -133,32 +179,6 @@ Change them with `/nuc bus set <setting> <value>`, and list pins, waypoints and 
 **Crossed pins.** If the pins are crossed and `antitwist` is off, the router keeps your pairing, crosses the lanes in 3D, and offers **Swap D** and **Anti-Twist ON** buttons in chat.
 
 **When a route fails.** Each pin that caused the failure gets a red label with the reason, such as `✖ D0: …`, and if no lane could be routed, chat lists those pins with **TP** buttons. Players with the server resource pack also see a pulsing red X-ray bezel around the block. The markers clear when you change a pin or route again.
-
----
-
-## Web Workbench
-
-<div align="center">
-<img src="../docs/media/workbench-studio.png" width="860" alt="The web workbench with a region list, live simulation telemetry, a tick scrubber and an oscilloscope">
-<br><sub>Shown with demo regions. The scope trace comes from a real mc-tick run of the bus above.</sub>
-</div>
-
-Both server builds host a browser workbench on the resource-pack port: `http://<server>:<port>/workbench`. Unless you set a port, it is the Minecraft port minus one, so `25564` on a default server. It has tabs for simulation, SDF and shapes, voxelizing and export, palettes and auto-stack, and Auto-Bus with DRC.
-
-The **Auto-Bus & DRC** tab edits the same settings as `/nuc bus set`:
-
-| Control | What it does |
-|---|---|
-| Carrier Block, Paint Floor, Margin, Refresh, Stair Cap | The settings above |
-| Equalize Delay, Anti-Twist, Analog Mode, 3D Bridges & 0-tick Glass Towers | The on/off settings above |
-| Player | Whose wand to change; blank means the first player online |
-| **Sync to In-Game Wand** | Save the settings to that player's wand |
-| **Route Ghost Preview** | Save, then route between the pins they picked; finish in game with `/nuc confirm` or `/nuc cancel` |
-| **Copy /nuc bus set** | Copy the settings as commands |
-
-Scripts can do the same with `POST /api/v1/core/bus/config`; add `"routeNow": true` to preview.
-
-Only localhost can use the API until you configure a token (`apiToken` on Fabric, `api.token` on Spigot). Then open the workbench with `?token=<token>`.
 
 ---
 
@@ -231,6 +251,54 @@ Only localhost can use the API until you configure a token (`apiToken` on Fabric
 | `/nuc set flush <1..200>` · `set budget <ms>` · `set reload` · `set outline [seconds]` | Visual cadence, time budget, re-read from the world, show the border |
 | `/nuc worker connect <host:port> [token]` · `status` · `migrate <name> <remote\|local>` · `local` · `disconnect` | Run regions on a separate [`nucleation-worker`](../services/worker/README.md) (Fabric only) |
 | `/nuc update [check\|apply]` | Check for or install a new release |
+
+---
+
+## New and Still Evolving
+
+The Omni-Wand and the web workbench are recent additions. They work today, but expect their controls and layout to change between releases. The `/nuc` commands underneath cover the same jobs.
+
+### Omni-Wand
+
+<p align="center">
+<img src="../docs/media/omni-wand-dock.png" width="720" alt="The five Omni-Wand modes with their in-game models, controls, and the glass toolbar shown above the hotbar">
+</p>
+
+`/nuc wand` gives you one tool with five modes. Press **`F`** for the next mode and **`Shift+F`** for the previous one. `/nuc wand <bus|path|probe|stack|inspect>` jumps straight to a mode.
+
+| Mode | Controls |
+|---|---|
+| **Bus** | Left-click adds a source pin, right-click adds a destination. Hold Shift to scan a whole row of pins. Right-click air to route. |
+| **Waypoints** | Left-click adds a waypoint, right-click removes the last one, Shift+right-click picks the bus block. |
+| **Probe** | Click toggles a probe on a block. Shift+click sets a breakpoint. |
+| **Auto-Stack** | Left-click sets corner 1, right-click corner 2. Right-click air to detect the repeating unit. |
+| **Inspect** | Left-click shows block info. Right-click inspects the region and runs the design-rule check. |
+
+The dock above your hotbar shows the active mode and its settings. Clients without the resource pack see a plain-text version.
+
+### Web Workbench
+
+<p align="center">
+<img src="../docs/media/workbench-studio.png" width="720" alt="The web workbench with a region list, live simulation telemetry, a tick scrubber and an oscilloscope">
+<br><sub>Shown with demo regions. The scope trace comes from a real mc-tick run of the bus above.</sub>
+</p>
+
+Both server builds host a browser workbench on the resource-pack port: `http://<server>:<port>/workbench`. Unless you set a port, it is the Minecraft port minus one, so `25564` on a default server. It has tabs for simulation, SDF and shapes, voxelizing and export, palettes and auto-stack, and Auto-Bus with DRC.
+
+The **Auto-Bus & DRC** tab edits the same settings as `/nuc bus set`:
+
+| Control | What it does |
+|---|---|
+| Carrier Block, Paint Floor, Margin, Refresh, Stair Cap | The settings above |
+| Equalize Delay, Anti-Twist, Analog Mode, 3D Bridges & 0-tick Glass Towers | The on/off settings above |
+| Player | Whose wand to change; blank means the first player online |
+| **Sync to In-Game Wand** | Save the settings to that player's wand |
+| **Route Ghost Preview** | Save, then route between the pins they picked; finish in game with `/nuc confirm` or `/nuc cancel` |
+| **Copy /nuc bus set** | Copy the settings as commands |
+
+Scripts can do the same with `POST /api/v1/core/bus/config`; add `"routeNow": true` to preview.
+
+Only localhost can use the API until you configure a token (`apiToken` on Fabric, `api.token` on Spigot). Then open the workbench with `?token=<token>`.
 
 ---
 
