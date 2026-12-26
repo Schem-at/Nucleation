@@ -1,7 +1,7 @@
 use crate::block_entity::BlockEntity;
 use crate::block_position::BlockPosition;
 use crate::formats::anvil::{
-    floor_div, floor_mod, is_mca, parse_entity_mca, write_entity_mca, ChunkData, ChunkSection,
+    chunk_slot, floor_div, floor_mod, is_mca, parse_entity_mca, write_entity_mca, ChunkData, ChunkSection,
     EntityChunkData, McaFile, RegionReader,
 };
 use crate::formats::error::Result;
@@ -840,7 +840,7 @@ pub fn to_world(
         let slots = region_files
             .entry((floor_div(chunk_x, 32), floor_div(chunk_z, 32)))
             .or_insert_with(|| (0..1024).map(|_| None).collect());
-        slots[(floor_mod(chunk_x, 32) + floor_mod(chunk_z, 32) * 32) as usize] = Some(ChunkData {
+        slots[chunk_slot(chunk_x, chunk_z) as usize] = Some(ChunkData {
             x: chunk_x,
             z: chunk_z,
             data_version: opts.data_version,
@@ -1265,7 +1265,6 @@ mod tests {
                     seen += 1;
                     let first = schematic
                         .regions_by_name()
-                        .into_iter()
                         .filter_map(|r| r.get_block(pos.x, pos.y, pos.z))
                         .find(|b| !is_air(&b.name));
                     assert_eq!(first, Some(block));

@@ -8,6 +8,8 @@ use crate::region::Region;
 use crate::BlockState;
 use rustc_hash::FxHashMap;
 
+type Pos = (i32, i32, i32);
+
 /// The distinct block states of every region, and how to walk the cells that
 /// use them.
 pub(crate) struct StateCells<'a> {
@@ -146,9 +148,7 @@ impl PositionIndex {
 }
 
 /// Componentwise min and max corner, `None` when empty.
-pub(crate) fn bounds(
-    positions: &[(i32, i32, i32)],
-) -> Option<((i32, i32, i32), (i32, i32, i32))> {
+pub(crate) fn bounds(positions: &[Pos]) -> Option<(Pos, Pos)> {
     let (&first, rest) = positions.split_first()?;
     Some(rest.iter().fold((first, first), |(lo, hi), p| {
         (

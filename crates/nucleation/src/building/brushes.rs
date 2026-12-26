@@ -152,6 +152,9 @@ impl PaletteBuilder {
     }
 }
 
+/// An entry's index and its distance to the target.
+type Match = (usize, f32);
+
 /// Oklab colors in groups of eight, one array per component, so a whole group's
 /// distances to a target compute in a few vector instructions.
 struct Swatches(Vec<[[f32; Self::LANES]; 3]>);
@@ -740,12 +743,11 @@ impl BlockPalette {
         self.swatches.nearest(target)
     }
 
-    /// The two entries nearest `target` in Oklab as `(index, distance)`,
-    /// nearest first; the second is None in a one-block palette.
+    /// The two entries nearest `target` in Oklab, nearest first; the second is None in a one-block palette.
     pub(crate) fn find_closest_two(
         &self,
         target: [f32; 3],
-    ) -> Option<((usize, f32), Option<(usize, f32)>)> {
+    ) -> Option<(Match, Option<Match>)> {
         let [first, second] = self.swatches.nearest_two(target);
         (first.1 < f32::MAX).then_some((first, (second.1 < f32::MAX).then_some(second)))
     }

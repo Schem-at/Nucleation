@@ -183,7 +183,7 @@ fn terrain(n: i32, h: i32) -> UniversalSchematic {
                     &grass
                 } else if y + 4 > top {
                     &dirt
-                } else if r % 11 == 0 {
+                } else if r.is_multiple_of(11) {
                     &ground[1 + (r / 11) as usize % 3]
                 } else {
                     &ground[0]
@@ -191,7 +191,7 @@ fn terrain(n: i32, h: i32) -> UniversalSchematic {
                 s.set_block(x, y, z, block);
             }
             let r = mix(x, 999, z);
-            if r % 7 == 0 {
+            if r.is_multiple_of(7) {
                 s.set_block(x, top, z, &deco[(r / 7) as usize % deco.len()]);
             }
         }

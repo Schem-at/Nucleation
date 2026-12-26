@@ -1036,7 +1036,9 @@ impl Pruner<'_> {
         }
     }
 
-    /// Whether child `reg` of a union or intersection can be its result.
+    /// Whether child `reg` of a union or intersection can be its result. A
+    /// NaN bound proves nothing, so it must count as mattering.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn matters(&self, op: &EvalOp, limit: f32, reg: u32) -> bool {
         let v = self.vals[reg as usize];
         match op {

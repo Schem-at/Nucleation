@@ -981,10 +981,7 @@ pub mod io {
                 Endian::Big => i32::from_be_bytes,
                 Endian::Little => i32::from_le_bytes,
             };
-            Ok(raw
-                .chunks_exact(4)
-                .map(|c| decode([c[0], c[1], c[2], c[3]]))
-                .collect())
+            Ok(raw.as_chunks::<4>().0.iter().map(|&c| decode(c)).collect())
         }
 
         /// The int lists among the elements. Lists of anything else come out

@@ -703,10 +703,8 @@ pub fn write_entity_mca(
     let mut parts = chunks
         .iter()
         .map(|chunk| {
-            let local_x = floor_mod(chunk.chunk_x, 32) as u32;
-            let local_z = floor_mod(chunk.chunk_z, 32) as u32;
             compress_chunk(
-                local_x + local_z * 32,
+                chunk_slot(chunk.chunk_x, chunk.chunk_z),
                 &build_entity_chunk_nbt(chunk, data_version),
             )
         })
@@ -1051,6 +1049,11 @@ pub fn floor_div(a: i32, b: i32) -> i32 {
     }
 }
 
+/// Where a chunk's entry sits in its region file's header tables.
+pub(crate) fn chunk_slot(chunk_x: i32, chunk_z: i32) -> u32 {
+    (floor_mod(chunk_x, 32) + floor_mod(chunk_z, 32) * 32) as u32
+}
+
 /// Floor modulo that handles negative numbers correctly.
 pub fn floor_mod(a: i32, b: i32) -> i32 {
     ((a % b) + b) % b
@@ -1131,16 +1134,14 @@ mod tests {
     #[test]
     fn test_chunk_index_formula() {
         // Spec: headerIndex = (x & 31) + (z & 31) * 32
-        // Chunk (0, 0) in region → index 0
-        assert_eq!((0u32 & 31) + (0u32 & 31) * 32, 0);
-        // Chunk (1, 0) → index 1
-        assert_eq!((1u32 & 31) + (0u32 & 31) * 32, 1);
-        // Chunk (0, 1) → index 32
-        assert_eq!((0u32 & 31) + (1u32 & 31) * 32, 32);
-        // Chunk (31, 31) → index 1023
-        assert_eq!((31u32 & 31) + (31u32 & 31) * 32, 1023);
-        // Chunk (5, 10) → index 325
-        assert_eq!((5u32 & 31) + (10u32 & 31) * 32, 325);
+        assert_eq!(chunk_slot(0, 0), 0);
+        assert_eq!(chunk_slot(1, 0), 1);
+        assert_eq!(chunk_slot(0, 1), 32);
+        assert_eq!(chunk_slot(31, 31), 1023);
+        assert_eq!(chunk_slot(5, 10), 325);
+        // Chunks of other regions, negative ones included
+        assert_eq!(chunk_slot(32 + 5, -32 + 10), 325);
+        assert_eq!(chunk_slot(-1, -1), 1023);
 
         // Verify our read path mapping matches: i % 32 = x, i / 32 = z
         for i in 0..1024u32 {
