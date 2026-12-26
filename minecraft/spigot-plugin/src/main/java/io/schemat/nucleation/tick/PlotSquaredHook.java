@@ -201,6 +201,14 @@ public final class PlotSquaredHook {
         return null;
     }
 
+    /** Throws unless {@code player} may control {@code region}. The console, a null player, always may. */
+    static void requireRegionControl(Player player, SpigotRegionEngine region, SpigotConfig cfg) {
+        String denied = checkRegionControl(player, region, cfg);
+        if (denied != null) {
+            throw new SecurityException(denied);
+        }
+    }
+
     private static boolean canPlayerUsePlot(Object plot, UUID uuid, boolean allowMembers) throws Exception {
         if (Boolean.TRUE.equals(plotIsOwner.invoke(plot, uuid))) {
             return true;

@@ -478,6 +478,10 @@ final class SpigotWandManager {
             return true;
         }
         if (action == Action.RIGHT_CLICK_BLOCK || action == Action.RIGHT_CLICK_AIR) {
+            if (!hasPerm(p, NucleationPermissions.DEBUG)) {
+                showDenied(p, NucleationPermissions.DEBUG);
+                return true;
+            }
             SpigotPlacementManager.playSound(p, Sound.UI_BUTTON_CLICK, 0.45f, 1.0f);
             SpigotCoreCommands.runInspectAndDrc(plugin, p);
             return true;

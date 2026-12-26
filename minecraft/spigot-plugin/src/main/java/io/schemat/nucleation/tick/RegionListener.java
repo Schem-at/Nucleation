@@ -1,9 +1,15 @@
 package io.schemat.nucleation.tick;
 
+import java.util.List;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Openable;
+import org.bukkit.block.data.type.Comparator;
+import org.bukkit.block.data.type.DaylightDetector;
+import org.bukkit.block.data.type.Repeater;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -12,6 +18,7 @@ import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockBurnEvent;
 import org.bukkit.event.block.BlockDispenseEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockFadeEvent;
 import org.bukkit.event.block.BlockFormEvent;
 import org.bukkit.event.block.BlockFromToEvent;
@@ -25,11 +32,15 @@ import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.LeavesDecayEvent;
 import org.bukkit.event.block.MoistureChangeEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.world.StructureGrowEvent;
+import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.player.PlayerBucketEmptyEvent;
+import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -377,7 +388,65 @@ final class RegionListener implements Listener {
         if (mat == Material.LEVER || mat.name().endsWith("_BUTTON") || mat == Material.NOTE_BLOCK) {
             e.setCancelled(true);
             r.onPlayerUseBlock(b.getWorld(), b);
+            return;
         }
+        // Repeater delays, comparator modes and the like change without a Bukkit event.
+        Object before = playerSetting(b.getBlockData());
+        if (before == null) return;
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (!before.equals(playerSetting(b.getBlockData()))) {
+                forward(b);
+            }
+        });
+    }
+
+    /** The part of a block's state that a right click changes, or null if there is none. */
+    private static Object playerSetting(BlockData data) {
+        if (data instanceof Repeater repeater) return repeater.getDelay();
+        if (data instanceof Comparator comparator) return comparator.getMode();
+        if (data instanceof DaylightDetector detector) return detector.isInverted();
+        if (data instanceof Openable openable) return openable.isOpen();
+        return null;
+    }
+
+    private static void forward(Block b) {
+        SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), b.getBlockData());
+    }
+
+    private void forwardNextTick(List<Block> blocks) {
+        if (SpigotRegionManager.isFlushing()) return;
+        List<Block> affected = blocks.stream()
+                .filter(b -> SpigotRegionManager.findContainingWithHalo(
+                        b.getWorld(), b.getX(), b.getY(), b.getZ()) != null)
+                .toList();
+        if (!affected.isEmpty()) {
+            Bukkit.getScheduler().runTask(plugin, () -> affected.forEach(RegionListener::forward));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBucketEmpty(PlayerBucketEmptyEvent e) {
+        forwardNextTick(List.of(e.getBlock()));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBucketFill(PlayerBucketFillEvent e) {
+        forwardNextTick(List.of(e.getBlock()));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent e) {
+        forwardNextTick(e.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent e) {
+        forwardNextTick(e.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onWorldLoad(WorldLoadEvent e) {
+        SpigotRegionManager.restorePending(plugin);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

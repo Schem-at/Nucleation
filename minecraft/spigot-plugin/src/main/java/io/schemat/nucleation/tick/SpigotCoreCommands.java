@@ -397,7 +397,7 @@ final class SpigotCoreCommands {
         }
         double radius;
         try {
-            radius = Math.max(1.0, Math.min(64.0, Double.parseDouble(args[2])));
+            radius = Math.max(1.0, Math.min(64.0, SpigotCommand.parseFinite(args[2])));
         } catch (NumberFormatException e) {
             p.sendMessage(ChatColor.RED + "[Nucleation] Invalid radius '" + args[2] + "'.");
             return true;
@@ -913,7 +913,7 @@ final class SpigotCoreCommands {
             return sel != null ? SpigotPlacementManager.captureBox(p.getWorld(), sel, "selection") : null;
         }
         SpigotRegionEngine r = SpigotRegionManager.get(name);
-        return r != null ? SpigotPlacementManager.captureRegion(r) : null;
+        return r != null ? SpigotPlacementManager.captureRegionFor(p, r) : null;
     }
 
     static boolean cmdInspect(NucleationSpigotPlugin plugin, CommandSender s, String[] args) {
@@ -1274,7 +1274,8 @@ final class SpigotCoreCommands {
 
     private static double tryParseDouble(String s, double def) {
         try {
-            return Double.parseDouble(s);
+            double v = Double.parseDouble(s);
+            return Double.isFinite(v) ? v : def;
         } catch (NumberFormatException e) {
             return def;
         }

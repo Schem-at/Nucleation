@@ -23,7 +23,6 @@ permissions:
       nucleation.debug: true
       nucleation.lab: true
       nucleation.paste: true
-      nucleation.worker: true
       nucleation.update: true
       nucleation.bypass.plot: true
       nucleation.bypass.limits: true
@@ -44,9 +43,6 @@ permissions:
     default: op
   nucleation.paste:
     description: Paste schematics with 3D placement ghosts.
-    default: op
-  nucleation.worker:
-    description: Manage off-machine remote compute workers (/nuc worker).
     default: op
   nucleation.update:
     description: Receive update alerts and run /nuc update self-updater.

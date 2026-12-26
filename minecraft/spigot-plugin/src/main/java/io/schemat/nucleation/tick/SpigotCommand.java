@@ -172,14 +172,17 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     private SpigotRegionEngine resolve(CommandSender s, String name) {
         SpigotRegionEngine r = SpigotRegionManager.resolveTarget(name, asPlayer(s));
         if (r == null) return null;
-        Player p = asPlayer(s);
-        if (p != null) {
-            String err = PlotSquaredHook.checkRegionControl(p, r, plugin.getPluginConfig());
-            if (err != null) {
-                throw new SecurityException(err);
-            }
-        }
+        PlotSquaredHook.requireRegionControl(asPlayer(s), r, plugin.getPluginConfig());
         return r;
+    }
+
+    /** "NaN" and "Infinity" parse as numbers, but saving them would make regions.json unwritable. */
+    static double parseFinite(String text) {
+        double v = Double.parseDouble(text);
+        if (!Double.isFinite(v)) {
+            throw new NumberFormatException("'" + text + "' is not a finite number");
+        }
+        return v;
     }
 
     private static String arg(String[] args, int idx) {
@@ -315,6 +318,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             name = "default";
         }
         if (p != null) {
+            SpigotRegionEngine replaced = SpigotRegionManager.get(name);
+            if (replaced != null) {
+                PlotSquaredHook.requireRegionControl(p, replaced, cfg);
+            }
             String plotErr = PlotSquaredHook.checkBoxAccess(p, world, box, cfg);
             if (plotErr != null) {
                 sender.sendMessage(ChatColor.RED + "[Nucleation] " + plotErr);
@@ -653,7 +660,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     }
 
     private boolean cmdStep(CommandSender s, String[] args) {
-        long ticks = args.length >= 2 ? Long.parseLong(args[1]) : 1L;
+        // Runs on the server thread, so longer runs belong to /nuc warp.
+        long ticks = args.length >= 2 ? Math.max(1L, Math.min(10_000L, Long.parseLong(args[1]))) : 1L;
         SpigotRegionEngine r = resolve(s, arg(args, 2));
         if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
         SpigotRegionEngine.StepStats st = r.stepWhilePaused(ticks);
@@ -911,6 +919,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             s.sendMessage(ChatColor.RED + "[Nucleation] Block at " + x + "," + y + "," + z + " is not inside any bound region.");
             return true;
         }
+        PlotSquaredHook.requireRegionControl(asPlayer(s), r, plugin.getPluginConfig());
         r.onPlayerUseBlock(w, w.getBlockAt(x, y, z));
         s.sendMessage(ChatColor.GREEN + "[Nucleation] Triggered block at " + x + "," + y + "," + z + " on '" + r.getName() + "'.");
         return true;
@@ -1093,6 +1102,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 s.sendMessage(ChatColor.RED + "[Nucleation] That block is outside any bound region.");
                 return true;
             }
+            PlotSquaredHook.requireRegionControl(p, r, plugin.getPluginConfig());
             // Right-hand horizontal axis perpendicular to player facing
             org.bukkit.block.BlockFace facing = p.getFacing();
             int dx = 0, dz = 0;
@@ -1173,6 +1183,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             s.sendMessage(ChatColor.RED + "[Nucleation] Block at " + x + ", " + y + ", " + z + " is not inside any bound region.");
             return true;
         }
+        PlotSquaredHook.requireRegionControl(asPlayer(s), r, plugin.getPluginConfig());
         String label = explicitLabel;
         if (label == null || label.isBlank()) {
             label = abbreviateBlockName(world.getBlockAt(x, y, z).getType().getKey().getKey());
@@ -1305,7 +1316,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             SpigotRegionEngine r = resolve(s, arg(args, 2));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
             if (r.getProbeCount() == 0) { s.sendMessage(ChatColor.RED + "[Nucleation] No probes attached to export."); return true; }
-            Path out = plugin.getDataFolder().toPath().resolve("traces").resolve(r.getName() + "-" + Instant.now().getEpochSecond() + ".vcd");
+            Path out = plugin.getDataFolder().toPath().resolve("traces").resolve(AtomicFiles.safeName(r.getName()) + "-" + Instant.now().getEpochSecond() + ".vcd");
             try {
                 r.exportProbesVcd(out);
                 s.sendMessage(ChatColor.GREEN + "[Nucleation] Exported 64-tick VCD waveform (" + r.getProbeCount() + " ch) to " + out.toAbsolutePath());
@@ -1352,10 +1363,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         if (args.length >= 5 && isLong(args[1])) {
-            double x = Double.parseDouble(args[1]);
-            double y = Double.parseDouble(args[2]);
-            double z = Double.parseDouble(args[3]);
-            float yaw = Float.parseFloat(args[4]);
+            double x = parseFinite(args[1]);
+            double y = parseFinite(args[2]);
+            double z = parseFinite(args[3]);
+            float yaw = (float) parseFinite(args[4]) % 360.0f;
             SpigotRegionEngine r = resolve(s, arg(args, 5));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
             r.placeScope(r.getWorld(), x, y, z, yaw);
@@ -1667,7 +1678,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         if ("reset".equalsIgnoreCase(args[1])) {
             rate = 1.0;
         } else {
-            double tps = Double.parseDouble(args[1]);
+            double tps = parseFinite(args[1]);
             Player p = asPlayer(s);
             if (p != null && !bypassesLimits(s)) {
                 double maxTps = NucleationPermissions.getMaxTps(p.getUniqueId(), plugin.getPluginConfig().defaultMaxTps);
@@ -1954,7 +1965,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                     SpigotRegionManager.saveRegions(plugin);
                     SpigotHudManager.sendPinnedControls(p, r.getName(), "Pinned widgets updated", r.getPinnedHudEffectiveMask());
                 } else if ("scale".equals(pSub)) {
-                    float sc = Float.parseFloat(args[3]);
+                    float sc = (float) parseFinite(args[3]);
                     SpigotRegionEngine r = resolve(s, arg(args, 4));
                     if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
                     r.setPinnedHudScale(r.getWorld(), sc);
