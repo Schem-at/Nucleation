@@ -26,7 +26,8 @@ pub struct Short<N, L> {
     pub at_b: N,
 }
 
-/// Find all label pairs that share a connected component.
+/// Find every connected component that carries two unaliased labels, and
+/// report one pair of witnesses for each.
 ///
 /// `neighbours` must be symmetric in effect (if it is not, components are
 /// still formed from the union of both directions encountered).
@@ -58,21 +59,25 @@ where
     }
     let mut shorts = Vec::new();
     for members in comps.values() {
-        // First witness per alias-class, in deterministic node order.
-        let mut seen: BTreeMap<L, N> = BTreeMap::new();
+        // First witness per alias-class, in deterministic node order. Keep
+        // the label it carries: the class root may be a label that appears
+        // nowhere in the component.
+        let mut seen: BTreeMap<L, (L, N)> = BTreeMap::new();
         for n in members {
             if let Some(lab) = label_of(n) {
                 let root = lalias.find(&lab);
-                seen.entry(root).or_insert_with(|| n.clone());
+                seen.entry(root).or_insert_with(|| (lab, n.clone()));
             }
         }
         if seen.len() > 1 {
-            let items: Vec<(&L, &N)> = seen.iter().collect();
+            let mut pair: Vec<(L, N)> = seen.into_values().take(2).collect();
+            pair.sort();
+            let [(label_a, at_a), (label_b, at_b)] = pair.try_into().ok().expect("two classes");
             shorts.push(Short {
-                label_a: items[0].0.clone(),
-                label_b: items[1].0.clone(),
-                at_a: items[0].1.clone(),
-                at_b: items[1].1.clone(),
+                label_a,
+                label_b,
+                at_a,
+                at_b,
             });
         }
     }

@@ -24,9 +24,12 @@ impl Pos {
         Pos::new(self.x + dx, self.y + dy, self.z + dz)
     }
 
-    /// Manhattan (L1) distance to `other`.
+    /// Manhattan (L1) distance to `other`, saturating at `u32::MAX`.
     pub fn manhattan(self, other: Pos) -> u32 {
-        self.x.abs_diff(other.x) + self.y.abs_diff(other.y) + self.z.abs_diff(other.z)
+        self.x
+            .abs_diff(other.x)
+            .saturating_add(self.y.abs_diff(other.y))
+            .saturating_add(self.z.abs_diff(other.z))
     }
 }
 

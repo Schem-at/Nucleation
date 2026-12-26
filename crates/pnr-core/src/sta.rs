@@ -6,7 +6,8 @@
 //! an error (a combinational loop — the redstone analogue is the repeater
 //! ring latch, which DRC reports separately).
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 /// A delay graph under construction.
 #[derive(Clone, Debug, Default)]
@@ -77,15 +78,17 @@ impl DelayGraph {
             *e = (*e).max(*t);
         }
         // Kahn over the whole graph (deterministic: ascending node order).
-        let mut ready: Vec<usize> = (0..self.n_nodes).filter(|n| indeg[*n] == 0).collect();
-        ready.reverse(); // pop from the back => ascending order
+        let mut ready: BinaryHeap<Reverse<usize>> = (0..self.n_nodes)
+            .filter(|n| indeg[*n] == 0)
+            .map(Reverse)
+            .collect();
         let mut processed = 0usize;
-        while let Some(u) = ready.pop() {
+        while let Some(Reverse(u)) = ready.pop() {
             processed += 1;
             if let Some(succs) = out.get(&u) {
                 for (v, d) in succs {
                     if let Some(t) = arrival[u] {
-                        let cand = t + *d as u64;
+                        let cand = t.saturating_add(u64::from(*d));
                         match arrival[*v] {
                             Some(cur) if cur >= cand => {}
                             _ => {
@@ -96,11 +99,10 @@ impl DelayGraph {
                     }
                     indeg[*v] -= 1;
                     if indeg[*v] == 0 {
-                        ready.push(*v);
+                        ready.push(Reverse(*v));
                     }
                 }
             }
-            ready.sort_unstable_by(|a, b| b.cmp(a)); // keep ascending pop order
         }
         if processed != self.n_nodes {
             let nodes: Vec<usize> = (0..self.n_nodes).filter(|n| indeg[*n] > 0).collect();
@@ -124,11 +126,17 @@ impl StaResult {
     }
 
     /// Slack per queried sink: `required - arrival` (negative = violated).
-    /// Unreachable sinks report `None`.
+    /// Unreachable sinks report `None`. Values beyond `i64` saturate.
     pub fn slack(&self, required: &[(usize, u64)]) -> Vec<(usize, Option<i64>)> {
         required
             .iter()
-            .map(|(n, req)| (*n, self.arrival[*n].map(|a| *req as i64 - a as i64)))
+            .map(|(n, req)| {
+                let slack = |a: u64| {
+                    let d = i128::from(*req) - i128::from(a);
+                    d.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+                };
+                (*n, self.arrival[*n].map(slack))
+            })
             .collect()
     }
 }
