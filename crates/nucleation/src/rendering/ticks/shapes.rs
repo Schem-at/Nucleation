@@ -75,6 +75,17 @@ pub(super) fn proxy(kind: &str, size: [f64; 3], feet: [f64; 3]) -> Result<MeshOu
     } else if kind.ends_with(":item") {
         part([1, 1, 4], [15, 15, 12], 3);
         part([3, 13, 5], [13, 16, 11], 2);
+    } else if kind.ends_with(":arrow") || kind.ends_with(":spectral_arrow") {
+        // Slim wood/iron arrow shaft with white fletching and flint head.
+        part([1, 6, 6], [13, 10, 10], 3);
+        part([12, 5, 5], [16, 11, 11], 0);
+        part([0, 4, 4], [4, 12, 12], 2);
+    } else if kind.contains("wind_charge") {
+        // Faceted light wind-charge core + outer swirl bands.
+        part([3, 3, 3], [13, 13, 13], 2);
+        part([1, 5, 5], [15, 11, 11], 1);
+        part([5, 1, 5], [11, 15, 11], 1);
+        part([5, 5, 1], [11, 11, 15], 1);
     } else {
         // Split the silhouette at the shoulders, using a stable accent per kind.
         let accent = 3 + kind.bytes().fold(0, |a, b| a ^ (b as usize)) % 4;

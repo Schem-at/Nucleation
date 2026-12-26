@@ -431,6 +431,7 @@ fn render(o: Options) -> Result<(), String> {
         actions: o.actions,
         aperture: o.aperture,
         clear_ticks: o.clear_ticks,
+        ..TickPlan::default()
     };
     let playback = Playback {
         fps: o.fps,

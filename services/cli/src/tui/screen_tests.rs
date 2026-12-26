@@ -7,7 +7,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::Terminal;
 
-use crate::commands::test::FileOutcome;
+use crate::commands::test::{CaseRun, FileOutcome};
 use crate::model::{FileReport, TestSummary};
 use crate::tui::app::{handle_key, Screen};
 use crate::tui::inspector::{draw as draw_inspector, InspectorState};
@@ -133,21 +133,23 @@ fn the_tests_screen_reports_rows_and_expands_failures() {
     let mut state = TestsState::for_test(vec![
         (
             PathBuf::from("a.litematic"),
-            RowState::Done(FileOutcome::Ran(vec![(
-                "a passes".into(),
-                4,
-                Duration::from_millis(1),
-                Ok(()),
-            )])),
+            RowState::Done(FileOutcome::Ran(vec![CaseRun {
+                name: "a passes".into(),
+                ticks: 4,
+                wall: Duration::from_millis(1),
+                outcome: Ok(()),
+                render_path: None,
+            }])),
         ),
         (
             PathBuf::from("b.litematic"),
-            RowState::Done(FileOutcome::Ran(vec![(
-                "b fails".into(),
-                4,
-                Duration::from_millis(1),
-                Err("b: tick 4: expected glass, got stone".into()),
-            )])),
+            RowState::Done(FileOutcome::Ran(vec![CaseRun {
+                name: "b fails".into(),
+                ticks: 4,
+                wall: Duration::from_millis(1),
+                outcome: Err("b: tick 4: expected glass, got stone".into()),
+                render_path: None,
+            }])),
         ),
         (PathBuf::from("c.litematic"), RowState::Running),
     ]);
@@ -224,12 +226,13 @@ fn esc_on_a_collapsed_tests_screen_restores_the_parked_world() {
     let mut tests = None;
     let mut state = TestsState::for_test(vec![(
         PathBuf::from("door.litematic"),
-        RowState::Done(FileOutcome::Ran(vec![(
-            "a door opens".into(),
-            40,
-            Duration::from_millis(3),
-            Ok(()),
-        )])),
+        RowState::Done(FileOutcome::Ran(vec![CaseRun {
+            name: "a door opens".into(),
+            ticks: 40,
+            wall: Duration::from_millis(3),
+            outcome: Ok(()),
+            render_path: None,
+        }])),
     )]);
     state.expanded = Some(0);
 

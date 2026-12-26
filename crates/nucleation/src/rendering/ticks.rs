@@ -30,6 +30,63 @@ pub struct CameraKey {
     pub values: [f32; 6],
 }
 
+/// Extra simulation actions beyond block `use` / `place` (containers, items,
+/// armor stands, and live projectiles) so test runners and programmatic callers
+/// can render full parity scenarios identically to `mc-test`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ExtraAction {
+    Insert {
+        tick: u64,
+        pos: [i32; 3],
+        slot: u8,
+        item: String,
+        count: u8,
+    },
+    DropItem {
+        tick: u64,
+        at: [f64; 3],
+        item: String,
+        count: u8,
+    },
+    Stand {
+        tick: u64,
+        pos: [i32; 3],
+    },
+    Arrow {
+        tick: u64,
+        at: [f64; 3],
+        #[serde(default)]
+        motion: [f64; 3],
+        #[serde(default)]
+        owner: Option<[i32; 4]>,
+    },
+    WindCharge {
+        tick: u64,
+        at: [f64; 3],
+        #[serde(default)]
+        motion: [f64; 3],
+        #[serde(default = "default_wind_charge_kind")]
+        entity_kind: String,
+    },
+}
+
+fn default_wind_charge_kind() -> String {
+    "minecraft:wind_charge".into()
+}
+
+impl ExtraAction {
+    fn tick(&self) -> u64 {
+        match self {
+            Self::Insert { tick, .. }
+            | Self::DropItem { tick, .. }
+            | Self::Stand { tick, .. }
+            | Self::Arrow { tick, .. }
+            | Self::WindCharge { tick, .. } => *tick,
+        }
+    }
+}
+
 /// Reproducible simulation inputs. Tick 0 follows the optional warmup.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,9 +94,16 @@ pub struct TickPlan {
     pub ticks: u64,
     pub warmup: u64,
     pub seed: i64,
+    /// When true, do not seed the RNG — match `mc-test`'s unseeded distribution-mean mode.
+    #[serde(default)]
+    pub unseeded: bool,
     pub settle: TickSettleMode,
     pub origin: Option<[i32; 3]>,
     pub actions: Vec<Action>,
+    #[serde(default)]
+    pub extra_actions: Vec<ExtraAction>,
+    #[serde(default)]
+    pub random_ticks: u8,
     pub aperture: Option<[[i32; 3]; 2]>,
     pub clear_ticks: u64,
 }
@@ -50,9 +114,12 @@ impl Default for TickPlan {
             ticks: 100,
             warmup: 0,
             seed: 0,
+            unseeded: false,
             settle: TickSettleMode::InWorld,
             origin: None,
             actions: vec![],
+            extra_actions: vec![],
+            random_ticks: 0,
             aperture: None,
             clear_ticks: 2,
         }
@@ -148,7 +215,7 @@ struct Span {
 struct RunVisuals {
     spans: Vec<Span>,
     active: HashMap<Key, usize>,
-    entities: BTreeMap<u32, EntityTrack>,
+    entities: BTreeMap<(u8, u32), EntityTrack>,
     samples: usize,
 }
 struct EntityTrack {
@@ -213,11 +280,11 @@ impl RunVisuals {
         self.active.retain(|_, index| self.spans[*index].end > tick);
         let mut entities = Vec::new();
         for c in sim.minecarts().iter().filter(|c| !c.removed) {
-            entities.push((c.id, c.kind.clone(), None, c.pos, [0.98, 0.7, 0.98]));
+            entities.push(((0u8, c.id), c.kind.clone(), None, c.pos, [0.98, 0.7, 0.98]));
         }
         for e in sim.item_entities().iter().filter(|e| !e.removed) {
             entities.push((
-                e.id,
+                (1u8, e.id),
                 "minecraft:item".into(),
                 Some(e.item.0.clone()),
                 e.pos,
@@ -226,7 +293,7 @@ impl RunVisuals {
         }
         for e in sim.entity_bodies().iter().filter(|e| !e.is_minecart) {
             entities.push((
-                e.id,
+                (2u8, e.id),
                 e.kind.clone(),
                 None,
                 [
@@ -237,8 +304,26 @@ impl RunVisuals {
                 std::array::from_fn(|i| e.max[i] - e.min[i]),
             ));
         }
-        for (id, kind, item, pos, size) in entities {
-            let track = self.entities.entry(id).or_insert_with(|| EntityTrack {
+        for a in sim.arrows().iter().filter(|a| !a.removed) {
+            entities.push((
+                (3u8, a.id),
+                "minecraft:arrow".into(),
+                None,
+                [a.pos[0], a.pos[1] - 0.125, a.pos[2]],
+                [0.45, 0.25, 0.45],
+            ));
+        }
+        for w in sim.wind_charges().iter().filter(|w| !w.removed) {
+            entities.push((
+                (4u8, w.id),
+                w.kind.clone(),
+                None,
+                [w.pos[0], w.pos[1] - 0.15625, w.pos[2]],
+                [0.3125, 0.3125, 0.3125],
+            ));
+        }
+        for (key, kind, item, pos, size) in entities {
+            let track = self.entities.entry(key).or_insert_with(|| EntityTrack {
                 kind,
                 item,
                 size,
@@ -407,14 +492,25 @@ fn simulate(
             return Err(format!("Action block has no simulation behaviour: {name}"));
         }
     }
-    sim.set_rng_seed(o.seed);
+    if !o.unseeded {
+        sim.set_rng_seed(o.seed);
+    }
+    if o.random_ticks > 0 {
+        sim.set_random_ticks(o.random_ticks);
+    }
     sim.discard_recording();
     let mut actions: Vec<_> = o.actions.iter().collect();
     actions.sort_by_key(|a| a.tick);
     if actions.last().is_some_and(|a| a.tick >= o.ticks) {
         return Err("Actions must precede the end tick".into());
     }
+    let mut extra_actions: Vec<_> = o.extra_actions.iter().collect();
+    extra_actions.sort_by_key(|a| a.tick());
+    if extra_actions.last().is_some_and(|a| a.tick() >= o.ticks) {
+        return Err("Extra actions must precede the end tick".into());
+    }
     let mut actions = actions.into_iter().peekable();
+    let mut extra_actions = extra_actions.into_iter().peekable();
     if o.warmup > 0 && sim.run(o.warmup) != StopReason::Completed {
         return Err(sim
             .refusal()
@@ -452,6 +548,96 @@ fn simulate(
                 sim.place_block(p, state);
             } else {
                 sim.use_block(p);
+            }
+        }
+        while let Some(ea) = extra_actions.next_if(|a| a.tick() == tick) {
+            match ea {
+                ExtraAction::Insert {
+                    pos,
+                    slot,
+                    item,
+                    count,
+                    ..
+                } => {
+                    let p = local(*pos)?;
+                    let state = sim
+                        .registry()
+                        .descriptor(sim.world().get(p))
+                        .unwrap_or_default();
+                    let slots =
+                        mc_tick::vanilla::container_slots(state.split('[').next().unwrap_or(state));
+                    let mut inventory = match (sim.inventory(p), slots) {
+                        (Some(inv), _) => inv.clone(),
+                        (None, Some(slots)) => mc_tick::Inventory {
+                            slots,
+                            stacks: Vec::new(),
+                            blocked_slots: 0,
+                        },
+                        (None, None) => {
+                            return Err(format!("No container at {:?}", pos));
+                        }
+                    };
+                    inventory.stacks.retain(|s| s.slot != *slot);
+                    if *count > 0 {
+                        inventory.stacks.push(mc_tick::ItemStack {
+                            slot: *slot,
+                            id: item.clone(),
+                            count: *count,
+                            contents: None,
+                        });
+                        inventory.stacks.sort_by_key(|s| s.slot);
+                    }
+                    sim.set_inventory(p, inventory);
+                    sim.notify_comparator_output_changed(p);
+                }
+                ExtraAction::DropItem {
+                    at, item, count, ..
+                } => {
+                    let p = [
+                        at[0] - f64::from(offset[0]),
+                        at[1] - f64::from(offset[1]),
+                        at[2] - f64::from(offset[2]),
+                    ];
+                    sim.spawn_item((item.clone(), *count), p, [0.0; 3], 10);
+                }
+                ExtraAction::Stand { pos, .. } => {
+                    let p = local(*pos)?;
+                    let feet = [f64::from(p.x) + 0.5, f64::from(p.y), f64::from(p.z) + 0.5];
+                    sim.spawn_frozen_entity("minecraft:armor_stand".to_string(), feet)
+                        .map_err(|e| e.to_string())?;
+                }
+                ExtraAction::Arrow {
+                    at, motion, owner, ..
+                } => {
+                    let p = [
+                        at[0] - f64::from(offset[0]),
+                        at[1] - f64::from(offset[1]),
+                        at[2] - f64::from(offset[2]),
+                    ];
+                    sim.spawn_arrow(p, *motion, *owner);
+                }
+                ExtraAction::WindCharge {
+                    at,
+                    motion,
+                    entity_kind,
+                    ..
+                } => {
+                    let p = [
+                        at[0] - f64::from(offset[0]),
+                        at[1] - f64::from(offset[1]),
+                        at[2] - f64::from(offset[2]),
+                    ];
+                    let kind = match entity_kind.as_str() {
+                        "wind_charge" | "minecraft:wind_charge" => "minecraft:wind_charge",
+                        "breeze_wind_charge" | "minecraft:breeze_wind_charge" => {
+                            "minecraft:breeze_wind_charge"
+                        }
+                        other => {
+                            return Err(format!("Unknown wind_charge kind {other:?}"));
+                        }
+                    };
+                    sim.spawn_wind_charge(kind, p, *motion, None);
+                }
             }
         }
         if sim.step() != StopReason::Completed {
@@ -586,7 +772,12 @@ impl TickMovie {
         for track in visuals.entities.into_values() {
             let first = *track.samples.values().next().ok_or("Empty entity track")?;
             let chick = track.kind == "minecraft:chicken" && track.size[1] < 0.6;
-            let mesh = if !chick && shapes::has_model(pack, &track.kind) {
+            let has_item_tex = track.item.as_deref().is_some_and(|item| {
+                let name = item.strip_prefix("minecraft:").unwrap_or(item);
+                pack.get_texture_info(&format!("minecraft:item/{name}"))
+                    .is_some()
+            });
+            let mesh = if !chick && (shapes::has_model(pack, &track.kind) || has_item_tex) {
                 let mut one = UniversalSchematic::new("video entity".into());
                 let mut entity = Entity::new(track.kind.clone(), (first[0], first[1], first[2]));
                 if let Some(item) = &track.item {

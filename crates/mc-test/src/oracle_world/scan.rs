@@ -62,6 +62,15 @@ impl Plot {
     pub fn structure(&self) -> Result<Structure, String> {
         Structure::parse(&snbt(&NbtTag::Compound(self.template.clone()))).map_err(|e| e.to_string())
     }
+
+    /// The plot's structure template encoded as uncompressed Java NBT bytes,
+    /// preserving blocks, block entities, and entities for rendering or export.
+    pub fn template_nbt_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        quartz_nbt::io::write_nbt(&mut out, None, &self.template, quartz_nbt::io::Flavor::Uncompressed)
+            .map_err(|e| format!("encoding plot template NBT: {e}"))?;
+        Ok(out)
+    }
 }
 
 /// Scan the world saved at `dir`.

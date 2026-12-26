@@ -387,7 +387,7 @@ pub(crate) fn wire_simulation(
     // door is 1.21.3 — under the new rules its nan carts do not exist. Only
     // the caller knows the source version, which is why it is a parameter and
     // not something the engine tries to infer. See [`mc_tick::MotionSemantics`].
-    if let Some(version) = source_data_version {
+    if let Some(version) = source_data_version.or(structure.data_version) {
         sim.set_data_version(version);
         sim.set_experimental_minecarts(structure.experimental_minecarts);
         sim.set_experimental_redstone(structure.experimental_redstone);
@@ -455,12 +455,14 @@ pub(crate) fn wire_simulation(
         return Err(format!("blocks without behaviour: {report}"));
     }
     {
-        let (solidity, frictions, heights, webs) = mc_tick::vanilla::physics_tables(sim.registry());
+        let (physics, fluids, lava, rails) = mc_tick::vanilla::environment_tables(sim.registry());
+        let (solidity, frictions, heights, webs) = physics;
         sim.set_physics_tables(solidity, frictions, heights, webs);
-        let (water_kinds, bubble_kinds) = mc_tick::vanilla::fluid_tables(sim.registry());
+        let (water_kinds, bubble_kinds) = fluids;
         sim.set_fluid_tables(water_kinds, bubble_kinds);
-        let (rails, conductors) = mc_tick::vanilla::rail_tables(sim.registry());
-        sim.set_rail_tables(rails, conductors);
+        sim.set_lava_table(lava);
+        let (rail_kinds, rail_conductors) = rails;
+        sim.set_rail_tables(rail_kinds, rail_conductors);
     }
     // Entities the parser can read but the engine cannot yet run.
     //

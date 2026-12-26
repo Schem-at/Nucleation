@@ -4,16 +4,48 @@
 //! subcommands share. See the crate docs for the discovery rules.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mc_test::mc_tick::Structure;
 use mc_test::oracle_world::ledger::Truth;
 use mc_test::oracle_world::run::{run_plot, Outcome};
 use mc_test::oracle_world::scan::scan;
-use mc_test::{parse_suite, run_with, Engine, RunOptions};
+use mc_test::{parse_suite, run_with, Case, Engine, RunOptions, SettleMode};
 use nucleation::formats::gametest::to_gametest_snbt;
+use nucleation::formats::structure_nbt::from_structure_nbt;
+use nucleation::formats::structure_snbt::from_structure_snbt;
+use nucleation::meshing::ResourcePackSource;
+use nucleation::rendering::ticks::{Action as RenderAction, CameraKey, ExtraAction, Playback, TickMovie, TickPlan};
+use nucleation::rendering::RenderConfig;
+use nucleation::tick::TickSettleMode;
+use nucleation::UniversalSchematic;
 
 use crate::usage_and_exit;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderScope {
+    All,
+    FailuresOnly,
+}
+
+#[derive(Clone)]
+pub(crate) struct TestRenderOptions {
+    pub(crate) out_dir: PathBuf,
+    pub(crate) scope: RenderScope,
+    pub(crate) format: String,
+    pub(crate) config: RenderConfig,
+    pub(crate) fps: f64,
+    pub(crate) tick_ms: f64,
+    pub(crate) speed: f64,
+    pub(crate) hold_start_ms: u32,
+    pub(crate) hold_end_ms: u32,
+    pub(crate) overlay: bool,
+    pub(crate) poster_tick: Option<f64>,
+    pub(crate) camera: Vec<CameraKey>,
+    pub(crate) ffmpeg: Option<PathBuf>,
+    pub(crate) pack: Arc<ResourcePackSource>,
+}
 
 pub(crate) struct Options {
     pub(crate) filter: String,
@@ -21,11 +53,20 @@ pub(crate) struct Options {
     pub(crate) json: bool,
     pub(crate) trace_window: u64,
     pub(crate) paths: Vec<PathBuf>,
+    pub(crate) render: Option<TestRenderOptions>,
+}
+
+pub(crate) struct CaseRun {
+    pub(crate) name: String,
+    pub(crate) ticks: u64,
+    pub(crate) wall: Duration,
+    pub(crate) outcome: Result<(), String>,
+    pub(crate) render_path: Option<PathBuf>,
 }
 
 pub(crate) enum FileOutcome {
-    /// Every case's (name, ticks, wall, Ok / failure report).
-    Ran(Vec<(String, u64, Duration, Result<(), String>)>),
+    /// Every case's run record.
+    Ran(Vec<CaseRun>),
     /// A structure with no spec anywhere.
     Unported,
     /// Could not be read at all.
@@ -39,8 +80,27 @@ pub(crate) fn test_main(args: impl Iterator<Item = String>) {
         json: false,
         trace_window: 2,
         paths: Vec::new(),
+        render: None,
     };
     let mut tui = false;
+    let mut render_dir: Option<PathBuf> = None;
+    let mut render_scope = RenderScope::All;
+    let mut render_format = "gif".to_string();
+    let mut pack_path: Option<PathBuf> = None;
+    let mut render_cfg = RenderConfig::isometric();
+    render_cfg.width = 960;
+    render_cfg.height = 720;
+    render_cfg.sphere_fit = false; // default tight framing for crisp test renders
+    let mut fps = 20.0f64;
+    let mut tick_ms = 50.0f64;
+    let mut speed = 1.0f64;
+    let mut hold_start_ms = 250u32;
+    let mut hold_end_ms = 750u32;
+    let mut overlay = false;
+    let mut poster_tick: Option<f64> = None;
+    let mut camera: Vec<CameraKey> = Vec::new();
+    let mut ffmpeg: Option<PathBuf> = None;
+
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -61,9 +121,173 @@ pub(crate) fn test_main(args: impl Iterator<Item = String>) {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or_else(|| usage_and_exit())
             }
+            "--render" => {
+                render_dir = Some(PathBuf::from(
+                    args.next().unwrap_or_else(|| usage_and_exit()),
+                ));
+                render_scope = RenderScope::All;
+            }
+            "--render-failures" => {
+                render_dir = Some(PathBuf::from(
+                    args.next().unwrap_or_else(|| usage_and_exit()),
+                ));
+                render_scope = RenderScope::FailuresOnly;
+            }
+            "--render-format" => {
+                render_format = args
+                    .next()
+                    .unwrap_or_else(|| usage_and_exit())
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+            }
+            "--pack" => {
+                pack_path = Some(PathBuf::from(
+                    args.next().unwrap_or_else(|| usage_and_exit()),
+                ));
+            }
+            "--width" => {
+                render_cfg.width = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--height" => {
+                render_cfg.height = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--yaw" => {
+                render_cfg.yaw = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--pitch" => {
+                render_cfg.pitch = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--zoom" => {
+                render_cfg.zoom = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--tight" => render_cfg.sphere_fit = false,
+            "--sphere-fit" => render_cfg.sphere_fit = true,
+            "--transparent" => render_cfg.background = Some([0.0; 4]),
+            "--overlay" => overlay = true,
+            "--fps" => {
+                fps = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--tick-ms" => {
+                tick_ms = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--speed" => {
+                speed = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--hold-start-ms" => {
+                hold_start_ms = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--hold-end-ms" => {
+                hold_end_ms = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| usage_and_exit());
+            }
+            "--poster-tick" => {
+                poster_tick = Some(
+                    args.next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit()),
+                );
+            }
+            "--camera" => {
+                let raw = args.next().unwrap_or_else(|| usage_and_exit());
+                match parse_camera_key(&raw) {
+                    Ok(key) => camera.push(key),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--ffmpeg" => {
+                ffmpeg = Some(PathBuf::from(
+                    args.next().unwrap_or_else(|| usage_and_exit()),
+                ));
+            }
             other if other.starts_with("--") => usage_and_exit(),
             other => options.paths.push(PathBuf::from(other)),
         }
+    }
+    if let Some(out_dir) = render_dir {
+        if !matches!(render_format.as_str(), "gif" | "mp4" | "webm" | "mov" | "png") {
+            eprintln!("--render-format must be gif, mp4, webm, mov, or png");
+            std::process::exit(2);
+        }
+        if render_cfg.width == 0 || render_cfg.height == 0 || render_cfg.width > 8192 || render_cfg.height > 8192 {
+            eprintln!("render dimensions must be in 1..8192");
+            std::process::exit(2);
+        }
+        if ![render_cfg.yaw, render_cfg.pitch, render_cfg.zoom].iter().all(|v| v.is_finite()) || render_cfg.zoom <= 0.0 {
+            eprintln!("camera values must be finite and zoom positive");
+            std::process::exit(2);
+        }
+        if !fps.is_finite() || !(1.0..=240.0).contains(&fps) || !speed.is_finite() || speed <= 0.0 || !tick_ms.is_finite() || tick_ms <= 0.0 {
+            eprintln!("invalid playback timing (--fps, --speed, --tick-ms)");
+            std::process::exit(2);
+        }
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            eprintln!("creating render dir {}: {e}", out_dir.display());
+            std::process::exit(2);
+        }
+        let pack_path = pack_path.or_else(|| std::env::var_os("NUCLEATION_PACK").map(PathBuf::from));
+        let pack = if let Some(path) = pack_path {
+            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
+                ResourcePackSource::from_bytes_with_builtin_fallback(&bytes)
+                    .map_err(|e| format!("loading pack {}: {e}", path.display()))
+            }) {
+                Ok(pack) => Arc::new(pack),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            Arc::new(ResourcePackSource::builtin_procedural())
+        };
+        camera.sort_by_key(|k| k.tick);
+        options.render = Some(TestRenderOptions {
+            out_dir,
+            scope: render_scope,
+            format: render_format,
+            config: render_cfg,
+            fps,
+            tick_ms,
+            speed,
+            hold_start_ms,
+            hold_end_ms,
+            overlay,
+            poster_tick,
+            camera,
+            ffmpeg,
+            pack,
+        });
     }
     // `-` means the path list arrives on stdin, one per line — the
     // `find … | nucleation test -` shape.
@@ -276,18 +500,34 @@ fn run_anvil_world_rows(world_dir: &Path, options: &Options) -> Vec<(PathBuf, Fi
         let outcome = run_plot(plot, Engine::Interpreted, version);
         let wall = start.elapsed();
         let row_outcome = match outcome {
-            Outcome::Pass(_) => FileOutcome::Ran(vec![(
-                name.clone(),
-                plot.spec.horizon,
-                wall,
-                Ok(()),
-            )]),
-            Outcome::Fail(_, why) => FileOutcome::Ran(vec![(
-                name.clone(),
-                plot.spec.horizon,
-                wall,
-                Err(why),
-            )]),
+            Outcome::Pass(_) => {
+                let render_path = options.render.as_ref().and_then(|ro| {
+                    if ro.scope == RenderScope::FailuresOnly {
+                        return None;
+                    }
+                    render_oracle_plot(plot, ro)
+                });
+                FileOutcome::Ran(vec![CaseRun {
+                    name: name.clone(),
+                    ticks: plot.spec.horizon,
+                    wall,
+                    outcome: Ok(()),
+                    render_path,
+                }])
+            }
+            Outcome::Fail(_, why) => {
+                let render_path = options
+                    .render
+                    .as_ref()
+                    .and_then(|ro| render_oracle_plot(plot, ro));
+                FileOutcome::Ran(vec![CaseRun {
+                    name: name.clone(),
+                    ticks: plot.spec.horizon,
+                    wall,
+                    outcome: Err(why),
+                    render_path,
+                }])
+            }
             Outcome::Unsupported(why) => FileOutcome::Broken(why),
         };
         rows.push((world_dir.join(id), row_outcome));
@@ -307,7 +547,13 @@ fn run_anvil_world_combined(world_dir: &Path, options: &Options) -> FileOutcome 
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| display_path(&path));
-                results.push((label, 0, Duration::ZERO, Err(why)));
+                results.push(CaseRun {
+                    name: label,
+                    ticks: 0,
+                    wall: Duration::ZERO,
+                    outcome: Err(why),
+                    render_path: None,
+                });
             }
             FileOutcome::Unported => {}
         }
@@ -369,7 +615,21 @@ fn run_schematic(path: &Path, what: &str, options: &Options) -> FileOutcome {
             schematic.metadata.source_data_version,
             &run_options,
         );
-        results.push((result.name, result.ticks, result.wall, result.outcome));
+        let render_path = maybe_render_case(
+            options.render.as_ref(),
+            &result.outcome,
+            &schematic,
+            case,
+            result.ticks.max(1),
+            &case_slug(path, &case.name, cases.len()),
+        );
+        results.push(CaseRun {
+            name: result.name,
+            ticks: result.ticks,
+            wall: result.wall,
+            outcome: result.outcome,
+            render_path,
+        });
     }
     FileOutcome::Ran(results)
 }
@@ -429,7 +689,29 @@ fn run_spec(
         // An SNBT carrier has no save version of its own to speak for; these
         // are captures of contraptions, not of a world's entities.
         let result = run_with(&structure, case, None, &run_options);
-        results.push((result.name, result.ticks, result.wall, result.outcome));
+        let render_path = options.render.as_ref().and_then(|ro| {
+            if ro.scope == RenderScope::FailuresOnly && result.outcome.is_ok() {
+                return None;
+            }
+            let raw = std::fs::read(&structure_path).ok()?;
+            let schem = from_structure_snbt(&raw).ok()?;
+            render_test_case(
+                &schem,
+                case,
+                result.ticks.max(1),
+                &case_slug(&structure_path, &case.name, cases.len()),
+                ro,
+            )
+            .map_err(|e| eprintln!("render warning ({}): {e}", case.name))
+            .ok()
+        });
+        results.push(CaseRun {
+            name: result.name,
+            ticks: result.ticks,
+            wall: result.wall,
+            outcome: result.outcome,
+            render_path,
+        });
     }
     FileOutcome::Ran(results)
 }
@@ -483,22 +765,31 @@ fn print_grid(rows: &[(PathBuf, FileOutcome)]) -> i32 {
             FileOutcome::Ran(results) => {
                 let glyphs: String = results
                     .iter()
-                    .map(|(_, _, _, outcome)| if outcome.is_ok() { '✓' } else { '✗' })
+                    .map(|r| if r.outcome.is_ok() { '✓' } else { '✗' })
                     .collect();
-                let wall: Duration = results.iter().map(|(_, _, wall, _)| *wall).sum();
-                for (_, _, _, outcome) in results {
-                    match outcome {
+                let wall: Duration = results.iter().map(|r| r.wall).sum();
+                let mut rendered: Vec<String> = Vec::new();
+                for r in results {
+                    match &r.outcome {
                         Ok(()) => pass += 1,
                         Err(report) => {
                             fail += 1;
                             reports.push(format!("--- {shown}\n{report}"));
                         }
                     }
+                    if let Some(p) = &r.render_path {
+                        rendered.push(display_path(p));
+                    }
                 }
+                let suffix = if rendered.is_empty() {
+                    String::new()
+                } else {
+                    format!("  -> {}", rendered.join(", "))
+                };
                 grid.push((
                     shown,
                     format!(
-                        "{glyphs}  {} case(s)  {}ms",
+                        "{glyphs}  {} case(s)  {}ms{suffix}",
                         results.len(),
                         wall.as_millis()
                     ),
@@ -545,19 +836,22 @@ fn print_json(rows: &[(PathBuf, FileOutcome)]) -> i32 {
                 FileOutcome::Ran(results) => {
                     let cases: Vec<serde_json::Value> = results
                         .iter()
-                        .map(|(name, ticks, wall, outcome)| {
-                            match outcome {
+                        .map(|r| {
+                            match r.outcome {
                                 Ok(()) => pass += 1,
                                 Err(_) => fail += 1,
                             }
                             let mut case = serde_json::json!({
-                                "name": name,
-                                "ok": outcome.is_ok(),
-                                "ticks": ticks,
-                                "ms": wall.as_millis() as u64,
+                                "name": r.name,
+                                "ok": r.outcome.is_ok(),
+                                "ticks": r.ticks,
+                                "ms": r.wall.as_millis() as u64,
                             });
-                            if let Err(report) = outcome {
+                            if let Err(report) = &r.outcome {
                                 case["report"] = serde_json::json!(report);
+                            }
+                            if let Some(render_path) = &r.render_path {
+                                case["render"] = serde_json::json!(display_path(render_path));
                             }
                             case
                         })
@@ -587,4 +881,249 @@ fn print_json(rows: &[(PathBuf, FileOutcome)]) -> i32 {
     });
     println!("{doc}");
     i32::from(fail > 0 || broken > 0)
+}
+
+fn parse_camera_key(raw: &str) -> Result<CameraKey, String> {
+    let (tick_s, vals_s) = raw
+        .split_once(':')
+        .ok_or("--camera needs TICK:YAW,PITCH,ZOOM[,PAN_X,PAN_Y,PAN_Z]")?;
+    let tick: u64 = tick_s
+        .parse()
+        .map_err(|_| format!("invalid camera tick: {tick_s:?}"))?;
+    let parsed: Vec<f32> = vals_s
+        .split(',')
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|_| format!("invalid camera value: {s:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    if parsed.len() != 3 && parsed.len() != 6 {
+        return Err("--camera needs 3 or 6 comma-separated values".into());
+    }
+    let mut values = [0.0; 6];
+    values[..parsed.len()].copy_from_slice(&parsed);
+    if !values.iter().all(|n| n.is_finite()) || values[2] <= 0.0 {
+        return Err("camera values must be finite and zoom positive".into());
+    }
+    Ok(CameraKey { tick, values })
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('_');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "case".to_string()
+    } else {
+        trimmed.chars().take(72).collect()
+    }
+}
+
+fn case_slug(path: &Path, case_name: &str, total_cases: usize) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("schematic");
+    if total_cases <= 1 {
+        sanitize_slug(stem)
+    } else {
+        format!("{}__{}", sanitize_slug(stem), sanitize_slug(case_name))
+    }
+}
+
+fn maybe_render_case(
+    render: Option<&TestRenderOptions>,
+    outcome: &Result<(), String>,
+    schematic: &UniversalSchematic,
+    case: &Case,
+    ticks: u64,
+    slug: &str,
+) -> Option<PathBuf> {
+    let ro = render?;
+    if ro.scope == RenderScope::FailuresOnly && outcome.is_ok() {
+        return None;
+    }
+    match render_test_case(schematic, case, ticks, slug, ro) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            eprintln!("render warning ({slug}): {e}");
+            None
+        }
+    }
+}
+
+fn render_oracle_plot(
+    plot: &mc_test::oracle_world::scan::Plot,
+    ro: &TestRenderOptions,
+) -> Option<PathBuf> {
+    let bytes = match plot.template_nbt_bytes() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("render warning ({}): {e}", plot.spec.id);
+            return None;
+        }
+    };
+    let schematic = match from_structure_nbt(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("render warning ({}): {e:?}", plot.spec.id);
+            return None;
+        }
+    };
+    let ticks = plot.spec.horizon.max(1);
+    match render_test_case(&schematic, &plot.spec.case, ticks, &plot.spec.id, ro) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            eprintln!("render warning ({}): {e}", plot.spec.id);
+            None
+        }
+    }
+}
+
+fn convert_settle(mode: SettleMode) -> TickSettleMode {
+    match mode {
+        SettleMode::Placement => TickSettleMode::Placement,
+        SettleMode::Quiet => TickSettleMode::Quiet,
+        SettleMode::InWorld => TickSettleMode::InWorld,
+    }
+}
+
+fn render_test_case(
+    schematic: &UniversalSchematic,
+    case: &Case,
+    ticks: u64,
+    slug: &str,
+    ro: &TestRenderOptions,
+) -> Result<PathBuf, String> {
+    let bb = schematic.get_bounding_box();
+    let offset = [bb.min.0, bb.min.1, bb.min.2];
+    let to_input = |p: [i32; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+    let to_input_f = |p: [f64; 3]| {
+        [
+            p[0] + f64::from(offset[0]),
+            p[1] + f64::from(offset[1]),
+            p[2] + f64::from(offset[2]),
+        ]
+    };
+
+    let mut actions = Vec::new();
+    let mut extra_actions = Vec::new();
+    let max_action_tick = case.actions.iter().map(|a| a.tick).max().unwrap_or(0);
+    let total_ticks = ticks.max(max_action_tick + 1).max(1);
+
+    for a in &case.actions {
+        if let Some(p) = a.use_pos {
+            actions.push(RenderAction {
+                tick: a.tick,
+                pos: to_input(p),
+                state: None,
+            });
+        }
+        if let Some(p) = a.place {
+            let state = a
+                .state
+                .clone()
+                .unwrap_or_else(|| "minecraft:air".to_string());
+            actions.push(RenderAction {
+                tick: a.tick,
+                pos: to_input(p),
+                state: Some(state),
+            });
+        }
+        if let Some(ins) = &a.insert {
+            extra_actions.push(ExtraAction::Insert {
+                tick: a.tick,
+                pos: to_input(ins.at),
+                slot: ins.slot,
+                item: ins.id.clone(),
+                count: ins.count,
+            });
+        }
+        if let Some(drop) = &a.drop {
+            extra_actions.push(ExtraAction::DropItem {
+                tick: a.tick,
+                at: to_input_f(drop.at),
+                item: drop.id.clone(),
+                count: drop.count,
+            });
+        }
+        if let Some(p) = a.stand {
+            extra_actions.push(ExtraAction::Stand {
+                tick: a.tick,
+                pos: to_input(p),
+            });
+        }
+        if let Some(arr) = &a.arrow {
+            extra_actions.push(ExtraAction::Arrow {
+                tick: a.tick,
+                at: to_input_f(arr.at),
+                motion: arr.motion,
+                owner: arr.owner,
+            });
+        }
+        if let Some(wc) = &a.wind_charge {
+            extra_actions.push(ExtraAction::WindCharge {
+                tick: a.tick,
+                at: to_input_f(wc.at),
+                motion: wc.motion,
+                entity_kind: wc.kind.clone(),
+            });
+        }
+    }
+
+    let plan = TickPlan {
+        ticks: total_ticks,
+        warmup: case.setup,
+        seed: case.seed.unwrap_or(0),
+        unseeded: case.seed.is_none(),
+        settle: convert_settle(case.settle),
+        origin: (case.origin != [0, 0, 0]).then_some(case.origin),
+        actions,
+        extra_actions,
+        random_ticks: case.random_ticks,
+        ..TickPlan::default()
+    };
+
+    let mut camera = ro.camera.clone();
+    camera.retain(|k| k.tick <= total_ticks);
+    if camera.first().is_some_and(|c| c.tick != 0) {
+        camera.insert(
+            0,
+            CameraKey {
+                tick: 0,
+                values: [ro.config.yaw, ro.config.pitch, ro.config.zoom, 0.0, 0.0, 0.0],
+            },
+        );
+    }
+
+    let poster_tick = if ro.format == "png" {
+        Some(ro.poster_tick.unwrap_or(total_ticks as f64).min(total_ticks as f64))
+    } else {
+        None
+    };
+
+    let playback = Playback {
+        fps: ro.fps,
+        tick_ms: ro.tick_ms,
+        speed: ro.speed,
+        hold_start_ms: ro.hold_start_ms,
+        hold_end_ms: ro.hold_end_ms,
+        camera,
+        overlay: ro.overlay,
+        poster_tick,
+    };
+
+    let out_path = ro.out_dir.join(format!("{slug}.{}", ro.format));
+    let movie = TickMovie::capture(schematic, &ro.pack, &plan)?;
+    movie.render_to_file(&ro.config, &playback, &out_path, ro.ffmpeg.as_deref())?;
+    Ok(out_path)
 }

@@ -114,6 +114,7 @@ impl TestsState {
             json: false,
             trace_window: self.trace_window,
             paths: Vec::new(),
+            render: None,
         };
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
@@ -267,15 +268,17 @@ impl TestsState {
             RowState::Done(FileOutcome::Broken(why)) => Some(why.clone()),
             RowState::Done(FileOutcome::Ran(results)) => {
                 let mut out = String::new();
-                for (name, ticks, wall, outcome) in results {
-                    let glyph = if outcome.is_ok() { '✓' } else { '✗' };
+                for r in results {
+                    let glyph = if r.outcome.is_ok() { '✓' } else { '✗' };
                     out.push_str(&format!(
-                        "{glyph} {name}  ({ticks} ticks, {}ms)\n",
-                        wall.as_millis()
+                        "{glyph} {}  ({} ticks, {}ms)\n",
+                        r.name,
+                        r.ticks,
+                        r.wall.as_millis()
                     ));
                 }
-                for (_, _, _, outcome) in results {
-                    if let Err(report) = outcome {
+                for r in results {
+                    if let Err(report) = &r.outcome {
                         out.push('\n');
                         out.push_str(report);
                         out.push('\n');
@@ -295,8 +298,8 @@ impl TestsState {
                 RowState::Done(FileOutcome::Unported) => unported += 1,
                 RowState::Done(FileOutcome::Broken(_)) => broken += 1,
                 RowState::Done(FileOutcome::Ran(results)) => {
-                    for (_, _, _, outcome) in results {
-                        if outcome.is_ok() {
+                    for r in results {
+                        if r.outcome.is_ok() {
                             pass += 1;
                         } else {
                             fail += 1;
@@ -372,7 +375,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, state: &mut TestsState) {
                     ('!', Style::default().fg(Color::Magenta))
                 }
                 RowState::Done(FileOutcome::Ran(results)) => {
-                    if results.iter().all(|(_, _, _, outcome)| outcome.is_ok()) {
+                    if results.iter().all(|r| r.outcome.is_ok()) {
                         ('✓', Style::default().fg(Color::Green))
                     } else {
                         ('✗', Style::default().fg(Color::Red))
@@ -381,7 +384,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, state: &mut TestsState) {
             };
             let cases = match row {
                 RowState::Done(FileOutcome::Ran(results)) => {
-                    let ms: u128 = results.iter().map(|(_, _, wall, _)| wall.as_millis()).sum();
+                    let ms: u128 = results.iter().map(|r| r.wall.as_millis()).sum();
                     format!("  {} case(s) · {ms}ms", results.len())
                 }
                 _ => String::new(),

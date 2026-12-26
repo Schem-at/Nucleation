@@ -59,7 +59,11 @@ pub(crate) fn usage_and_exit() -> ! {
          bytes own stdout, status goes to stderr. `test -` reads a path list\n\
          from stdin (one per line, as find prints them).\n\
          \n\
-         nucleation test [--path P]... [--filter S] [--specs DIR] [--json] [--trace-window N] [paths...]\n\
+         nucleation test [--path P]... [--filter S] [--specs DIR] [--json] [--trace-window N]\n\
+         \x20               [--render DIR | --render-failures DIR] [--render-format gif|mp4|webm|mov|png]\n\
+         \x20               [--pack PACK.zip] [--width W] [--height H] [--yaw D] [--pitch D] [--zoom Z]\n\
+         \x20               [--tight | --sphere-fit] [--camera T:Y,P,Z[,X,Y,Z]]... [--fps N] [--speed F]\n\
+         \x20               [--hold-start-ms MS] [--hold-end-ms MS] [--overlay] [--transparent] [paths...]\n\
          \n\
          Runs every test suite found under the given paths (--path and bare\n\
          arguments are equivalent): schematics (any format the FormatManager\n\
