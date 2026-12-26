@@ -3824,11 +3824,11 @@ impl BehaviourTable {
         state: StateId,
         button: crate::components::Button<std::sync::Arc<crate::vanilla::VanillaRules>>,
     ) {
-        self.register_entry(
-            state,
-            RegisteredBehaviour::VanillaButton(button),
-            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
-        );
+        let mut flags = FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_HAS_ON_REMOVED;
+        if button.wooden {
+            flags |= FLAG_HAS_ENTITY_INSIDE;
+        }
+        self.register_entry(state, RegisteredBehaviour::VanillaButton(button), flags);
     }
 
     pub(crate) fn register_vanilla_piston(
@@ -4203,6 +4203,9 @@ impl BehaviourTable {
             }
             RegisteredBehaviour::VanillaRepeater(repeater) => {
                 repeater.on_shape_update(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaButton(button) => {
+                button.on_shape_update(ctx, pos, from);
             }
             RegisteredBehaviour::VanillaPistonHead(head) => {
                 head.on_shape_update(ctx, pos, from);

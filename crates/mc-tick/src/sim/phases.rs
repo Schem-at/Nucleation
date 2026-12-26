@@ -3322,6 +3322,39 @@ impl Simulation {
                                 }
                             }
                         }
+                        for &(emin, emax) in &self.item_entities.arrow_aabbs {
+                            let x0 = (emin[0].floor() as i32).max(bmin.x);
+                            let x1 = (emax[0].floor() as i32).min(bmax.x);
+                            let y0 = (emin[1].floor() as i32).max(bmin.y);
+                            let y1 = (emax[1].floor() as i32).min(bmax.y);
+                            let z0 = (emin[2].floor() as i32).max(bmin.z);
+                            let z1 = (emax[2].floor() as i32).min(bmax.z);
+                            if x0 > x1 || y0 > y1 || z0 > z1 {
+                                continue;
+                            }
+                            for y in y0..=y1 {
+                                let y_base = (y - bmin.y) as usize * layer;
+                                for z in z0..=z1 {
+                                    let z_base = y_base + (z - bmin.z) as usize * sx;
+                                    for x in x0..=x1 {
+                                        let state = states[z_base + (x - bmin.x) as usize];
+                                        if state != StateId::AIR
+                                            && (flags
+                                                .get(state.raw() as usize)
+                                                .copied()
+                                                .unwrap_or(0)
+                                                & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
+                                                != 0)
+                                        {
+                                            let cell = Pos::new(x, y, z);
+                                            if !cells.contains(&cell) {
+                                                cells.push(cell);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     for cell in cells {
                         let state = self.world.get(cell);

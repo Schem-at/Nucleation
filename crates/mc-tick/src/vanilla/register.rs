@@ -876,17 +876,36 @@ pub fn register_all_at(
                 let Some(attached) = lever_attachment(descriptor) else {
                     continue;
                 };
+                let powered = descriptor.flag("powered");
+                let wooden = !descriptor.tagged("minecraft:stone_buttons");
+                let shape = button_shape(descriptor, powered);
                 table.register_vanilla_button(
                     *id,
                     Button {
-                        powered: descriptor.flag("powered"),
+                        powered,
                         states,
                         // BlockSetType: the stone family presses for 20 game
                         // ticks, every wooden one for 30.
-                        duration: if descriptor.tagged("minecraft:stone_buttons") { 20 } else { 30 },
+                        duration: if wooden { 30 } else { 20 },
                         attached,
+                        wooden,
+                        shape,
                         power: rules.clone(),
                     },
+                );
+            }
+            "minecraft:bell" => {
+                let Some(states) = powered_pair(registry, descriptor) else {
+                    continue;
+                };
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::Bell {
+                        powered: descriptor.flag("powered"),
+                        states,
+                        power: rules.clone(),
+                    }),
+                    FLAG_NO_SHAPE_UPDATE,
                 );
             }
             "minecraft:redstone_lamp" => {
@@ -1858,6 +1877,45 @@ fn lever_attachment(descriptor: &DescriptorRef<'_>) -> Option<Dir> {
         Some("floor") => Some(Dir::Down),
         Some("ceiling") => Some(Dir::Up),
         _ => descriptor.facing().map(Dir::opposite),
+    }
+}
+
+/// Exact Vanilla `ButtonBlock.getShape` local AABB for arrow hit-testing.
+fn button_shape(descriptor: &DescriptorRef<'_>, powered: bool) -> ([f64; 3], [f64; 3]) {
+    let h = if powered { 1.0 / 16.0 } else { 2.0 / 16.0 };
+    match (descriptor.get("face"), descriptor.get("facing")) {
+        (Some("floor"), Some("east" | "west")) => (
+            [6.0 / 16.0, 0.0, 5.0 / 16.0],
+            [10.0 / 16.0, h, 11.0 / 16.0],
+        ),
+        (Some("floor"), _) => (
+            [5.0 / 16.0, 0.0, 6.0 / 16.0],
+            [11.0 / 16.0, h, 10.0 / 16.0],
+        ),
+        (Some("ceiling"), Some("east" | "west")) => (
+            [6.0 / 16.0, 1.0 - h, 5.0 / 16.0],
+            [10.0 / 16.0, 1.0, 11.0 / 16.0],
+        ),
+        (Some("ceiling"), _) => (
+            [5.0 / 16.0, 1.0 - h, 6.0 / 16.0],
+            [11.0 / 16.0, 1.0, 10.0 / 16.0],
+        ),
+        (_, Some("east")) => (
+            [0.0, 6.0 / 16.0, 5.0 / 16.0],
+            [h, 10.0 / 16.0, 11.0 / 16.0],
+        ),
+        (_, Some("west")) => (
+            [1.0 - h, 6.0 / 16.0, 5.0 / 16.0],
+            [1.0, 10.0 / 16.0, 11.0 / 16.0],
+        ),
+        (_, Some("south")) => (
+            [5.0 / 16.0, 6.0 / 16.0, 0.0],
+            [11.0 / 16.0, 10.0 / 16.0, h],
+        ),
+        _ => (
+            [5.0 / 16.0, 6.0 / 16.0, 1.0 - h],
+            [11.0 / 16.0, 10.0 / 16.0, 1.0],
+        ),
     }
 }
 

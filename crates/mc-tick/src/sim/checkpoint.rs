@@ -419,6 +419,7 @@ impl Simulation {
             .any(|b| matches!(b.physics, crate::entity::BodyPhysics::Rider { .. }));
         self.tnts = checkpoint.tnts.clone();
         self.arrows = checkpoint.arrows.clone();
+        self.sync_arrow_aabbs();
         self.wind_charges = checkpoint.wind_charges.clone();
         self.breeze_ai = checkpoint.breeze_ai.clone();
         self.players = checkpoint.players.clone();

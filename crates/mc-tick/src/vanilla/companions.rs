@@ -774,7 +774,10 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }
                 all
             }
-            "minecraft:powered_rail" | "minecraft:activator_rail" | "minecraft:detector_rail" => {
+            "minecraft:powered_rail"
+            | "minecraft:activator_rail"
+            | "minecraft:detector_rail"
+            | "minecraft:bell" => {
                 vec![
                     descriptor.with("powered", "false"),
                     descriptor.with("powered", "true"),

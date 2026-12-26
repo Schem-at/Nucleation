@@ -1732,8 +1732,10 @@ impl TripWire {
             .others
             .iter()
             .map(|body| (body.min, body.max));
+        let arrows = ctx.item_entities.arrow_aabbs.iter().copied();
         items
             .chain(others)
+            .chain(arrows)
             .any(|(emin, emax)| (0..3).all(|axis| emin[axis] < max[axis] && emax[axis] > min[axis]))
     }
 }
@@ -1953,15 +1955,15 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                     | "tipped_arrow"
             )
         {
-            // Vanilla `ProjectileDispenseBehavior` / `ArrowItem.asProjectile`:
-            // spawns at the block centre offset by 0.7 along `facing`, then
-            // `Projectile.shoot(dx, dy + 0.1, dz, 1.1f, 6.0f)`.
+            // Vanilla 1.21+ `ProjectileDispenseBehavior` / `DispenseConfig.DEFAULT`:
+            // `DispenserBlock.getDispensePosition(source, 0.7, Vec3(0, 0.1, 0))`,
+            // then `Projectile.shoot(dx, dy, dz, 1.1f, 6.0f)`.
             let (dx, dy, dz) = self.facing.delta();
             let sx = f64::from(pos.x) + 0.5 + 0.7 * f64::from(dx);
-            let sy = f64::from(pos.y) + 0.5 + 0.7 * f64::from(dy);
+            let sy = f64::from(pos.y) + 0.5 + 0.7 * f64::from(dy) + 0.1;
             let sz = f64::from(pos.z) + 0.5 + 0.7 * f64::from(dz);
             let mut vx = f64::from(dx);
-            let mut vy = f64::from(dy) + 0.1;
+            let mut vy = f64::from(dy);
             let mut vz = f64::from(dz);
             let norm = (vx * vx + vy * vy + vz * vz).sqrt();
             if norm > 1e-9 {
@@ -1983,6 +1985,31 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                     vel: [vx * ARROW_POWER, vy * ARROW_POWER, vz * ARROW_POWER],
                     pickup: 1,
                     damage: 2.0,
+                });
+            let remaining = count - 1;
+            ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id.clone(), remaining)));
+            return;
+        }
+        if self.dispenser && matches!(id.as_str(), "minecraft:wind_charge" | "wind_charge") {
+            // Vanilla `WindChargeItem.createDispenseConfig()` + `asProjectile`:
+            // spawns at `center + 1.0 * facing` with velocity `triangle(dir, 0.11485)`.
+            let (dx, dy, dz) = self.facing.delta();
+            let sx = f64::from(pos.x) + 0.5 + f64::from(dx);
+            let sy = f64::from(pos.y) + 0.5 + f64::from(dy);
+            let sz = f64::from(pos.z) + 0.5 + f64::from(dz);
+            let (mut vx, mut vy, mut vz) = (f64::from(dx), f64::from(dy), f64::from(dz));
+            if let Some(rng) = ctx.item_entities.rng.as_mut() {
+                const DEV: f64 = 0.11485000000000001;
+                vx += (rng.next_double() - rng.next_double()) * DEV;
+                vy += (rng.next_double() - rng.next_double()) * DEV;
+                vz += (rng.next_double() - rng.next_double()) * DEV;
+            }
+            ctx.item_entities
+                .pending_spawns
+                .push(crate::entity::PendingSpawn::WindCharge {
+                    kind: "minecraft:wind_charge",
+                    pos: [sx, sy, sz],
+                    vel: [vx, vy, vz],
                 });
             let remaining = count - 1;
             ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id.clone(), remaining)));
@@ -2749,6 +2776,10 @@ pub struct Button<P: PowerSource> {
     /// The direction from the button to its support block (floor → down,
     /// ceiling → up, wall → behind the facing).
     pub attached: Dir,
+    /// Whether arrows can activate and hold this button (true for wooden buttons).
+    pub wooden: bool,
+    /// Exact local collision/outline shape of this button state for arrow checks.
+    pub shape: ([f64; 3], [f64; 3]),
     /// How power is read (unused today; kept for parity with siblings).
     pub power: P,
 }
@@ -2764,6 +2795,27 @@ impl<P: PowerSource> Button<P> {
         ctx.update_neighbors_at(pos);
         ctx.update_neighbors_at(pos.offset(self.attached));
     }
+
+    /// `ButtonBlock.checkPressed`: whether any live arrow overlaps this wooden
+    /// button's shape.
+    fn pressed_by_arrow(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
+        if !self.wooden || ctx.item_entities.arrow_aabbs.is_empty() {
+            return false;
+        }
+        let fx = f64::from(pos.x);
+        let fy = f64::from(pos.y);
+        let fz = f64::from(pos.z);
+        let min = [self.shape.0[0] + fx, self.shape.0[1] + fy, self.shape.0[2] + fz];
+        let max = [self.shape.1[0] + fx, self.shape.1[1] + fy, self.shape.1[2] + fz];
+        ctx.item_entities.arrow_aabbs.iter().any(|&(emin, emax)| {
+            emin[0] < max[0]
+                && emax[0] > min[0]
+                && emin[1] < max[1]
+                && emax[1] > min[1]
+                && emin[2] < max[2]
+                && emax[2] > min[2]
+        })
+    }
 }
 
 impl<P: PowerSource> BlockBehaviour for Button<P> {
@@ -2777,11 +2829,46 @@ impl<P: PowerSource> BlockBehaviour for Button<P> {
         ctx.vibrate(pos, crate::sculk::OPENS);
     }
 
+    fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if !self.powered && self.pressed_by_arrow(ctx, pos) {
+            ctx.set(pos, self.states.get(true));
+            self.update_neighbours(ctx, pos);
+            ctx.schedule(pos, self.duration, TickPriority::Normal);
+            ctx.vibrate(pos, crate::sculk::OPENS);
+        }
+    }
+
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if self.powered {
+            if self.pressed_by_arrow(ctx, pos) {
+                ctx.schedule(pos, self.duration, TickPriority::Normal);
+                return;
+            }
             ctx.set(pos, self.states.get(false));
             self.update_neighbours(ctx, pos);
             ctx.vibrate(pos, crate::sculk::CLOSES);
+        }
+    }
+
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        if from != self.attached {
+            return;
+        }
+        let support = ctx.world.get(pos.offset(self.attached));
+        let lost = support == StateId::AIR
+            || ctx.states.descriptor(support).is_some_and(|d| {
+                matches!(
+                    crate::state::block_name(d),
+                    "minecraft:air"
+                        | "minecraft:cave_air"
+                        | "minecraft:void_air"
+                        | "minecraft:water"
+                        | "minecraft:lava"
+                        | "minecraft:moving_piston"
+                )
+            });
+        if lost {
+            ctx.set(pos, StateId::AIR);
         }
     }
 
@@ -2794,6 +2881,32 @@ impl<P: PowerSource> BlockBehaviour for Button<P> {
 
     fn name(&self) -> &'static str {
         "button"
+    }
+}
+
+/// A `minecraft:bell` block (`BellBlock.neighborChanged`).
+///
+/// Updates its `powered` property synchronously with `hasNeighborSignal` so
+/// observers watching the bell pulse whenever its redstone power state flips.
+pub struct Bell<P: PowerSource> {
+    /// Whether this state is currently powered.
+    pub powered: bool,
+    /// Unpowered/powered state pair.
+    pub states: StatePair,
+    /// How redstone signals are read.
+    pub power: P,
+}
+
+impl<P: PowerSource> BlockBehaviour for Bell<P> {
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        let signal = self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
+        if signal != self.powered {
+            ctx.set(pos, self.states.get(signal));
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "bell"
     }
 }
 
@@ -3392,13 +3505,17 @@ impl<P: PowerSource> PressurePlate<P> {
                 && emax[2] > min[2]
         };
         if self.senses_items
-            && ctx.item_entities.items.iter().any(|item| {
+            && (ctx.item_entities.items.iter().any(|item| {
                 if item.removed {
                     return false;
                 }
                 let (emin, emax) = crate::entity::item_aabb(item.pos);
                 hit(emin, emax)
-            })
+            }) || ctx
+                .item_entities
+                .arrow_aabbs
+                .iter()
+                .any(|&(emin, emax)| hit(emin, emax)))
         {
             return true;
         }
@@ -3540,6 +3657,17 @@ impl WeightedPlate {
         }
         for body in &ctx.item_entities.others {
             if body.intersects(min, max) {
+                count += 1;
+            }
+        }
+        for &(emin, emax) in &ctx.item_entities.arrow_aabbs {
+            if emin[0] < max[0]
+                && emax[0] > min[0]
+                && emin[1] < max[1]
+                && emax[1] > min[1]
+                && emin[2] < max[2]
+                && emax[2] > min[2]
+            {
                 count += 1;
             }
         }
