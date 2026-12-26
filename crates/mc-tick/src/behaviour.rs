@@ -2725,10 +2725,12 @@ impl<'a> TickCtx<'a> {
     }
 
     /// How many times a torch at `pos` toggled within the last `window` ticks.
+    /// One exactly `window` ticks old still counts: the game drops entries with
+    /// `now - when > 60`.
     pub fn recent_toggles(&self, pos: Pos, window: u64) -> usize {
         self.toggles
             .iter()
-            .filter(|(p, t)| *p == pos && self.tick.saturating_sub(*t) < window)
+            .filter(|(p, t)| *p == pos && self.tick.saturating_sub(*t) <= window)
             .count()
     }
 

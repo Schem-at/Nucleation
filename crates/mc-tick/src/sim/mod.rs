@@ -1509,6 +1509,21 @@ impl Simulation {
         self.commands.insert(pos, program);
     }
 
+    /// Recent redstone-torch turn-offs as `(position, tick)`: the history a
+    /// torch burns out on. May include entries already outside the window.
+    pub fn recent_torch_toggles(&self) -> &[(Pos, u64)] {
+        &self.toggles
+    }
+
+    /// Add a torch turn-off that happened `age` ticks before the last completed
+    /// tick, for an engine handing its torches back.
+    pub fn record_torch_toggle(&mut self, pos: Pos, age: u64) {
+        if let Some(at) = self.tick.checked_sub(age + 1) {
+            let place = self.toggles.partition_point(|&(_, t)| t <= at);
+            self.toggles.insert(place, (pos, at));
+        }
+    }
+
     /// Set the stored output signal of the comparator at `pos` (its
     /// `OutputSignal` block-entity value).
     pub fn set_comparator_output(&mut self, pos: Pos, strength: u8) {

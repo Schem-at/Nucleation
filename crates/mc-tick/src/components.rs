@@ -56,6 +56,14 @@ pub const TORCH_DELAY: u64 = 2;
 /// class's bytecode.
 pub const TORCH_BURNOUT_WINDOW: u64 = 60;
 
+/// Game ticks a burnt-out torch waits before it checks its support again.
+///
+/// `RedstoneTorchBlock.RESTART_DELAY`. The turn-off that burns the torch out queues this tick, and
+/// while it is pending the usual two-tick updates cannot be queued: that is why the captured torch
+/// below stays dark although its history drains within the window. A torch that switched itself
+/// off has already queued an ordinary update by then, so it gets no restart and stays dark.
+pub const TORCH_RESTART_DELAY: u64 = 160;
+
 /// Turn-offs within [`TORCH_BURNOUT_WINDOW`] before a torch burns out.
 ///
 /// `RedstoneTorchBlock.MAX_RECENT_TOGGLES`. javac inlines it, so it was captured
@@ -695,7 +703,7 @@ impl<P: PowerSource> BlockBehaviour for Torch<P> {
         // Burnout: a torch driven too hard stops responding. Without this a
         // torch-based clock would run forever in simulation and stall in the game,
         // which is the sort of divergence that invalidates a whole timing result.
-        if ctx.recent_toggles(pos, TORCH_BURNOUT_WINDOW) >= MAX_RECENT_TOGGLES {
+        if !powered && ctx.recent_toggles(pos, TORCH_BURNOUT_WINDOW) >= MAX_RECENT_TOGGLES {
             return;
         }
         // Only turning *off* counts toward burnout — confirmed by capture. The
@@ -705,6 +713,9 @@ impl<P: PowerSource> BlockBehaviour for Torch<P> {
             ctx.record_toggle(pos);
         }
         ctx.set(pos, self.states.get(!powered));
+        if powered && ctx.recent_toggles(pos, TORCH_BURNOUT_WINDOW) >= MAX_RECENT_TOGGLES {
+            ctx.schedule(pos, TORCH_RESTART_DELAY, TickPriority::Normal);
+        }
     }
 
     fn redstone_power(&self, _world: &World, _pos: Pos, dir: Dir) -> u8 {
@@ -4077,8 +4088,8 @@ mod tests {
             },
         };
 
-        // Pre-load the history with the maximum allowed toggles inside the window.
-        for t in 0..MAX_RECENT_TOGGLES {
+        // One turn-off short of the limit, all inside the window.
+        for t in 0..MAX_RECENT_TOGGLES - 1 {
             toggles.push((pos, t as u64));
         }
 
@@ -4109,7 +4120,13 @@ mod tests {
         };
         torch.on_scheduled_tick(&mut ctx, pos);
 
-        assert_eq!(world.get(pos), lit, "burnt out: the torch must not toggle");
+        assert_eq!(world.get(pos), unlit, "the last turn-off still happens");
+        assert_eq!(toggles.len(), MAX_RECENT_TOGGLES);
+        assert_eq!(
+            ticks.pending(),
+            [(10 + TORCH_RESTART_DELAY, pos)],
+            "burnt out: nothing before the restart check"
+        );
     }
 
     #[test]

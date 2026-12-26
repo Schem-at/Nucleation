@@ -18,6 +18,7 @@
 use crate::behaviour::{BehaviourTable, CompiledCellKind, FLAG_INERT};
 use crate::components::{
     StatePair, COMPARATOR_DELAY, LAMP_OFF_DELAY, MAX_RECENT_TOGGLES, TORCH_BURNOUT_WINDOW,
+    TORCH_RESTART_DELAY,
     TORCH_DELAY,
 };
 use crate::pos::{Dir, Pos, PosBuildHasher, ALL_DIRS, UPDATE_ORDER};
@@ -2701,6 +2702,24 @@ impl CompiledTickEngine {
         }
     }
 
+    /// Whether a comparator can read `pos` directly (containers, copper bulbs).
+    pub(crate) fn has_analog_signal(
+        &self,
+        world: &World,
+        inventories: &crate::inventory::InventoryMap,
+        minecarts: &[crate::minecart::MinecartState],
+        pos: Pos,
+    ) -> bool {
+        crate::components::PowerSource::analog_signal(
+            self.rules.as_ref(),
+            world,
+            inventories,
+            minecarts,
+            pos,
+        )
+        .is_some()
+    }
+
     fn refresh_comparator_at(
         &mut self,
         world: &World,
@@ -4012,7 +4031,7 @@ impl CompiledTickEngine {
                             .iter()
                             .filter(|&&(t_nid, t)| t_nid == nid && t >= horizon)
                             .count();
-                        if recent < MAX_RECENT_TOGGLES {
+                        if sup_powered || recent < MAX_RECENT_TOGGLES {
                             if sup_powered {
                                 self.toggles.push((nid, now));
                             }
@@ -4022,6 +4041,13 @@ impl CompiledTickEngine {
                             self.mark_node_dirty(nid);
                             self.notify_fanout(nid, now, false);
                             self.notify_shape_watchers(nid, now, false);
+                            if sup_powered && recent + 1 >= MAX_RECENT_TOGGLES {
+                                self.schedule_at(
+                                    nid,
+                                    now + TORCH_RESTART_DELAY,
+                                    TickPriority::Normal,
+                                );
+                            }
                         }
                     }
                 }
@@ -4342,7 +4368,11 @@ impl CompiledTickEngine {
         }
 
         if !self.toggles.is_empty() || !toggles.is_empty() {
-            toggles.clear();
+            // Torches beside a piston stay interpreted and keep their own history.
+            // `last_collected_tick` starts at `u64::MAX`, read here as "none yet".
+            let next_tick = self.last_collected_tick.wrapping_add(1);
+            let horizon = next_tick.saturating_sub(TORCH_BURNOUT_WINDOW);
+            toggles.retain(|&(pos, t)| t >= horizon && !self.contains_compiled_node(pos));
             for &(nid, t) in &self.toggles {
                 toggles.push((self.nodes[nid as usize].pos, t));
             }

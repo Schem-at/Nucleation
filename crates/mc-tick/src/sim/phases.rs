@@ -93,6 +93,7 @@ impl Simulation {
     fn bail_compiled_to_dynamic(
         &mut self,
         mut eng: Box<crate::compiled_tick::CompiledTickEngine>,
+        in_tick: bool,
     ) {
         let large_graph = eng.node_count() > 4096;
         self.world.clear_compiled_owned();
@@ -106,7 +107,7 @@ impl Simulation {
         self.ticks.set_sequence(eng.next_seq());
         if !self.hybrid_blocked_scratch.is_empty() {
             let blocked = std::mem::take(&mut self.hybrid_blocked_scratch);
-            self.in_tick = true;
+            self.in_tick = in_tick;
             for (pos, from, kind) in blocked {
                 self.updates
                     .push(crate::behaviour::UpdateEntry::single(pos, from, kind));
@@ -125,6 +126,41 @@ impl Simulation {
         self.compiled_tick_large = large_graph;
         let base_cd = if large_graph { 40u32 } else { 4u32 };
         self.compiled_tick_cooldown = base_cd << self.compiled_tick_bails.min(3);
+    }
+
+    /// Hand the current tick over to the interpreter partway through and run
+    /// whatever the compiled engine still owed it. Must run before `tick`
+    /// advances: the hand-over schedules relative to it.
+    #[cfg(feature = "live-wire-plans")]
+    fn finish_bailed_tick(
+        &mut self,
+        eng: Box<crate::compiled_tick::CompiledTickEngine>,
+    ) -> Option<StopReason> {
+        self.bail_compiled_to_dynamic(eng, true);
+        if !self.ticks.has_due(self.tick) && self.events.is_empty() && self.moves.is_empty() {
+            return None;
+        }
+        self.in_tick = true;
+        for phase in [
+            Phase::BlockTicks,
+            Phase::BlockEvents,
+            Phase::Entities,
+            Phase::BlockEntities,
+        ] {
+            let stop = self
+                .run_phase(phase)
+                .or_else(|| self.refusal().map(|_| StopReason::Unsupported));
+            if stop.is_some() {
+                self.in_tick = false;
+                self.phase = None;
+                return stop;
+            }
+        }
+        self.emit_entity_events();
+        self.evict_out_of_bounds_entities();
+        self.in_tick = false;
+        self.phase = None;
+        None
     }
 
     /// Whether the compiled tick engine is currently active on this simulation.
@@ -350,7 +386,7 @@ impl Simulation {
                 return true;
             }
             let eng = self.compiled_tick.take().unwrap();
-            self.bail_compiled_to_dynamic(eng);
+            self.bail_compiled_to_dynamic(eng, false);
             return false;
         }
         if self.compiled_tick_rejected
@@ -472,6 +508,7 @@ impl Simulation {
     fn apply_hybrid_changes(
         &mut self,
         eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
+        now: u64,
     ) -> bool {
         let mut changed = std::mem::take(&mut self.hybrid_changed_scratch);
         let mut dirty_invs = std::mem::take(&mut self.hybrid_invs_scratch);
@@ -519,22 +556,30 @@ impl Simulation {
 
         if ok {
             for &(pos, prev, next) in &changed {
-                if !eng.sync_dynamic_emitter(&self.world, &self.comparator_out, pos, true, self.tick)
+                if !eng.sync_dynamic_emitter(&self.world, &self.comparator_out, pos, true, now)
                 {
-                    eng.notify_external_shape_change(pos, self.tick);
-                    if !self.registry.same_block(prev, next) {
+                    eng.notify_external_shape_change(pos, now);
+                    // A copper bulb changes its comparator reading in place.
+                    if !self.registry.same_block(prev, next)
+                        || eng.has_analog_signal(
+                            &self.world,
+                            &self.inventories,
+                            &self.minecarts,
+                            pos,
+                        )
+                    {
                         eng.refresh_analog_near(
                             &self.world,
                             &self.inventories,
                             &self.minecarts,
                             pos,
-                            self.tick,
+                            now,
                         );
                     }
                 }
             }
             for &cpos in &dirty_comps {
-                eng.sync_dynamic_emitter(&self.world, &self.comparator_out, cpos, false, self.tick);
+                eng.sync_dynamic_emitter(&self.world, &self.comparator_out, cpos, false, now);
             }
             if !dirty_invs.is_empty() {
                 self.compiled_hoppers_idle = false;
@@ -544,7 +589,7 @@ impl Simulation {
                         &self.inventories,
                         &self.minecarts,
                         cpos,
-                        self.tick,
+                        now,
                     );
                 }
             }
@@ -571,6 +616,7 @@ impl Simulation {
     fn drain_hybrid_boundary_hits(
         &mut self,
         eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
+        in_tick: bool,
     ) -> bool {
         let mut rounds = 0u8;
         while eng.has_boundary_hits() {
@@ -581,13 +627,15 @@ impl Simulation {
             eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
             let hits = eng.take_boundary_hits();
             self.ticks.set_sequence(eng.next_seq());
-            self.in_tick = true;
+            self.in_tick = in_tick;
             self.world.begin_hybrid_tracking();
             self.dispatch_boundary_hits(hits);
             self.in_tick = false;
             self.phase = None;
             self.compiled_hoppers_idle = false;
-            if !self.apply_hybrid_changes(eng) {
+            // Between ticks, delays count from the last completed tick.
+            let now = self.tick.saturating_sub(u64::from(!in_tick));
+            if !self.apply_hybrid_changes(eng, now) {
                 return false;
             }
         }
@@ -628,7 +676,7 @@ impl Simulation {
                 return (None, false);
             }
             while eng.has_boundary_hits() || ci < total_c {
-                if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                     eng.requeue_due_range(ci, total_c);
                     return (None, true);
                 }
@@ -646,7 +694,7 @@ impl Simulation {
                 let mut ci = 0usize;
                 while ci < total_c {
                     ci = eng.run_due_range(self.tick, ci, total_c);
-                    if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                    if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                         eng.requeue_due_range(ci, total_c);
                         return (None, true);
                     }
@@ -673,7 +721,7 @@ impl Simulation {
                             end_c += 1;
                         }
                         ci = eng.run_due_range(self.tick, ci, end_c);
-                        if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                        if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                             bailed = true;
                             break;
                         }
@@ -698,8 +746,8 @@ impl Simulation {
                         self.in_tick = false;
                         self.phase = None;
                         self.compiled_hoppers_idle = false;
-                        if !self.apply_hybrid_changes(eng)
-                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                        if !self.apply_hybrid_changes(eng, self.tick)
+                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                         {
                             bailed = true;
                             break;
@@ -725,7 +773,7 @@ impl Simulation {
                 self.hybrid_due_scratch = dyn_due_vec;
             }
             eng.finish_step(self.tick);
-            if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+            if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                 return (None, true);
             }
         }
@@ -743,8 +791,8 @@ impl Simulation {
             self.phase = None;
             self.compiled_hoppers_idle = false;
             if stop.is_some()
-                || !self.apply_hybrid_changes(eng)
-                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                || !self.apply_hybrid_changes(eng, self.tick)
+                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
             {
                 return (stop, true);
             }
@@ -830,8 +878,8 @@ impl Simulation {
                         self.phase = None;
                         self.compiled_hoppers_idle = false;
                         if self.refusal().is_some()
-                            || !self.apply_hybrid_changes(eng)
-                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                            || !self.apply_hybrid_changes(eng, self.tick)
+                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                         {
                             return (self.refusal().map(|_| StopReason::Unsupported), true);
                         }
@@ -849,8 +897,8 @@ impl Simulation {
                 self.phase = None;
                 self.compiled_hoppers_idle = false;
                 if stop.is_some()
-                    || !self.apply_hybrid_changes(eng)
-                    || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                    || !self.apply_hybrid_changes(eng, self.tick)
+                    || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                 {
                     return (stop, true);
                 }
@@ -871,8 +919,8 @@ impl Simulation {
             self.in_tick = false;
             self.phase = None;
             if be_stop.is_some()
-                || !self.apply_hybrid_changes(eng)
-                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                || !self.apply_hybrid_changes(eng, self.tick)
+                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
             {
                 return (be_stop, true);
             }
@@ -900,35 +948,12 @@ impl Simulation {
             let mut eng = self.compiled_tick.take().unwrap();
             let (stop, bail) = self.step_compiled_hybrid(&mut eng);
             if let Some(stop) = stop {
-                self.bail_compiled_to_dynamic(eng);
+                self.bail_compiled_to_dynamic(eng, true);
                 return stop;
             }
             if bail {
-                self.bail_compiled_to_dynamic(eng);
-                // Finish any ticks/events/moves left due on `self.tick` so a
-                // mid-tick bail never shifts remaining work by 1 tick.
-                if self.ticks.has_due(self.tick) || !self.events.is_empty() || !self.moves.is_empty()
-                {
-                    self.in_tick = true;
-                    for phase in [
-                        Phase::BlockTicks,
-                        Phase::BlockEvents,
-                        Phase::Entities,
-                        Phase::BlockEntities,
-                    ] {
-                        if let Some(s) = self
-                            .run_phase(phase)
-                            .or_else(|| self.refusal().map(|_| StopReason::Unsupported))
-                        {
-                            self.in_tick = false;
-                            self.phase = None;
-                            return s;
-                        }
-                    }
-                    self.emit_entity_events();
-                    self.evict_out_of_bounds_entities();
-                    self.in_tick = false;
-                    self.phase = None;
+                if let Some(stop) = self.finish_bailed_tick(eng) {
+                    return stop;
                 }
             } else {
                 eng.sync_dirty_to_world(
@@ -1198,42 +1223,18 @@ impl Simulation {
             while remaining > 0 {
                 let (stop, bail) = self.step_compiled_hybrid(&mut eng);
                 if let Some(stop) = stop {
-                    self.bail_compiled_to_dynamic(eng);
+                    self.bail_compiled_to_dynamic(eng, true);
                     return stop;
                 }
-                self.tick += 1;
                 remaining -= 1;
                 if bail {
-                    self.bail_compiled_to_dynamic(eng);
-                    if self.ticks.has_due(self.tick - 1)
-                        || !self.events.is_empty()
-                        || !self.moves.is_empty()
-                    {
-                        self.tick -= 1;
-                        self.in_tick = true;
-                        for phase in [
-                            Phase::BlockTicks,
-                            Phase::BlockEvents,
-                            Phase::Entities,
-                            Phase::BlockEntities,
-                        ] {
-                            if let Some(s) = self
-                                .run_phase(phase)
-                                .or_else(|| self.refusal().map(|_| StopReason::Unsupported))
-                            {
-                                self.in_tick = false;
-                                self.phase = None;
-                                return s;
-                            }
-                        }
-                        self.emit_entity_events();
-                        self.evict_out_of_bounds_entities();
-                        self.in_tick = false;
-                        self.phase = None;
-                        self.tick += 1;
+                    if let Some(stop) = self.finish_bailed_tick(eng) {
+                        return stop;
                     }
+                    self.tick += 1;
                     return self.run(remaining);
                 }
+                self.tick += 1;
                 self.compiled_tick_clean_ticks = self.compiled_tick_clean_ticks.saturating_add(1);
             }
             eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
@@ -1289,15 +1290,18 @@ impl Simulation {
                 }
                 let (stop, bail) = self.step_compiled_hybrid(&mut eng);
                 if let Some(stop) = stop {
-                    self.bail_compiled_to_dynamic(eng);
+                    self.bail_compiled_to_dynamic(eng, true);
                     return stop;
                 }
-                self.tick += 1;
                 remaining -= 1;
                 if bail {
-                    self.bail_compiled_to_dynamic(eng);
+                    if let Some(stop) = self.finish_bailed_tick(eng) {
+                        return stop;
+                    }
+                    self.tick += 1;
                     return self.run_until_quiescent(remaining);
                 }
+                self.tick += 1;
                 self.compiled_tick_clean_ticks = self.compiled_tick_clean_ticks.saturating_add(1);
             }
             let quiet = eng.is_quiescent() && self.ticks.is_empty() && self.compiled_hoppers_idle;
@@ -1430,6 +1434,17 @@ impl Simulation {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
         self.world.set(pos, state);
+        // A repeater locks, and an observer fires, on the shape update.
+        for &(target, from_dir) in targets {
+            if target.offset(from_dir) == pos {
+                self.updates.push(crate::behaviour::UpdateEntry::single(
+                    target,
+                    from_dir,
+                    crate::behaviour::UpdateKind::Shape,
+                ));
+                self.propagate();
+            }
+        }
         for &(target, from_dir) in targets {
             self.updates.push(crate::behaviour::UpdateEntry::single(
                 target,
@@ -2163,18 +2178,25 @@ impl Simulation {
             }
             // Clicked a non-lever/button block or triggered a boundary hit:
             // flush cleanly and let normal `use_block` handle it if not mutated.
-            let hits = eng.take_boundary_hits();
-            if !hits.is_empty() {
+            if eng.has_boundary_hits() {
                 eng.sync_dirty_to_world(
                     &mut self.world,
                     &mut self.comparator_out,
                     &mut self.toggles,
                 );
-                self.dispatch_boundary_hits(hits);
-                self.compiled_tick = Some(eng);
+                if self.drain_hybrid_boundary_hits(&mut eng, false) {
+                    eng.sync_dirty_to_world(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                    );
+                    self.compiled_tick = Some(eng);
+                } else {
+                    self.bail_compiled_to_dynamic(eng, false);
+                }
                 return;
             }
-            self.bail_compiled_to_dynamic(eng);
+            self.bail_compiled_to_dynamic(eng, false);
         }
         let state = self.world.get(pos);
         let Some(behaviour) = self.behaviours.get(state) else {
