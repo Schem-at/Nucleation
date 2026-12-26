@@ -5,10 +5,27 @@ edition = "2021"
 description = "Scenario harness for mc-tick: schematic-embedded tests, one vocabulary for every carrier"
 license = "MIT"
 
+[features]
+# mc-tick's compiled tick engine, for `--engine compiled`.
+compiled = ["mc-tick/live-wire-plans"]
+# The Cranelift static/dynamic hybrid, for `--engine jit`.
+jit = ["compiled", "dep:mc-tick-jit"]
+
 [dependencies]
 mc-tick = { path = "../mc-tick" }
+mc-tick-jit = { path = "../mc-tick-jit", optional = true }
+mc-tick-trace = { path = "../mc-tick-trace" }
 serde.workspace = true
 serde_json.workspace = true
+# The oracle world: chest books are Insign, chunks are zlib'd NBT.
+insign = "0.1.1"
+flate2 = { version = "1.1.2", default-features = false, features = ["zlib-rs"] }
+quartz_nbt = { version = "0.2.9", features = ["preserve_order"] }
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "oracle-world"
+path = "src/bin/oracle-world.rs"
 
 [lints.rust]
 missing_docs = "warn"

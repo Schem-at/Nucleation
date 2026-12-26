@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mc-tick parity with Minecraft {{version}}</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f7f7f7; --surface: #ffffff; --line: #e2e2e2; --track: #ececec;
+  --text: #191919; --muted: #666666;
+  --same: #0aac23; --known: #fbb315; --new: #dc3c3d; --notrun: #bdbdbd;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #111111; --surface: #191919; --line: #303030; --track: #2c2c2c;
+    --text: #efefef; --muted: #9c9c9c; --notrun: #5c5c5c;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #111111; --surface: #191919; --line: #303030; --track: #2c2c2c;
+  --text: #efefef; --muted: #9c9c9c; --notrun: #5c5c5c;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 32px 20px 80px; }
+h1 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; }
+h2 { font-size: 17px; margin: 32px 0 8px; }
+h2 small, .lede, .note { color: var(--muted); font-weight: 400; }
+.lede { margin: 0 0 24px; max-width: 70ch; }
+.panel, section > details { background: var(--surface); border: 1px solid var(--line); }
+.panel { border-radius: 8px; padding: 18px 20px; }
+.engine { display: grid; grid-template-columns: 110px 100px 1fr 210px; gap: 16px; align-items: center; padding: 7px 0; }
+.figure { font-size: 18px; font-variant-numeric: tabular-nums; }
+.bar { display: flex; gap: 2px; height: 12px; }
+.bar i { min-width: 3px; border-radius: 2px; }
+.key { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 12px 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 13px; }
+.key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+i.same { background: var(--same); } i.known { background: var(--known); }
+i.new { background: var(--new); } i.notrun { background: var(--notrun); }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; margin: 24px 0 0; align-items: center; }
+.filters input, .filters select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; }
+.filters input { flex: 1 1 220px; min-width: 0; }
+.columns, summary { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 170px); gap: 14px; align-items: center; padding: 9px 14px; }
+.columns { color: var(--muted); font-size: 13px; margin-top: 18px; padding-bottom: 0; }
+section > details { border-top-width: 0; }
+section > h2 + details { border-top-width: 1px; border-radius: 8px 8px 0 0; }
+section > details:last-child { border-radius: 0 0 8px 8px; }
+summary { cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary:hover, details[open] > summary { background: var(--page); }
+summary:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+.plot { min-width: 0; }
+.plot b { display: block; font-weight: 500; }
+code, td { font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+.plot code { color: var(--muted); overflow-wrap: anywhere; }
+.cell { font-size: 13px; }
+.cell em { font-style: normal; font-weight: 700; display: inline-block; width: 1.1em; }
+.cell.notrun { color: var(--muted); }
+.strip { display: block; position: relative; height: 5px; margin-top: 4px; border-radius: 2px; background: var(--track); overflow: hidden; }
+.strip i { position: absolute; top: 0; bottom: 0; min-width: 2px; background: var(--known); }
+.cell.new .strip i { background: var(--new); }
+.more { padding: 4px 14px 16px; border-top: 1px solid var(--line); }
+.more p { margin: 10px 0 0; max-width: 80ch; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; margin-top: 14px; }
+caption { text-align: left; color: var(--muted); font-size: 13px; padding-bottom: 4px; }
+th { text-align: left; font-weight: 500; font-size: 13px; color: var(--muted); }
+th, td { padding: 3px 18px 3px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+[hidden] { display: none !important; }
+@media (max-width: 760px) {
+  .engine { grid-template-columns: 1fr auto; gap: 4px 12px; }
+  .engine.note { display: none; }
+  .bar, .engine .note { grid-column: 1 / -1; }
+  .columns { display: none; }
+  summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .plot { grid-column: 1 / -1; }
+  summary .cell:nth-of-type(2)::before { content: "interpreted"; }
+  summary .cell:nth-of-type(3)::before { content: "compiled"; }
+  summary .cell:nth-of-type(4)::before { content: "jit"; }
+  summary .cell::before { display: block; color: var(--muted); font-size: 12px; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>mc-tick parity with Minecraft {{version}}</h1>
+<p class="lede">{{plots}} small redstone builds, each played through real Minecraft and through mc-tick's three engines, with every block, comparator, container slot and minecart compared on every tick.</p>
+<div class="panel">
+<div class="engine note"><span>Engine</span><span>Matches</span><span>All {{plots}} plots</span><span>The rest</span></div>
+{{engines}}
+<ul class="key">
+<li><i class="same"></i>✓ matches on every tick</li>
+<li><i class="known"></i>▲ differs in a way already known</li>
+<li><i class="new"></i>✕ differs in a new way</li>
+<li><i class="notrun"></i>– not run</li>
+</ul>
+<p class="note" style="margin:12px 0 0">The JIT does not report dust strengths, so dust is left out of its comparison.</p>
+</div>
+<div class="filters">
+<input id="search" type="search" placeholder="Find a plot" aria-label="Find a plot">
+<select id="category" aria-label="Category"><option value="">All categories</option>{{options}}</select>
+<select id="status" aria-label="Result">
+<option value="">Any result</option>
+<option value="differs">Differs on some engine</option>
+<option value="new">New differences</option>
+<option value="notrun">Not run by some engine</option>
+<option value="clean">Matches on all three</option>
+</select>
+<span class="note" id="count" role="status"></span>
+</div>
+<div class="columns"><span>Plot</span><span>interpreted</span><span>compiled</span><span>jit</span></div>
+{{rows}}
+<p id="none" class="note" hidden>No plot fits these filters.</p>
+</main>
+<script>
+const [search, category, status] = ["search", "category", "status"].map((id) => document.getElementById(id));
+const tests = {
+  "": () => true,
+  differs: (s) => s.includes("known") || s.includes("new"),
+  new: (s) => s.includes("new"),
+  notrun: (s) => s.includes("notrun"),
+  clean: (s) => s.every((x) => x === "same"),
+};
+function filter() {
+  const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+  let shown = 0;
+  for (const section of document.querySelectorAll("section")) {
+    const wanted = !category.value || section.dataset.category === category.value;
+    let any = false;
+    for (const plot of section.querySelectorAll("details")) {
+      const fits = wanted && tests[status.value](plot.dataset.status.split(" "))
+        && words.every((word) => plot.dataset.text.includes(word));
+      plot.hidden = !fits;
+      any ||= fits;
+      shown += fits;
+    }
+    section.hidden = !any;
+  }
+  document.getElementById("count").textContent = shown + (shown === 1 ? " plot" : " plots");
+  document.getElementById("none").hidden = shown > 0;
+}
+for (const control of [search, category, status]) control.addEventListener("input", filter);
+filter();
+</script>
+</body>
+</html>

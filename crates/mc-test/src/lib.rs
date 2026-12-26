@@ -12,19 +12,24 @@
 //! - a `*.test.json` beside an `.snbt` structure (mc-tick's `cases` test),
 //! - a `.litematic` or `.schem` with the descriptor embedded in its root
 //!   `NucleationTest` tag (nucleation's `litematic_cases` test and the
-//!   `nucleation-test` CLI).
+//!   `nucleation-test` CLI),
+//! - a written book in a chest beside the build, in a world you can walk
+//!   around in ([`oracle_world`]).
 //!
 //! See `crates/mc-tick/tests/cases/README.md` for the descriptor format.
 
 pub mod block_based;
 pub mod eval;
+pub mod oracle_world;
 pub mod spec;
 
 pub use block_based::synthesize_block_based;
-pub use eval::{build_sim, report, run, run_with, try_build_sim, CaseResult, RunOptions};
+pub use eval::{
+    build_sim, report, run, run_observed, run_with, try_build_sim, CaseResult, Engine, RunOptions,
+};
 pub use spec::{
-    parse_suite, state_matches, Action, Case, Check, ContentExpect, EntityExpect, EventExpect,
-    Expect, SettleMode, Snapshot, MARGIN,
+    parse_suite, state_matches, Action, Case, Check, ContentExpect, DropStack, EntityExpect,
+    EventExpect, Expect, InsertStack, SettleMode, Snapshot, MARGIN,
 };
 
 /// The engine, re-exported so a carrier needs only this crate.
