@@ -62,7 +62,7 @@ pub fn run_js_exec(
 
     let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let call_count_host = call_count.clone();
-    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
     let logs_host = logs.clone();
     let failure = Arc::new(std::sync::OnceLock::new());
     let host_failure = failure.clone();
@@ -94,7 +94,7 @@ pub fn run_js_exec(
             .map_err(|e| format!("set __nuc_call: {e}"))?;
 
         let host_log = Function::new(ctx.clone(), move |msg: String| {
-            let mut g = logs_host.lock().unwrap();
+            let mut g = logs_host.lock();
             if g.len() < 200 {
                 g.push(msg);
             }
@@ -151,7 +151,7 @@ pub fn run_js_exec(
                 return Err(e.clone());
             }
             let summary = sessions.with_ws(workspace, |ws| Ok(ws.summary_json()))?;
-            let captured_logs = logs.lock().unwrap().clone();
+            let captured_logs = logs.lock().clone();
             Ok(json!({
                 "ok": true,
                 "opsCalled": call_count.load(Ordering::Relaxed),

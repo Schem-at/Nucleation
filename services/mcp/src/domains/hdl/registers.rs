@@ -76,7 +76,7 @@ fn measure(build: &Build, p: Probe) -> Result<Value, String> {
         }
     }
     for point in p.q.iter().chain(p.receivers.iter().flatten()) {
-        if !state(point).starts_with("minecraft:redstone_wire[")
+        if !state(point).starts_with("minecraft:redstone_wire")
             && !state(point).contains("powered=")
         {
             return Err(format!("expected dust or powered probe at {point:?}"));

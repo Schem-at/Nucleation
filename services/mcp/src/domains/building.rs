@@ -12,7 +12,7 @@ use nucleation::building::{
 use nucleation::BlockState;
 use serde_json::{json, Value};
 
-use crate::domains::parse_p3;
+use crate::domains::{int_arg, parse_p3};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::WorkspaceKind;
 
@@ -289,6 +289,8 @@ pub fn register(reg: &mut OpRegistry) {
                 "height": { "type": "number" },
                 "half_size": { "type": "number" },
                 "thickness": { "type": "number" },
+                "apex": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Cone tip; same as `center` for a cone" },
+                "resolution": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 64, "description": "Bezier sample count" },
                 "axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                 "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                 "start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -345,7 +347,7 @@ pub fn register(reg: &mut OpRegistry) {
         ts_sig: "(args: { op: 'flip_x'|'flip_y'|'flip_z'|'rotate_x'|'rotate_y'|'rotate_z'|'translate'; degrees?: number; offset?: P3 }): { blocks: number; bounds: any }",
         handler: Arc::new(|sessions, ws_id, args| {
             let op = args.get("op").and_then(Value::as_str).ok_or("missing `op`")?;
-            let deg = args.get("degrees").and_then(Value::as_i64).unwrap_or(90) as i32;
+            let deg = int_arg(args, "degrees")?.unwrap_or(90);
             let offset = args
                 .get("offset")
                 .map(|v| parse_p3(v, "offset"))

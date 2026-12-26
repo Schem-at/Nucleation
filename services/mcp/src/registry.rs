@@ -285,8 +285,18 @@ impl OpRegistry {
                 "unknown op {op_name:?}; call `catalog({{ action: \"search\", query: ... }})` to discover ops"
             )
         })?;
+        crate::domains::check_arg_types(&op.args_schema, args)
+            .map_err(|e| format!("{op_name}: {e}"))?;
         if !op.mutates {
-            return (op.handler)(sessions, workspace, args);
+            let result = guarded(op_name, || (op.handler)(sessions, workspace, args));
+            if matches!(&result, Err(e) if e.contains(PANICKED)) {
+                // The simulation may have stopped half way through a tick.
+                let _ = sessions.with_ws_mut(workspace, |ws| {
+                    ws.sim = None;
+                    Ok(())
+                });
+            }
+            return result;
         }
         if !sessions.deferred {
             return self.transaction(sessions, workspace, op_name, record_undo, |tx| {
@@ -349,7 +359,7 @@ impl OpRegistry {
     ) -> Result<Value, String> {
         let edit = sessions.begin_edit(id)?;
         let tx = &edit.tx;
-        let mut result = run(tx);
+        let mut result = guarded(label, || run(tx));
         if !edit.has_writes() {
             return result;
         }
@@ -530,6 +540,15 @@ impl OpRegistry {
     }
 }
 
+const PANICKED: &str = "failed with an internal error";
+
+/// Turn a panic into an error, so the caller hears about it and the edit is rolled back.
+fn guarded(op: &str, run: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
+        Err(format!("{op} {PANICKED} (please report it): {}", crate::tasks::panic_text(&*p)))
+    })
+}
+
 /// Recursively resolve `$prev` and `$steps.<id>.<dot.or.slash.path>` references inside batch args.
 fn resolve_refs(
     val: &Value,
@@ -582,4 +601,67 @@ fn lookup_path(root: &Value, path: &str) -> Option<Value> {
         }
     }
     Some(cur.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::WorkspaceKind;
+
+    /// A handler that places a block, then hits a bug.
+    fn faulty(mutates: bool) -> (OpRegistry, SessionManager) {
+        let mut reg = crate::domains::build_registry();
+        reg.register(OpSpec {
+            name: "schematic.faulty",
+            domain: "schematic",
+            summary: "",
+            tags: &[],
+            mutates,
+            long_running: false,
+            args_schema: json!({ "properties": { "n": { "type": "integer" } } }),
+            ts_sig: "",
+            handler: std::sync::Arc::new(|sessions, id, _| {
+                sessions.with_ws_mut(id, |ws| {
+                    ws.put((0, 0, 0), "minecraft:stone")?;
+                    panic!("a bug in the handler")
+                })
+            }),
+        });
+        let sessions = SessionManager::new();
+        sessions.create("w", WorkspaceKind::Schematic, false, None, None).unwrap();
+        (reg, sessions)
+    }
+
+    #[test]
+    fn a_panicking_edit_is_rolled_back_and_the_workspace_still_works() {
+        let (reg, sessions) = faulty(true);
+        let err = reg.invoke(&sessions, "w", "schematic.faulty", &json!({}), true).unwrap_err();
+        assert!(err.contains("a bug in the handler"), "{err}");
+        sessions
+            .with_ws("w", |ws| {
+                assert_eq!((ws.block_count(), ws.revision, ws.undo.len()), (0, 0, 0));
+                Ok(())
+            })
+            .unwrap();
+        let blocks = json!({"blocks":[{"pos":[1,1,1],"state":"stone"}]});
+        reg.invoke(&sessions, "w", "schematic.set_blocks", &blocks, true).unwrap();
+    }
+
+    #[test]
+    fn a_panicking_read_does_not_lock_the_workspace() {
+        let (reg, sessions) = faulty(false);
+        assert!(reg.invoke(&sessions, "w", "schematic.faulty", &json!({}), true).is_err());
+        assert!(sessions.with_ws("w", |ws| Ok(ws.revision)).is_ok());
+        assert_eq!(sessions.list().len(), 1);
+    }
+
+    #[test]
+    fn arguments_of_the_wrong_type_are_refused_and_null_means_left_out() {
+        let (reg, sessions) = faulty(false);
+        let run = |args: Value| reg.invoke(&sessions, "w", "schematic.palette", &args, false);
+        assert!(run(json!({"top_n":"5"})).unwrap_err().contains("`top_n` must be \"integer\""));
+        assert!(run(json!([1])).unwrap_err().contains("must be an object"));
+        assert!(run(json!({"top_n":null})).is_ok());
+        assert!(run(Value::Null).is_ok());
+    }
 }

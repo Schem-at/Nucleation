@@ -751,7 +751,7 @@ pub fn register(reg: &mut OpRegistry) {
         mutates: false,
         long_running: false,
         args_schema: json!({ "type": "object", "properties": {} }),
-        ts_sig: "(args?: {}): { devices: number; edges: number }",
+        ts_sig: "(args?: {}): { devices: Array<{ id: number; pos: P3; kind: string; facing: string; push: P3[]; pull: P3[]; [k: string]: any }>; edges: Array<{ kind: string; from: string; to: string }>; groups: Array<{ id: number; cells: P3[] }>; engines: Array<{ devices: number[]; cells: P3[] }>; payload: P3[]; dead_weight: P3[]; rejected: boolean; rejections: any[]; [k: string]: any }",
         handler: Arc::new(|sessions, ws_id, _args| {
             sessions.with_ws(ws_id, |ws| {
                 let s = ws
@@ -762,10 +762,46 @@ pub fn register(reg: &mut OpRegistry) {
                 let mut table = mc_tick::BehaviourTable::default();
                 let rules = mc_tick::register_all_at(&mut scratch, &mut table, mc_tick::Pos::new(0, 0, 0));
                 let graph = mc_tick::machine_graph::analyse(s.sim.world(), s.sim.registry(), &rules);
-                let parsed: Value = serde_json::from_str(&graph.to_json())
-                    .unwrap_or_else(|_| json!({ "devices": graph.devices.len() }));
+                let mut parsed: Value = serde_json::from_str(&graph.to_json())
+                    .map_err(|e| format!("decode machine graph: {e}"))?;
+                to_workspace_positions(&mut parsed, s.offset);
                 Ok(parsed)
             })
         }),
     });
+}
+
+/// The analysis reports positions in the simulation's own coordinates. Move them to the
+/// workspace's, which every other operation takes. Other lists of numbers in the graph
+/// (`kickers`, an engine's `devices`) are ids, so positions are found by field name.
+fn to_workspace_positions(graph: &mut Value, offset: (i32, i32, i32)) {
+    fn shift(v: &mut Value, offset: [i64; 3]) {
+        let Some(items) = v.as_array_mut() else { return };
+        for (i, item) in items.iter_mut().enumerate() {
+            if let Some(n) = item.as_i64() {
+                *item = json!(n + offset[i % 3]);
+            } else {
+                shift(item, offset);
+            }
+        }
+    }
+    let by = [offset.0.into(), offset.1.into(), offset.2.into()];
+    match graph {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match key.as_str() {
+                    "pos" | "cells" | "push" | "pull" | "influence" | "payload" | "dead_weight" => {
+                        shift(value, by)
+                    }
+                    _ => to_workspace_positions(value, offset),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                to_workspace_positions(item, offset);
+            }
+        }
+        _ => {}
+    }
 }

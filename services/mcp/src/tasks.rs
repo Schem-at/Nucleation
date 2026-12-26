@@ -11,10 +11,11 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -63,6 +64,15 @@ struct TaskRecord {
     input_requests: Vec<Value>,
 }
 
+/// The message a panic was raised with.
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown cause")
+}
+
 /// Thread-safe background task registry for `nucleation-mcp`.
 #[derive(Clone, Default)]
 pub struct TaskManager {
@@ -76,7 +86,7 @@ impl TaskManager {
 
     /// Number of currently active (`working` / `input_required`) tasks.
     pub fn active_count(&self) -> usize {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock();
         g.values().filter(|t| !t.status.is_terminal()).count()
     }
 
@@ -94,7 +104,7 @@ impl TaskManager {
         let poll_interval_ms = 250u64;
 
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock();
             g.insert(
                 task_id.clone(),
                 TaskRecord {
@@ -119,15 +129,9 @@ impl TaskManager {
         let cf = cancel_flag.clone();
         tokio::task::spawn_blocking(move || {
             // A panic must still finish the task, or clients poll it forever.
-            let outcome = catch_unwind(AssertUnwindSafe(|| work(cf.clone()))).unwrap_or_else(|p| {
-                let why = p
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| p.downcast_ref::<&str>().copied())
-                    .unwrap_or("unknown cause");
-                Err(format!("task panicked: {why}"))
-            });
-            let mut g = store.lock().unwrap();
+            let outcome = catch_unwind(AssertUnwindSafe(|| work(cf.clone())))
+                .unwrap_or_else(|p| Err(format!("task panicked: {}", panic_text(&*p))));
+            let mut g = store.lock();
             if let Some(rec) = g.get_mut(&tid) {
                 rec.finished_at = Some(Instant::now());
                 if cf.load(Ordering::Relaxed) || rec.status == TaskStatus::Cancelled {
@@ -173,7 +177,7 @@ impl TaskManager {
     /// Per the 2026 GA spec, terminal states return the final `result` / `error` directly.
     pub fn get(&self, task_id: &str) -> Result<Value, String> {
         self.prune_expired();
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock();
         let rec = g
             .get(task_id)
             .ok_or_else(|| format!("unknown or expired taskId: {task_id}"))?;
@@ -200,7 +204,7 @@ impl TaskManager {
 
     /// Handle `tasks/update` (`params: { taskId, inputResponses }`).
     pub fn update(&self, task_id: &str, _input_responses: Option<&Value>) -> Result<Value, String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         let rec = g
             .get_mut(task_id)
             .ok_or_else(|| format!("unknown taskId: {task_id}"))?;
@@ -218,7 +222,7 @@ impl TaskManager {
 
     /// Handle `tasks/cancel` (`params: { taskId }`).
     pub fn cancel(&self, task_id: &str) -> Result<Value, String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         let rec = g
             .get_mut(task_id)
             .ok_or_else(|| format!("unknown taskId: {task_id}"))?;
@@ -235,7 +239,7 @@ impl TaskManager {
     }
 
     fn prune_expired(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         g.retain(|_, rec| {
             rec.finished_at
                 .is_none_or(|at| at.elapsed() < Duration::from_millis(rec.ttl_ms))

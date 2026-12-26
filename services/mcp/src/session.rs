@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -19,6 +19,8 @@ use nucleation_hdl::{
     routing::BoardRouter,
     Tile,
 };
+// Not the standard one: a panic would poison it and fail every later call.
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -313,7 +315,12 @@ pub struct ToolCallRecord {
 
 impl LiveSimState {
     pub fn to_sim_pos(&self, x: i32, y: i32, z: i32) -> Pos {
-        Pos::new(x - self.offset.0, y - self.offset.1, z - self.offset.2)
+        // A probe this far out is outside the world, where every block is air.
+        Pos::new(
+            x.saturating_sub(self.offset.0),
+            y.saturating_sub(self.offset.1),
+            z.saturating_sub(self.offset.2),
+        )
     }
 
     pub fn block(&self, x: i32, y: i32, z: i32) -> &str {
@@ -1530,7 +1537,7 @@ impl EditGuard<'_> {
 impl Drop for EditGuard<'_> {
     fn drop(&mut self) {
         let _guard = self.parent.edit_lock.lock();
-        let mut map = self.parent.workspaces.lock().unwrap();
+        let mut map = self.parent.workspaces.lock();
         if let Some(mut working) = self.edit.working.lock().take() {
             let committed = map.get_mut(&self.edit.id).expect("reserved workspace");
             if std::thread::panicking() {
@@ -1643,10 +1650,10 @@ impl SessionManager {
             return Ok(());
         };
         let _edit = self.edit_lock.lock();
-        let _guard = self.save_lock.lock().unwrap();
+        let _guard = self.save_lock.lock();
 
         let serialized_workspaces: Vec<Value> = {
-            let g = self.workspaces.lock().unwrap();
+            let g = self.workspaces.lock();
             let mut list = Vec::with_capacity(g.len());
             for ws in g.values() {
                 list.push(ws.to_persisted_json()?);
@@ -1654,11 +1661,11 @@ impl SessionManager {
             list
         };
         let (notes, next_note_id) = {
-            let n = self.notes.lock().unwrap();
+            let n = self.notes.lock();
             (n.clone(), self.next_note_id.load(Ordering::Relaxed))
         };
         let generators = {
-            let g = self.generators.lock().unwrap();
+            let g = self.generators.lock();
             g.clone()
         };
 
@@ -1743,18 +1750,18 @@ impl SessionManager {
         let count = restored_ws.len();
         {
             let _guard = self.edit_lock.lock();
-            let mut g = self.workspaces.lock().unwrap();
+            let mut g = self.workspaces.lock();
             if !self.active_edits.lock().is_empty() {
                 return Err("cannot replace the session during an active edit".into());
             }
             *g = restored_ws;
         }
         {
-            let mut n = self.notes.lock().unwrap();
+            let mut n = self.notes.lock();
             *n = restored_notes;
         }
         {
-            let mut gens = self.generators.lock().unwrap();
+            let mut gens = self.generators.lock();
             *gens = restored_generators;
         }
         self.next_note_id.store(next_note_id, Ordering::Relaxed);
@@ -1765,7 +1772,7 @@ impl SessionManager {
     pub fn register_generator(&self, mut def: GeneratorDef) -> GeneratorDef {
         def.updated_at_ms = now_unix_ms();
         {
-            let mut gens = self.generators.lock().unwrap();
+            let mut gens = self.generators.lock();
             gens.insert(def.name.clone(), def.clone());
         }
         self.persist_if_configured();
@@ -1774,20 +1781,20 @@ impl SessionManager {
 
     /// Look up a registered dynamic generator by name.
     pub fn get_generator(&self, name: &str) -> Option<GeneratorDef> {
-        let gens = self.generators.lock().unwrap();
+        let gens = self.generators.lock();
         gens.get(name).cloned()
     }
 
     /// List all registered dynamic generators in deterministic name order.
     pub fn list_generators(&self) -> Vec<GeneratorDef> {
-        let gens = self.generators.lock().unwrap();
+        let gens = self.generators.lock();
         gens.values().cloned().collect()
     }
 
     /// Remove a registered dynamic generator by name and persist state if configured.
     pub fn remove_generator(&self, name: &str) -> Result<GeneratorDef, String> {
         let removed = {
-            let mut gens = self.generators.lock().unwrap();
+            let mut gens = self.generators.lock();
             gens.remove(name)
                 .ok_or_else(|| format!("unknown generator {name:?}"))?
         };
@@ -1837,7 +1844,7 @@ impl SessionManager {
             dirty_chunks,
         };
         {
-            let mut h = self.history.lock().unwrap();
+            let mut h = self.history.lock();
             if h.len() >= MAX_HISTORY {
                 h.pop_front();
             }
@@ -1856,7 +1863,7 @@ impl SessionManager {
         workspace_filter: Option<&str>,
         agent_filter: Option<&str>,
     ) -> Value {
-        let h = self.history.lock().unwrap();
+        let h = self.history.lock();
         let total = h.len();
         let items: Vec<ToolCallRecord> = h
             .iter()
@@ -1889,7 +1896,7 @@ impl SessionManager {
             .map(|n| n as usize)
             .sum();
 
-        let h = self.history.lock().unwrap();
+        let h = self.history.lock();
         let total_calls = h.len();
         let mut error_calls = 0usize;
         let mut total_ms = 0u64;
@@ -1929,7 +1936,7 @@ impl SessionManager {
         }
         drop(h);
 
-        let notes_count = self.notes.lock().unwrap().len();
+        let notes_count = self.notes.lock().len();
         let agents: Vec<Value> = by_agent
             .into_iter()
             .map(|(agent, (calls, errors, last_ws, last_ts))| {
@@ -1989,7 +1996,7 @@ impl SessionManager {
             meta,
         };
         {
-            let mut n = self.notes.lock().unwrap();
+            let mut n = self.notes.lock();
             if n.len() >= MAX_NOTES {
                 n.remove(0);
             }
@@ -2007,7 +2014,7 @@ impl SessionManager {
         topic_filter: Option<&str>,
         limit: usize,
     ) -> Value {
-        let n = self.notes.lock().unwrap();
+        let n = self.notes.lock();
         let items: Vec<ProjectNote> = n
             .iter()
             .rev()
@@ -2028,7 +2035,7 @@ impl SessionManager {
     /// for a workspace.
     pub fn lineage_json(&self, id: &str) -> Result<Value, String> {
         let _guard = self.edit_lock.lock();
-        let g = self.workspaces.lock().unwrap();
+        let g = self.workspaces.lock();
         let ws = g
             .get(id)
             .ok_or_else(|| format!("unknown workspace {id:?}"))?;
@@ -2084,7 +2091,7 @@ impl SessionManager {
         include_instance_ports: Option<bool>,
     ) -> Result<(Tile, u64, String), String> {
         let _guard = self.edit_lock.lock();
-        let g = self.workspaces.lock().unwrap();
+        let g = self.workspaces.lock();
         let ws = g
             .get(source_id)
             .ok_or_else(|| format!("unknown source workspace {source_id:?}"))?;
@@ -2194,7 +2201,7 @@ impl SessionManager {
     ) -> Result<Value, String> {
         let _guard = self.edit_lock.lock();
         self.check_idle(id)?;
-        let mut g = self.workspaces.lock().unwrap();
+        let mut g = self.workspaces.lock();
         if !overwrite && g.contains_key(id) {
             return Err(format!(
                 "workspace {id:?} already exists (pass overwrite=true to replace)"
@@ -2221,7 +2228,7 @@ impl SessionManager {
         let summary = ws.summary_json();
         let _guard = self.edit_lock.lock();
         self.check_idle(&id)?;
-        let mut g = self.workspaces.lock().unwrap();
+        let mut g = self.workspaces.lock();
         if !overwrite && g.contains_key(&id) {
             return Err(format!("workspace {id:?} already exists"));
         }
@@ -2237,7 +2244,7 @@ impl SessionManager {
     /// if the requested ID is already taken. Returns `(final_id, summary_json)`.
     pub fn insert_unique(&self, mut ws: Workspace) -> (String, Value) {
         let _guard = self.edit_lock.lock();
-        let mut g = self.workspaces.lock().unwrap();
+        let mut g = self.workspaces.lock();
         let base = if ws.id.is_empty() {
             "imported".to_string()
         } else {
@@ -2267,7 +2274,7 @@ impl SessionManager {
     pub fn close(&self, id: &str) -> Result<Value, String> {
         let _guard = self.edit_lock.lock();
         self.check_idle(id)?;
-        let mut g = self.workspaces.lock().unwrap();
+        let mut g = self.workspaces.lock();
         g.remove(id)
             .ok_or_else(|| format!("unknown workspace {id:?}"))?;
         drop(g);
@@ -2278,7 +2285,7 @@ impl SessionManager {
 
     pub fn list(&self) -> Vec<Value> {
         let _guard = self.edit_lock.lock();
-        let g = self.workspaces.lock().unwrap();
+        let g = self.workspaces.lock();
         let active = self.active_edits.lock();
         g.iter().map(|(id, w)| {
             active.get(id).cloned().unwrap_or_else(|| w.summary_json())
@@ -2286,7 +2293,7 @@ impl SessionManager {
     }
 
     pub fn count(&self) -> usize {
-        self.workspaces.lock().unwrap().len()
+        self.workspaces.lock().len()
     }
 
     pub fn with_ws<R>(
@@ -2300,7 +2307,7 @@ impl SessionManager {
             }
         }
         let _guard = self.edit_lock.lock();
-        let g = self.workspaces.lock().unwrap();
+        let g = self.workspaces.lock();
         let ws = g
             .get(id)
             .ok_or_else(|| format!("unknown workspace {id:?} (create one with `workspace`)"))?;
@@ -2320,7 +2327,7 @@ impl SessionManager {
             if working.is_none() {
                 // Check out the live workspace lazily. A read-only script never
                 // copies its model. Keep history and the simulator on the writer.
-                let mut map = self.workspaces.lock().unwrap();
+                let mut map = self.workspaces.lock();
                 let ws = map.get_mut(id).expect("reserved workspace");
                 let mut view = Workspace::new(id, ws.kind);
                 view.restore_snapshot(ws.capture_snapshot());
@@ -2338,7 +2345,7 @@ impl SessionManager {
         }
         let _guard = self.edit_lock.lock();
         self.check_idle(id)?;
-        let mut g = self.workspaces.lock().unwrap();
+        let mut g = self.workspaces.lock();
         let ws = g
             .get_mut(id)
             .ok_or_else(|| format!("unknown workspace {id:?} (create one with `workspace`)"))?;
@@ -2368,7 +2375,7 @@ impl SessionManager {
             }
         }
         let _guard = self.edit_lock.lock();
-        let g = self.workspaces.lock().unwrap();
+        let g = self.workspaces.lock();
         let wa = g
             .get(a)
             .ok_or_else(|| format!("unknown workspace {a:?}"))?;

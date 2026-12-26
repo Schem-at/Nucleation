@@ -78,6 +78,14 @@ fn bus(s: &SessionManager, id: &str, args: &Value, apply: bool) -> Result<Value,
     };
     let from = a.from.expand()?;
     let to = a.to.expand()?;
+    let ends = || from.iter().chain(&to).copied();
+    check_span(ends())?;
+    if let (Some(z), Some((x, y, _))) = (a.z_lane, ends().next()) {
+        check_span(ends().chain([(x, y, z)]))?;
+    }
+    for stub in [a.x_stub_in, a.x_stub_out].into_iter().flatten() {
+        check_span([(0, 0, 0), (stub, 0, 0)])?;
+    }
     let solve = |router: &BoardRouter| {
         router
             .plan_bus(&a.prefix, &from, &to, &options)
@@ -181,6 +189,8 @@ fn layout(s: &SessionManager, id: &str, args: &Value, apply: bool) -> Result<Val
         Objective::Compact => PlanObjective::Compact,
         Objective::Balanced => PlanObjective::Balanced,
     });
+    check_span(a.macros.iter().filter_map(|m| m.fixed_origin))?;
+    check_span(a.macros.iter().filter_map(|m| Some((0, m.y_offset?, 0))).chain([(0, 0, 0)]))?;
     let mut sources = Vec::new();
     for m in &a.macros {
         if m.workspace == id {
@@ -300,6 +310,7 @@ pub(super) fn register(reg: &mut OpRegistry) {
         ts_sig:"(args:{prefix:string;lanes:Array<[number,number,number,number]>;entry_from:string;exit_to:string}): {entries:P3[];exits:P3[];delay_gt:number;skew_gt:number;repeaters:number[]}",
         handler:Arc::new(|s,w,a|{
             let v:Vertical=serde_json::from_value(a.clone()).map_err(|e|e.to_string())?;
+            check_span(v.lanes.iter().flat_map(|&(x,z,from,to)|[(x,from,z),(x,to,z)]))?;
             s.with_ws_mut(w,|ws|{
                 let t=ensure_hdl(ws)?.router.vertical_bus(&v.prefix,&v.lanes,parse_dir(&v.entry_from)?,parse_dir(&v.exit_to)?).map_err(|e|e.to_string())?;
                 Ok(json!({"entries":t.iter().map(|e|e.entry).collect::<Vec<_>>(),"exits":t.iter().map(|e|e.exit).collect::<Vec<_>>(),"delay_gt":t[0].delay_gt,"skew_gt":0,"repeaters":t.iter().map(|e|e.repeaters).collect::<Vec<_>>()}))

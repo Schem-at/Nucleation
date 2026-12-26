@@ -257,6 +257,8 @@ impl Workspace {
     /// schematic file may have. Two blocks at opposite world corners would
     /// otherwise ask the allocator for the whole box between them.
     fn check_growth(&self, lo: Point, hi: Point) -> Result<(), String> {
+        crate::domains::check_world(lo)?;
+        crate::domains::check_world(hi)?;
         let bounds = self.schematic.get_bounding_box();
         if bounds.contains(lo) && bounds.contains(hi) {
             return Ok(());

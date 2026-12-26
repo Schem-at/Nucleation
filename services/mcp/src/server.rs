@@ -6,9 +6,10 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
@@ -340,7 +341,7 @@ impl McpServer {
                 tools.extend(self.registry.to_flat_tools(None));
             }
             ExposureMode::Compact => {
-                let enabled = self.enabled_toolsets.lock().unwrap().clone();
+                let enabled = self.enabled_toolsets.lock().clone();
                 if !enabled.is_empty() {
                     tools.extend(self.registry.to_flat_tools(Some(&enabled)));
                 }
@@ -859,14 +860,14 @@ impl McpServer {
                     .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                     .collect();
                 {
-                    let mut g = self.enabled_toolsets.lock().unwrap();
+                    let mut g = self.enabled_toolsets.lock();
                     for d in &doms {
                         g.insert(d.clone());
                     }
                 }
                 self.notify_tools_changed();
                 let all_enabled: Vec<String> =
-                    self.enabled_toolsets.lock().unwrap().iter().cloned().collect();
+                    self.enabled_toolsets.lock().iter().cloned().collect();
                 Ok((
                     format!("enabled toolsets {:?} (sent notifications/tools/list_changed)", doms),
                     json!({ "enabled_toolsets": all_enabled }),
@@ -881,14 +882,14 @@ impl McpServer {
                     .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                     .collect();
                 {
-                    let mut g = self.enabled_toolsets.lock().unwrap();
+                    let mut g = self.enabled_toolsets.lock();
                     for d in &doms {
                         g.remove(d);
                     }
                 }
                 self.notify_tools_changed();
                 let all_enabled: Vec<String> =
-                    self.enabled_toolsets.lock().unwrap().iter().cloned().collect();
+                    self.enabled_toolsets.lock().iter().cloned().collect();
                 Ok((
                     format!("disabled toolsets {:?}", doms),
                     json!({ "enabled_toolsets": all_enabled }),

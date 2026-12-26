@@ -222,7 +222,7 @@ pub fn register(reg: &mut OpRegistry) {
                     }
                 },
                 "mode": { "type": "string", "enum": ["replace_world", "apply", "keep_existing"], "default": "replace_world" },
-                "material": { "description": "Block string or { layers: [...], default }" },
+                "material": { "description": "Block string, or an object with one of `block`, `weighted`, `ramp` or `layers` (+ `default`)" },
                 "fluids": { "type": "array", "items": { "type": "object" } },
                 "scatter": { "type": "array", "items": { "type": "object" } }
             }
