@@ -32,6 +32,24 @@ public final class NucleationHudAssets {
     public static final int BAR_ADVANCE = HudSpriteAssets.BAR_ADVANCE;
     public static final int SCOPE_BAR_COUNT = HudSpriteAssets.SCOPE_BAR_COUNT;
 
+    public static final String SLOT_IDLE = HudSpriteAssets.SLOT_IDLE;
+    public static final String SLOT_ACTIVE = HudSpriteAssets.SLOT_ACTIVE;
+    public static final String SLOT_SWATCH = HudSpriteAssets.SLOT_SWATCH;
+    public static final int SLOT_ADVANCE = HudSpriteAssets.SLOT_ADVANCE;
+
+    public static final String SLOT_DIV = HudSpriteAssets.SLOT_DIV;
+    public static final int DIV_ADVANCE = HudSpriteAssets.DIV_ADVANCE;
+    public static final int ATLAS_SPRITE_ADVANCE = HudSpriteAssets.ATLAS_SPRITE_ADVANCE;
+
+    public static final String TOOL_BUS = HudSpriteAssets.TOOL_BUS;
+    public static final String TOOL_WP = HudSpriteAssets.TOOL_WP;
+    public static final String TOOL_PROBE = HudSpriteAssets.TOOL_PROBE;
+    public static final String TOOL_STACK = HudSpriteAssets.TOOL_STACK;
+    public static final String TOOL_INSPECT = HudSpriteAssets.TOOL_INSPECT;
+    public static final String TOOL_EQ_ON = HudSpriteAssets.TOOL_EQ_ON;
+    public static final String TOOL_EQ_OFF = HudSpriteAssets.TOOL_EQ_OFF;
+    public static final int TOOL_ADVANCE = HudSpriteAssets.TOOL_ADVANCE;
+
     private NucleationHudAssets() {}
 
     public static String shift(int px) {

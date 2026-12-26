@@ -7,12 +7,14 @@ import net.minecraft.network.chat.FontDescription;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.TextColor;
+import net.minecraft.network.chat.contents.objects.AtlasSprite;
 import net.minecraft.network.chat.numbers.BlankFormat;
 import net.minecraft.network.chat.numbers.FixedFormat;
 import net.minecraft.network.protocol.game.ClientboundResetScorePacket;
 import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerBossEvent;
@@ -368,7 +370,21 @@ public final class NucleationHudManager {
         return dock.build(NucleationPackServer.hasPackLoaded(player.getUUID()));
     }
 
-    /** Immediately pushes the Glass-Pill Wand Toolbar (clearing short prior actionbar deferrals). */
+    private static final Identifier BLOCKS_ATLAS_ID = Identifier.withDefaultNamespace("blocks");
+    private static final Identifier DEFAULT_BLOCK_SPRITE =
+            Identifier.fromNamespaceAndPath("minecraft", "block/smooth_stone");
+    private static final Style HUD_RAW = Style.EMPTY
+            .withFont(NucleationHudAssets.HUD_FONT)
+            .withoutShadow();
+    private static final Style SWATCH_STYLE = Style.EMPTY
+            .withColor(0xFFFFFF)
+            .withoutShadow();
+
+    private static Style hudGlyph(int rgb) {
+        return HUD_RAW.withColor(TextColor.fromRgb(rgb));
+    }
+
+    /** Immediately pushes the 2nd Hotbar Glass Slot Dock (clearing short prior actionbar deferrals). */
     public static void refreshWandToolbar(ServerPlayer player) {
         if (player == null || PlacementGhostManager.hasActiveGhost(player.getUUID())) {
             return;
@@ -381,13 +397,133 @@ public final class NucleationHudManager {
             st.actionBarDeferUntilTick = 0L;
         }
         WAND_BAR_ACTIVE.add(player.getUUID());
-        player.sendOverlayMessage(formatWandToolbarDock(player)
-                .build(NucleationPackServer.hasPackLoaded(player.getUUID())));
+        player.sendOverlayMessage(formatWandToolbar(
+                player, NucleationPackServer.hasPackLoaded(player.getUUID())));
     }
 
     /**
-     * Builds the compact 9-slice Glass-Pill Omni-Wand toolbar (&lt;= 310px total width):
-     * left pill = mode switcher strip; right pill = live context for active mode.
+     * Renders the 2nd Hotbar Glass Slot Dock when the resource pack is loaded,
+     * falling back cleanly to the plain-text toolbar otherwise.
+     */
+    public static Component formatWandToolbar(ServerPlayer player, boolean hasPack) {
+        if (!hasPack) {
+            return formatWandToolbarDock(player).buildPlain();
+        }
+        UUID uuid = player.getUUID();
+        NucleationWandState.WandMode active = NucleationWandManager.getMode(player.getMainHandItem());
+        NucleationWandState.WandMode[] modes = NucleationWandState.WandMode.values();
+
+        MutableComponent out = Component.empty();
+        // 1. 5 machined 18x18 glass tool slots separated by 1px
+        for (int i = 0; i < modes.length; i++) {
+            if (i > 0) {
+                out.append(Component.literal(NucleationHudAssets.shift(1)).withStyle(HUD_RAW));
+            }
+            NucleationWandState.WandMode m = modes[i];
+            boolean isActive = m == active;
+            out.append(Component.literal(NucleationHudAssets.SLOT_IDLE).withStyle(hudGlyph(0xFFFFFF)));
+            if (isActive) {
+                out.append(Component.literal(NucleationHudAssets.shift(-NucleationHudAssets.SLOT_ADVANCE))
+                        .withStyle(HUD_RAW));
+                out.append(Component.literal(NucleationHudAssets.SLOT_ACTIVE).withStyle(hudGlyph(m.color())));
+            }
+            out.append(Component.literal(NucleationHudAssets.shift(-16)).withStyle(HUD_RAW));
+            out.append(Component.literal(m.toolIcon())
+                    .withStyle(hudGlyph(isActive ? 0xFFFFFF : 0x8A96A8)));
+            out.append(Component.literal(NucleationHudAssets.shift(2)).withStyle(HUD_RAW));
+        }
+
+        if (active == NucleationWandState.WandMode.BUS || active == NucleationWandState.WandMode.PATH) {
+            NucleationWandState.BusSettings settings = AutoBusWandManager.getSettings(uuid);
+            int srcCount = AutoBusWandManager.getSrcPins(uuid).size();
+            int wpCount = AutoBusWandManager.getWaypoints(uuid).size();
+            int dstCount = AutoBusWandManager.getDstPins(uuid).size();
+
+            // Divider
+            out.append(Component.literal(NucleationHudAssets.shift(2)).withStyle(HUD_RAW));
+            out.append(Component.literal(NucleationHudAssets.SLOT_DIV).withStyle(hudGlyph(0xFFFFFF)));
+            out.append(Component.literal(NucleationHudAssets.shift(2)).withStyle(HUD_RAW));
+
+            // Live carrier block swatch slot (SLOT_SWATCH + live minecraft:blocks AtlasSprite)
+            out.append(Component.literal(NucleationHudAssets.SLOT_SWATCH).withStyle(hudGlyph(0xFFFFFF)));
+            out.append(Component.literal(NucleationHudAssets.shift(-13)).withStyle(HUD_RAW));
+            Identifier spriteId = Identifier.tryParse(settings.resolveBlockAtlasSprite());
+            if (spriteId == null) {
+                spriteId = DEFAULT_BLOCK_SPRITE;
+            }
+            MutableComponent swatch = Component.object(new AtlasSprite(BLOCKS_ATLAS_ID, spriteId))
+                    .withStyle(SWATCH_STYLE);
+            out.append(swatch);
+            out.append(Component.literal(NucleationHudAssets.shift(5)).withStyle(HUD_RAW));
+
+            // Equalizer toggle slot (18x18)
+            out.append(Component.literal(NucleationHudAssets.shift(1)).withStyle(HUD_RAW));
+            out.append(Component.literal(NucleationHudAssets.SLOT_IDLE).withStyle(hudGlyph(0xFFFFFF)));
+            out.append(Component.literal(NucleationHudAssets.shift(-16)).withStyle(HUD_RAW));
+            out.append(Component.literal(settings.equalize
+                            ? NucleationHudAssets.TOOL_EQ_ON
+                            : NucleationHudAssets.TOOL_EQ_OFF)
+                    .withStyle(hudGlyph(settings.equalize ? 0xFFFFFF : 0x94A3B8)));
+            out.append(Component.literal(NucleationHudAssets.shift(2)).withStyle(HUD_RAW));
+
+            // Compact info glass pill (rim tinted active mode color)
+            out.append(Component.literal(NucleationHudAssets.shift(4)).withStyle(HUD_RAW));
+            String counts = srcCount + "S·" + (wpCount > 0 ? wpCount + "W·" : "") + dstCount + "D";
+            String marginLabel = "m" + settings.margin;
+            String sep = " · ";
+            int fixedPx = NucleationHudAssets.measureText(active.label(), true)
+                    + NucleationHudAssets.measureText(sep, false) * 3
+                    + NucleationHudAssets.measureText(marginLabel, false)
+                    + NucleationHudAssets.measureText(counts, false);
+            int blockBudget = Math.max(28, 196 - fixedPx);
+            String blockLabel = NucleationHudAssets.truncateToPx(settings.compactBlockLabel(), blockBudget, false);
+            out.append(HudKit.dock()
+                    .pill(active.color())
+                        .padding(5, 5)
+                        .text(active.label(), active.color(), true)
+                        .text(sep, 0x475569, false)
+                        .text(blockLabel, HudKit.WHITE, false)
+                        .text(sep, 0x475569, false)
+                        .text(marginLabel, HudKit.MUTED, false)
+                        .text(sep, 0x475569, false)
+                        .text(counts, HudKit.WHITE, false)
+                    .done()
+                    .buildGlass());
+        } else {
+            // Divider
+            out.append(Component.literal(NucleationHudAssets.shift(2)).withStyle(HUD_RAW));
+            out.append(Component.literal(NucleationHudAssets.SLOT_DIV).withStyle(hudGlyph(0xFFFFFF)));
+            out.append(Component.literal(NucleationHudAssets.shift(3)).withStyle(HUD_RAW));
+
+            String ctxText = formatNonBusContext(player, active);
+            out.append(HudKit.dock()
+                    .pill(active.color())
+                        .padding(5, 5)
+                        .text(active.label(), active.color(), true)
+                        .text(" · ", 0x475569, false)
+                        .truncatedText(ctxText, 148, HudKit.WHITE, false)
+                    .done()
+                    .buildGlass());
+        }
+        return out;
+    }
+
+    private static String formatNonBusContext(ServerPlayer player, NucleationWandState.WandMode active) {
+        return switch (active) {
+            case PROBE -> {
+                RegionEngine r = resolveHudRegion(player);
+                yield (r != null && r.getProbeCount() > 0)
+                        ? r.getProbeCount() + " probes · Shift:Break"
+                        : "Click · Shift:Break";
+            }
+            case STACK -> NucleationWandManager.formatStackToolbarSummary(player);
+            case INSPECT -> "L:BlockInfo · R:Inspect+DRC";
+            default -> active.hint();
+        };
+    }
+
+    /**
+     * Builds the compact plain-text fallback Omni-Wand toolbar dock.
      */
     public static HudKit.Dock formatWandToolbarDock(ServerPlayer player) {
         NucleationWandState.WandMode active = NucleationWandManager.getMode(player.getMainHandItem());
@@ -417,14 +553,7 @@ public final class NucleationHudManager {
                     AutoBusWandManager.getSrcPins(uuid).size(),
                     AutoBusWandManager.getWaypoints(uuid).size(),
                     AutoBusWandManager.getDstPins(uuid).size());
-            case PROBE -> {
-                RegionEngine r = resolveHudRegion(player);
-                yield (r != null && r.getProbeCount() > 0)
-                        ? r.getProbeCount() + " probes · Shift:Break"
-                        : "Click · Shift:Break";
-            }
-            case STACK -> NucleationWandManager.formatStackToolbarSummary(player);
-            case INSPECT -> "L:BlockInfo · R:Inspect+DRC";
+            default -> formatNonBusContext(player, active);
         };
         dock.pill(active.color())
                 .padding(5, 5)
@@ -463,8 +592,8 @@ public final class NucleationHudManager {
                 PlayerHudState st = STATES.get(uuid);
                 if (!PlacementGhostManager.hasActiveGhost(uuid)
                         && (st == null || tickCounter >= st.actionBarDeferUntilTick)) {
-                    player.sendOverlayMessage(formatWandToolbarDock(player)
-                            .build(NucleationPackServer.hasPackLoaded(uuid)));
+                    player.sendOverlayMessage(formatWandToolbar(
+                            player, NucleationPackServer.hasPackLoaded(uuid)));
                 }
             } else if (WAND_BAR_ACTIVE.remove(uuid)) {
                 PlayerHudState st = STATES.get(uuid);

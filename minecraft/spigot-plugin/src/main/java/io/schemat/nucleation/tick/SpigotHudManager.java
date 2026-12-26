@@ -1,5 +1,6 @@
 package io.schemat.nucleation.tick;
 
+import io.schemat.nucleation.tick.NucleationWandState.BusSettings;
 import io.schemat.nucleation.tick.NucleationWandState.WandMode;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -11,10 +12,13 @@ import java.util.Set;
 import java.util.UUID;
 import net.md_5.bungee.api.ChatColor;
 import net.md_5.bungee.api.ChatMessageType;
+import net.md_5.bungee.api.chat.BaseComponent;
 import net.md_5.bungee.api.chat.ClickEvent;
 import net.md_5.bungee.api.chat.HoverEvent;
+import net.md_5.bungee.api.chat.ObjectComponent;
 import net.md_5.bungee.api.chat.TextComponent;
 import net.md_5.bungee.api.chat.hover.content.Text;
+import net.md_5.bungee.api.chat.objects.SpriteObject;
 import org.bukkit.Bukkit;
 import org.bukkit.boss.BarColor;
 import org.bukkit.boss.BarStyle;
@@ -65,9 +69,9 @@ public final class SpigotHudManager {
     private static final int PILL_PAD_LEFT = 5;
     private static final int PILL_PAD_RIGHT = 5;
     private static final int PILL_GAP = 4;
-    private static final int RGB_SLATE = 0x4A637D;
     private static final int RGB_DIM_DOT = 0x3B4C5E;
-    private static final int RGB_INACTIVE_MODE = 0x64748B;
+    private static final int RGB_INACTIVE_ICON = 0x8A96A8;
+    private static final int RGB_EQ_OFF = 0x94A3B8;
     private static final int RGB_SUMMARY_TEXT = 0xCBD5E1;
 
     private static final Map<UUID, PlayerHudState> STATES = new HashMap<>();
@@ -240,8 +244,9 @@ public final class SpigotHudManager {
     }
 
     /**
-     * Builds the sleek two-pill ActionBar toolbar for the Nucleation Omni-Wand using
-     * {@code nucleation:hud} 9-slice glass pills when the pack is loaded, or a clean
+     * Builds the 2nd Hotbar Glass Slot Dock for the Nucleation Omni-Wand using
+     * {@code nucleation:hud} 18x18 glass slots, bespoke 2x HiDPI tool icons, and live
+     * {@link SpriteObject} carrier-block swatch when the pack is loaded, or a clean
      * colored plain-text fallback otherwise.
      */
     public static TextComponent buildWandToolbar(Player player) {
@@ -252,33 +257,93 @@ public final class SpigotHudManager {
             return buildWandToolbarPlain(active, summary);
         }
 
-        String truncatedSummary = HudSpriteAssets.truncateToPx(summary, 185, false);
-        GlassPill modePill = new GlassPill(active.color())
-                .icon(active.icon(), active.color())
-                .gap(3);
+        TextComponent root = new TextComponent("");
         WandMode[] modes = WandMode.values();
         for (int i = 0; i < modes.length; i++) {
             if (i > 0) {
-                modePill.gap(3).text("·", RGB_DIM_DOT, false).gap(3);
+                root.addExtra(hudSpan(HudSpriteAssets.shift(1), 0xFFFFFF));
             }
             WandMode m = modes[i];
-            if (m == active) {
-                modePill.text(m.shortLabel(), m.color(), true);
-            } else {
-                modePill.text(m.shortLabel(), RGB_INACTIVE_MODE, false);
+            boolean isActive = (m == active);
+            root.addExtra(hudSpan(HudSpriteAssets.SLOT_IDLE, 0xFFFFFF));
+            if (isActive) {
+                root.addExtra(hudSpan(HudSpriteAssets.shift(-HudSpriteAssets.SLOT_ADVANCE), 0xFFFFFF));
+                root.addExtra(hudSpan(HudSpriteAssets.SLOT_ACTIVE, m.color()));
             }
+            root.addExtra(hudSpan(HudSpriteAssets.shift(-16), 0xFFFFFF));
+            root.addExtra(hudSpan(m.toolIcon(), isActive ? 0xFFFFFF : RGB_INACTIVE_ICON));
+            root.addExtra(hudSpan(HudSpriteAssets.shift(2), 0xFFFFFF));
         }
 
-        TextComponent root = new TextComponent("");
-        modePill.appendTo(root);
-        if (!truncatedSummary.isEmpty()) {
+        if (active == WandMode.BUS || active == WandMode.PATH) {
+            BusSettings settings = SpigotAutoBusWand.getSettingsCopy(player.getUniqueId());
+            root.addExtra(hudSpan(HudSpriteAssets.shift(2), 0xFFFFFF));
+            root.addExtra(hudSpan(HudSpriteAssets.SLOT_DIV, 0xFFFFFF));
+            root.addExtra(hudSpan(HudSpriteAssets.shift(2), 0xFFFFFF));
+
+            // Live carrier-block swatch inside centered 8x8 machined bezel window (+5px offset)
+            root.addExtra(hudSpan(HudSpriteAssets.SLOT_SWATCH, 0xFFFFFF));
+            root.addExtra(hudSpan(HudSpriteAssets.shift(-13), 0xFFFFFF));
+            try {
+                root.addExtra(createBlockSwatchComponent(settings.resolveBlockAtlasSprite()));
+                root.addExtra(hudSpan(HudSpriteAssets.shift(5), 0xFFFFFF));
+            } catch (Throwable ignored) {
+                root.addExtra(hudSpan(HudSpriteAssets.ICON_CUBE, 0xFFFFFF));
+                root.addExtra(hudSpan(HudSpriteAssets.shift(
+                        HudSpriteAssets.SLOT_ADVANCE - 5 - HudSpriteAssets.ICON_ADVANCE), 0xFFFFFF));
+            }
+
+            // Equalizer toggle slot (18x18)
+            root.addExtra(hudSpan(HudSpriteAssets.shift(1), 0xFFFFFF));
+            root.addExtra(hudSpan(HudSpriteAssets.SLOT_IDLE, 0xFFFFFF));
+            root.addExtra(hudSpan(HudSpriteAssets.shift(-16), 0xFFFFFF));
+            root.addExtra(hudSpan(
+                    settings.equalize ? HudSpriteAssets.TOOL_EQ_ON : HudSpriteAssets.TOOL_EQ_OFF,
+                    settings.equalize ? 0xFFFFFF : RGB_EQ_OFF));
+            root.addExtra(hudSpan(HudSpriteAssets.shift(2), 0xFFFFFF));
+
+            // Compact info glass pill tinted with active mode color
             root.addExtra(hudSpan(HudSpriteAssets.shift(PILL_GAP), 0xFFFFFF));
-            int rightRim = (active == WandMode.PATH) ? active.color() : RGB_SLATE;
-            new GlassPill(rightRim)
-                    .text(truncatedSummary, RGB_SUMMARY_TEXT, false)
-                    .appendTo(root);
+            GlassPill infoPill = new GlassPill(active.color())
+                    .text(active.label(), active.color(), true)
+                    .text(" · ", RGB_DIM_DOT, false)
+                    .text(settings.compactBlockLabel(), RGB_SUMMARY_TEXT, false)
+                    .text(" · m" + settings.margin, RGB_SUMMARY_TEXT, false);
+            String counts = extractPinCounts(summary);
+            if (!counts.isEmpty()) {
+                infoPill.text(" · ", RGB_DIM_DOT, false)
+                        .text(counts, RGB_SUMMARY_TEXT, false);
+            }
+            infoPill.appendTo(root);
+        } else {
+            root.addExtra(hudSpan(HudSpriteAssets.shift(2), 0xFFFFFF));
+            root.addExtra(hudSpan(HudSpriteAssets.SLOT_DIV, 0xFFFFFF));
+            root.addExtra(hudSpan(HudSpriteAssets.shift(3), 0xFFFFFF));
+            GlassPill ctxPill = new GlassPill(active.color())
+                    .text(active.label(), active.color(), true);
+            if (summary != null && !summary.isEmpty()) {
+                String truncatedSummary = HudSpriteAssets.truncateToPx(summary, 185, false);
+                ctxPill.text(" · ", RGB_DIM_DOT, false)
+                        .text(truncatedSummary, RGB_SUMMARY_TEXT, false);
+            }
+            ctxPill.appendTo(root);
         }
         return root;
+    }
+
+    private static BaseComponent createBlockSwatchComponent(String spriteId) {
+        ObjectComponent swatch = new ObjectComponent(new SpriteObject("minecraft:blocks", spriteId));
+        swatch.setColor(ChatColor.WHITE);
+        swatch.setShadowColor(NO_SHADOW);
+        return swatch;
+    }
+
+    private static String extractPinCounts(String summary) {
+        if (summary == null || summary.isEmpty()) {
+            return "";
+        }
+        int sep = summary.lastIndexOf(" · ");
+        return sep >= 0 ? summary.substring(sep + 3) : summary;
     }
 
     private static TextComponent buildWandToolbarPlain(WandMode active, String summary) {

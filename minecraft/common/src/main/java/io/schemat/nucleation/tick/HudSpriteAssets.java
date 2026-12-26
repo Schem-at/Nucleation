@@ -47,6 +47,29 @@ public final class HudSpriteAssets {
     public static final int BAR_ADVANCE = 3;
     public static final int SCOPE_BAR_COUNT = 8;
 
+    // 2nd-hotbar glass slot dock sprites (36x36 @ 2x HiDPI -> height 18, ascent 13, exact advance 18px)
+    public static final String SLOT_IDLE = "\uE040";
+    public static final String SLOT_ACTIVE = "\uE041";
+    public static final String SLOT_SWATCH = "\uE042";
+    public static final int SLOT_ADVANCE = 18;
+
+    // Slim vertical slot divider (8x36 @ 2x HiDPI -> height 18, ascent 13, exact advance 5px)
+    public static final String SLOT_DIV = "\uE043";
+    public static final int DIV_ADVANCE = 5;
+
+    // Live 8x8 block-atlas sprite advance
+    public static final int ATLAS_SPRITE_ADVANCE = 8;
+
+    // 7 bespoke 2x HiDPI tool icons (28x28 @ 2x HiDPI -> height 14, ascent 11, exact advance 14px)
+    public static final String TOOL_BUS = "\uE050";
+    public static final String TOOL_WP = "\uE051";
+    public static final String TOOL_PROBE = "\uE052";
+    public static final String TOOL_STACK = "\uE053";
+    public static final String TOOL_INSPECT = "\uE054";
+    public static final String TOOL_EQ_ON = "\uE055";
+    public static final String TOOL_EQ_OFF = "\uE056";
+    public static final int TOOL_ADVANCE = 14;
+
     // Binary negative/positive pixel advance codepoints (space provider)
     private static final char NEG_BASE = '\uE100'; // -1, -2, -4, -8, -16, -32, -64, -128, -256
     private static final char POS_BASE = '\uE110'; // +1, +2, +4, +8, +16, +32, +64, +128, +256
@@ -159,6 +182,9 @@ public final class HudSpriteAssets {
         files.put("assets/nucleation/textures/font/hud_pill_rim.png", buildPillSheetPng(true));
         files.put("assets/nucleation/textures/font/hud_icons.png", buildIconsPng());
         files.put("assets/nucleation/textures/font/hud_bars.png", buildBarsPng());
+        files.put("assets/nucleation/textures/font/hud_slots.png", buildSlotsPng());
+        files.put("assets/nucleation/textures/font/hud_div.png", buildDivPng());
+        files.put("assets/nucleation/textures/font/hud_tools.png", buildToolsPng());
     }
 
     private static String buildHudFontJson() {
@@ -207,6 +233,27 @@ public final class HudSpriteAssets {
                       "height": 8,
                       "ascent": 7,
                       "chars": ["\\ue020\\ue021\\ue022\\ue023\\ue024\\ue025\\ue026\\ue027\\ue028\\ue029\\ue02a"]
+                    },
+                    {
+                      "type": "bitmap",
+                      "file": "nucleation:font/hud_slots.png",
+                      "height": 18,
+                      "ascent": 13,
+                      "chars": ["\\ue040\\ue041\\ue042"]
+                    },
+                    {
+                      "type": "bitmap",
+                      "file": "nucleation:font/hud_div.png",
+                      "height": 18,
+                      "ascent": 13,
+                      "chars": ["\\ue043"]
+                    },
+                    {
+                      "type": "bitmap",
+                      "file": "nucleation:font/hud_tools.png",
+                      "height": 14,
+                      "ascent": 11,
+                      "chars": ["\\ue050\\ue051\\ue052\\ue053\\ue054\\ue055\\ue056"]
                     }
                   ]
                 }
@@ -477,6 +524,315 @@ public final class HudSpriteAssets {
     }
 
     // -------------------------------------------------------------------------
+    // 2nd-Hotbar Glass Slot Dock (3x 36x36 @ 2x HiDPI -> exact advance 18px)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Generates 3 glass dock slot cells (36x36 each, height 18, scale 0.5).
+     * Anchored at col x=33 with cols 34..35 transparent so Minecraft's bitmap
+     * advance formula {@code (int)(0.5 + actualWidth * 0.5) + 1} yields exact
+     * {@link #SLOT_ADVANCE} (18 GUI px) for every glyph.
+     */
+    private static byte[] buildSlotsPng() throws IOException {
+        final int cellW = 36;
+        final int cellH = 36;
+        final int cells = 3;
+        final int w = cellW * cells;
+        final int h = cellH;
+        final int slotW = 34; // x = 0..33
+        final int slotY = 1;  // y = 1..34 (crisp 17x17 GUI px keycap + 1px spacing)
+        final int slotH = 34;
+        final float radius = 6.0f;
+        byte[] rgba = new byte[w * h * 4];
+
+        // Cell 0: SLOT_IDLE (\uE040) - translucent dark glass rounded slot
+        drawGlassSlotBase(rgba, w, 0, slotY, slotW, slotH, radius);
+
+        // Cell 1: SLOT_ACTIVE (\uE041) - white tintable glowing rim (transparent interior)
+        int ox1 = cellW;
+        for (int y = 0; y < slotH; y++) {
+            for (int x = 0; x < slotW; x++) {
+                float d = roundedRectSdf(x + 0.5f, y + 0.5f, slotW, slotH, radius);
+                if (d > 0.5f) {
+                    continue;
+                }
+                float cov = clamp01(0.5f - d);
+                float alpha = 0.0f;
+                // Crisp 1 GUI px (2 HiDPI px) rounded white rim (d in [-2.1, 0.5])
+                if (d >= -2.1f) {
+                    alpha = Math.max(alpha, 238.0f * cov);
+                } else if (d >= -6.4f) {
+                    // Soft inner glow halo so tinting radiates inward over the dark glass
+                    float bloom = clamp01(1.0f - (-d - 2.1f) / 4.3f);
+                    alpha = Math.max(alpha, 56.0f * bloom * bloom * cov);
+                }
+                // Bright top accent bar centered along top edge
+                if (y >= 0 && y <= 2 && x >= 9 && x <= 24) {
+                    alpha = Math.max(alpha, 255.0f * cov);
+                } else if (y == 3 && x >= 11 && x <= 22) {
+                    alpha = Math.max(alpha, 130.0f * cov);
+                }
+                // Refined 1 HiDPI px corner L-ticks tucked cleanly inside the rim
+                boolean tickTop = y == 4 && ((x >= 4 && x <= 7) || (x >= slotW - 8 && x <= slotW - 5));
+                boolean tickBot = y == slotH - 5 && ((x >= 4 && x <= 7) || (x >= slotW - 8 && x <= slotW - 5));
+                boolean tickLeft = x == 4 && ((y >= 4 && y <= 7) || (y >= slotH - 8 && y <= slotH - 5));
+                boolean tickRight = x == slotW - 5 && ((y >= 4 && y <= 7) || (y >= slotH - 8 && y <= slotH - 5));
+                if (tickTop || tickBot || tickLeft || tickRight) {
+                    alpha = Math.max(alpha, 195.0f * cov);
+                }
+                if (alpha >= 1.0f) {
+                    setPixel(rgba, w, ox1 + x, slotY + y, 255, 255, 255, clampByte(alpha));
+                }
+            }
+        }
+
+        // Cell 2: SLOT_SWATCH (\uE042) - dark glass slot + machined 10x10 bezel framing exact 8x8 window
+        // Centered 8x8 window at GUI x=[5..12], y=[5..12] => HiDPI x=[10..25], y=[10..25]
+        // 1px machined border (#475569) at HiDPI x=[8..27], y=[8..27]
+        int ox2 = cellW * 2;
+        drawGlassSlotBase(rgba, w, ox2, slotY, slotW, slotH, radius);
+        for (int y = 8; y <= 27; y++) {
+            for (int x = 8; x <= 27; x++) {
+                boolean insideWindow = (x >= 10 && x <= 25 && y >= 10 && y <= 25);
+                if (insideWindow) {
+                    setPixel(rgba, w, ox2 + x, y, 5, 8, 15, 235);
+                } else {
+                    boolean innerEdge = (x == 9 || x == 26 || y == 9 || y == 26);
+                    boolean topLeft = (x <= 9 || y <= 9) && !(x >= 26 && y <= 9) && !(y >= 26 && x <= 9);
+                    if (innerEdge && topLeft) {
+                        setPixel(rgba, w, ox2 + x, y, 92, 110, 134, 255); // subtle inner highlight
+                    } else if (innerEdge) {
+                        setPixel(rgba, w, ox2 + x, y, 64, 79, 99, 255);   // subtle bottom-right bevel
+                    } else {
+                        setPixel(rgba, w, ox2 + x, y, 71, 85, 105, 255);  // #475569 machined outer rim
+                    }
+                }
+            }
+        }
+
+        // Anchor col x=33 (actualGlyphWidth=34, scale=0.5 -> (int)(0.5 + 17) + 1 = 18 exact!)
+        for (int i = 0; i < cells; i++) {
+            int ax = i * cellW + 33;
+            int idx = ((cellH - 1) * w + ax) * 4;
+            if ((rgba[idx + 3] & 0xFF) == 0) {
+                setPixel(rgba, w, ax, cellH - 1, 255, 255, 255, 1);
+            }
+            for (int y = 0; y < cellH; y++) {
+                setPixel(rgba, w, i * cellW + 34, y, 0, 0, 0, 0);
+                setPixel(rgba, w, i * cellW + 35, y, 0, 0, 0, 0);
+            }
+        }
+        return encodePng(w, h, rgba);
+    }
+
+    private static void drawGlassSlotBase(byte[] rgba, int stride, int ox, int oy, int sw, int sh, float radius) {
+        for (int y = 0; y < sh; y++) {
+            float yf = y / (float) (sh - 1);
+            for (int x = 0; x < sw; x++) {
+                float d = roundedRectSdf(x + 0.5f, y + 0.5f, sw, sh, radius);
+                if (d > 0.5f) {
+                    continue;
+                }
+                float cov = clamp01(0.5f - d);
+                if (d >= -2.0f) {
+                    // Subtle 1 GUI px #2A3B52 border (with slight top highlight)
+                    float r = lerp(52.0f, 36.0f, yf);
+                    float g = lerp(72.0f, 52.0f, yf);
+                    float b = lerp(98.0f, 74.0f, yf);
+                    setPixel(rgba, stride, ox + x, oy + y, clampByte(r), clampByte(g), clampByte(b), clampByte(238.0f * cov));
+                } else {
+                    // Translucent dark glass interior (#0A101B @ ~84% alpha)
+                    float r = lerp(14.0f, 8.0f, yf);
+                    float g = lerp(21.0f, 12.0f, yf);
+                    float b = lerp(36.0f, 22.0f, yf);
+                    // Subtle inner top bevel sheen
+                    if (y >= 2 && y <= 5 && d <= -2.0f) {
+                        float sheen = (y <= 3 ? 22.0f : 9.0f);
+                        r += sheen;
+                        g += sheen * 1.15f;
+                        b += sheen * 1.4f;
+                    }
+                    setPixel(rgba, stride, ox + x, oy + y, clampByte(r), clampByte(g), clampByte(b), clampByte(214.0f * cov));
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Slim Vertical Slot Divider (8x36 @ 2x HiDPI -> exact advance 5px)
+    // -------------------------------------------------------------------------
+
+    private static byte[] buildDivPng() throws IOException {
+        final int w = 8;
+        final int h = 36;
+        byte[] rgba = new byte[w * h * 4];
+        for (int y = 6; y <= 29; y++) {
+            float distFromCenter = Math.abs(y - 17.5f) / 11.5f;
+            float fade = clamp01(1.0f - distFromCenter * distFromCenter);
+            int alpha = clampByte(180.0f * fade);
+            if (alpha > 0) {
+                // Crisp 1 GUI px hairline centered at x=3..4
+                setPixel(rgba, w, 3, y, 100, 116, 139, alpha);
+                setPixel(rgba, w, 4, y, 71, 85, 105, alpha);
+            }
+        }
+        // Anchor col x=7 (actualGlyphWidth=8, scale=0.5 -> (int)(0.5 + 4) + 1 = 5 exact!)
+        setPixel(rgba, w, 7, h - 1, 255, 255, 255, 1);
+        return encodePng(w, h, rgba);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7 Bespoke 2x HiDPI Tool Icons (28x28 each, height 14 -> exact advance 14px)
+    // -------------------------------------------------------------------------
+
+    private static byte[] buildToolsPng() throws IOException {
+        final int cell = 28;
+        final int count = 7;
+        final int w = cell * count;
+        final int h = cell;
+        byte[] rgba = new byte[w * h * 4];
+
+        // 0: TOOL_BUS (\uE050) - 3 parallel redstone traces in cyan/white + pin nodes + vertical bus bar
+        int ox0 = 0;
+        drawRoundedBox(rgba, w, ox0 + 4, 5, 3, 18, 1.0f, 38, 235, 255, 255); // vertical bus bar
+        int[] traceYs = {7, 13, 19};
+        int[] traceEnds = {18, 21, 16};
+        for (int i = 0; i < traceYs.length; i++) {
+            int ty = traceYs[i];
+            int ex = traceEnds[i];
+            drawRoundedBox(rgba, w, ox0 + 6, ty, ex - 6, 2, 0.5f, 38, 235, 255, 240);
+            drawRoundedBox(rgba, w, ox0 + 6, ty, Math.min(8, ex - 6), 1, 0.3f, 230, 251, 255, 255);
+            // Glowing pin node ring + white core
+            drawCircle(rgba, w, ox0, cell, ex + 1.5f, ty + 1.0f, 3.8f, 38, 235, 255, 95);
+            drawCircle(rgba, w, ox0, cell, ex + 1.5f, ty + 1.0f, 2.3f, 38, 235, 255, 255);
+            drawCircle(rgba, w, ox0, cell, ex + 1.5f, ty + 1.0f, 1.1f, 235, 253, 255, 255);
+        }
+
+        // 1: TOOL_WP (\uE051) - violet/magenta hollow diamond waypoint beacon + bright core + cardinal ticks
+        int ox1 = cell;
+        float cx1 = 13.0f;
+        float cy1 = 14.0f;
+        for (int y = 0; y < cell; y++) {
+            for (int x = 0; x < 26; x++) {
+                float dx = Math.abs((x + 0.5f) - cx1);
+                float dy = Math.abs((y + 0.5f) - cy1);
+                float man = dx + dy;
+                if (man <= 9.2f && man >= 5.2f) {
+                    float edge = clamp01(1.4f - Math.abs(man - 7.3f));
+                    if (edge > 0.02f) {
+                        blendPixel(rgba, w, ox1 + x, y, 224, 102, 255, clampByte(250.0f * edge));
+                    }
+                }
+                float core = clamp01(3.4f - man);
+                if (core > 0.02f) {
+                    int cr = clampByte(lerp(224.0f, 252.0f, core));
+                    int cg = clampByte(lerp(102.0f, 232.0f, core));
+                    blendPixel(rgba, w, ox1 + x, y, cr, cg, 255, clampByte(255.0f * clamp01(core * 1.4f)));
+                }
+            }
+        }
+        // Cardinal ticks (N/S/E/W)
+        drawRoundedBox(rgba, w, ox1 + 12, 2, 2, 4, 0.4f, 245, 194, 255, 255);
+        drawRoundedBox(rgba, w, ox1 + 12, 22, 2, 4, 0.4f, 245, 194, 255, 255);
+        drawRoundedBox(rgba, w, ox1 + 1, 13, 4, 2, 0.4f, 245, 194, 255, 255);
+        drawRoundedBox(rgba, w, ox1 + 21, 13, 4, 2, 0.4f, 245, 194, 255, 255);
+
+        // 2: TOOL_PROBE (\uE052) - angled emerald logic-probe needle + glowing tip + waveform pulse
+        int ox2 = cell * 2;
+        drawSegment(rgba, w, ox2, cell, 4.0f, 22.0f, 11.5f, 12.5f, 2.2f, 52, 211, 153, 255); // handle body
+        drawSegment(rgba, w, ox2, cell, 6.5f, 18.8f, 9.5f, 15.0f, 2.4f, 209, 250, 229, 245); // grip collar
+        drawSegment(rgba, w, ox2, cell, 11.5f, 12.5f, 17.5f, 5.0f, 1.0f, 215, 255, 232, 255); // fine needle
+        drawCircle(rgba, w, ox2, cell, 17.5f, 5.0f, 4.4f, 56, 242, 140, 105); // tip halo
+        drawCircle(rgba, w, ox2, cell, 17.5f, 5.0f, 2.1f, 220, 255, 238, 255); // glowing tip
+        // Tiny oscilloscope square-wave pulse at bottom-right
+        drawSegment(rgba, w, ox2, cell, 11.5f, 21.5f, 14.5f, 21.5f, 0.85f, 56, 242, 140, 250);
+        drawSegment(rgba, w, ox2, cell, 14.5f, 21.5f, 14.5f, 16.5f, 0.85f, 56, 242, 140, 250);
+        drawSegment(rgba, w, ox2, cell, 14.5f, 16.5f, 18.5f, 16.5f, 0.85f, 190, 255, 220, 255);
+        drawSegment(rgba, w, ox2, cell, 18.5f, 16.5f, 18.5f, 21.5f, 0.85f, 56, 242, 140, 250);
+        drawSegment(rgba, w, ox2, cell, 18.5f, 21.5f, 23.0f, 21.5f, 0.85f, 56, 242, 140, 250);
+
+        // 3: TOOL_STACK (\uE053) - golden stacked isometric slice layers + expand chevron
+        int ox3 = cell * 3;
+        int[][] bottomLayer = {{11, 17}, {21, 21}, {11, 25}, {1, 21}};
+        int[][] midLayer    = {{11, 12}, {21, 16}, {11, 20}, {1, 16}};
+        int[][] topLayer    = {{11, 7},  {21, 11}, {11, 15}, {1, 11}};
+        drawPolygon(rgba, w, ox3, cell, bottomLayer, 180, 112, 18, 255);
+        drawPolygon(rgba, w, ox3, cell, midLayer, 235, 162, 32, 255);
+        drawPolygon(rgba, w, ox3, cell, topLayer, 255, 206, 84, 255);
+        // Subtle crisp highlight on top slab rim
+        drawSegment(rgba, w, ox3, cell, 1.5f, 11.0f, 11.0f, 7.2f, 0.7f, 255, 244, 196, 230);
+        drawSegment(rgba, w, ox3, cell, 11.0f, 7.2f, 20.5f, 11.0f, 0.7f, 255, 244, 196, 210);
+        // Upward expand chevron at top-right
+        drawSegment(rgba, w, ox3, cell, 17.5f, 6.5f, 20.8f, 3.2f, 1.15f, 255, 230, 140, 255);
+        drawSegment(rgba, w, ox3, cell, 20.8f, 3.2f, 24.0f, 6.5f, 1.15f, 255, 230, 140, 255);
+
+        // 4: TOOL_INSPECT (\uE054) - pale-blue magnifying loupe with inner crosshair reticle
+        int ox4 = cell * 4;
+        float lx = 10.5f;
+        float ly = 11.0f;
+        // Handle extending down-right
+        drawSegment(rgba, w, ox4, cell, 15.8f, 16.5f, 22.0f, 23.0f, 2.3f, 148, 163, 184, 255);
+        drawSegment(rgba, w, ox4, cell, 15.5f, 16.1f, 21.3f, 22.2f, 0.8f, 226, 232, 240, 220);
+        // Dark translucent lens fill + pale-blue ring
+        drawCircle(rgba, w, ox4, cell, lx, ly, 6.6f, 15, 29, 48, 185);
+        for (int y = 0; y < cell; y++) {
+            for (int x = 0; x < 26; x++) {
+                float r = (float) Math.hypot((x + 0.5f) - lx, (y + 0.5f) - ly);
+                float ring = clamp01(1.8f - Math.abs(r - 7.1f));
+                if (ring > 0.02f) {
+                    blendPixel(rgba, w, ox4 + x, y, 186, 230, 253, clampByte(255.0f * ring));
+                }
+            }
+        }
+        // Crisp inner crosshair reticle
+        drawSegment(rgba, w, ox4, cell, lx - 4.0f, ly, lx - 1.3f, ly, 0.65f, 224, 242, 254, 250);
+        drawSegment(rgba, w, ox4, cell, lx + 1.3f, ly, lx + 4.0f, ly, 0.65f, 224, 242, 254, 250);
+        drawSegment(rgba, w, ox4, cell, lx, ly - 4.0f, lx, ly - 1.3f, 0.65f, 224, 242, 254, 250);
+        drawSegment(rgba, w, ox4, cell, lx, ly + 1.3f, lx, ly + 4.0f, 0.65f, 224, 242, 254, 250);
+        drawCircle(rgba, w, ox4, cell, lx, ly, 0.9f, 255, 255, 255, 255);
+
+        // 5: TOOL_EQ_ON (\uE055) - twin aligned glowing emerald timing-wave pulses (0-skew)
+        int ox5 = cell * 5;
+        // Faint vertical 0-skew phase alignment reference line
+        drawSegment(rgba, w, ox5, cell, 9.0f, 3.5f, 9.0f, 24.5f, 0.65f, 209, 250, 229, 130);
+        drawSquareWave(rgba, w, ox5, cell, 9.5f, 9.0f, 16.5f, 56, 242, 140, 255, true);
+        drawSquareWave(rgba, w, ox5, cell, 20.5f, 9.0f, 16.5f, 56, 242, 140, 255, true);
+
+        // 6: TOOL_EQ_OFF (\uE056) - muted slate staggered timing-wave pulses (skewed)
+        int ox6 = cell * 6;
+        drawSquareWave(rgba, w, ox6, cell, 9.5f, 6.0f, 13.5f, 100, 116, 139, 225, false);
+        drawSquareWave(rgba, w, ox6, cell, 20.5f, 12.0f, 19.5f, 71, 85, 105, 215, false);
+
+        // Anchor col x=25 (actualGlyphWidth=26, scale=0.5 -> (int)(0.5 + 13) + 1 = 14 exact!)
+        for (int i = 0; i < count; i++) {
+            int ax = i * cell + 25;
+            int idx = ((cell - 1) * w + ax) * 4;
+            if ((rgba[idx + 3] & 0xFF) == 0) {
+                setPixel(rgba, w, ax, cell - 1, 255, 255, 255, 1);
+            }
+            for (int y = 0; y < cell; y++) {
+                setPixel(rgba, w, i * cell + 26, y, 0, 0, 0, 0);
+                setPixel(rgba, w, i * cell + 27, y, 0, 0, 0, 0);
+            }
+        }
+        return encodePng(w, h, rgba);
+    }
+
+    private static void drawSquareWave(
+            byte[] rgba, int stride, int ox, int cell,
+            float baseY, float riseX, float fallX,
+            int r, int g, int b, int a, boolean highlightTop
+    ) {
+        float topY = baseY - 5.0f;
+        drawSegment(rgba, stride, ox, cell, 2.5f, baseY, riseX, baseY, 1.0f, r, g, b, a);
+        drawSegment(rgba, stride, ox, cell, riseX, baseY, riseX, topY, 1.0f, r, g, b, a);
+        drawSegment(rgba, stride, ox, cell, riseX, topY, fallX, topY, 1.05f,
+                highlightTop ? 209 : r, highlightTop ? 255 : g, highlightTop ? 232 : b, a);
+        drawSegment(rgba, stride, ox, cell, fallX, topY, fallX, baseY, 1.0f, r, g, b, a);
+        drawSegment(rgba, stride, ox, cell, fallX, baseY, 23.0f, baseY, 1.0f, r, g, b, a);
+    }
+
+    // -------------------------------------------------------------------------
     // Geometry & PNG Encoding Helpers
     // -------------------------------------------------------------------------
 
@@ -539,6 +895,72 @@ public final class HudSpriteAssets {
             }
         }
         return inside;
+    }
+
+    private static void drawCircle(
+            byte[] rgba, int stride, int ox, int cell,
+            float cx, float cy, float radius,
+            int cr, int cg, int cb, int ca
+    ) {
+        int minX = Math.max(0, (int) Math.floor(cx - radius - 1.5f));
+        int maxX = Math.min(cell - 1, (int) Math.ceil(cx + radius + 1.5f));
+        int minY = Math.max(0, (int) Math.floor(cy - radius - 1.5f));
+        int maxY = Math.min(cell - 1, (int) Math.ceil(cy + radius + 1.5f));
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                float d = (float) Math.hypot((x + 0.5f) - cx, (y + 0.5f) - cy) - radius;
+                float cov = clamp01(0.5f - d);
+                if (cov > 0.0f) {
+                    blendPixel(rgba, stride, ox + x, y, cr, cg, cb, clampByte(ca * cov));
+                }
+            }
+        }
+    }
+
+    private static void drawSegment(
+            byte[] rgba, int stride, int ox, int cell,
+            float x0, float y0, float x1, float y1, float halfWidth,
+            int cr, int cg, int cb, int ca
+    ) {
+        float vx = x1 - x0;
+        float vy = y1 - y0;
+        float lenSq = vx * vx + vy * vy;
+        int minX = Math.max(0, (int) Math.floor(Math.min(x0, x1) - halfWidth - 1.5f));
+        int maxX = Math.min(cell - 1, (int) Math.ceil(Math.max(x0, x1) + halfWidth + 1.5f));
+        int minY = Math.max(0, (int) Math.floor(Math.min(y0, y1) - halfWidth - 1.5f));
+        int maxY = Math.min(cell - 1, (int) Math.ceil(Math.max(y0, y1) + halfWidth + 1.5f));
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                float px = x + 0.5f;
+                float py = y + 0.5f;
+                float t = (lenSq < 1e-6f) ? 0.0f : clamp01(((px - x0) * vx + (py - y0) * vy) / lenSq);
+                float dist = (float) Math.hypot(px - (x0 + vx * t), py - (y0 + vy * t));
+                float cov = clamp01(0.5f - (dist - halfWidth));
+                if (cov > 0.0f) {
+                    blendPixel(rgba, stride, ox + x, y, cr, cg, cb, clampByte(ca * cov));
+                }
+            }
+        }
+    }
+
+    private static void blendPixel(byte[] rgba, int w, int x, int y, int r, int g, int b, int a) {
+        if (a <= 0) {
+            return;
+        }
+        int idx = (y * w + x) * 4;
+        float sa = a / 255.0f;
+        float da = (rgba[idx + 3] & 0xFF) / 255.0f;
+        float outA = sa + da * (1.0f - sa);
+        if (outA <= 1e-5f) {
+            return;
+        }
+        float outR = (r * sa + (rgba[idx] & 0xFF) * da * (1.0f - sa)) / outA;
+        float outG = (g * sa + (rgba[idx + 1] & 0xFF) * da * (1.0f - sa)) / outA;
+        float outB = (b * sa + (rgba[idx + 2] & 0xFF) * da * (1.0f - sa)) / outA;
+        rgba[idx] = (byte) clampByte(outR);
+        rgba[idx + 1] = (byte) clampByte(outG);
+        rgba[idx + 2] = (byte) clampByte(outB);
+        rgba[idx + 3] = (byte) clampByte(outA * 255.0f);
     }
 
     private static void setPixel(byte[] rgba, int w, int x, int y, int r, int g, int b, int a) {

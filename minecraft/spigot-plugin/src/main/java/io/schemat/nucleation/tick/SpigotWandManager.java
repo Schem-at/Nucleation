@@ -191,7 +191,12 @@ final class SpigotWandManager {
         ChatColor mcColor = colorOf(mode.color());
         meta.setDisplayName(mcColor + "" + ChatColor.BOLD + "⚡ Nucleation Wand"
                 + ChatColor.DARK_GRAY + " · " + mcColor + mode.label());
-        meta.setEnchantmentGlintOverride(true);
+        meta.setEnchantmentGlintOverride(false);
+        try {
+            meta.setItemModel(new NamespacedKey("nucleation", mode.itemModelId()));
+        } catch (NoSuchMethodError ignored) {
+            // MC 1.21.1–1.21.3 servers lack ItemMeta#setItemModel; keep default item sprite.
+        }
         meta.setLore(List.of(
                 ChatColor.GRAY + "Mode: " + mcColor + ChatColor.BOLD + mode.label()
                         + ChatColor.DARK_GRAY + " (" + mode.hint() + ")",

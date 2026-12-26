@@ -11,6 +11,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.TextColor;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -114,8 +115,9 @@ public final class NucleationWandManager {
         tag.putBoolean(WAND_TAG, true);
         tag.putString(WAND_MODE_TAG, mode.id());
         stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        stack.set(DataComponents.ITEM_MODEL, Identifier.fromNamespaceAndPath("nucleation", mode.itemModelId()));
         stack.set(DataComponents.CUSTOM_NAME, formatWandName(mode));
-        stack.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+        stack.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, false);
     }
 
     public static ItemStack createWand(WandMode mode) {
@@ -125,8 +127,9 @@ public final class NucleationWandManager {
         tag.putBoolean(WAND_TAG, true);
         tag.putString(WAND_MODE_TAG, eff.id());
         wand.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        wand.set(DataComponents.ITEM_MODEL, Identifier.fromNamespaceAndPath("nucleation", eff.itemModelId()));
         wand.set(DataComponents.CUSTOM_NAME, formatWandName(eff));
-        wand.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+        wand.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, false);
         return wand;
     }
 

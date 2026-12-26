@@ -21,6 +21,8 @@ public final class NucleationWandState {
                 "Bus",
                 0x26EBFF,
                 HudSpriteAssets.ICON_BOLT,
+                "wand_bus",
+                HudSpriteAssets.TOOL_BUS,
                 "L:Src · Shift+L:Scan · R:Dst · Shift+R:Scan · R-Air:Route"
         ),
         PATH(
@@ -29,6 +31,8 @@ public final class NucleationWandState {
                 "WP",
                 0xE066FF,
                 HudSpriteAssets.ICON_WAYPOINT,
+                "wand_path",
+                HudSpriteAssets.TOOL_WP,
                 "L:Add WP · R:Pop WP · Shift+R:Pick Block"
         ),
         PROBE(
@@ -37,6 +41,8 @@ public final class NucleationWandState {
                 "Prb",
                 0x38F28C,
                 HudSpriteAssets.ICON_PROBE,
+                "wand_probe",
+                HudSpriteAssets.TOOL_PROBE,
                 "Click:Toggle Probe · Shift+Click:Breakpoint"
         ),
         STACK(
@@ -45,6 +51,8 @@ public final class NucleationWandState {
                 "Stk",
                 0xFFB829,
                 HudSpriteAssets.ICON_CUBE,
+                "wand_stack",
+                HudSpriteAssets.TOOL_STACK,
                 "L:Pos1 · R:Pos2 · R-Air:Auto-Stack"
         ),
         INSPECT(
@@ -53,6 +61,8 @@ public final class NucleationWandState {
                 "Ins",
                 0x94A3B8,
                 HudSpriteAssets.ICON_COMPASS,
+                "wand_inspect",
+                HudSpriteAssets.TOOL_INSPECT,
                 "L:Block Info · R:Inspect & DRC"
         );
 
@@ -63,14 +73,27 @@ public final class NucleationWandState {
         private final String shortLabel;
         private final int color;
         private final String icon;
+        private final String itemModelId;
+        private final String toolIcon;
         private final String hint;
 
-        WandMode(String id, String label, String shortLabel, int color, String icon, String hint) {
+        WandMode(
+                String id,
+                String label,
+                String shortLabel,
+                int color,
+                String icon,
+                String itemModelId,
+                String toolIcon,
+                String hint
+        ) {
             this.id = id;
             this.label = label;
             this.shortLabel = shortLabel;
             this.color = color;
             this.icon = icon;
+            this.itemModelId = itemModelId;
+            this.toolIcon = toolIcon;
             this.hint = hint;
         }
 
@@ -92,6 +115,14 @@ public final class NucleationWandState {
 
         public String icon() {
             return icon;
+        }
+
+        public String itemModelId() {
+            return itemModelId;
+        }
+
+        public String toolIcon() {
+            return toolIcon;
         }
 
         public String hint() {
@@ -204,6 +235,55 @@ public final class NucleationWandState {
                 default -> {
                     String shortName = stripMinecraftPrefix(raw);
                     yield shortName.length() <= 12 ? shortName : shortName.substring(0, 11) + "…";
+                }
+            };
+        }
+
+        /**
+         * Resolves {@link #supportBlock} to the corresponding {@code minecraft:block/...}
+         * sprite ID inside the {@code minecraft:blocks} atlas.
+         */
+        public String resolveBlockAtlasSprite() {
+            String raw = normalizeSupportBlockOrDefault(supportBlock);
+            int bracket = raw.indexOf('[');
+            if (bracket >= 0) {
+                raw = raw.substring(0, bracket);
+            }
+            String shortName = stripMinecraftPrefix(raw);
+            return switch (shortName) {
+                case "wool", "rainbow" -> "minecraft:block/cyan_wool";
+                case "concrete" -> "minecraft:block/light_blue_concrete";
+                case "terracotta" -> "minecraft:block/orange_terracotta";
+                case "quartz_block" -> "minecraft:block/quartz_block_side";
+                case "smooth_quartz" -> "minecraft:block/quartz_block_bottom";
+                case "grass_block" -> "minecraft:block/grass_block_side";
+                case "sandstone" -> "minecraft:block/sandstone";
+                case "red_sandstone" -> "minecraft:block/red_sandstone";
+                case "chiseled_quartz_block" -> "minecraft:block/chiseled_quartz_block";
+                case "quartz_pillar" -> "minecraft:block/quartz_pillar";
+                case "deepslate" -> "minecraft:block/deepslate";
+                case "basalt" -> "minecraft:block/basalt_side";
+                case "polished_basalt" -> "minecraft:block/polished_basalt_side";
+                case "bone_block" -> "minecraft:block/bone_block_side";
+                case "hay_block" -> "minecraft:block/hay_block_side";
+                case "crimson_nylium" -> "minecraft:block/crimson_nylium_side";
+                case "warped_nylium" -> "minecraft:block/warped_nylium_side";
+                case "crafting_table" -> "minecraft:block/crafting_table_front";
+                case "furnace" -> "minecraft:block/furnace_front";
+                case "blast_furnace" -> "minecraft:block/blast_furnace_front";
+                case "smoker" -> "minecraft:block/smoker_front";
+                case "barrel" -> "minecraft:block/barrel_side";
+                case "tnt" -> "minecraft:block/tnt_side";
+                case "bookshelf" -> "minecraft:block/bookshelf";
+                case "dried_kelp_block" -> "minecraft:block/dried_kelp_side";
+                case "ancient_debris" -> "minecraft:block/ancient_debris_side";
+                case "target" -> "minecraft:block/target_side";
+                case "redstone_lamp" -> "minecraft:block/redstone_lamp";
+                default -> {
+                    if (shortName.endsWith("_wood")) {
+                        yield "minecraft:block/" + shortName.substring(0, shortName.length() - 5) + "_log";
+                    }
+                    yield "minecraft:block/" + shortName;
                 }
             };
         }

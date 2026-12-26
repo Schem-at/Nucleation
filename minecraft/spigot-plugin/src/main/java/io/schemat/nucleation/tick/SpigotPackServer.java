@@ -265,6 +265,7 @@ public final class SpigotPackServer {
         files.put("assets/nucleation/textures/item/region_field.png",
                 NucleationShaderSource.buildTranslucentWhitePng16());
         HudSpriteAssets.addPackEntries(files);
+        WandItemAssets.addPackEntries(files);
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
         try (ZipOutputStream zos = new ZipOutputStream(baos)) {
