@@ -3359,6 +3359,7 @@ name = "mc-test"
 version = "0.1.0"
 dependencies = [
  "mc-tick",
+ "mc-tick-jit",
  "mc-tick-trace",
  "serde",
  "serde_json",

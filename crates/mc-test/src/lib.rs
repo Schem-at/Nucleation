@@ -21,10 +21,12 @@ pub mod eval;
 pub mod spec;
 
 pub use block_based::synthesize_block_based;
-pub use eval::{build_sim, report, run, run_with, try_build_sim, CaseResult, RunOptions};
+pub use eval::{
+    build_sim, report, run, run_observed, run_with, try_build_sim, CaseResult, Engine, RunOptions,
+};
 pub use spec::{
-    parse_suite, state_matches, Action, Case, Check, ContentExpect, EntityExpect, EventExpect,
-    Expect, SettleMode, Snapshot, MARGIN,
+    parse_suite, state_matches, Action, Case, Check, ContentExpect, DropStack, EntityExpect,
+    EventExpect, Expect, InsertStack, SettleMode, Snapshot, MARGIN,
 };
 
 /// The engine, re-exported so a carrier needs only this crate.

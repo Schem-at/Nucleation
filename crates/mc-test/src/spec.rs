@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use mc_tick::Pos;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Air margin around the build, matching mc-tick's `conformance.rs`.
 pub const MARGIN: i32 = 4;
@@ -65,7 +65,7 @@ pub struct Case {
 }
 
 /// How the loaded structure is settled before tick 0.
-#[derive(Debug, Deserialize, PartialEq, Clone, Copy, Default)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Clone, Copy, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SettleMode {
     /// Vanilla placement pass + ordered settle — a build saved at rest.
@@ -78,18 +78,61 @@ pub enum SettleMode {
 }
 
 /// One thing a player does, during tick `tick`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
     /// The tick this fires on, after that tick's checks.
     pub tick: u64,
     /// Right-click with an empty hand (a lever, a button, a note block).
     #[serde(rename = "use")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub use_pos: Option<[i32; 3]>,
     /// Write a block state (`"minecraft:air"` breaks a block).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<[i32; 3]>,
     /// The state `place` writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Put a stack straight into a container slot, as a creative player would.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert: Option<InsertStack>,
+    /// Drop an item entity, at rest, at a point.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop: Option<DropStack>,
+    /// Stand a gravity-free armor stand in this cell. A pressure plate reads it
+    /// as it reads a player's feet, and it never wanders off.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stand: Option<[i32; 3]>,
+}
+
+/// The stack an `insert` action writes.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InsertStack {
+    /// The container.
+    pub at: [i32; 3],
+    /// Which slot; its previous contents are replaced.
+    #[serde(default)]
+    pub slot: u8,
+    /// The item id.
+    pub id: String,
+    /// The stack size; zero empties the slot.
+    pub count: u8,
+}
+
+/// The stack a `drop` action spawns.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DropStack {
+    /// The entity's position: the centre of its base.
+    pub at: [f64; 3],
+    /// The item id.
+    pub id: String,
+    /// The stack size.
+    pub count: u8,
 }
 
 /// One end-state assertion, evaluated after exactly `tick` ticks.
@@ -144,6 +187,9 @@ pub struct Check {
     /// above its cart is where the file put it.
     #[serde(default)]
     pub seats: Option<Vec<f64>>,
+    /// With `expect: "items"`: item id → total count.
+    #[serde(default)]
+    pub items: Option<BTreeMap<String, u32>>,
 }
 
 /// One entity expectation inside an `entities` check.
@@ -256,6 +302,9 @@ pub enum Expect {
     MinEntityY,
     /// The passenger seats, ascending.
     Riders,
+    /// What the containers in the region hold, summed by item. Exact: an item
+    /// that is not listed must not be there.
+    Items,
 }
 
 /// Does `actual` satisfy `expected`? Same block name, and every property the
