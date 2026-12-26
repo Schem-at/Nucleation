@@ -2023,19 +2023,53 @@ fn workspace_from_grid(grid: &Nbg1Grid) -> Workspace {
     ws
 }
 
+fn parse_analog_mode(opts: &Value) -> bool {
+    if let Some(v) = opts
+        .get("analog")
+        .or_else(|| opts.get("analogMode"))
+        .or_else(|| opts.get("analog_mode"))
+        .and_then(Value::as_bool)
+    {
+        return v;
+    }
+    opts.get("encoding")
+        .or_else(|| opts.get("mode"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "analog" | "hex" | "comparator" | "ss"
+            )
+        })
+}
+
+fn parse_bridge_mode(opts: &Value) -> bool {
+    opts.get("bridge")
+        .or_else(|| opts.get("allowBridges"))
+        .or_else(|| opts.get("allow_bridges"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 fn configure_router(pins: &[RPos], opts: &Value) -> RedstoneRouter {
     let mut router = RedstoneRouter::new();
+    let analog = parse_analog_mode(opts);
+    let bridge = parse_bridge_mode(opts);
     let glass_towers = opts
         .get("glassTowers")
         .or_else(|| opts.get("glass_towers"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if glass_towers {
+    if analog || !bridge {
+        // Analog lines cannot pass through 15-boost torch ladders or decaying
+        // glass towers; non-bridge mode keeps routing planar.
+        router.vias = nucleation::routing::ViaRegistry::empty();
+    } else if glass_towers {
         router = router.with_glass_towers();
     }
     let margin = opts.get("margin").and_then(Value::as_i64).unwrap_or(8) as i32;
-    let y_margin_lo = (margin / 2).max(4);
-    let y_margin_hi = margin.max(8);
+    let y_margin_lo = if bridge { (margin / 2).max(4) } else { 0 };
+    let y_margin_hi = if bridge { margin.max(8) } else { 0 };
 
     if let Some(b) = opts.get("bounds").and_then(Value::as_array) {
         if b.len() == 2 {
@@ -2152,6 +2186,9 @@ fn measure_lane_timing(
                 if !base_cells.contains_key(&p) {
                     tunable_repeaters.push(p);
                 }
+            } else if rblocks::is_comparator(b) && seen_repeaters.insert(p) {
+                delay_rt += 1;
+                repeaters += 1;
             }
         }
         // Account for vertical torch-ladder ticks between consecutive path nodes.
@@ -2529,40 +2566,144 @@ fn resolve_terminal_pin(
     p
 }
 
-/// Pre-flight check bus pin spacing and label pre-existing redstone_wire stubs
-/// at source/dest pins so the router connects seamlessly into existing wiring
-/// and never shorts two different bits together.
+/// Structured failed-pin/waypoint diagnostic entry serialized into `failedPins`
+/// for red X-Ray shader failure bezels and inline UI reasons in Fabric, Spigot,
+/// and the Web Workbench.
+#[derive(Clone, Debug)]
+struct FailedPin {
+    pos: RPos,
+    label: String,
+    bit: Option<usize>,
+    role: &'static str,
+    reason: String,
+}
+
+fn failed_pins_json(pins: &[FailedPin]) -> Value {
+    Value::Array(
+        pins.iter()
+            .map(|fp| {
+                json!({
+                    "pos": [fp.pos.x, fp.pos.y, fp.pos.z],
+                    "label": fp.label,
+                    "bit": fp.bit,
+                    "role": fp.role,
+                    "reason": fp.reason,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn push_route_error_pins(
+    err: &RouteError,
+    bit: usize,
+    src: RPos,
+    dst: RPos,
+    out: &mut Vec<FailedPin>,
+) {
+    match err {
+        RouteError::InvalidEndpoint {
+            role, pos, reason, ..
+        } => {
+            let (tag, r_str) = if role == "src" {
+                (format!("S{bit}"), "src")
+            } else {
+                (format!("D{bit}"), "dst")
+            };
+            out.push(FailedPin {
+                pos: *pos,
+                label: tag,
+                bit: Some(bit),
+                role: r_str,
+                reason: reason.clone(),
+            });
+        }
+        other => {
+            let reason = format!("{other}");
+            out.push(FailedPin {
+                pos: dst,
+                label: format!("D{bit}"),
+                bit: Some(bit),
+                role: "dst",
+                reason: reason.clone(),
+            });
+            out.push(FailedPin {
+                pos: src,
+                label: format!("S{bit}"),
+                bit: Some(bit),
+                role: "src",
+                reason,
+            });
+        }
+    }
+}
+
+/// Pre-flight check bus pin spacing, label pre-existing redstone_wire stubs at
+/// source/dest pins so the router joins them cleanly, AND protect every other
+/// pre-existing unlabeled `redstone_wire` in the world as a foreign net so
+/// routed buses automatically bridge over/under existing circuits without shorts.
 fn seed_pin_labels_and_check_spacing(
     ws: &mut Workspace,
     base_cells: &BTreeMap<RPos, String>,
     src_positions: &[RPos],
     dst_positions: &[RPos],
     labels: &[String],
-) -> Result<(), String> {
+) -> Result<(), (String, Vec<FailedPin>)> {
     let bits = src_positions.len();
     // 1. Check pin-to-pin collisions and pitch-1 adjacency on each end.
-    for (side, pins) in [("S", src_positions), ("D", dst_positions)] {
+    for (side, role, pins) in [("S", "src", src_positions), ("D", "dst", dst_positions)] {
         for i in 0..bits {
             for j in (i + 1)..bits {
                 let a = pins[i];
                 let b = pins[j];
                 if a == b {
-                    return Err(format!(
+                    let msg = format!(
                         "{side}{i} and {side}{j} are on the same block ({},{},{})",
                         a.x, a.y, a.z
+                    );
+                    return Err((
+                        msg.clone(),
+                        vec![FailedPin {
+                            pos: a,
+                            label: format!("{side}{i}/{side}{j}"),
+                            bit: Some(i),
+                            role,
+                            reason: msg,
+                        }],
                     ));
                 }
                 if (a.x - b.x).abs() + (a.z - b.z).abs() == 1 && (a.y - b.y).abs() <= 1 {
-                    return Err(format!(
+                    let msg = format!(
                         "{side}{i} ({},{},{}) and {side}{j} ({},{},{}) are adjacent — space bus pins at least 2 blocks apart (1 air gap) to prevent crosstalk",
                         a.x, a.y, a.z, b.x, b.y, b.z
+                    );
+                    return Err((
+                        msg.clone(),
+                        vec![
+                            FailedPin {
+                                pos: a,
+                                label: format!("{side}{i}"),
+                                bit: Some(i),
+                                role,
+                                reason: msg.clone(),
+                            },
+                            FailedPin {
+                                pos: b,
+                                label: format!("{side}{j}"),
+                                bit: Some(j),
+                                role,
+                                reason: msg,
+                            },
+                        ],
                     ));
                 }
             }
         }
     }
 
-    // 2. Label existing redstone_wire connected components at each pin.
+    // 2. Label existing redstone_wire connected components at (or directly
+    //    feeding) each pin so clicking either existing dust OR the air cell
+    //    immediately adjacent to an output/input stub joins that stub cleanly.
     let mut pin_owner: HashMap<RPos, (usize, &'static str)> = HashMap::new();
     for i in 0..bits {
         pin_owner.insert(src_positions[i], (i, "S"));
@@ -2570,43 +2711,105 @@ fn seed_pin_labels_and_check_spacing(
     }
 
     for i in 0..bits {
-        for (side, p) in [("S", src_positions[i]), ("D", dst_positions[i])] {
-            if !base_cells.get(&p).is_some_and(|b| rblocks::is_dust(b)) {
-                continue;
-            }
-            if let Some(existing_lab) = ws.label(p) {
-                if existing_lab == labels[i] {
-                    continue;
-                }
-                return Err(format!(
-                    "{side}{i} ({},{},{}) is already electrically connected to '{existing_lab}' via existing redstone wire",
-                    p.x, p.y, p.z
-                ));
-            }
-            // BFS the connected pre-existing dust stub.
-            let mut stack = vec![p];
-            let mut comp = Vec::new();
-            let mut visited = HashSet::new();
-            visited.insert(p);
-            while let Some(cur) = stack.pop() {
-                comp.push(cur);
-                for nb in nucleation::routing::nets::neighbours(base_cells, cur) {
-                    if visited.insert(nb) {
-                        if let Some(&(other_i, other_side)) = pin_owner.get(&nb) {
-                            if other_i != i {
-                                return Err(format!(
-                                    "{side}{i} ({},{},{}) is already shorted to {other_side}{other_i} ({},{},{}) via existing redstone wire",
-                                    p.x, p.y, p.z, nb.x, nb.y, nb.z
-                                ));
-                            }
-                        }
-                        stack.push(nb);
+        for (side, role, p) in [("S", "src", src_positions[i]), ("D", "dst", dst_positions[i])] {
+            let mut seed_cells: Vec<RPos> = Vec::new();
+            if base_cells.get(&p).is_some_and(|b| rblocks::is_dust(b)) {
+                seed_cells.push(p);
+            } else {
+                // Air pin directly next to an existing unlabeled wire stub:
+                // treat that wire as this pin's port stub unless it touches another bit.
+                for nb in nucleation::routing::nets::neighbours(base_cells, p) {
+                    if ws.label(nb).is_none() {
+                        seed_cells.push(nb);
                     }
                 }
             }
-            for cell in comp {
-                ws.set_label(cell, &labels[i]);
+            for seed in seed_cells {
+                if let Some(existing_lab) = ws.label(seed) {
+                    if existing_lab == labels[i] {
+                        continue;
+                    }
+                    let msg = format!(
+                        "{side}{i} ({},{},{}) is already electrically connected to '{existing_lab}' via existing redstone wire",
+                        p.x, p.y, p.z
+                    );
+                    return Err((
+                        msg.clone(),
+                        vec![FailedPin {
+                            pos: p,
+                            label: format!("{side}{i}"),
+                            bit: Some(i),
+                            role,
+                            reason: msg,
+                        }],
+                    ));
+                }
+                // BFS the connected pre-existing dust stub.
+                let mut stack = vec![seed];
+                let mut comp = Vec::new();
+                let mut visited = HashSet::new();
+                visited.insert(seed);
+                let mut touches_other_bit: Option<(usize, &'static str, RPos)> = None;
+                while let Some(cur) = stack.pop() {
+                    comp.push(cur);
+                    if let Some(&(other_i, other_side)) = pin_owner.get(&cur) {
+                        if other_i != i {
+                            touches_other_bit = Some((other_i, other_side, cur));
+                        }
+                    }
+                    for nb in nucleation::routing::nets::neighbours(base_cells, cur) {
+                        if visited.insert(nb) {
+                            if let Some(&(other_i, other_side)) = pin_owner.get(&nb) {
+                                if other_i != i {
+                                    touches_other_bit = Some((other_i, other_side, nb));
+                                }
+                            }
+                            stack.push(nb);
+                        }
+                    }
+                }
+                if let Some((other_i, other_side, nb)) = touches_other_bit {
+                    if seed == p {
+                        let msg = format!(
+                            "{side}{i} ({},{},{}) is already shorted to {other_side}{other_i} ({},{},{}) via existing redstone wire",
+                            p.x, p.y, p.z, nb.x, nb.y, nb.z
+                        );
+                        return Err((
+                            msg.clone(),
+                            vec![
+                                FailedPin {
+                                    pos: p,
+                                    label: format!("{side}{i}"),
+                                    bit: Some(i),
+                                    role,
+                                    reason: msg.clone(),
+                                },
+                                FailedPin {
+                                    pos: nb,
+                                    label: format!("{other_side}{other_i}"),
+                                    bit: Some(other_i),
+                                    role: if other_side == "S" { "src" } else { "dst" },
+                                    reason: msg,
+                                },
+                            ],
+                        ));
+                    }
+                    // Air pin near a shared wire: leave unlabeled so Step 3 protects it.
+                    continue;
+                }
+                for cell in comp {
+                    ws.set_label(cell, &labels[i]);
+                }
             }
+        }
+    }
+
+    // 3. Protect all remaining pre-existing unlabeled redstone_wire in the
+    //    world so routed buses maintain full electrical clearance and cleanly
+    //    bridge over/under existing circuits (e.g., orthogonal crossing buses!).
+    for (&pos, blk) in base_cells {
+        if rblocks::is_dust(blk) && ws.label(pos).is_none() {
+            ws.set_label(pos, "__existing_world__");
         }
     }
     Ok(())
@@ -2884,6 +3087,271 @@ fn ensure_path_signal_continuity(
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum AnalogPrev {
+    Dust,
+    StrideDust,
+    Comp,
+    WeakBlock,
+    StrongBlock,
+}
+
+fn is_straight_flat(path: &[RPos], idx: usize) -> bool {
+    if idx == 0 || idx + 1 >= path.len() {
+        return false;
+    }
+    let pr = path[idx - 1];
+    let p = path[idx];
+    let nx = path[idx + 1];
+    pr.y == p.y
+        && p.y == nx.y
+        && (p.x - pr.x, p.z - pr.z) == (nx.x - p.x, nx.z - p.z)
+        && ((p.x - pr.x).abs() + (p.z - pr.z).abs() == 1)
+}
+
+fn is_corner_flat(path: &[RPos], idx: usize) -> bool {
+    if idx == 0 || idx + 1 >= path.len() {
+        return false;
+    }
+    let pr = path[idx - 1];
+    let p = path[idx];
+    let nx = path[idx + 1];
+    pr.y == p.y
+        && p.y == nx.y
+        && (p.x - pr.x, p.z - pr.z) != (nx.x - p.x, nx.z - p.z)
+        && ((p.x - pr.x).abs() + (p.z - pr.z).abs() == 1)
+        && ((nx.x - p.x).abs() + (nx.z - p.z).abs() == 1)
+}
+
+/// Convert a routed lane into a zero-loss vanilla comparator/analog line that
+/// preserves exact signal strength `0..=15`:
+/// - Straight runs use `[C][D][B][C]` (3 blocks / 1 rt, 0 SS loss) or `[C][D][C]`.
+/// - 90° corners use `[C] -> [B(strong)] -> [C/D]` (0 SS loss).
+/// - ±1 Y steps use `[C] -> [B(strong)] -> dust above/below` (0 SS loss).
+fn emit_analog_lane(
+    ws: &mut Workspace,
+    base_cells: &BTreeMap<RPos, String>,
+    path: &[RPos],
+    label: &str,
+    lane: usize,
+    owners: &mut HashMap<RPos, usize>,
+) {
+    let n = path.len();
+    if n < 2 {
+        return;
+    }
+    let route_blk = rblocks::role_block("route");
+    let mut prev_kind = AnalogPrev::Dust;
+
+    // Ensure src has dust (leave existing base dust intact).
+    if !base_cells.contains_key(&path[0]) {
+        let _ = ws.support(path[0].offset(0, -1, 0), "route");
+        ws.force(path[0], rblocks::DUST);
+        ws.set_label(path[0], label);
+    }
+
+    for i in 1..n {
+        let pr = path[i - 1];
+        let p = path[i];
+        if base_cells.contains_key(&p) {
+            prev_kind = AnalogPrev::Dust;
+            continue;
+        }
+        let _ = ws.support(p.offset(0, -1, 0), "route");
+
+        if i == n - 1 {
+            ws.force(p, rblocks::DUST);
+            ws.set_label(p, label);
+            break;
+        }
+
+        let nx = path[i + 1];
+        let dx_in = p.x - pr.x;
+        let dz_in = p.z - pr.z;
+        let dx_out = nx.x - p.x;
+        let dz_out = nx.z - p.z;
+        let straight = is_straight_flat(path, i);
+        let corner = is_corner_flat(path, i);
+        let step_up_ahead = pr.y == p.y && nx.y == p.y + 1 && (dx_in, dz_in) == (dx_out, dz_out);
+        let step_down_ahead = pr.y == p.y && nx.y == p.y - 1 && (dx_in, dz_in) == (dx_out, dz_out);
+        let in_facing = rblocks::facing_name(-dx_in, -dz_in);
+        let sup_ok = ws.sturdy_up_at(p.offset(0, -1, 0));
+
+        let place_comp = |ws: &mut Workspace| -> bool {
+            if let Some(f) = in_facing {
+                if sup_ok {
+                    ws.force(p, &rblocks::comparator(f, "compare"));
+                    return true;
+                }
+            }
+            false
+        };
+
+        let place_block = |ws: &mut Workspace, owners: &mut HashMap<RPos, usize>| {
+            ws.force(p, route_blk);
+            owners.entry(p).or_insert(lane);
+        };
+
+        let place_dust = |ws: &mut Workspace| {
+            ws.force(p, rblocks::DUST);
+            ws.set_label(p, label);
+        };
+
+        match prev_kind {
+            AnalogPrev::Dust | AnalogPrev::WeakBlock => {
+                if (straight || step_up_ahead) && place_comp(ws) {
+                    prev_kind = if step_up_ahead {
+                        // Comparator front strong-powers nx's support block directly below nx.
+                        AnalogPrev::StrongBlock
+                    } else {
+                        AnalogPrev::Comp
+                    };
+                } else if step_down_ahead {
+                    let above_nx = RPos::new(nx.x, p.y, nx.z);
+                    if !base_cells.contains_key(&above_nx)
+                        && ws.get(above_nx).is_none()
+                        && place_comp(ws)
+                    {
+                        ws.force(above_nx, route_blk);
+                        owners.entry(above_nx).or_insert(lane);
+                        prev_kind = AnalogPrev::StrongBlock;
+                    } else {
+                        place_dust(ws);
+                        prev_kind = AnalogPrev::Dust;
+                    }
+                } else {
+                    place_dust(ws);
+                    prev_kind = AnalogPrev::Dust;
+                }
+            }
+            AnalogPrev::Comp => {
+                if corner || i == n - 2 {
+                    // Previous comparator strong-powers corner or pre-dst block `p`
+                    // to exact S so the next cell / `dst` dust reads exact S with 0 loss!
+                    place_block(ws, owners);
+                    prev_kind = AnalogPrev::StrongBlock;
+                } else if straight {
+                    let next_is_corner = is_corner_flat(path, i + 1);
+                    let next_changes_y = i + 2 < n && path[i + 2].y != p.y;
+                    let can_stride = i + 2 < n
+                        && is_straight_flat(path, i + 1)
+                        && is_straight_flat(path, i + 2)
+                        && !base_cells.contains_key(&path[i + 1])
+                        && !base_cells.contains_key(&path[i + 2]);
+                    if next_is_corner || next_changes_y {
+                        // Drive directly with comparator so the corner/step gets a strong block.
+                        if place_comp(ws) {
+                            prev_kind = AnalogPrev::Comp;
+                        } else {
+                            place_dust(ws);
+                            prev_kind = AnalogPrev::Dust;
+                        }
+                    } else if can_stride {
+                        // Fast 3-block zero-loss stride: [C][D][B][C] (1 rt / 3 blocks).
+                        place_dust(ws);
+                        prev_kind = AnalogPrev::StrideDust;
+                    } else {
+                        place_dust(ws);
+                        prev_kind = AnalogPrev::Dust;
+                    }
+                } else if step_up_ahead && place_comp(ws) {
+                    prev_kind = AnalogPrev::StrongBlock;
+                } else if step_down_ahead {
+                    let above_nx = RPos::new(nx.x, p.y, nx.z);
+                    if !base_cells.contains_key(&above_nx)
+                        && ws.get(above_nx).is_none()
+                        && place_comp(ws)
+                    {
+                        ws.force(above_nx, route_blk);
+                        owners.entry(above_nx).or_insert(lane);
+                        prev_kind = AnalogPrev::StrongBlock;
+                    } else {
+                        place_dust(ws);
+                        prev_kind = AnalogPrev::Dust;
+                    }
+                } else {
+                    place_dust(ws);
+                    prev_kind = AnalogPrev::Dust;
+                }
+            }
+            AnalogPrev::StrideDust => {
+                // Weak-powered conductor block between dust and next comparator.
+                place_block(ws, owners);
+                prev_kind = AnalogPrev::WeakBlock;
+            }
+            AnalogPrev::StrongBlock => {
+                if pr.y != p.y {
+                    // Dust on top of or directly beneath the strong-powered step block.
+                    place_dust(ws);
+                    prev_kind = AnalogPrev::Dust;
+                } else if straight && place_comp(ws) {
+                    prev_kind = AnalogPrev::Comp;
+                } else {
+                    place_dust(ws);
+                    prev_kind = AnalogPrev::Dust;
+                }
+            }
+        }
+    }
+}
+
+/// Equalize an analog comparator lane's delay by `+deficit` redstone ticks
+/// without losing any signal strength:
+/// 1. Replace `[D][B][C]` weak blocks with comparators (`+1 rt`, zero SS loss).
+/// 2. Replace `[C][D][C]` dust spacers with comparators (`+1 rt`, zero SS loss).
+fn equalize_analog_lane(
+    ws: &mut Workspace,
+    base_cells: &BTreeMap<RPos, String>,
+    path: &[RPos],
+    deficit: &mut u32,
+) -> u32 {
+    let mut added = 0u32;
+    if *deficit == 0 || path.len() < 4 {
+        return 0;
+    }
+    // Pass 1: convert straight weak blocks `[D at i-1][B at i][C at i+1]` -> `[D][C][C]`.
+    for i in 1..(path.len() - 1) {
+        if *deficit == 0 {
+            break;
+        }
+        let p = path[i];
+        if base_cells.contains_key(&p) || !is_straight_flat(path, i) {
+            continue;
+        }
+        let is_solid_blk = ws.get(p).is_some_and(is_route_support_block);
+        let prev_dust = ws.get(path[i - 1]).is_some_and(rblocks::is_dust);
+        let next_comp = ws.get(path[i + 1]).is_some_and(rblocks::is_comparator);
+        if is_solid_blk && prev_dust && next_comp && ws.sturdy_up_at(p.offset(0, -1, 0)) {
+            if let Some(f) = rblocks::facing_name(path[i - 1].x - p.x, path[i - 1].z - p.z) {
+                ws.force(p, &rblocks::comparator(f, "compare"));
+                *deficit -= 1;
+                added += 1;
+            }
+        }
+    }
+    // Pass 2: convert straight dust spacers `[C at i-1][D at i][C at i+1]` -> `[C][C][C]`.
+    for i in 1..(path.len() - 1) {
+        if *deficit == 0 {
+            break;
+        }
+        let p = path[i];
+        if base_cells.contains_key(&p) || !is_straight_flat(path, i) {
+            continue;
+        }
+        let is_dust_cell = ws.get(p).is_some_and(rblocks::is_dust);
+        let prev_comp = ws.get(path[i - 1]).is_some_and(rblocks::is_comparator);
+        let next_comp = ws.get(path[i + 1]).is_some_and(rblocks::is_comparator);
+        if is_dust_cell && prev_comp && next_comp && ws.sturdy_up_at(p.offset(0, -1, 0)) {
+            if let Some(f) = rblocks::facing_name(path[i - 1].x - p.x, path[i - 1].z - p.z) {
+                ws.force(p, &rblocks::comparator(f, "compare"));
+                *deficit -= 1;
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
 fn stitch_path(full: &mut Vec<RPos>, leg: &[RPos]) {
     if leg.is_empty() {
         return;
@@ -3046,6 +3514,8 @@ pub fn route_net(
     let support_spec = parse_support_block(&opts)?;
     let support_label = support_spec.label();
     let paint_floor = parse_paint_floor(&opts, &support_spec);
+    let analog = parse_analog_mode(&opts);
+    let bridge = parse_bridge_mode(&opts);
     let raw_waypoints = parse_waypoints(&opts)?;
     let grid = decode_nbg1(obstacles_grid)?;
     let mut ws = workspace_from_grid(&grid);
@@ -3073,7 +3543,7 @@ pub fn route_net(
     };
     let friendly = [net_label.to_string()];
 
-    if let Err(preflight_err) = seed_pin_labels_and_check_spacing(
+    if let Err((preflight_err, failed_pins)) = seed_pin_labels_and_check_spacing(
         &mut ws,
         &base_cells,
         &[src_pos],
@@ -3090,8 +3560,11 @@ pub fn route_net(
                 "label": net_label,
                 "supportBlock": support_label,
                 "paintFloor": paint_floor,
+                "analog": analog,
+                "bridge": bridge,
                 "waypointsUsed": waypoints.len(),
                 "error": preflight_err,
+                "failedPins": failed_pins_json(&failed_pins),
                 "blocksPlaced": 0,
                 "wireLength": 0,
                 "repeaters": 0,
@@ -3105,7 +3578,7 @@ pub fn route_net(
     }
 
     let mut full_path: Vec<RPos> = Vec::new();
-    let mut route_err: Option<RouteError> = None;
+    let mut route_err: Option<(RouteError, RPos, RPos)> = None;
     for pair in anchors.windows(2) {
         let (leg_src, leg_dst) = (pair[0], pair[1]);
         if leg_src == leg_dst {
@@ -3115,7 +3588,7 @@ pub fn route_net(
         match router.route(&mut ws, leg_src, leg_dst, net_label, &friendly) {
             Ok(res) => stitch_path(&mut full_path, &res.path),
             Err(err) => {
-                route_err = Some(err);
+                route_err = Some((err, leg_src, leg_dst));
                 break;
             }
         }
@@ -3123,8 +3596,12 @@ pub fn route_net(
 
     match route_err {
         None => {
-            ensure_path_signal_continuity(&mut ws, &base_cells, &full_path);
             let mut owners = HashMap::new();
+            if analog {
+                emit_analog_lane(&mut ws, &base_cells, &full_path, net_label, 0, &mut owners);
+            } else {
+                ensure_path_signal_continuity(&mut ws, &base_cells, &full_path);
+            }
             record_path_support_ownership(
                 &ws,
                 &base_cells,
@@ -3144,18 +3621,23 @@ pub fn route_net(
                 "label": net_label,
                 "supportBlock": support_label,
                 "paintFloor": paint_floor,
+                "analog": analog,
+                "bridge": bridge,
                 "waypointsUsed": waypoints.len(),
                 "blocksPlaced": blocks_placed,
                 "wireLength": full_path.len(),
                 "repeaters": repeaters,
                 "delayTicks": delay_rt,
+                "failedPins": [],
                 "drcViolations": vs_json,
                 "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
             })
             .to_string();
             encode_nbg1(&delta)
         }
-        Some(err) => {
+        Some((err, l_src, l_dst)) => {
+            let mut failed_pins = Vec::new();
+            push_route_error_pins(&err, 0, l_src, l_dst, &mut failed_pins);
             let delta = Nbg1Grid {
                 origin: [0, 0, 0],
                 size: [0, 0, 0],
@@ -3166,8 +3648,11 @@ pub fn route_net(
                     "label": net_label,
                     "supportBlock": support_label,
                     "paintFloor": paint_floor,
+                    "analog": analog,
+                    "bridge": bridge,
                     "waypointsUsed": waypoints.len(),
                     "error": format!("{err}"),
+                    "failedPins": failed_pins_json(&failed_pins),
                     "blocksPlaced": 0,
                     "wireLength": 0,
                     "repeaters": 0,
@@ -3203,6 +3688,8 @@ pub fn route_bus(
         .or_else(|| opts.get("anti_twist"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let analog = parse_analog_mode(&opts);
+    let bridge = parse_bridge_mode(&opts);
     let prefix = opts
         .get("prefix")
         .and_then(Value::as_str)
@@ -3241,7 +3728,7 @@ pub fn route_bus(
     }
 
     // Instant pre-flight spacing & existing-wire short check before A*.
-    if let Err(preflight_err) = seed_pin_labels_and_check_spacing(
+    if let Err((preflight_err, failed_pins)) = seed_pin_labels_and_check_spacing(
         &mut ws,
         &base_cells,
         &src_positions,
@@ -3259,6 +3746,8 @@ pub fn route_bus(
                 "failedBits": bits,
                 "supportBlock": support_label,
                 "paintFloor": paint_floor,
+                "analog": analog,
+                "bridge": bridge,
                 "twisted": twisted,
                 "untwisted": untwisted,
                 "waypointsUsed": raw_waypoints.len(),
@@ -3268,6 +3757,7 @@ pub fn route_bus(
                 "skewRt": 0,
                 "equalized": false,
                 "error": preflight_err,
+                "failedPins": failed_pins_json(&failed_pins),
                 "lanes": [],
                 "drcViolations": [],
                 "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
@@ -3296,6 +3786,7 @@ pub fn route_bus(
     let mut lane_paths: Vec<Vec<RPos>> = vec![Vec::new(); bits];
     let mut lane_ok: Vec<bool> = vec![true; bits];
     let mut lane_errors: Vec<Option<String>> = vec![None; bits];
+    let mut failed_pins: Vec<FailedPin> = Vec::new();
     let mut support_owners: HashMap<RPos, usize> = HashMap::new();
 
     for pair in anchors.windows(2) {
@@ -3358,6 +3849,7 @@ pub fn route_bus(
                             leg_routed.push((i, res.path));
                         }
                         Err(e) => {
+                            push_route_error_pins(&e, i, net.src, net.dsts[0], &mut failed_pins);
                             lane_ok[i] = false;
                             lane_errors[i] = Some(format!("{e} (after {batch_msg})"));
                         }
@@ -3368,10 +3860,22 @@ pub fn route_bus(
         assign_unclaimed_leg_supports(&ws, &base_cells, &leg_routed, &mut support_owners);
     }
 
-    // Post-stitch signal continuity guarantee across multi-waypoint seams.
+    // Post-stitch emission: analog zero-loss comparator conversion OR digital
+    // multi-waypoint signal-strength continuity audit.
     for i in 0..bits {
         if lane_ok[i] && !lane_paths[i].is_empty() {
-            ensure_path_signal_continuity(&mut ws, &base_cells, &lane_paths[i]);
+            if analog {
+                emit_analog_lane(
+                    &mut ws,
+                    &base_cells,
+                    &lane_paths[i],
+                    &labels[i],
+                    i,
+                    &mut support_owners,
+                );
+            } else {
+                ensure_path_signal_continuity(&mut ws, &base_cells, &lane_paths[i]);
+            }
         }
     }
 
@@ -3434,6 +3938,15 @@ pub fn route_bus(
                 continue;
             }
             let mut deficit = max_delay_target - s.delay_rt;
+            if analog {
+                let added = equalize_analog_lane(&mut ws, &base_cells, &lane_paths[s.bit], &mut deficit);
+                if added > 0 {
+                    s.delay_rt += added;
+                    s.repeaters += added as usize;
+                    equalized = true;
+                }
+                continue;
+            }
             // Phase 1: bump existing tunable repeaters.
             while deficit > 0 && !s.tunable.is_empty() {
                 let mut progressed = false;
@@ -3543,6 +4056,8 @@ pub fn route_bus(
         "failedBits": failed_bits,
         "supportBlock": support_label,
         "paintFloor": paint_floor,
+        "analog": analog,
+        "bridge": bridge,
         "twisted": twisted,
         "untwisted": untwisted,
         "waypointsUsed": raw_waypoints.len(),
@@ -3551,6 +4066,7 @@ pub fn route_bus(
         "maxDelayRt": max_delay_rt,
         "skewRt": skew_rt,
         "equalized": equalized,
+        "failedPins": failed_pins_json(&failed_pins),
         "lanes": lanes_json,
         "drcViolations": vs_json,
         "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,

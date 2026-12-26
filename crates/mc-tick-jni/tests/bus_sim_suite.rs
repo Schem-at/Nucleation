@@ -108,6 +108,11 @@ fn extra_states() -> Vec<String> {
         for p in ["true", "false"] {
             out.push(format!("minecraft:lever[face=floor,facing={d},powered={p}]"));
             out.push(format!("minecraft:redstone_wall_torch[facing={d},lit={p}]"));
+            for mode in ["compare", "subtract"] {
+                out.push(format!(
+                    "minecraft:comparator[facing={d},mode={mode},powered={p}]"
+                ));
+            }
         }
         for dl in 1..=4 {
             for lk in ["true", "false"] {
@@ -828,4 +833,327 @@ fn sim_11_congested_narrow_corridor_and_pitch1_diagnostic() {
         r#"{"equalize":true,"margin":8,"refresh":13}"#,
         true,
     );
+}
+
+#[test]
+fn sim_12_16bit_lbend_and_32bit_parallel_bus() {
+    // 16-bit L-bend with 1 waypoint & wool lane coloring (0-tick skew across all 16 bits!).
+    let srcs16: Vec<_> = (0..16).map(|i| (0, 1, i * 2)).collect();
+    let dsts16: Vec<_> = (0..16).map(|i| (50 - i * 2, 1, 46)).collect();
+    run_bus_scenario(
+        "16bit_L_bend_wool",
+        BlockMap::new(),
+        &srcs16,
+        &dsts16,
+        (-1, 0, 0),
+        r#"{"waypoints":[[35,1,15]],"equalize":true,"margin":8,"refresh":13,"supportBlock":"wool"}"#,
+        true,
+    );
+
+    // 32-bit parallel bus (all 32 bits verified in mc-tick: 0 crosstalk, 0 skew, 0 DRC!).
+    let srcs32: Vec<_> = (0..32).map(|i| (0, 1, i * 2)).collect();
+    let dsts32: Vec<_> = (0..32).map(|i| (22, 1, i * 2)).collect();
+    run_bus_scenario(
+        "32bit_parallel_bus",
+        BlockMap::new(),
+        &srcs32,
+        &dsts32,
+        (-1, 0, 0),
+        r#"{"equalize":true,"margin":6,"refresh":13,"supportBlock":"concrete"}"#,
+        true,
+    );
+}
+
+#[test]
+fn sim_13_two_orthogonal_8bit_buses_crossing_3d() {
+    // Bus A (8-bit eastbound at y=1, z=0..14) + Bus B (8-bit southbound crossing ALL 8 lanes
+    // of Bus A via 3D over/under bridges!) -> verify all 16 bits in mc-tick with 0 crosstalk & 0 skew!
+    let mut world = BlockMap::new();
+    let srcs_a: Vec<_> = (0..8).map(|i| (0, 1, i * 2)).collect();
+    let dsts_a: Vec<_> = (0..8).map(|i| (28, 1, i * 2)).collect();
+    let levers_a: Vec<_> = srcs_a
+        .iter()
+        .map(|&s| add_lever_driver(&mut world, s, (-1, 0, 0)))
+        .collect();
+
+    let srcs_b: Vec<_> = (0..8).map(|j| (6 + j * 2, 1, -10)).collect();
+    let dsts_b: Vec<_> = (0..8).map(|j| (6 + j * 2, 1, 24)).collect();
+    let levers_b: Vec<_> = srcs_b
+        .iter()
+        .map(|&s| add_lever_driver(&mut world, s, (0, 0, -1)))
+        .collect();
+
+    // Route Bus A first into the shared world.
+    let obs_a = encode_world(&world);
+    let t_a = Instant::now();
+    let out_a = route_bus(
+        &obs_a,
+        &flatten(&srcs_a),
+        &flatten(&dsts_a),
+        r#"{"equalize":true,"margin":8,"refresh":13,"prefix":"busA","supportBlock":"wool"}"#,
+    )
+    .unwrap();
+    let ms_a = t_a.elapsed().as_secs_f64() * 1000.0;
+    let delta_a = decode_nbg1(&out_a).unwrap();
+    let meta_a: Value = serde_json::from_str(&delta_a.meta_json).unwrap();
+    assert_eq!(meta_a["routedBits"], 8, "Bus A failed: {meta_a}");
+    assert!(meta_a["drcViolations"].as_array().unwrap().is_empty(), "{meta_a}");
+    apply_delta(&mut world, &delta_a);
+
+    // Route Bus B directly across live Bus A (must automatically bridge over/under Bus A!).
+    let obs_b = encode_world(&world);
+    let t_b = Instant::now();
+    let out_b = route_bus(
+        &obs_b,
+        &flatten(&srcs_b),
+        &flatten(&dsts_b),
+        r#"{"equalize":true,"margin":8,"refresh":13,"prefix":"busB","supportBlock":"concrete"}"#,
+    )
+    .unwrap();
+    let ms_b = t_b.elapsed().as_secs_f64() * 1000.0;
+    let delta_b = decode_nbg1(&out_b).unwrap();
+    let meta_b: Value = serde_json::from_str(&delta_b.meta_json).unwrap();
+    assert_eq!(meta_b["routedBits"], 8, "Bus B failed: {meta_b}");
+    assert!(meta_b["drcViolations"].as_array().unwrap().is_empty(), "{meta_b}");
+    apply_delta(&mut world, &delta_b);
+
+    let merged_drc: Value = serde_json::from_str(&run_drc(&encode_world(&world)).unwrap()).unwrap();
+    assert_eq!(merged_drc["count"], 0, "merged DRC={merged_drc}");
+
+    // Verify ALL 16 bits simultaneously in mc-tick (0 crosstalk between Bus A & Bus B!).
+    let mut all_levers = levers_a.clone();
+    all_levers.extend_from_slice(&levers_b);
+    let mut all_dsts = dsts_a.clone();
+    all_dsts.extend_from_slice(&dsts_b);
+    let delays_all = verify_bus_in_mc_tick(
+        "2x8bit_orthogonal_3d_crossing",
+        &world,
+        &all_levers,
+        &all_dsts,
+        false, // verify 0 skew per bus separately below
+    );
+    let delays_a = &delays_all[0..8];
+    let delays_b = &delays_all[8..16];
+    assert!(
+        delays_a.iter().all(|&d| d == delays_a[0]),
+        "Bus A skew mismatch: {delays_a:?}"
+    );
+    assert!(
+        delays_b.iter().all(|&d| d == delays_b[0]),
+        "Bus B skew mismatch: {delays_b:?}"
+    );
+    eprintln!(
+        "[PASS] {:<36} | 16b | A={ms_a:>5.2}ms B={ms_b:>5.2}ms | A_gt={delays_a:?} B_gt={delays_b:?}",
+        "2x8bit_orthogonal_3d_crossing"
+    );
+}
+
+#[test]
+fn sim_14_multi_elevation_stair_stepped_waypoints() {
+    // 4-bit bus stepping through 3 waypoints at distinct elevations:
+    // S(y=1) -> W0(10, 5, 3) -> W1(20, 9, 3) -> W2(30, 4, 3) -> D(40, 4, 0..6)
+    let srcs: Vec<_> = (0..4).map(|i| (0, 1, i * 2)).collect();
+    let dsts: Vec<_> = (0..4).map(|i| (40, 4, i * 2)).collect();
+    run_bus_scenario(
+        "4bit_multi_elev_waypoints",
+        BlockMap::new(),
+        &srcs,
+        &dsts,
+        (-1, 0, 0),
+        r#"{"waypoints":[[10,5,3],[20,9,3],[30,4,3]],"equalize":true,"margin":8,"refresh":13,"supportBlock":"wool"}"#,
+        true,
+    );
+}
+
+/// Add an exact-signal-strength analog source driver feeding `src` at strength `ss` (`1..=15`)
+/// using a vanilla dust attenuation line of length `15 - ss` driven by a lever.
+fn add_analog_source_driver(
+    world: &mut BlockMap,
+    src: (i32, i32, i32),
+    ss: i32,
+) -> (i32, i32, i32) {
+    assert!((1..=15).contains(&ss));
+    let att = 15 - ss;
+    // Place dust attenuation tail west of `src`: x = src.0 - att .. src.0 - 1
+    for k in 1..=att {
+        let p = (src.0 - k, src.1, src.2);
+        world.insert((p.0, p.1 - 1, p.2), STONE.to_string());
+        world.insert(p, DUST.to_string());
+    }
+    // Strong-powered lever block immediately west of the tail -> drives `src.0 - att` at 15,
+    // which decays linearly to exact `ss` at `src`!
+    let base = (src.0 - att - 1, src.1, src.2);
+    let lever = (base.0, base.1 + 1, base.2);
+    world.insert(base, STONE.to_string());
+    world.insert(lever, LEVER_OFF.to_string());
+    lever
+}
+
+fn verify_analog_bus_in_mc_tick(
+    name: &str,
+    srcs: &[(i32, i32, i32)],
+    dsts: &[(i32, i32, i32)],
+    strengths: &[i32],
+    opts_json: &str,
+    expect_zero_skew: bool,
+) {
+    let bits = srcs.len();
+    let mut world = BlockMap::new();
+    let levers: Vec<_> = (0..bits)
+        .map(|i| add_analog_source_driver(&mut world, srcs[i], strengths[i]))
+        .collect();
+    let obs = encode_world(&world);
+    let t0 = Instant::now();
+    let out = route_bus(&obs, &flatten(srcs), &flatten(dsts), opts_json).unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let delta = decode_nbg1(&out).unwrap();
+    let meta: Value = serde_json::from_str(&delta.meta_json).unwrap();
+    assert_eq!(meta["analog"], true, "[{name}] expected analog=true: {meta}");
+    assert_eq!(
+        meta["routedBits"].as_u64(),
+        Some(bits as u64),
+        "[{name}] analog route failed: {meta}"
+    );
+    assert!(
+        meta["drcViolations"].as_array().unwrap().is_empty(),
+        "[{name}] DRC violations: {meta}"
+    );
+    apply_delta(&mut world, &delta);
+    let merged_drc: Value = serde_json::from_str(&run_drc(&encode_world(&world)).unwrap()).unwrap();
+    assert_eq!(merged_drc["count"], 0, "[{name}] merged DRC={merged_drc}");
+
+    let mut sim = Sim::from_world(&world);
+    // Verify idle = 0 on all outputs.
+    for (i, &d) in dsts.iter().enumerate() {
+        assert_eq!(sim.power(d), 0, "[{name}] bit {i} idle power != 0");
+    }
+
+    // Walking-ones: verify EXACT integer signal strength preservation AND tick delay!
+    let mut delays_gt = Vec::with_capacity(bits);
+    for i in 0..bits {
+        sim.use_block(levers[i]);
+        let mut arrived = None;
+        for gt in 1..=200u32 {
+            sim.step_one();
+            if arrived.is_none() && sim.power(dsts[i]) > 0 {
+                arrived = Some(gt);
+            }
+            for j in 0..bits {
+                if j != i {
+                    assert_eq!(
+                        sim.power(dsts[j]),
+                        0,
+                        "[{name}] ANALOG CROSSTALK at gt={gt}: driving bit {i} (SS={}) lit bit {j} (power={})",
+                        strengths[i],
+                        sim.power(dsts[j])
+                    );
+                }
+            }
+            if sim.sim.is_quiescent() && arrived.is_some() {
+                break;
+            }
+        }
+        let d_gt = arrived.unwrap_or_else(|| {
+            panic!("[{name}] ANALOG OPEN: bit {i} (SS={}) never reached dst {:?}", strengths[i], dsts[i])
+        });
+        assert_eq!(
+            sim.power(dsts[i]),
+            strengths[i],
+            "[{name}] ANALOG SS LOSS on bit {i}: want SS={}, got power={} at {:?} (src power={})",
+            strengths[i],
+            sim.power(dsts[i]),
+            dsts[i],
+            sim.power(srcs[i])
+        );
+        delays_gt.push(d_gt);
+
+        sim.use_block(levers[i]);
+        assert!(sim.settle(400), "[{name}] bit {i} OFF settle timed out");
+        assert_eq!(sim.power(dsts[i]), 0, "[{name}] bit {i} stuck high");
+    }
+
+    // Simultaneous all-ON: verify all 4 distinct strengths arrive simultaneously without interference!
+    for &lv in &levers {
+        sim.use_block(lv);
+    }
+    assert!(sim.settle(600), "[{name}] all-ON settle timed out");
+    for i in 0..bits {
+        assert_eq!(
+            sim.power(dsts[i]),
+            strengths[i],
+            "[{name}] simultaneous all-ON bit {i}: want SS={}, got {}",
+            strengths[i],
+            sim.power(dsts[i])
+        );
+    }
+
+    if expect_zero_skew && bits > 1 {
+        let mn = *delays_gt.iter().min().unwrap();
+        let mx = *delays_gt.iter().max().unwrap();
+        assert_eq!(
+            mn, mx,
+            "[{name}] ANALOG SKEW MISMATCH: delays_gt={delays_gt:?}"
+        );
+    }
+    eprintln!(
+        "[PASS] {name:<36} | {:>2}b | {:>6.2}ms | blks={:>4} | SS={strengths:?} | delays_gt={delays_gt:?}",
+        bits,
+        elapsed_ms,
+        delta.blocks.len()
+    );
+}
+
+#[test]
+fn sim_15_analog_comparator_signal_strength_preservation() {
+    // 4-bit straight analog bus preserving exact SS = [1, 5, 10, 15] across 18 blocks!
+    let srcs = [(0, 1, 0), (0, 1, 2), (0, 1, 4), (0, 1, 6)];
+    let dsts = [(18, 1, 0), (18, 1, 2), (18, 1, 4), (18, 1, 6)];
+    verify_analog_bus_in_mc_tick(
+        "4bit_analog_straight_ss",
+        &srcs,
+        &dsts,
+        &[1, 5, 10, 15],
+        r#"{"analog":true,"equalize":true,"margin":6,"supportBlock":"wool"}"#,
+        true,
+    );
+
+    // 4-bit L-bend analog bus preserving exact SS = [1, 6, 11, 15] around 90° corners with 0 skew!
+    let l_srcs = [(0, 1, 0), (0, 1, 2), (0, 1, 4), (0, 1, 6)];
+    let l_dsts = [(18, 1, 16), (16, 1, 16), (14, 1, 16), (12, 1, 16)];
+    verify_analog_bus_in_mc_tick(
+        "4bit_analog_L_bend_zero_skew",
+        &l_srcs,
+        &l_dsts,
+        &[1, 6, 11, 15],
+        r#"{"waypoints":[[15,1,3]],"analog":true,"equalize":true,"margin":8,"supportBlock":"concrete"}"#,
+        true,
+    );
+}
+
+#[test]
+fn sim_16_structured_failed_pins_diagnostics() {
+    // 1. Bottom slab dst -> failedPins reports exact D0 coordinate & reason.
+    let mut world = BlockMap::new();
+    world.insert((12, 4, 0), BOTTOM_SLAB.to_string());
+    let out = route_net(&encode_world(&world), &[0, 5, 0], &[12, 5, 0], "bad", r#"{"margin":6}"#).unwrap();
+    let meta: Value = serde_json::from_str(&decode_nbg1(&out).unwrap().meta_json).unwrap();
+    let fps = meta["failedPins"].as_array().expect("failedPins array");
+    assert_eq!(fps.len(), 1, "meta={meta}");
+    assert_eq!(fps[0]["pos"], serde_json::json!([12, 5, 0]), "meta={meta}");
+    assert_eq!(fps[0]["role"], "dst", "meta={meta}");
+    assert!(fps[0]["reason"].as_str().unwrap().contains("slab"));
+
+    // 2. Pitch-1 adjacent pins -> failedPins reports both S0 and S1 coordinates.
+    let out2 = route_bus(
+        &encode_world(&BlockMap::new()),
+        &[0, 1, 0, 0, 1, 1],
+        &[10, 1, 0, 10, 1, 1],
+        r#"{"margin":6}"#,
+    )
+    .unwrap();
+    let meta2: Value = serde_json::from_str(&decode_nbg1(&out2).unwrap().meta_json).unwrap();
+    let fps2 = meta2["failedPins"].as_array().expect("failedPins array");
+    assert_eq!(fps2.len(), 2, "meta2={meta2}");
+    assert_eq!(fps2[0]["pos"], serde_json::json!([0, 1, 0]));
+    assert_eq!(fps2[1]["pos"], serde_json::json!([0, 1, 1]));
 }
