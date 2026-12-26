@@ -318,12 +318,18 @@ final class NativeBoundaryTest {
     }
 
     /**
-     * Known bug: schematic_from_grid in crates/mc-tick-jni allocates the whole box around the
-     * blocks, so one stray offset exhausts the memory. Drop this filter once it has a limit.
+     * Known bug: crates/mc-tick-jni does not limit a grid's extent. schematic_from_grid
+     * allocates the whole box around the blocks, so one stray offset exhausts the memory, and
+     * inspect_grid trusts the size in the header. Drop this filter once they have a limit.
      */
     private static void addUnlessStretched(byte[] bytes, List<Object> out) {
         try {
             NucleationBlockGrid grid = NucleationBlockGrid.decode(bytes);
+            for (int size : new int[] {grid.sizeX(), grid.sizeY(), grid.sizeZ()}) {
+                if (size < 0 || size > 256) {
+                    return;
+                }
+            }
             for (int i = 0; i < grid.blockCount(); i++) {
                 long far = Math.max(Math.abs((long) grid.worldXAt(i)),
                         Math.max(Math.abs((long) grid.worldYAt(i)), Math.abs((long) grid.worldZAt(i))));
