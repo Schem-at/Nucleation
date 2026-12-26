@@ -1501,8 +1501,19 @@ impl Simulation {
     /// Remove any pending scheduled block ticks whose position matches `pred`
     /// (used by hybrid static/dynamic engines so `Simulation` never double-ticks
     /// gates owned by a compiled static JIT partition).
-    pub fn cancel_pending_ticks_matching(&mut self, pred: impl FnMut(Pos) -> bool) {
-        let _ = self.ticks.extract_matching(pred);
+    ///
+    /// Only looks at ticks queued since the call that returned `since`; pass 0
+    /// the first time. Returns the mark to pass next time.
+    pub fn cancel_pending_ticks_matching(
+        &mut self,
+        since: u64,
+        pred: impl FnMut(Pos) -> bool,
+    ) -> u64 {
+        let now = self.ticks.sequence();
+        if now != since {
+            self.ticks.extract_matching_since(since, pred);
+        }
+        now
     }
 
     /// Give every non-air block a chance to react, as placing a build does.

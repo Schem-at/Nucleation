@@ -341,7 +341,6 @@ impl PartialEq for TickQueue {
 impl Eq for TickQueue {}
 
 impl TickQueue {
-    #[cfg(feature = "live-wire-plans")]
     pub(crate) fn sequence(&self) -> u64 {
         self.next_sequence
     }
@@ -711,10 +710,22 @@ impl TickQueue {
     }
 
     /// Remove and return all pending ticks matching `pred`, preserving order.
+    #[cfg(feature = "live-wire-plans")]
     pub(crate) fn extract_matching(
         &mut self,
+        pred: impl FnMut(Pos) -> bool,
+    ) -> Vec<ScheduledTick> {
+        self.extract_matching_since(0, pred)
+    }
+
+    /// [`extract_matching`](Self::extract_matching), leaving alone everything
+    /// queued before [`sequence`](Self::sequence) reached `since`.
+    pub(crate) fn extract_matching_since(
+        &mut self,
+        since: u64,
         mut pred: impl FnMut(Pos) -> bool,
     ) -> Vec<ScheduledTick> {
+        let mut hit = |e: &ScheduledTick| e.sequence >= since && pred(e.pos);
         let mut extracted = Vec::new();
         if self.pending_set.is_empty() {
             return extracted;
@@ -726,18 +737,25 @@ impl TickQueue {
             let list = &mut self.ring[slot].1;
             let handles = &mut self.ring_handles[slot];
             let has_handles = handles.len() == list.len();
-            let mut i = 0;
-            while i < list.len() {
-                if pred(list[i].pos) {
-                    let entry = list.remove(i);
-                    if has_handles {
-                        handles.remove(i);
-                    }
+            let mut kept = 0;
+            for i in 0..list.len() {
+                let entry = list[i];
+                if hit(&entry) {
                     self.pending_set.remove(entry.pos);
                     extracted.push(entry);
-                } else {
-                    i += 1;
+                    continue;
                 }
+                if kept != i {
+                    list[kept] = entry;
+                    if has_handles {
+                        handles[kept] = handles[i];
+                    }
+                }
+                kept += 1;
+            }
+            list.truncate(kept);
+            if has_handles {
+                handles.truncate(kept);
             }
             if list.is_empty() {
                 handles.clear();
@@ -745,25 +763,18 @@ impl TickQueue {
             }
         }
         if !self.overflow.is_empty() {
-            let mut empty_keys = Vec::new();
-            for (&k, list) in &mut self.overflow {
-                let mut i = 0;
-                while i < list.len() {
-                    if pred(list[i].pos) {
-                        let entry = list.remove(i);
-                        self.pending_set.remove(entry.pos);
-                        extracted.push(entry);
-                    } else {
-                        i += 1;
+            let pending_set = &mut self.pending_set;
+            self.overflow.retain(|_, list| {
+                list.retain(|entry| {
+                    let hit = hit(entry);
+                    if hit {
+                        pending_set.remove(entry.pos);
+                        extracted.push(*entry);
                     }
-                }
-                if list.is_empty() {
-                    empty_keys.push(k);
-                }
-            }
-            for k in empty_keys {
-                self.overflow.remove(&k);
-            }
+                    !hit
+                });
+                !list.is_empty()
+            });
         }
         if extracted.len() > 1 {
             extracted.sort_unstable_by_key(|e| (e.target, e.priority, e.sequence));
@@ -1161,6 +1172,34 @@ mod tests {
             block: crate::state::StateId::AIR,
         });
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn extracting_takes_only_newer_matches_and_keeps_the_rest_in_order() {
+        let mut queue = TickQueue::new();
+        // Delay 1 lands in the ring, delay 500 in the overflow map.
+        for x in 0..20 {
+            queue.schedule(pos(x), 0, if x % 2 == 0 { 1 } else { 500 }, TickPriority::Normal);
+        }
+        let since = queue.sequence();
+        for x in 20..40 {
+            queue.schedule(pos(x), 0, if x % 2 == 0 { 1 } else { 500 }, TickPriority::Normal);
+        }
+        let xs = |ticks: &[ScheduledTick]| ticks.iter().map(|t| t.pos.x).collect::<Vec<_>>();
+        let gone = queue.extract_matching_since(since, |p| p.x % 4 < 2);
+        assert_eq!(xs(&gone), [20, 24, 28, 32, 36, 21, 25, 29, 33, 37]);
+        assert_eq!(queue.len(), 30);
+        // A cell whose tick was taken can be queued again; one still queued cannot.
+        queue.schedule(pos(20), 0, 1, TickPriority::Normal);
+        queue.schedule(pos(22), 0, 1, TickPriority::Normal);
+        assert_eq!(
+            xs(&queue.drain_due(1)),
+            [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 22, 26, 30, 34, 38, 20]
+        );
+        assert_eq!(
+            xs(&queue.drain_due(500)),
+            [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23, 27, 31, 35, 39]
+        );
     }
 
     #[test]

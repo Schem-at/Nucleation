@@ -344,6 +344,8 @@ pub struct HybridTickGraph {
     wire_power_scratch: Vec<u8>,
     /// Last observed `sim.world().state_gen()` for O(1) idle skip.
     last_state_gen: u64,
+    /// How far `sim`'s block-tick queue has been cleared of static gates.
+    swept_ticks: u64,
     last_bounds_min: Pos,
     last_bounds_len: usize,
     tick: u64,
@@ -1434,6 +1436,7 @@ impl HybridTickGraph {
             tap_chain_wire_nets: wire_sync.tap_chain_wire_nets,
             wire_power_scratch,
             last_state_gen: sim.world().state_gen(),
+            swept_ticks: 0,
             last_bounds_min: bounds.min,
             last_bounds_len: sim.world().states_slice().len(),
             tick: sim.tick_count(),
@@ -1484,8 +1487,7 @@ impl HybridTickGraph {
             }
         }
         sim.use_block(pos);
-        let static_owned = &self.static_owned;
-        sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
+        self.drop_static_ticks(sim);
         self.pull_dyn_in_ports(sim);
         true
     }
@@ -1542,8 +1544,7 @@ impl HybridTickGraph {
             // Both domains advance to tick `T` BEFORE exchanging seam transitions so
             // newly scheduled downstream gates fire at exact tick `T + delay`.
             sim.step();
-            let static_owned = &self.static_owned;
-            sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
+            self.drop_static_ticks(sim);
 
             // Guardrail: verify no moving piston intruded into a static-owned border cell.
             let gen_now = sim.world().state_gen();
@@ -1675,6 +1676,13 @@ impl HybridTickGraph {
     }
 
     #[inline]
+    /// Forget the block ticks `sim` queued for gates the static side runs.
+    fn drop_static_ticks(&mut self, sim: &mut Simulation) {
+        let static_owned = &self.static_owned;
+        self.swept_ticks =
+            sim.cancel_pending_ticks_matching(self.swept_ticks, |p| static_owned.contains(&p));
+    }
+
     fn is_dynamic_idle(&self, sim: &Simulation) -> bool {
         sim.is_quiescent()
     }
@@ -1807,12 +1815,11 @@ impl HybridTickGraph {
                     self.seam_guards[port.guard_idx as usize].expected = sid;
                 }
                 sim.set_block_and_notify_targets(port.pos, sid, &port.dyn_targets);
-                let static_owned = &self.static_owned;
-                sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
                 pushed += 1;
             }
         }
         if pushed > 0 {
+            self.drop_static_ticks(sim);
             self.last_state_gen = sim.world().state_gen();
         }
         pushed
