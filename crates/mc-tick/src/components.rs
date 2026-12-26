@@ -243,6 +243,11 @@ pub trait PowerSource: Send + Sync {
         false
     }
 
+    /// Composter fill level (`0..=8`) if `pos` holds a `minecraft:composter`.
+    fn composter_level(&self, _world: &World, _pos: Pos) -> Option<u8> {
+        None
+    }
+
     /// Whether the block at `pos` offers the sturdy top face a rail's
     /// `canSurvive` wants. Defaults to `false`: a rule set that never
     /// registers rails never asks.
@@ -452,6 +457,8 @@ pub struct Repeater<P: PowerSource> {
     pub powered: bool,
     /// The powered/unpowered states for this facing and delay.
     pub states: StatePair,
+    /// The state a player right-click cycles this one into (`delay`: 1 -> 2 -> 3 -> 4 -> 1).
+    pub cycled: Option<StateId>,
     /// This state with `locked` flipped, when it is interned.
     ///
     /// `RepeaterBlock.updateShape` recomputes `LOCKED` on every horizontal
@@ -604,6 +611,14 @@ impl<P: PowerSource> BlockBehaviour for Repeater<P> {
                     crate::schedule::TickPriority::VeryHigh,
                 );
             }
+        }
+    }
+
+    /// `RepeaterBlock.useWithoutItem`: cycle `delay` (`1 -> 2 -> 3 -> 4 -> 1`)
+    /// with flag 3 (`UPDATE_ALL`), so adjacent observers and neighbours see it.
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if let Some(next) = self.cycled {
+            ctx.set(pos, next);
         }
     }
 
@@ -814,12 +829,16 @@ impl<P: PowerSource> Comparator<P> {
             if let Some(analog) = analog_direct {
                 r = analog;
             } else if r < 15 && self.power.is_conductor(world, rear_pos) {
-                if let Some(analog) = self.power.analog_signal(
-                    world,
-                    inventories,
-                    carts,
-                    rear_pos.offset(back),
-                ) {
+                let behind = rear_pos.offset(back);
+                let container_sig = self
+                    .power
+                    .analog_signal(world, inventories, carts, behind);
+                let frame_sig = world.item_frame_signal(behind, back);
+                if let Some(analog) = match (container_sig, frame_sig) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                } {
                     r = analog;
                 }
             }
@@ -837,12 +856,16 @@ impl<P: PowerSource> Comparator<P> {
                 .power
                 .signal_strength(world, outs, rear_pos, back.opposite());
             if r < 15 && self.power.is_conductor(world, rear_pos) {
-                if let Some(analog) = self.power.analog_signal(
-                    world,
-                    inventories,
-                    carts,
-                    rear_pos.offset(back),
-                ) {
+                let behind = rear_pos.offset(back);
+                let container_sig = self
+                    .power
+                    .analog_signal(world, inventories, carts, behind);
+                let frame_sig = world.item_frame_signal(behind, back);
+                if let Some(analog) = match (container_sig, frame_sig) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                } {
                     r = analog;
                 }
             }
@@ -1219,6 +1242,11 @@ impl<P: PowerSource> Hopper<P> {
     /// we face — walked as segments, so a double chest fills as one container.
     fn eject(&self, ctx: &mut TickCtx<'_>, pos: Pos) -> bool {
         let target = pos.offset(self.facing);
+        if self.facing == Dir::Down {
+            if let Some(level) = self.power.composter_level(ctx.world, target) {
+                return self.eject_into_composter(ctx, pos, target, level);
+            }
+        }
         let Some((seg_arr, seg_len)) = self.power.container_segments_fast(ctx.world, target) else {
             // `getAttachedContainer`: no container *block* in front — a
             // container cart overlapping that cell is the target instead.
@@ -1240,6 +1268,12 @@ impl<P: PowerSource> Hopper<P> {
                 if let Some(target_slot) =
                     insert_one(ctx, &self.power, Some(pos), *seg, *seg_slots, side, &id)
                 {
+                    // `CompoundContainer.setChanged` notifies both halves of a double chest.
+                    for &(other, _) in segments {
+                        if other != *seg {
+                            ctx.poke_container_output(other);
+                        }
+                    }
                     let carried = ctx.take_slot_contents(pos, slot);
                     let remaining = count - 1;
                     ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
@@ -1251,12 +1285,59 @@ impl<P: PowerSource> Hopper<P> {
         false
     }
 
+    /// `ComposterBlock.InputContainer`: a hopper pointing down into a composter
+    /// at `level < 7` pushes one compostable item, raising `level` according to
+    /// Vanilla's compost chance table and scheduling the 20-tick ready tick at
+    /// `level == 7`.
+    fn eject_into_composter(
+        &self,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        target: Pos,
+        level: u8,
+    ) -> bool {
+        if level >= 7 {
+            return false;
+        }
+        for slot in 0..HOPPER_SLOTS {
+            let Some((id, count)) = ctx.inventory_slot(pos, slot) else {
+                continue;
+            };
+            let Some(chance) = compost_chance(&id) else {
+                continue;
+            };
+            let remaining = count - 1;
+            ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
+            Composter::insert_item(ctx, target, level, chance);
+            return true;
+        }
+        false
+    }
+
     /// `suckInItems`: one item from the first occupied slot of the container
     /// above us — or, with no container there and no full block capping us,
     /// vacuum an item entity out of the suck column (the full block above from
     /// y+11/16 to y+2).
     fn suck(&self, ctx: &mut TickCtx<'_>, pos: Pos) -> bool {
         let source = pos.offset(Dir::Up);
+        if let Some(level) = self.power.composter_level(ctx.world, source) {
+            if level == 8
+                && insert_one(
+                    ctx,
+                    &self.power,
+                    None,
+                    pos,
+                    u32::from(HOPPER_SLOTS),
+                    Dir::Up,
+                    "minecraft:bone_meal",
+                )
+                .is_some()
+            {
+                Composter::empty(ctx, source);
+                return true;
+            }
+            return false;
+        }
         let Some((seg_arr, seg_len)) = self.power.container_segments_fast(ctx.world, source) else {
             // `getSourceContainer`: no container block above — a container
             // cart overlapping the cell above is the source instead, and it
@@ -1310,7 +1391,10 @@ impl<P: PowerSource> Hopper<P> {
                         let remaining = count - 1;
                         ctx.write_slot(*seg, slot, (remaining > 0).then(|| (id, remaining)));
                         container_touched(ctx, *seg, *seg_slots, slot);
-                        ctx.poke_container_output(*seg);
+                        // `CompoundContainer.setChanged` notifies both halves of a double chest.
+                        for &(s_pos, _) in segments {
+                            ctx.poke_container_output(s_pos);
+                        }
                         if *seg_slots == 1 && Jukebox::is_at(ctx, *seg) {
                             Jukebox::take_record(ctx, *seg);
                         }
@@ -1326,8 +1410,10 @@ impl<P: PowerSource> Hopper<P> {
         // source, every tick the hopper is enabled. Lithium's update
         // collection batches exactly this churn, and its gametest measures
         // the batching's visible effects.
-        if let Some(seg) = attempted {
-            ctx.poke_container_output(seg);
+        if attempted.is_some() {
+            for &(s_pos, _) in segments {
+                ctx.poke_container_output(s_pos);
+            }
         }
         false
     }
@@ -2317,6 +2403,11 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                     if let Some(target_slot) =
                         insert_one(ctx, &self.power, None, *seg, *seg_slots, side, &id)
                     {
+                        for &(other, _) in &segments {
+                            if other != *seg {
+                                ctx.poke_container_output(other);
+                            }
+                        }
                         let carried = ctx.take_slot_contents(pos, slot);
                         let remaining = count - 1;
                         ctx.set_inventory_slot(
@@ -3952,6 +4043,176 @@ impl<P: PowerSource + 'static> BlockBehaviour for DetectorRail<P> {
 /// back to 0.
 pub const NOTE_VALUES: u8 = 25;
 
+/// Vanilla `ComposterBlock.COMPOSTABLES` fill probability table.
+pub(crate) fn compost_chance(id: &str) -> Option<f32> {
+    let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+    match bare {
+        "cake" | "pumpkin_pie" => Some(1.0),
+        "baked_potato"
+        | "bread"
+        | "cookie"
+        | "flowering_azalea"
+        | "hay_block"
+        | "nether_wart_block"
+        | "pitcher_plant"
+        | "torchflower"
+        | "warped_wart_block"
+        | "brown_mushroom_block"
+        | "red_mushroom_block" => Some(0.85),
+        "apple"
+        | "azalea"
+        | "beetroot"
+        | "big_dripleaf"
+        | "brown_mushroom"
+        | "cactus_flower"
+        | "carrot"
+        | "carved_pumpkin"
+        | "closed_eyeblossom"
+        | "cocoa_beans"
+        | "cornflower"
+        | "crimson_fungus"
+        | "crimson_roots"
+        | "dandelion"
+        | "fern"
+        | "large_fern"
+        | "lilac"
+        | "lily_of_the_valley"
+        | "lily_pad"
+        | "melon"
+        | "moss_block"
+        | "mushroom_stem"
+        | "nether_wart"
+        | "open_eyeblossom"
+        | "orange_tulip"
+        | "oxeye_daisy"
+        | "peony"
+        | "pink_tulip"
+        | "poppy"
+        | "potato"
+        | "pumpkin"
+        | "red_mushroom"
+        | "red_tulip"
+        | "rose_bush"
+        | "sea_pickle"
+        | "shroomlight"
+        | "spore_blossom"
+        | "sunflower"
+        | "tall_grass"
+        | "warped_fungus"
+        | "warped_roots"
+        | "wheat"
+        | "white_tulip"
+        | "wither_rose"
+        | "allium"
+        | "azure_bluet"
+        | "blue_orchid" => Some(0.65),
+        "cactus"
+        | "dried_kelp_block"
+        | "flowering_azalea_leaves"
+        | "glow_lichen"
+        | "melon_slice"
+        | "nether_sprouts"
+        | "sugar_cane"
+        | "tall_seagrass"
+        | "twisting_vines"
+        | "vine"
+        | "weeping_vines" => Some(0.5),
+        "beetroot_seeds"
+        | "bush"
+        | "dried_kelp"
+        | "firefly_bush"
+        | "glow_berries"
+        | "hanging_roots"
+        | "kelp"
+        | "leaf_litter"
+        | "mangrove_propagule"
+        | "melon_seeds"
+        | "moss_carpet"
+        | "pale_hanging_moss"
+        | "pale_moss_carpet"
+        | "pink_petals"
+        | "pitcher_pod"
+        | "pumpkin_seeds"
+        | "seagrass"
+        | "short_dry_grass"
+        | "short_grass"
+        | "small_dripleaf"
+        | "sweet_berries"
+        | "tall_dry_grass"
+        | "torchflower_seeds"
+        | "wheat_seeds"
+        | "wildflowers" => Some(0.3),
+        _ if bare.ends_with("_leaves") || bare.ends_with("_sapling") => Some(0.3),
+        _ => None,
+    }
+}
+
+/// A composter (`ComposterBlock`): levels 0..=8, with 20-tick maturation from
+/// level 7 to level 8 (`ready` for bone meal extraction).
+pub struct Composter {
+    /// Current `level` property (`0..=8`).
+    pub level: u8,
+    /// Pre-interned states for `level=0..=8`.
+    pub levels: [StateId; 9],
+}
+
+impl Composter {
+    /// `ComposterBlock.addItem`: advance `level` by 1 if guaranteed (`level == 0`
+    /// or `chance >= 1.0`) or the RNG succeeds; at `level == 7`, schedule the
+    /// 20-tick maturation tick to `level == 8`.
+    pub(crate) fn insert_item(ctx: &mut TickCtx<'_>, pos: Pos, level: u8, chance: f32) {
+        if level >= 7 {
+            return;
+        }
+        let succeeds = level == 0
+            || chance >= 1.0
+            || ctx
+                .item_entities
+                .rng
+                .as_mut()
+                .is_some_and(|rng| rng.next_double() < f64::from(chance));
+        if !succeeds {
+            return;
+        }
+        let next_level = level + 1;
+        let Some(next_state) = ctx
+            .states
+            .get(&format!("minecraft:composter[level={next_level}]"))
+        else {
+            return;
+        };
+        ctx.set(pos, next_state);
+        ctx.poke_container_output(pos);
+        if next_level == 7 {
+            ctx.schedule(pos, 20, TickPriority::Normal);
+        }
+    }
+
+    /// `ComposterBlock.empty`: reset a `level=8` composter to `level=0` after
+    /// bone meal extraction.
+    pub(crate) fn empty(ctx: &mut TickCtx<'_>, pos: Pos) {
+        let Some(empty_state) = ctx.states.get("minecraft:composter[level=0]") else {
+            return;
+        };
+        ctx.set(pos, empty_state);
+        ctx.poke_container_output(pos);
+    }
+}
+
+impl BlockBehaviour for Composter {
+    /// `ComposterBlock.tick`: 20 ticks after reaching `level=7`, become `level=8`.
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.level == 7 {
+            ctx.set(pos, self.levels[8]);
+            ctx.poke_container_output(pos);
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "composter"
+    }
+}
+
 /// A note block.
 ///
 /// Everything here is read from `NoteBlock`'s bytecode and confirmed by capture
@@ -3975,13 +4236,12 @@ pub struct NoteBlock<P: PowerSource> {
     pub cycled: StateId,
     /// This state's `instrument`.
     pub instrument: &'static str,
-    /// Numeric instrument index (`0 = harp, 1 = basedrum, 2 = snare`).
+    /// Numeric instrument index into [`crate::vanilla::NOTE_INSTRUMENTS`].
     pub instrument_id: u8,
-    /// The same state under each instrument (`[harp, basedrum, snare]`), for
-    /// O(1) shape-update recomputation without string lookup.
-    pub instrument_states: [Option<StateId>; 3],
-    /// Dense per-`StateId` instrument table (`0 = harp, 1 = basedrum, 2 = snare`)
-    /// shared across all note blocks in the simulation.
+    /// The same state under each ground instrument, for O(1) shape-update
+    /// recomputation without string lookup.
+    pub instrument_states: [Option<StateId>; crate::vanilla::NOTE_INSTRUMENTS.len()],
+    /// Dense per-`StateId` instrument table shared across all note blocks.
     pub instrument_table: std::sync::Arc<[u8]>,
     /// How power is read.
     pub power: P,
@@ -4031,19 +4291,15 @@ impl<P: PowerSource> BlockBehaviour for NoteBlock<P> {
                 .unwrap_or(0)
         } else {
             let below = ctx.states.descriptor(below_id).unwrap_or("minecraft:air");
-            match crate::vanilla::instrument_below(below) {
-                "basedrum" => 1,
-                "snare" => 2,
-                _ => 0,
-            }
+            crate::vanilla::note_instrument_id(crate::vanilla::instrument_below(below))
         };
         if wanted_id == self.instrument_id {
             return;
         }
         if let Some(state) = self.instrument_states.get(usize::from(wanted_id)).copied().flatten() {
-            // A falling support changes the instrument. The replacement
-            // reaches an observer watching the note block in the same tick.
-            if ctx.item_entities.data_version == Some(3953) {
+            // A changed support block updates the instrument. In 1.21+ (3953+),
+            // flag-2 updateShape notifies observers watching the note block.
+            if matches!(ctx.item_entities.data_version, Some(3953..)) {
                 ctx.set_shape_only(pos, state);
             } else {
                 ctx.set_quiet(pos, state);
@@ -4139,6 +4395,7 @@ mod tests {
                     off: StateId(1),
                     on: StateId(2),
                 },
+                cycled: None,
                 locked: false,
                 locked_twin: None,
                 power: Sources {
@@ -4164,6 +4421,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            cycled: None,
             locked: false,
             locked_twin: None,
             power: Sources {
@@ -4216,6 +4474,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            cycled: None,
             locked: false,
             locked_twin: None,
             power: Sources {
@@ -4270,6 +4529,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            cycled: None,
             locked: false,
             locked_twin: None,
             power: Sources {
@@ -4323,6 +4583,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            cycled: None,
             locked: false,
             locked_twin: None,
             power: Sources {
@@ -4576,6 +4837,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            cycled: None,
             locked: false,
             locked_twin: None,
             power: Sources {
@@ -4631,6 +4893,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            cycled: None,
             locked: false,
             locked_twin: None,
             power: Sources {

@@ -228,6 +228,7 @@ fn a_cart_rests_on_a_seated_passenger() {
             motion: [0.0, -0.0784, 0.0],
             leashed: false,
             passengers: Vec::new(),
+            item_frame: None,
         }),
     )
     .expect("a blaze on a plain minecart is measured");

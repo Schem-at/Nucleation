@@ -595,6 +595,7 @@ fn a_parked_leashed_boat_accepts_only_the_measured_rest_residue() {
         ],
         leashed: true,
         passengers: Vec::new(),
+        item_frame: None,
     };
 
     let id = s
@@ -649,6 +650,7 @@ fn a_spawned_boat_reports_whether_it_is_leashed() {
         motion: [0.0; 3],
         leashed: true,
         passengers: Vec::new(),
+        item_frame: None,
     };
     let mut grounded = tethered.clone();
     grounded.pos = [4.5, 0.0, 2.5];
@@ -685,6 +687,7 @@ fn a_spawned_boat_reports_whether_it_is_leashed() {
         motion: [0.0; 3],
         leashed: false,
         passengers: Vec::new(),
+        item_frame: None,
     });
     let rider = s
         .spawn_authored_rider(tethered_id, &passenger)
@@ -716,6 +719,7 @@ fn the_elevator_boat_seats_its_silverfish_and_rejects_real_travel() {
         ],
         leashed: false,
         passengers: Vec::new(),
+        item_frame: None,
     });
     let fixture = crate::structure::SpawnedBody {
         egg_lay_time: None,
@@ -724,6 +728,7 @@ fn the_elevator_boat_seats_its_silverfish_and_rejects_real_travel() {
         motion: [-5e-324, 0.0, -5.059_650_645_427_016e-6],
         leashed: true,
         passengers: vec![rider.clone()],
+        item_frame: None,
     };
 
     let boat = s
@@ -775,6 +780,7 @@ fn adult_rider(name: &str) -> crate::structure::SpawnedEntity {
         motion: [0.0, -0.078_400_001_525_878_9, 0.0],
         leashed: false,
         passengers: Vec::new(),
+        item_frame: None,
     })
 }
 
@@ -1033,6 +1039,7 @@ fn a_rider_follows_its_vehicle_and_a_frozen_body_does_not() {
                 motion: [0.0, -0.0784, 0.0],
                 leashed: false,
                 passengers: Vec::new(),
+                item_frame: None,
             }),
         )
         .expect("a blaze on a plain minecart is measured");
@@ -1092,6 +1099,7 @@ fn a_rider_with_no_measured_seat_refuses_by_name() {
                 motion: [0.0; 3],
                 leashed: false,
                 passengers: Vec::new(),
+                item_frame: None,
             }),
         )
         .expect_err("no furnace-cart seat has been measured");

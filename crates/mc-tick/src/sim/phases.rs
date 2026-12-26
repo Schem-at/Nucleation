@@ -382,6 +382,7 @@ impl Simulation {
             || !self.commands.is_empty()
             || !self.world.jukebox_ticks.is_empty()
             || !self.world.creaking_hearts.is_empty()
+            || !self.world.item_frames.is_empty()
             || !self.item_entities.eggs.is_empty()
             || !self.item_entities.falling.is_empty()
             || !self.item_entities.pending_spawns.is_empty()
@@ -2525,6 +2526,10 @@ impl Simulation {
                                 .is_some_and(|h| h.cooldown > 0);
                             if has_cd
                                 || self.inventories.get(&p).is_some_and(|i| !i.is_empty())
+                                || self
+                                    .behaviours
+                                    .get(self.world.get(p.offset(crate::pos::Dir::Up)))
+                                    .is_some_and(|b| b.name() == "composter")
                                 || crate::pos::UPDATE_ORDER.iter().any(|&d| {
                                     self.inventories
                                         .get(&p.offset(d))

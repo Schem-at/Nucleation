@@ -108,6 +108,7 @@ fn build(repeater_delay: u8) -> Circuit {
                     off: rep_off,
                     on: rep_on,
                 },
+                cycled: None,
                 locked: false,
                 locked_twin: None,
                 power: model.clone(),

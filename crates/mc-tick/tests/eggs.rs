@@ -145,6 +145,7 @@ fn laying_timer_and_item_jitter_replay_with_the_checkpoints_rng() {
             motion: [0.0; 3],
             leashed: false,
             passengers: vec![],
+            item_frame: None,
         });
         sim.spawn_authored_rider(cart, &rider).unwrap();
         sim.step();
@@ -255,6 +256,7 @@ fn a_single_resting_hen_requires_a_covered_dry_cauldron() {
         pos: [0.5, 0.25, 0.5],
         motion: [0.0, -0.0784000015258789, 0.0],
         passengers: vec![],
+        item_frame: None,
     };
     sim.spawn_authored_body(&hen).unwrap();
     // Up to 24 co-occupants fit inside a covered basin; the 25th refuses.
@@ -418,6 +420,7 @@ fn an_allay_passenger_can_push_a_later_cart_without_moving_its_own() {
             pos: [0.0; 3],
             motion: [0.0; 3],
             passengers: vec![],
+            item_frame: None,
         }),
     )
     .unwrap();

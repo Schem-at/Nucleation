@@ -3730,11 +3730,20 @@ impl BehaviourTable {
         state: StateId,
         wire: crate::wire::Wire<std::sync::Arc<crate::vanilla::VanillaRules>>,
     ) {
-        self.register_entry(
-            state,
-            RegisteredBehaviour::VanillaWire(wire),
-            FLAG_REGISTERED | FLAG_INDIRECT_SHAPES | FLAG_HAS_ON_REMOVED,
-        );
+        // A 4-way cross wire recomputes all four sides on any horizontal shape
+        // update (`RedStoneWireBlock.updateShape`), so even a power-only write
+        // on a neighbouring wire can reshape an unsettled cross wire.
+        let is_cross =
+            (wire.rules.info(state) >> crate::vanilla::SHIFT_WIRE_SIDES) & 0b1111 == 0b1111;
+        let flags = FLAG_REGISTERED
+            | FLAG_INDIRECT_SHAPES
+            | FLAG_HAS_ON_REMOVED
+            | if is_cross {
+                FLAG_SHAPE_WATCHES_WIRE_POWER
+            } else {
+                0
+            };
+        self.register_entry(state, RegisteredBehaviour::VanillaWire(wire), flags);
     }
 
     pub(crate) fn register_vanilla_repeater(

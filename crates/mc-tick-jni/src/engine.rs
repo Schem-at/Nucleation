@@ -2158,6 +2158,7 @@ impl FabricRegionEngine {
             motion: [0.0, -0.08 * f64::from(0.98_f32), 0.0],
             leashed: false,
             passengers: Vec::new(),
+            item_frame: None,
         })
     }
 
@@ -4460,6 +4461,7 @@ impl FabricRegionEngine {
             motion,
             leashed,
             passengers,
+            item_frame: None,
         })
     }
 

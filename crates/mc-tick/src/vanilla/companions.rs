@@ -456,6 +456,9 @@ pub fn intern_companions(registry: &mut StateRegistry) {
     let mut wire_families = HashSet::new();
     let mut wall_families = HashSet::new();
     let mut cross_families = HashSet::new();
+    let mut repeater_facings = HashSet::new();
+    let mut note_instruments_done = HashSet::new();
+    let mut composter_done = false;
     const POWER_STRS: [&str; 16] = [
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
     ];
@@ -464,12 +467,26 @@ pub fn intern_companions(registry: &mut StateRegistry) {
         let descriptor = DescriptorRef::parse(text);
         let companions: Vec<String> = match descriptor.name {
             "minecraft:repeater" => {
-                // Both powered *and* both locked variants: `locked` is derived
-                // by updateShape, so either value may be needed at runtime.
-                let mut all = Vec::with_capacity(4);
-                for locked in ["false", "true"] {
-                    all.push(descriptor.with_values([("locked", locked), ("powered", "false")]));
-                    all.push(descriptor.with_values([("locked", locked), ("powered", "true")]));
+                // All 4 delays, both powered states, and both locked states:
+                // `locked` is derived by updateShape and `delay` is cycled by
+                // player right-click (`useWithoutItem`).
+                if !repeater_facings.insert(descriptor.get("facing").unwrap_or("").to_string()) {
+                    continue;
+                }
+                let mut all = Vec::with_capacity(16);
+                for delay in ["1", "2", "3", "4"] {
+                    for locked in ["false", "true"] {
+                        all.push(descriptor.with_values([
+                            ("delay", delay),
+                            ("locked", locked),
+                            ("powered", "false"),
+                        ]));
+                        all.push(descriptor.with_values([
+                            ("delay", delay),
+                            ("locked", locked),
+                            ("powered", "true"),
+                        ]));
+                    }
                 }
                 all
             }
@@ -752,24 +769,31 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }
                 variants
             }
+            "minecraft:composter" => {
+                if composter_done {
+                    continue;
+                }
+                composter_done = true;
+                (0u8..=8)
+                    .map(|level| format!("minecraft:composter[level={level}]"))
+                    .collect()
+            }
             "minecraft:note_block" => {
-                // Every pitch, powered and not: a click cycles `note` and wraps at
-                // 24, and a product run may click any number of times, so the
-                // whole cycle is interned rather than one step of it.
-                //
-                // The instrument is read off the block *underneath* — wool gives
-                // `guitar`, glass `hat`, wood `bass` — so harp and basedrum alone
-                // cover only note blocks sitting on dirt or stone. Interning just
-                // those two left every other note block without its powered
-                // partner, `powered_pair` returned nothing, and the block was
-                // dropped as unimplemented: three doors in the corpus were
-                // rejected over an instrument we simply never interned. The
-                // instrument each note block actually has is added to the pair,
-                // so the palette's own instruments are always covered without
-                // interning all twenty-three.
+                // Every pitch, powered and not, across all ground instruments
+                // (`NOTE_INSTRUMENTS`) plus whatever instrument this note block
+                // already carries (e.g. a mob head above it). Deduplicated per
+                // instrument so a build with many note blocks interns each
+                // instrument family once.
                 let mut all = Vec::new();
-                let own = descriptor.get("instrument").unwrap_or("harp").to_string();
-                for instrument in ["harp", "basedrum", "snare", own.as_str()] {
+                let own = descriptor.get("instrument").unwrap_or("harp");
+                for instrument in super::environment::NOTE_INSTRUMENTS
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(own))
+                {
+                    if !note_instruments_done.insert(instrument.to_string()) {
+                        continue;
+                    }
                     let at_inst = Descriptor::parse(&descriptor.with("instrument", instrument));
                     for note in 0..crate::components::NOTE_VALUES {
                         let at_note = Descriptor::parse(&at_inst.with("note", &note.to_string()));

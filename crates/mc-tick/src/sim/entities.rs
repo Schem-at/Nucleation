@@ -444,6 +444,17 @@ impl Simulation {
         body: &crate::structure::SpawnedBody,
     ) -> Result<u32, String> {
         let motion = self.motion_semantics.load_motion(body.motion, [0.0; 3]);
+        if let Some((facing, signal)) = body.item_frame {
+            let id = self.item_entities.next_id;
+            self.item_entities.next_id += 1;
+            let cell = Pos::new(
+                body.pos[0].floor() as i32,
+                body.pos[1].floor() as i32,
+                body.pos[2].floor() as i32,
+            );
+            self.world.item_frames.push((cell, facing, signal));
+            return Ok(id);
+        }
         if body.kind == "minecraft:chicken" {
             return self.spawn_confined_hen(body);
         }

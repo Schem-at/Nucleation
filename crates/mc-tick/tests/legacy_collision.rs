@@ -72,6 +72,7 @@ fn a_stand_falls_after_its_support_is_removed_and_restores_with_it() {
         motion: [0.0, gravity, 0.0],
         leashed: false,
         passengers: Vec::new(),
+        item_frame: None,
     };
     sim.spawn_authored_body(&stand).unwrap();
     sim.step();

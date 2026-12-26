@@ -40,7 +40,7 @@ pub use descriptor::Descriptor;
 pub use environment::{
     blast_resistance, container_slots, entity_table, environment_tables, fluid_tables,
     has_dynamic_shape, instrument_below, is_collision_full_cube, is_simulation_component,
-    lava_table, max_stack, physics_tables, rail_tables,
+    lava_table, max_stack, note_instrument_id, physics_tables, rail_tables, NOTE_INSTRUMENTS,
 };
 pub(crate) use environment::{legacy_minecart_seat, washed_item};
 pub use register::{register_all, register_all_at};
@@ -307,6 +307,10 @@ pub struct VanillaRules {
     analog_kind: Vec<u8>,
     /// Dense per-state container slot count indexed by `StateId::raw()` (0 = non-container).
     container_slots_table: Vec<u16>,
+    /// Composter states and their `level` property (0..=8).
+    composters: StateTable<u8>,
+    /// Dense per-state composter level table indexed by `StateId::raw()` (`255` = non-composter).
+    composter_level_table: Vec<u8>,
 }
 
 fn wire_shape_index(power: u8, sides: [crate::wire::WireSide; 4]) -> usize {
