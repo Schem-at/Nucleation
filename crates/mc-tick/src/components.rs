@@ -2513,6 +2513,10 @@ impl BlockBehaviour for Ice {
         ctx.set(pos, self.water);
     }
 
+    fn ticks_randomly(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "ice"
     }

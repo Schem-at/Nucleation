@@ -576,6 +576,11 @@ pub struct Simulation {
     /// The random source feeding random-tick position picks. Reset by
     /// [`Simulation::set_rng_seed`] so a seeded run replays exactly.
     random_rng: crate::rng::JavaRandom,
+    /// Cells drawn this tick whose block reacts to random ticks.
+    random_hits: Vec<Pos>,
+    /// The compiled engine has not got to this tick's random ticks yet.
+    #[cfg(feature = "live-wire-plans")]
+    random_ticks_owed: bool,
     /// The world's item entities.
     item_entities: crate::entity::ItemEntities,
     /// Full-cube collision, indexed by `StateId`; see [`Simulation::set_physics_tables`].
@@ -856,6 +861,9 @@ impl Simulation {
             command_powered: std::collections::HashMap::new(),
             random_tick_speed: 0,
             random_rng: crate::rng::JavaRandom::new(0),
+            random_hits: Vec::new(),
+            #[cfg(feature = "live-wire-plans")]
+            random_ticks_owed: false,
             item_entities: crate::entity::ItemEntities::default(),
             solidity: Vec::new(),
             frictions: Vec::new(),
@@ -1065,7 +1073,8 @@ impl Simulation {
     /// section with one packed `nextInt`, this draws three bounded ints
     /// uniformly over the world box. The *rate* matches; the exact cells and
     /// draw order do not, so a seeded run is reproducible against itself but
-    /// not against a vanilla capture.
+    /// not against a vanilla capture. Cells are drawn only once a block that
+    /// reacts to random ticks (ice) is registered.
     pub fn set_random_ticks(&mut self, speed: u8) {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();

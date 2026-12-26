@@ -8,8 +8,14 @@ use crate::schedule::BlockEvent;
 use crate::state::StateId;
 
 impl Simulation {
-    /// One random-tick pass — `randomTickSpeed` attempts per 4096 blocks.
-    fn run_random_ticks(&mut self) {
+    /// Whether the random-tick pass can change anything.
+    pub(crate) fn random_ticks_matter(&self) -> bool {
+        self.random_tick_speed != 0 && self.behaviours.has_random_tickers()
+    }
+
+    /// Draw this tick's cells — `randomTickSpeed` attempts per 4096 blocks —
+    /// and keep those whose block reacts.
+    fn draw_random_ticks(&mut self) {
         let bounds = self.world.bounds();
         let (min, max) = (bounds.min, bounds.max);
         let size = (
@@ -19,16 +25,30 @@ impl Simulation {
         );
         let volume = i64::from(size.0) * i64::from(size.1) * i64::from(size.2);
         let attempts = ((volume + 4095) / 4096) * i64::from(self.random_tick_speed);
-        let mut picks = Vec::with_capacity(attempts as usize);
         for _ in 0..attempts {
-            picks.push(Pos::new(
+            let pos = Pos::new(
                 min.x + self.random_rng.next_int(size.0),
                 min.y + self.random_rng.next_int(size.1),
                 min.z + self.random_rng.next_int(size.2),
-            ));
+            );
+            // A custom behaviour may turn a later cell into one that reacts.
+            if self.behaviours.has_custom || self.behaviours.ticks_randomly(self.world.get(pos)) {
+                self.random_hits.push(pos);
+            }
         }
-        for pos in picks {
+    }
+
+    /// One random-tick pass, over the cells already drawn this tick if any.
+    fn run_random_ticks(&mut self) {
+        if self.random_hits.is_empty() {
+            self.draw_random_ticks();
+        }
+        let mut hits = std::mem::take(&mut self.random_hits);
+        for pos in hits.drain(..) {
             let state = self.world.get(pos);
+            if !self.behaviours.ticks_randomly(state) {
+                continue;
+            }
             let Some(behaviour) = self.behaviours.get(state) else {
                 continue;
             };
@@ -65,6 +85,7 @@ impl Simulation {
             behaviour.on_random_tick(&mut ctx, pos);
             self.propagate();
         }
+        self.random_hits = hits;
     }
 
     #[cfg(feature = "live-wire-plans")]
@@ -137,16 +158,25 @@ impl Simulation {
         eng: Box<crate::compiled_tick::CompiledTickEngine>,
     ) -> Option<StopReason> {
         self.bail_compiled_to_dynamic(eng, true);
-        if !self.ticks.has_due(self.tick) && self.events.is_empty() && self.moves.is_empty() {
+        let random_ticks = std::mem::take(&mut self.random_ticks_owed);
+        if !self.ticks.has_due(self.tick)
+            && self.events.is_empty()
+            && self.moves.is_empty()
+            && !random_ticks
+        {
             return None;
         }
         self.in_tick = true;
         for phase in [
             Phase::BlockTicks,
+            Phase::ChunkManager,
             Phase::BlockEvents,
             Phase::Entities,
             Phase::BlockEntities,
         ] {
+            if phase == Phase::ChunkManager && !random_ticks {
+                continue;
+            }
             let stop = self
                 .run_phase(phase)
                 .or_else(|| self.refusal().map(|_| StopReason::Unsupported));
@@ -164,9 +194,12 @@ impl Simulation {
     }
 
     /// Whether the compiled tick engine is currently active on this simulation.
-    #[cfg(feature = "live-wire-plans")]
+    /// Never, without the `live-wire-plans` feature.
     pub fn compiled_tick_active(&self) -> bool {
-        self.compiled_tick.is_some()
+        #[cfg(feature = "live-wire-plans")]
+        return self.compiled_tick.is_some();
+        #[cfg(not(feature = "live-wire-plans"))]
+        false
     }
 
     /// Whether the compiled tick engine permanently rejected this circuit as
@@ -344,7 +377,6 @@ impl Simulation {
             || self.upd_log.is_some()
             || self.timeline.is_some()
             || crate::diagnostics::tracing()
-            || self.random_tick_speed != 0
             || self.ticking.is_some()
             || !self.fluids.is_empty()
             || !self.commands.is_empty()
@@ -657,8 +689,10 @@ impl Simulation {
             || !self.wind_charges.is_empty()
             || !self.breeze_ai.is_empty();
         let has_moves = !self.moves.is_empty();
+        self.random_ticks_owed = self.random_ticks_matter();
 
         if !dyn_due
+            && !self.random_ticks_owed
             && self.compiled_hoppers_idle
             && !has_moves
             && !has_items
@@ -776,6 +810,15 @@ impl Simulation {
             if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                 return (None, true);
             }
+        }
+
+        // Random ticks. Melting ice sets water flowing, which is the interpreter's job.
+        if self.random_ticks_owed {
+            self.draw_random_ticks();
+            if !self.random_hits.is_empty() {
+                return (None, true);
+            }
+            self.random_ticks_owed = false;
         }
 
         // 2. BlockEvents (pistons, note blocks, etc.)
@@ -1078,7 +1121,7 @@ impl Simulation {
             || !self.fluids.is_empty()
             || !self.events.is_empty()
             || !self.moves.is_empty()
-            || self.random_tick_speed != 0
+            || self.random_ticks_matter()
             || !self.world.creaking_hearts.is_empty()
             || !self.item_entities.items.is_empty()
             || !self.tnts.is_empty()
@@ -2253,7 +2296,7 @@ impl Simulation {
             // Random ticks live in chunk ticking. See `set_random_ticks` for
             // what is exact (the rate) and what is approximate (the cells).
             Phase::ChunkManager => {
-                if self.random_tick_speed > 0 {
+                if self.random_ticks_matter() {
                     self.run_random_ticks();
                 }
                 None

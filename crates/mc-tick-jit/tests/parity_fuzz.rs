@@ -705,3 +705,70 @@ fn a_torch_beside_a_piston_burns_out() {
     );
     assert_eq!(sim_run(&b), Ok(true));
 }
+
+/// Random ticks leave the compiled engine running, and ice melts on the same tick either way,
+/// whether or not the water then washes the circuit out.
+#[test]
+fn ice_melts_beside_a_compiled_clock() {
+    let row = "repeater[delay=1,facing=west,locked=false,powered=false]";
+    let back = "repeater[delay=2,facing=east,locked=false,powered=false]";
+    let rows = [
+        (0, 2, LEVER),
+        (1, 2, "observer[facing=west,powered=false]"),
+        (2, 2, WIRE),
+        (3, 2, row),
+        (4, 2, WIRE),
+        (4, 3, WIRE),
+        (3, 3, back),
+        (2, 3, WIRE),
+        (5, 2, "redstone_lamp[lit=false]"),
+        (9, 8, "ice"),
+        (4, 7, "ice"),
+        (8, 2, "ice"),
+    ];
+    let b = fixed(&rows, [(3, 0, 2)]);
+    let mut melted = Vec::new();
+    for seed in 0..24 {
+        let mut want = settled(&b).unwrap();
+        let mut got = settled(&b).unwrap();
+        got.set_compiled_tick_suppressed(false);
+        for sim in [&mut want, &mut got] {
+            sim.set_rng_seed(seed);
+            sim.set_random_ticks(3);
+        }
+        let ice = want.world().get(Pos::new(9, 1, 8));
+        let count = |sim: &Simulation| sim.world().iter_non_air().filter(|c| c.1 == ice).count();
+        let (mut before, mut compiled) = (count(&want), 0);
+        for (t, presses) in b.script.iter().enumerate() {
+            for &p in presses {
+                want.use_block(p);
+                got.use_block(p);
+            }
+            want.step();
+            got.run(1);
+            compiled += u32::from(got.compiled_tick_active());
+            assert_eq!(
+                first_difference(&want, &got, true),
+                None,
+                "seed {seed}, tick {t}"
+            );
+            if count(&want) < before {
+                before = count(&want);
+                melted.push(t);
+            }
+        }
+        // Off unless `mc-tick/live-wire-plans` is on.
+        let mut plain = settled(&b).unwrap();
+        plain.set_compiled_tick_suppressed(false);
+        plain.run(1);
+        assert!(
+            !plain.compiled_tick_active() || compiled > 0,
+            "random ticks kept it from compiling"
+        );
+    }
+    assert!(
+        melted.len() > 12,
+        "only {} blocks of ice melted",
+        melted.len()
+    );
+}

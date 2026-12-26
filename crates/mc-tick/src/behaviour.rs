@@ -3214,6 +3214,13 @@ pub trait BlockBehaviour: Send + Sync {
     /// nonzero.
     fn on_random_tick(&self, _ctx: &mut TickCtx<'_>, _pos: Pos) {}
 
+    /// Whether [`on_random_tick`](Self::on_random_tick) does anything. The pass
+    /// is skipped while no registered built-in block says so; a behaviour added
+    /// through [`BehaviourTable::register`] is always asked.
+    fn ticks_randomly(&self) -> bool {
+        false
+    }
+
     /// Output facing of a topology-mutating dispenser (places shulkers/buckets),
     /// if this behaviour is a dispenser.
     fn dispenser_facing(&self) -> Option<Dir> {
@@ -3482,6 +3489,8 @@ pub struct BehaviourTable {
     power_emit_mask: Vec<u32>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
+    /// States that react to random ticks: ice, and anything custom.
+    random_tickers: Vec<StateId>,
     /// Whether any registered state implements `on_entity_inside`.
     pub(crate) any_entity_inside: bool,
     /// States seen with no behaviour, in a deterministic order.
@@ -3505,6 +3514,7 @@ impl BehaviourTable {
             chunk_meta_version: 1,
             power_emit_mask: Vec::new(),
             any_tickers: false,
+            random_tickers: Vec::new(),
             any_entity_inside: false,
             unknown: BTreeSet::new(),
         };
@@ -3525,6 +3535,9 @@ impl BehaviourTable {
             flags |= FLAG_TICKER;
         }
         self.register_entry(state, RegisteredBehaviour::Dynamic(behaviour), flags);
+        if !self.ticks_randomly(state) {
+            self.random_tickers.push(state);
+        }
     }
 
     /// Register an inert vanilla behaviour without heap boxing.
@@ -3594,6 +3607,10 @@ impl BehaviourTable {
                 _ => SHAPE_ACT_OTHER,
             }
         };
+        self.random_tickers.retain(|&s| s != state);
+        if matches!(&behaviour, RegisteredBehaviour::Dynamic(b) if b.ticks_randomly()) {
+            self.random_tickers.push(state);
+        }
         let is_comp = matches!(behaviour, RegisteredBehaviour::VanillaComparator(_));
         self.entries[index] = Some(behaviour);
         self.flags[index] = flags;
@@ -3990,6 +4007,15 @@ impl BehaviourTable {
     }
 
     #[inline]
+    pub(crate) fn has_random_tickers(&self) -> bool {
+        !self.random_tickers.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn ticks_randomly(&self, state: StateId) -> bool {
+        self.random_tickers.contains(&state)
+    }
+
     pub(crate) fn has_any_tickers(&self) -> bool {
         self.any_tickers
     }

@@ -439,7 +439,7 @@ impl TransitionCache {
             && s.timeline.is_none()
             && !s.record_block_events
             && !crate::diagnostics::tracing()
-            && s.random_tick_speed == 0
+            && !s.random_ticks_matter()
             && s.unknown_seen.is_empty()
             && s.updates.is_empty()
             && s.pending.is_empty()
