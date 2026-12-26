@@ -1,11 +1,30 @@
-/// Insign IO integration for TypedCircuitExecutor
-/// Parses Insign DSL regions and creates IoLayout with distance-based position sorting
+//! Insign IO integration for the typed executors.
+//!
+//! Turns `@io.<name>` regions into an [`IoLayout`]. The keys on a port region:
+//!
+//! | key | meaning |
+//! |---|---|
+//! | `type` | `"input"` or `"output"` (required) |
+//! | `data_type` | `bool`, `nibble`, `unsigned[:N]`, `signed[:N]`, `float32` (required) |
+//! | `sort` | which wire is bit 0: `distance` (from the carrier, default), `x`, `y`, `z`, or any [`crate::io_contract::SortStrategy`] name such as `y_desc` or `preserve` (box order) |
+//! | `bus.bit_order` | `msb_first` reverses the sorted wires |
+//! | `bus.encoding` | `hex_analog` carries four bits per wire as signal strength |
+//! | `bus.width` | checked against the wires found |
+//! | `bus.face` | cell face; with evenly spaced wires the port also becomes a [`BusPort`](crate::io_contract::BusPort) |
+//! | `observe` | what counts as 1 on an output: `power` (default), `solid`, `air` |
+use crate::io_contract::insign_ext::{
+    parse_bus_annotations_from_map, parse_cell_header_from_map, BitOrder, BusAnnotation, CellHeader,
+};
+use crate::io_contract::suite::{parse_suite_from_map, CircuitSuite};
+use crate::io_contract::{BusEncoding, BusSpec, IoLayout, Pitch};
 use crate::simulation::typed_executor::{
     IoLayoutBuilder, IoType, LayoutFunction, TypedCircuitExecutor,
 };
 use crate::simulation::MchprsWorld;
+use crate::transforms::Axis;
 use crate::universal_schematic::UniversalSchematic;
 use crate::{insign, BlockState};
+use std::collections::HashMap;
 
 /// Sort strategy for ordering extracted redstone positions
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,29 +80,94 @@ pub enum InsignIoError {
     SchematicError(String),
 }
 
+/// What an output position contributes to its port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Observe {
+    /// Signal strength: wire power, lit lamps, comparator output, or a
+    /// container's comparator reading.
+    #[default]
+    Power,
+    /// 1 while a block rests in the cell (a closed door, an extended piston).
+    /// A block still being pushed does not count.
+    Solid,
+    /// 1 while the cell is air (an open door).
+    Air,
+}
+
+impl Observe {
+    /// Parse the `observe` key.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "power" | "signal" => Some(Observe::Power),
+            "solid" | "block" => Some(Observe::Solid),
+            "air" | "open" => Some(Observe::Air),
+            _ => None,
+        }
+    }
+}
+
+/// Every position in the boxes that `accept` admits, in box order.
+fn positions_in_boxes(
+    boxes: &[([i32; 3], [i32; 3])],
+    accept: impl Fn(i32, i32, i32) -> bool,
+) -> Vec<(i32, i32, i32)> {
+    let mut positions = Vec::new();
+    for (min, max) in boxes {
+        for x in min[0]..=max[0] {
+            for y in min[1]..=max[1] {
+                for z in min[2]..=max[2] {
+                    if accept(x, y, z) && !positions.contains(&(x, y, z)) {
+                        positions.push((x, y, z));
+                    }
+                }
+            }
+        }
+    }
+    positions
+}
+
 /// Extract all valid redstone positions from bounding boxes
+#[cfg(test)]
 fn extract_redstone_positions(
     boxes: &[([i32; 3], [i32; 3])],
     sign_pos: (i32, i32, i32),
     schematic: &UniversalSchematic,
     sort_strategy: SortStrategy,
 ) -> Vec<(i32, i32, i32)> {
-    let mut positions = Vec::new();
+    let mut positions = port_positions(boxes, schematic, Observe::Power);
+    sort_from_sign(&mut positions, sign_pos, sort_strategy);
+    positions
+}
 
-    for (min, max) in boxes {
-        for x in min[0]..=max[0] {
-            for y in min[1]..=max[1] {
-                for z in min[2]..=max[2] {
-                    if let Some(block) = schematic.get_block(x, y, z) {
-                        if is_valid_custom_io_block(block) {
-                            positions.push((x, y, z));
-                        }
-                    }
-                }
-            }
-        }
+/// The cells of a port region that carry its value.
+fn port_positions(
+    boxes: &[([i32; 3], [i32; 3])],
+    schematic: &UniversalSchematic,
+    observe: Observe,
+) -> Vec<(i32, i32, i32)> {
+    if observe != Observe::Power {
+        return positions_in_boxes(boxes, |_, _, _| true);
     }
+    let matching = |valid: fn(&BlockState) -> bool| {
+        positions_in_boxes(boxes, |x, y, z| {
+            schematic.get_block(x, y, z).is_some_and(valid)
+        })
+    };
+    let redstone = matching(is_valid_custom_io_block);
+    // Containers and the rarer controls count only when the region holds
+    // nothing else, so a box drawn loosely around a wire keeps its meaning.
+    if redstone.is_empty() {
+        matching(is_extended_io_block)
+    } else {
+        redstone
+    }
+}
 
+fn sort_from_sign(
+    positions: &mut [(i32, i32, i32)],
+    sign_pos: (i32, i32, i32),
+    sort_strategy: SortStrategy,
+) {
     // Sort by relative offset from sign using the specified strategy
     positions.sort_by_key(|&(x, y, z)| {
         let dx = x - sign_pos.0;
@@ -109,8 +193,6 @@ fn extract_redstone_positions(
             }
         }
     });
-
-    positions
 }
 
 /// Check if a block is valid for custom IO (redstone wire, repeater, comparator, torch, etc.)
@@ -127,6 +209,21 @@ fn is_valid_custom_io_block(block: &BlockState) -> bool {
             | "minecraft:oak_button"
             | "minecraft:redstone_lamp"
     )
+}
+
+/// Controls and comparator-readable blocks beyond plain redstone components.
+fn is_extended_io_block(block: &BlockState) -> bool {
+    let name = block.name.as_str();
+    matches!(
+        name,
+        "minecraft:barrel"
+            | "minecraft:chest"
+            | "minecraft:trapped_chest"
+            | "minecraft:hopper"
+            | "minecraft:dropper"
+            | "minecraft:dispenser"
+    ) || name.ends_with("copper_bulb")
+        || crate::blockpedia::get_block(name).is_some_and(|b| b.has_tag("buttons"))
 }
 
 /// Parse IoType from data_type metadata string
@@ -247,8 +344,13 @@ fn find_sign_pos_for_region(
     input: &[([i32; 3], String)],
     region_name: &str,
 ) -> Result<(i32, i32, i32), InsignIoError> {
+    let declaration = format!("@{region_name}");
     for (pos, text) in input {
-        if text.contains(&format!("@{}", region_name)) {
+        // `@io.a` must not match the declaration of `@io.ab` or `@io.a.b`.
+        let declared = text
+            .match_indices(&declaration)
+            .any(|(at, _)| text[at + declaration.len()..].trim_start().starts_with('='));
+        if declared {
             return Ok((pos[0], pos[1], pos[2]));
         }
     }
@@ -258,125 +360,267 @@ fn find_sign_pos_for_region(
     ))
 }
 
+/// The bus geometry behind a port, when its wires are evenly spaced on one axis.
+fn uniform_pitch(positions: &[(i32, i32, i32)]) -> Option<Pitch> {
+    let step = |a: (i32, i32, i32), b: (i32, i32, i32)| (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+    let Some(first) = positions.windows(2).next() else {
+        return Some(Pitch {
+            axis: Axis::X,
+            spacing: 1,
+        });
+    };
+    let delta = step(first[0], first[1]);
+    let pitch = match delta {
+        (d, 0, 0) => (Axis::X, d),
+        (0, d, 0) => (Axis::Y, d),
+        (0, 0, d) => (Axis::Z, d),
+        _ => return None,
+    };
+    positions
+        .windows(2)
+        .all(|w| step(w[0], w[1]) == delta)
+        .then_some(Pitch {
+            axis: pitch.0,
+            spacing: pitch.1,
+        })
+}
+
+/// Type of a port whose wires carry signal strength, four bits each.
+fn parse_hex_io_type(
+    data_type: &str,
+    wires: usize,
+    width: Option<usize>,
+) -> Result<IoType, InsignIoError> {
+    match data_type.to_ascii_lowercase().as_str() {
+        "nibble" | "signal" | "signal_strength" => parse_io_type(data_type, wires),
+        other => {
+            let declared = other.split_once(':').and_then(|(_, n)| n.parse().ok());
+            let bits = width.or(declared).unwrap_or(wires * 4);
+            if bits.div_ceil(4) != wires {
+                return Err(InsignIoError::PositionCountMismatch(
+                    data_type.to_string(),
+                    bits.div_ceil(4),
+                    wires,
+                ));
+            }
+            parse_io_type(data_type, bits)
+        }
+    }
+}
+
 /// Parse IO layout from Insign DSL map
 pub fn parse_io_layout_from_insign(
     input: &[([i32; 3], String)],
     schematic: &UniversalSchematic,
 ) -> Result<IoLayoutBuilder, InsignIoError> {
-    // Compile Insign DSL
     let dsl_map =
         crate::insign::compile_signs(input).map_err(|e| InsignIoError::CompileError(e.to_string()))?;
+    parse_ports(&dsl_map, input, schematic).map(|(builder, _)| builder)
+}
 
+/// Observation mode per port, for ports that do not simply read power.
+type Observations = HashMap<String, Observe>;
+
+fn parse_ports(
+    dsl_map: &::insign::DslMap,
+    input: &[([i32; 3], String)],
+    schematic: &UniversalSchematic,
+) -> Result<(IoLayoutBuilder, Observations), InsignIoError> {
+    let buses: HashMap<String, BusAnnotation> = parse_bus_annotations_from_map(dsl_map)
+        .map_err(|e| InsignIoError::CompileError(e.to_string()))?
+        .into_iter()
+        .map(|bus| (bus.name.clone(), bus))
+        .collect();
     let mut builder = IoLayoutBuilder::new();
+    let mut observations = Observations::new();
 
-    // Process all regions that start with "io."
     for (region_name, region_data) in dsl_map.iter() {
-        if !region_name.starts_with("io.") {
+        // `io.*` and the like are metadata wildcards, not ports.
+        let Some(name) = region_name
+            .strip_prefix("io.")
+            .filter(|name| !name.ends_with('*'))
+        else {
             continue;
+        };
+        let text = |key: &str| region_data.metadata.get(key).and_then(|v| v.as_str());
+        let required = |key: &str| {
+            text(key).ok_or_else(|| {
+                InsignIoError::MissingMetadata(key.to_string(), region_name.to_string())
+            })
+        };
+        let bad_value = |key: &str, why: String| {
+            InsignIoError::InvalidMetadataValue(key.to_string(), region_name.to_string(), why)
+        };
+
+        let is_input = match required("type")? {
+            "input" => true,
+            "output" => false,
+            other => {
+                return Err(bad_value(
+                    "type",
+                    format!("Expected 'input' or 'output', got '{other}'"),
+                ))
+            }
+        };
+        let data_type = required("data_type")?;
+        let observe = match text("observe") {
+            None => Observe::Power,
+            Some(s) => Observe::parse(s).ok_or_else(|| {
+                bad_value("observe", format!("expected power|solid|air, got '{s}'"))
+            })?,
+        };
+        if is_input && observe != Observe::Power {
+            return Err(bad_value(
+                "observe",
+                "only outputs are observed".to_string(),
+            ));
         }
 
-        let name = region_name.strip_prefix("io.").unwrap();
-
-        // Get required metadata
-        let io_direction = region_data
-            .metadata
-            .get("type")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                InsignIoError::MissingMetadata("type".to_string(), region_name.to_string())
-            })?;
-
-        let data_type_str = region_data
-            .metadata
-            .get("data_type")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                InsignIoError::MissingMetadata("data_type".to_string(), region_name.to_string())
-            })?;
-
-        // Get optional sort strategy (default: Distance)
-        let sort_strategy = region_data
-            .metadata
-            .get("sort")
-            .and_then(|v| v.as_str())
-            .and_then(SortStrategy::from_str)
-            .unwrap_or(SortStrategy::Distance);
-
-        // Get bounding boxes
         let boxes = region_data
             .bounding_boxes
             .as_ref()
             .ok_or_else(|| InsignIoError::NoPositions(region_name.to_string()))?;
-
-        // Find sign position for this region
-        let sign_pos = find_sign_pos_for_region(input, region_name)?;
-
-        // Extract positions with distance-based sorting
-        let positions = extract_redstone_positions(boxes, sign_pos, schematic, sort_strategy);
-
+        let mut positions = port_positions(boxes, schematic, observe);
         if positions.is_empty() {
             return Err(InsignIoError::NoPositions(region_name.to_string()));
         }
 
-        // Parse data type
-        let io_type = parse_io_type(data_type_str, positions.len())?;
+        // Which wire is bit 0: sort, then honour the declared bit order.
+        let sort = text("sort").unwrap_or("distance");
+        if let Some(strategy) = SortStrategy::from_str(sort) {
+            let sign_pos = find_sign_pos_for_region(input, region_name)?;
+            sort_from_sign(&mut positions, sign_pos, strategy);
+        } else if let Some(strategy) = crate::io_contract::SortStrategy::from_str(sort) {
+            strategy.sort_in_place(&mut positions);
+        } else {
+            return Err(bad_value("sort", format!("unknown strategy '{sort}'")));
+        }
+        let bus = buses.get(name);
+        let order = match text("bus.bit_order") {
+            None => BitOrder::default(),
+            Some(s) => BitOrder::parse(s)
+                .ok_or_else(|| bad_value("bus.bit_order", format!("unknown order '{s}'")))?,
+        };
+        if order == BitOrder::MsbFirst {
+            positions.reverse();
+        }
 
-        // Infer layout function
-        let layout = infer_layout_function(positions.len(), &io_type);
-
-        // Add to builder
-        match io_direction {
-            "input" => {
-                builder = builder
-                    .add_input(name.to_string(), io_type, layout, positions)
-                    .map_err(InsignIoError::LayoutBuildError)?;
-            }
-            "output" => {
-                builder = builder
-                    .add_output(name.to_string(), io_type, layout, positions)
-                    .map_err(InsignIoError::LayoutBuildError)?;
-            }
-            _ => {
-                return Err(InsignIoError::InvalidMetadataValue(
-                    "type".to_string(),
+        let encoding = match text("bus.encoding") {
+            None => BusEncoding::Binary1PerWire,
+            Some(s) => BusEncoding::parse(s)
+                .ok_or_else(|| bad_value("bus.encoding", format!("unknown encoding '{s}'")))?,
+        };
+        let width = bus.map(|b| usize::from(b.width));
+        if let Some(width) = width {
+            let wires = width.div_ceil(encoding.bits_per_wire());
+            if wires != positions.len() {
+                return Err(InsignIoError::PositionCountMismatch(
                     region_name.to_string(),
-                    format!("Expected 'input' or 'output', got '{}'", io_direction),
-                ))
+                    wires,
+                    positions.len(),
+                ));
             }
+        }
+        let (io_type, layout) = match encoding {
+            BusEncoding::Binary1PerWire => {
+                let io_type = parse_io_type(data_type, positions.len())?;
+                let layout = infer_layout_function(positions.len(), &io_type);
+                (io_type, layout)
+            }
+            BusEncoding::HexAnalog => (
+                parse_hex_io_type(data_type, positions.len(), width)?,
+                LayoutFunction::Packed4,
+            ),
+        };
+
+        if observe != Observe::Power {
+            observations.insert(name.to_string(), observe);
+        }
+
+        // A fully specified bus also registers its geometry contract. The
+        // derived wire positions are the ones just sorted.
+        let spec = bus.and_then(|b| {
+            Some(BusSpec {
+                width: b.width,
+                ty: io_type.clone(),
+                pitch: uniform_pitch(&positions)?,
+                face: b.face?,
+                encoding,
+            })
+        });
+        let added = match (spec, is_input) {
+            (Some(spec), true) => builder.add_bus_input(name, spec, positions[0]),
+            (Some(spec), false) => builder.add_bus_output(name, spec, positions[0]),
+            (None, true) => builder.add_input(name, io_type, layout, positions),
+            (None, false) => builder.add_output(name, io_type, layout, positions),
+        };
+        builder = added.map_err(InsignIoError::LayoutBuildError)?;
+        if let Some(face) = bus.and_then(|b| b.face) {
+            builder = builder
+                .port_face(name, face)
+                .map_err(InsignIoError::LayoutBuildError)?;
         }
     }
 
-    Ok(builder)
+    Ok((builder, observations))
+}
+
+/// Everything a schematic says about itself in Insign, plus the machine alone.
+#[derive(Debug, Clone)]
+pub struct InsignCircuit {
+    /// `#$global:cell.*`
+    pub header: Option<CellHeader>,
+    /// Typed ports.
+    pub layout: IoLayout,
+    /// Outputs that watch blocks rather than power.
+    pub observe: HashMap<String, Observe>,
+    /// Embedded tests, benchmark profile and prose.
+    pub suite: CircuitSuite,
+    /// The schematic without the signs and books that carry the Insign text.
+    pub machine: UniversalSchematic,
+}
+
+impl InsignCircuit {
+    /// Read the Insign carried by a schematic's signs and books.
+    pub fn from_schematic(schematic: &UniversalSchematic) -> Result<Self, InsignIoError> {
+        let input = insign_input(schematic);
+        let map =
+            ::insign::compile(&input).map_err(|e| InsignIoError::CompileError(e.to_string()))?;
+        let contract =
+            |e: crate::io_contract::InsignContractError| InsignIoError::CompileError(e.to_string());
+        let (builder, observe) = parse_ports(&map, &input, schematic)?;
+        let mut machine = schematic.clone();
+        insign::strip_insign(&mut machine);
+        Ok(InsignCircuit {
+            header: parse_cell_header_from_map(&map).map_err(contract)?,
+            layout: builder.build(),
+            observe,
+            suite: parse_suite_from_map(&map).map_err(contract)?,
+            machine,
+        })
+    }
+
+    /// The cell name, or a placeholder.
+    pub fn name(&self) -> &str {
+        self.header.as_ref().map_or("unnamed", |h| h.name.as_str())
+    }
+}
+
+fn insign_input(schematic: &UniversalSchematic) -> Vec<([i32; 3], String)> {
+    insign::extract_signs(schematic)
+        .into_iter()
+        .map(|s| (s.pos, s.text))
+        .collect()
 }
 
 /// Create TypedCircuitExecutor from Insign annotations in a schematic
 pub fn create_executor_from_insign(
     schematic: &UniversalSchematic,
 ) -> Result<TypedCircuitExecutor, InsignIoError> {
-    // Extract signs from schematic
-    let signs = insign::extract_signs(schematic);
-
-    // Convert to input format
-    let input: Vec<([i32; 3], String)> = signs.into_iter().map(|s| (s.pos, s.text)).collect();
-
-    // Parse IO layout
-    let builder = parse_io_layout_from_insign(&input, schematic)?;
-    let layout = builder.build();
-
-    // Create a copy of the schematic without signs (MCHPRS might not support all sign block types)
-    let mut schematic_without_signs = schematic.clone();
-    for (pos, _) in &input {
-        // Replace sign blocks with air
-        let air_block = crate::BlockState::new("minecraft:air");
-        schematic_without_signs.set_block(pos[0], pos[1], pos[2], &air_block);
-    }
-
-    // Create MchprsWorld
-    let world = MchprsWorld::new(schematic_without_signs)
-        .map_err(|e| InsignIoError::SchematicError(e.to_string()))?;
-
-    // Create executor
-    Ok(TypedCircuitExecutor::from_layout(world, layout))
+    let (machine, layout) = machine_and_layout(schematic)?;
+    let world =
+        MchprsWorld::new(machine).map_err(|e| InsignIoError::SchematicError(e.to_string()))?;
+    ready(TypedCircuitExecutor::from_layout(world, layout))
 }
 
 /// Create a TypedCircuitExecutor from Insign annotations with custom simulation options
@@ -384,32 +628,31 @@ pub fn create_executor_from_insign_with_options(
     schematic: &UniversalSchematic,
     options: crate::simulation::SimulationOptions,
 ) -> Result<TypedCircuitExecutor, InsignIoError> {
-    // Extract signs from schematic
-    let signs = insign::extract_signs(schematic);
-
-    // Convert to input format
-    let input: Vec<([i32; 3], String)> = signs.into_iter().map(|s| (s.pos, s.text)).collect();
-
-    // Parse IO layout
-    let builder = parse_io_layout_from_insign(&input, schematic)?;
-    let layout = builder.build();
-
-    // Create a copy of the schematic without signs (MCHPRS might not support all sign block types)
-    let mut schematic_without_signs = schematic.clone();
-    for (pos, _) in &input {
-        // Replace sign blocks with air
-        let air_block = crate::BlockState::new("minecraft:air");
-        schematic_without_signs.set_block(pos[0], pos[1], pos[2], &air_block);
-    }
-
-    // Create MchprsWorld with options
-    let world = MchprsWorld::with_options(schematic_without_signs, options.clone())
+    let (machine, layout) = machine_and_layout(schematic)?;
+    let world = MchprsWorld::with_options(machine, options.clone())
         .map_err(|e| InsignIoError::SchematicError(e.to_string()))?;
-
-    // Create executor with the same options so reset() preserves them
-    Ok(TypedCircuitExecutor::from_layout_with_options(
+    // Same options again, so reset() preserves them.
+    ready(TypedCircuitExecutor::from_layout_with_options(
         world, layout, options,
     ))
+}
+
+/// Rebuild the world with the ports registered. The first one was compiled
+/// before they were known, and a stateful executor never rebuilds it.
+fn ready(mut executor: TypedCircuitExecutor) -> Result<TypedCircuitExecutor, InsignIoError> {
+    executor.reset().map_err(InsignIoError::SchematicError)?;
+    Ok(executor)
+}
+
+/// The ports, and the schematic without its annotation blocks (MCHPRS cannot
+/// simulate sign blocks).
+fn machine_and_layout(
+    schematic: &UniversalSchematic,
+) -> Result<(UniversalSchematic, IoLayout), InsignIoError> {
+    let layout = parse_io_layout_from_insign(&insign_input(schematic), schematic)?.build();
+    let mut machine = schematic.clone();
+    insign::strip_insign(&mut machine);
+    Ok((machine, layout))
 }
 
 #[cfg(test)]
@@ -1060,5 +1303,80 @@ cc··cccccc
                 panic!("Should not fail with error: {}", e);
             }
         }
+    }
+
+    /// Four floor levers at x 0..=3 and the given Insign text on one carrier.
+    fn four_levers(text: &str) -> Result<IoLayout, InsignIoError> {
+        let mut schem = UniversalSchematic::new("levers".to_string());
+        for x in 0..4 {
+            schem.set_block_str(
+                x,
+                0,
+                0,
+                "minecraft:lever[face=floor,facing=north,powered=false]",
+            );
+        }
+        parse_io_layout_from_insign(&[([0, 0, 0], text.to_string())], &schem)
+            .map(|builder| builder.build())
+    }
+
+    fn xs(layout: &IoLayout, port: &str) -> Vec<i32> {
+        layout.inputs[port].positions.iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn bit_order_and_box_order_are_applied() {
+        let port = "@io.a=ac([0,0,0],[3,0,0])\n#io.a:type=\"input\"\n\
+                    #io.a:data_type=\"unsigned:4\"\n#io.a:sort=\"x\"\n";
+        assert_eq!(xs(&four_levers(port).unwrap(), "a"), [0, 1, 2, 3]);
+        let msb = format!("{port}#io.a:bus.width=4\n#io.a:bus.bit_order=\"msb_first\"");
+        assert_eq!(xs(&four_levers(&msb).unwrap(), "a"), [3, 2, 1, 0]);
+        // Repeating a region adds boxes, and `preserve` keeps their order.
+        let boxes = "@io.a=ac([2,0,0],[2,0,0])\n@io.a=ac([0,0,0],[0,0,0])\n\
+                     #io.a:type=\"input\"\n#io.a:data_type=\"unsigned:2\"\n\
+                     #io.a:sort=\"preserve\"";
+        assert_eq!(xs(&four_levers(boxes).unwrap(), "a"), [2, 0]);
+    }
+
+    #[test]
+    fn mistakes_in_port_keys_are_errors() {
+        let with = |extra: &str| {
+            four_levers(&format!(
+                "@io.a=ac([0,0,0],[3,0,0])\n#io.a:type=\"input\"\n\
+                 #io.a:data_type=\"unsigned:4\"\n{extra}"
+            ))
+        };
+        assert!(with("").is_ok());
+        for wrong in [
+            "#io.a:sort=\"sideways\"",
+            "#io.a:bus.width=5",
+            "#io.a:observe=\"air\"",
+        ] {
+            assert!(with(wrong).is_err(), "{wrong} was accepted");
+        }
+    }
+
+    #[test]
+    fn hex_ports_carry_four_bits_per_wire() {
+        let layout = four_levers(
+            "@io.a=ac([0,0,0],[1,0,0])\n#io.a:type=\"input\"\n\
+             #io.a:data_type=\"unsigned:8\"\n#io.a:sort=\"x\"\n\
+             #io.a:bus.encoding=\"hex_analog\"",
+        )
+        .unwrap();
+        let port = &layout.inputs["a"];
+        assert_eq!(port.positions.len(), 2);
+        let value = crate::io_contract::Value::U32(0xA3);
+        assert_eq!(port.encode(&value).unwrap(), [3, 10]);
+    }
+
+    #[test]
+    fn a_name_is_not_matched_inside_a_longer_one() {
+        let longer = ([9, 0, 0], "@io.ab=ac([0,0,0],[0,0,0])".to_string());
+        let exact = ([5, 0, 0], "@io.a = ac([1,0,0],[1,0,0])".to_string());
+        assert_eq!(
+            find_sign_pos_for_region(&[longer, exact], "io.a").unwrap(),
+            (5, 0, 0)
+        );
     }
 }

@@ -381,9 +381,10 @@ pub struct IoLayout {
 
     /// Bus ports by name: geometry/encoding contracts layered over the
     /// identically-named entries in `inputs`/`outputs`. The executor's word
-    /// set/read binds to a bus through that shared name.
-    // TODO(executor): skew-aware reads and HexAnalog drive need explicit
-    // executor support; today binding falls back to the port mapping.
+    /// set/read binds to a bus through that shared name. On the mc-tick
+    /// backend a HexAnalog bus is driven through containers read by
+    /// comparators, and `BackendCircuitExecutor::read_output_stable` reads a
+    /// bus whose bits arrive at different times.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub buses: HashMap<String, BusPort>,
 }

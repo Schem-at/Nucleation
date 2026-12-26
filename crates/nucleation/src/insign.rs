@@ -1,7 +1,22 @@
-/// Insign integration module
-/// Provides sign extraction and compilation for region metadata
+//! Insign integration: annotation extraction, compilation and authoring.
+//!
+//! An Insign program is a set of `(position, text)` tuples. In a schematic the
+//! text lives on one of two carriers:
+//!
+//! - **Signs** — compact port declarations, limited to four short lines.
+//! - **Books** — written or writable books inside any container (`Items`) or on
+//!   a lectern (`Book`). A book has no practical size limit, so whole test
+//!   suites fit in one. The tuple position is the *container's* position, so
+//!   `rc(..)` coordinates in a book are relative to the block that holds it.
+//!
+//! Both item encodings are read: 1.20.5+ components
+//! (`components."minecraft:written_book_content".pages`) and the legacy
+//! `tag.pages` list. A book is treated as Insign only when its text starts with
+//! a statement (`@`, `#`) or a comment (`;`), so lore books are left alone.
 use crate::block_entity::BlockEntity;
+use crate::nbt::{NbtMap, NbtValue};
 use crate::universal_schematic::UniversalSchematic;
+use crate::BlockState;
 use insign::lexer::{filter_comments, split_statements};
 use insign::{DslMap, Error as CompileError, ParseError};
 use serde_json::Value as JsonValue;
@@ -17,91 +32,420 @@ pub struct SignInput {
 /// Position tuple [x, y, z] for Insign compatibility
 pub type InsignPos = [i32; 3];
 
-/// Extract sign text from a block entity
-fn extract_sign_text(block_entity: &BlockEntity) -> Option<String> {
-    // Signs can have different formats depending on Minecraft version
-    // Modern format: front_text.messages array
-    // Legacy format: Text1, Text2, Text3, Text4 strings
+/// Which block carried an Insign text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsignCarrier {
+    /// The front of a sign.
+    Sign,
+    /// A book in a container slot, or on a lectern (`slot: None`).
+    Book {
+        slot: Option<i32>,
+        title: Option<String>,
+    },
+}
 
-    let mut lines = Vec::new();
+/// One Insign text together with the block that carries it.
+#[derive(Debug, Clone)]
+pub struct InsignText {
+    pub pos: InsignPos,
+    pub text: String,
+    pub carrier: InsignCarrier,
+}
 
-    // Try modern format first (1.20+)
-    if let Some(front_text) = block_entity.nbt.get("front_text") {
-        if let Some(messages) = front_text.as_compound().and_then(|c| c.get("messages")) {
-            if let crate::utils::NbtValue::List(msg_list) = messages {
-                for msg in msg_list {
-                    if let Some(text) = msg.as_string() {
-                        // Parse JSON text component to extract raw text
-                        if let Ok(json) = serde_json::from_str::<JsonValue>(text) {
-                            if let Some(text_str) = json.get("text").and_then(|t| t.as_str()) {
-                                if !text_str.is_empty() {
-                                    lines.push(text_str.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+/// Flatten a JSON text component to its plain text.
+fn json_component_text(json: &JsonValue) -> String {
+    match json {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Array(parts) => parts.iter().map(json_component_text).collect(),
+        JsonValue::Object(map) => {
+            let mut out = map
+                .get("text")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(extra) = map.get("extra") {
+                out.push_str(&json_component_text(extra));
             }
+            out
         }
-    }
-
-    // Fall back to legacy format (1.7-1.19)
-    if lines.is_empty() {
-        for i in 1..=4 {
-            let key = format!("Text{}", i);
-            if let Some(text_value) = block_entity.nbt.get(&key) {
-                if let Some(text) = text_value.as_string() {
-                    // Parse JSON text component
-                    if let Ok(json) = serde_json::from_str::<JsonValue>(text) {
-                        if let Some(text_str) = json.get("text").and_then(|t| t.as_str()) {
-                            if !text_str.is_empty() {
-                                lines.push(text_str.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
+        _ => String::new(),
     }
 }
 
-/// Extract all signs from a schematic
-pub fn extract_signs(schematic: &UniversalSchematic) -> Vec<SignInput> {
-    let mut signs = Vec::new();
+/// Flatten a text component stored in NBT to its plain text.
+///
+/// Up to 1.21.4 components are JSON *strings*; from 1.21.5 they are NBT
+/// (a bare string is literal text). A string that parses as a JSON component
+/// is the former, anything else is literal.
+fn component_text(value: &NbtValue) -> String {
+    match value {
+        NbtValue::String(s) => match serde_json::from_str::<JsonValue>(s) {
+            Ok(json) if json.is_string() || json.is_object() || json.is_array() => {
+                json_component_text(&json)
+            }
+            _ => s.clone(),
+        },
+        NbtValue::List(parts) => parts.iter().map(component_text).collect(),
+        NbtValue::Compound(map) => {
+            let mut out = map.get("text").map(component_text).unwrap_or_default();
+            if let Some(extra) = map.get("extra") {
+                out.push_str(&component_text(extra));
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
 
-    // Get all regions and their block entities
-    let all_regions = schematic.get_all_regions();
+/// Extract sign text from a block entity
+fn extract_sign_text(block_entity: &BlockEntity) -> Option<String> {
+    // Modern format (1.20+): front_text.messages
+    let mut lines: Vec<String> = block_entity
+        .nbt
+        .get("front_text")
+        .and_then(|front| front.as_compound())
+        .and_then(|front| front.get("messages"))
+        .map(|messages| match messages {
+            NbtValue::List(list) => list.iter().map(component_text).collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    lines.retain(|line| !line.is_empty());
 
-    for region in all_regions.values() {
+    // Legacy format (1.7-1.19): Text1..Text4
+    if lines.is_empty() {
+        lines = (1..=4)
+            .filter_map(|i| block_entity.nbt.get(&format!("Text{i}")))
+            .map(component_text)
+            .filter(|line| !line.is_empty())
+            .collect();
+    }
+
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn is_sign(block_entity: &BlockEntity) -> bool {
+    // Writers use both the block entity type and the actual block ID.
+    let id = block_entity.id.as_str();
+    matches!(
+        id.strip_prefix("minecraft:").unwrap_or(id),
+        "sign" | "wall_sign" | "hanging_sign" | "wall_hanging_sign"
+    ) || crate::blockpedia::physics::descriptor(id)
+        .is_some_and(|s| s.has_tag("minecraft:all_signs"))
+}
+
+/// One page: `{raw: <component>}` (filterable form), or the component itself.
+fn page_text(page: &NbtValue, literal: bool) -> String {
+    let raw = page
+        .as_compound()
+        .and_then(|page| page.get("raw"))
+        .unwrap_or(page);
+    match raw {
+        // Writable books hold plain text, never components.
+        NbtValue::String(s) if literal => s.clone(),
+        other => component_text(other),
+    }
+}
+
+/// Title and text of a book item, in either item encoding.
+fn book_text(item: &NbtMap) -> Option<(Option<String>, String)> {
+    let id = item.get("id")?.as_string()?;
+    let written = match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "written_book" => true,
+        "writable_book" => false,
+        _ => return None,
+    };
+    let component = if written {
+        "written_book_content"
+    } else {
+        "writable_book_content"
+    };
+    // 1.20.5+ components, else the legacy item tag.
+    let content = item
+        .get("components")
+        .and_then(NbtValue::as_compound)
+        .and_then(|c| {
+            c.get(&format!("minecraft:{component}"))
+                .or_else(|| c.get(component))
+        })
+        .or_else(|| item.get("tag"))
+        .and_then(NbtValue::as_compound)?;
+    let Some(NbtValue::List(pages)) = content.get("pages") else {
+        return None;
+    };
+    let title = content
+        .get("title")
+        .map(|t| page_text(t, true))
+        .filter(|t| !t.is_empty());
+    let pages: Vec<String> = pages.iter().map(|p| page_text(p, !written)).collect();
+    Some((title, pages.join("\n")))
+}
+
+/// Whether a book's text is an Insign program rather than prose.
+fn is_insign_program(text: &str) -> bool {
+    text.trim_start().starts_with(['@', '#', ';'])
+}
+
+fn books_of(block_entity: &BlockEntity, out: &mut Vec<InsignText>) {
+    let mut push = |item: &NbtMap, slot: Option<i32>| {
+        if let Some((title, text)) = book_text(item).filter(|(_, text)| is_insign_program(text)) {
+            let (x, y, z) = block_entity.position;
+            out.push(InsignText {
+                pos: [x, y, z],
+                text,
+                carrier: InsignCarrier::Book { slot, title },
+            });
+        }
+    };
+    if let Some(book) = block_entity.nbt.get("Book").and_then(NbtValue::as_compound) {
+        push(book, None);
+    }
+    if let Some(NbtValue::List(items)) = block_entity.nbt.get("Items") {
+        for item in items.iter().filter_map(NbtValue::as_compound) {
+            let slot = item.get("Slot").and_then(|slot| match slot {
+                NbtValue::Byte(b) => Some(i32::from(*b)),
+                other => other.as_i32(),
+            });
+            push(item, slot);
+        }
+    }
+}
+
+/// Every Insign text in the schematic — signs and books — with its carrier.
+///
+/// Ordered by position, then sign before books, then container slot, so
+/// anonymous region ids are stable.
+pub fn extract_insign(schematic: &UniversalSchematic) -> Vec<InsignText> {
+    let mut texts = Vec::new();
+    for region in schematic.get_all_regions().values() {
         for (pos, block_entity) in region.block_entities.iter() {
-            // Writers use both the block entity type and the actual block ID.
-            let id = block_entity.id.as_str();
-            if matches!(
-                id.strip_prefix("minecraft:").unwrap_or(id),
-                "sign" | "wall_sign" | "hanging_sign" | "wall_hanging_sign"
-            ) || crate::blockpedia::physics::descriptor(id)
-                .is_some_and(|s| s.has_tag("minecraft:all_signs"))
-            {
+            if is_sign(block_entity) {
                 if let Some(text) = extract_sign_text(block_entity) {
-                    signs.push(SignInput {
+                    texts.push(InsignText {
                         pos: [pos.0, pos.1, pos.2],
                         text,
+                        carrier: InsignCarrier::Sign,
                     });
+                }
+            } else {
+                let from = texts.len();
+                books_of(block_entity, &mut texts);
+                for text in &mut texts[from..] {
+                    text.pos = [pos.0, pos.1, pos.2];
                 }
             }
         }
     }
+    texts.sort_by_key(|t| {
+        let slot = match &t.carrier {
+            InsignCarrier::Sign => -2,
+            InsignCarrier::Book { slot, .. } => slot.unwrap_or(-1),
+        };
+        (t.pos, slot)
+    });
+    texts
+}
 
-    // Sort by position for deterministic order (x, y, z)
-    signs.sort_by_key(|sign| (sign.pos[0], sign.pos[1], sign.pos[2]));
+/// Extract every Insign tuple — sign text and Insign books — from a schematic.
+///
+/// See [`extract_insign`] for the variant that reports the carrier.
+pub fn extract_signs(schematic: &UniversalSchematic) -> Vec<SignInput> {
+    extract_insign(schematic)
+        .into_iter()
+        .map(|t| SignInput {
+            pos: t.pos,
+            text: t.text,
+        })
+        .collect()
+}
 
-    signs
+/// Remove the blocks that exist only to carry Insign: every sign with text,
+/// and every container or lectern whose whole content is Insign books.
+///
+/// A container that also holds other items is part of the machine (a comparator
+/// may be reading it) and is left untouched.
+pub fn strip_insign(schematic: &mut UniversalSchematic) {
+    let carriers = extract_insign(schematic);
+    let air = BlockState::new("minecraft:air");
+    for text in &carriers {
+        let [x, y, z] = text.pos;
+        if matches!(text.carrier, InsignCarrier::Book { .. }) {
+            let books = carriers.iter().filter(|c| c.pos == text.pos).count();
+            let pos = crate::block_position::BlockPosition { x, y, z };
+            let items = schematic
+                .get_block_entity_owned(pos)
+                .map(|be| match be.nbt.get("Items") {
+                    Some(NbtValue::List(items)) => items.len(),
+                    _ => 1,
+                })
+                .unwrap_or(0);
+            if items > books {
+                continue;
+            }
+        }
+        schematic.set_block(x, y, z, &air);
+        schematic.remove_block_entity((x, y, z));
+    }
+}
+
+// ---------------------------------------------------------------- authoring
+
+/// Lines and characters that fit one book page in the vanilla book screen.
+const PAGE_LINES: usize = 14;
+const PAGE_LINE_CHARS: usize = 19;
+
+/// Split an Insign program into book pages at line boundaries.
+///
+/// Pages are re-joined with a newline on extraction, so the split is lossless.
+/// A single line longer than a page stays whole: it is still read back exactly,
+/// the book screen just clips it.
+pub fn paginate(text: &str) -> Vec<String> {
+    let mut pages: Vec<Vec<&str>> = vec![Vec::new()];
+    let mut used = 0;
+    for line in text.lines() {
+        let height = line.chars().count().div_ceil(PAGE_LINE_CHARS).max(1);
+        if used > 0 && used + height > PAGE_LINES {
+            pages.push(Vec::new());
+            used = 0;
+        }
+        used += height;
+        pages.last_mut().expect("never empty").push(line);
+    }
+    pages.into_iter().map(|p| p.join("\n")).collect()
+}
+
+fn string(value: impl Into<String>) -> NbtValue {
+    NbtValue::String(value.into())
+}
+
+fn compound<const N: usize>(entries: [(&str, NbtValue); N]) -> NbtValue {
+    let mut map = NbtMap::new();
+    for (key, value) in entries {
+        map.insert(key.to_string(), value);
+    }
+    NbtValue::Compound(map)
+}
+
+fn json_text(text: &str) -> String {
+    JsonValue::String(text.to_string()).to_string()
+}
+
+/// A written book holding an Insign program, in the 1.20.5–1.21.4 item format.
+pub fn insign_book(title: &str, text: &str) -> NbtValue {
+    let pages = paginate(text)
+        .iter()
+        .map(|page| compound([("raw", string(json_text(page)))]))
+        .collect();
+    let content = compound([
+        ("title", compound([("raw", string(title))])),
+        ("author", string("Nucleation")),
+        ("pages", NbtValue::List(pages)),
+    ]);
+    compound([
+        ("id", string("minecraft:written_book")),
+        ("count", NbtValue::Int(1)),
+        (
+            "components",
+            compound([("minecraft:written_book_content", content)]),
+        ),
+    ])
+}
+
+/// Place a chest holding one Insign book per `(title, program)`.
+pub fn place_insign_chest(
+    schematic: &mut UniversalSchematic,
+    pos: InsignPos,
+    facing: &str,
+    books: &[(&str, &str)],
+) -> Result<(), String> {
+    let [x, y, z] = pos;
+    schematic.set_block_from_string(
+        x,
+        y,
+        z,
+        &format!("minecraft:chest[facing={facing},type=single,waterlogged=false]"),
+    )?;
+    let items = books
+        .iter()
+        .enumerate()
+        .map(|(slot, (title, text))| {
+            let mut item = insign_book(title, text);
+            if let NbtValue::Compound(map) = &mut item {
+                map.insert("Slot".to_string(), NbtValue::Byte(slot as i8));
+            }
+            item
+        })
+        .collect();
+    let mut chest = BlockEntity::new("minecraft:chest".to_string(), (x, y, z));
+    chest
+        .nbt_mut()
+        .insert("Items".to_string(), NbtValue::List(items));
+    schematic.set_block_entity(crate::block_position::BlockPosition { x, y, z }, chest);
+    Ok(())
+}
+
+/// Place a lectern displaying one Insign book.
+pub fn place_insign_lectern(
+    schematic: &mut UniversalSchematic,
+    pos: InsignPos,
+    facing: &str,
+    title: &str,
+    text: &str,
+) -> Result<(), String> {
+    let [x, y, z] = pos;
+    schematic.set_block_from_string(
+        x,
+        y,
+        z,
+        &format!("minecraft:lectern[facing={facing},has_book=true,powered=false]"),
+    )?;
+    let mut lectern = BlockEntity::new("minecraft:lectern".to_string(), (x, y, z));
+    lectern
+        .nbt_mut()
+        .insert("Book".to_string(), insign_book(title, text));
+    lectern
+        .nbt_mut()
+        .insert("Page".to_string(), NbtValue::Int(0));
+    schematic.set_block_entity(crate::block_position::BlockPosition { x, y, z }, lectern);
+    Ok(())
+}
+
+/// Place a standing sign with up to four lines of Insign text.
+pub fn place_insign_sign(
+    schematic: &mut UniversalSchematic,
+    pos: InsignPos,
+    rotation: u8,
+    text: &str,
+) -> Result<(), String> {
+    let [x, y, z] = pos;
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.len() > 4 {
+        return Err(format!("a sign holds 4 lines, got {}", lines.len()));
+    }
+    lines.resize(4, "");
+    schematic.set_block_from_string(
+        x,
+        y,
+        z,
+        &format!("minecraft:oak_sign[rotation={rotation},waterlogged=false]"),
+    )?;
+    let side = |lines: &[&str]| {
+        compound([
+            (
+                "messages",
+                NbtValue::List(lines.iter().map(|l| string(json_text(l))).collect()),
+            ),
+            ("color", string("black")),
+            ("has_glowing_text", NbtValue::Byte(0)),
+        ])
+    };
+    let mut sign = BlockEntity::new("minecraft:sign".to_string(), (x, y, z));
+    let nbt = sign.nbt_mut();
+    nbt.insert("front_text".to_string(), side(&lines));
+    nbt.insert("back_text".to_string(), side(&[""; 4]));
+    nbt.insert("is_waxed".to_string(), NbtValue::Byte(1));
+    schematic.set_block_entity(crate::block_position::BlockPosition { x, y, z }, sign);
+    Ok(())
 }
 
 /// Compile sign texts with the `insign` crate, refusing first what it cannot take.
@@ -287,8 +631,7 @@ pub fn compile_insign(signs: Vec<SignInput>) -> Result<JsonValue, CompileError> 
 /// Compile Insign from a schematic and return the result
 /// This is the main entry point for schematic-level Insign compilation
 pub fn compile_schematic_insign(schematic: &UniversalSchematic) -> Result<JsonValue, CompileError> {
-    let signs = extract_signs(schematic);
-    compile_insign(signs)
+    compile_insign(extract_signs(schematic))
 }
 
 #[cfg(test)]
@@ -849,5 +1192,159 @@ mod tests {
 
         let error_msg = format!("{}", result.unwrap_err());
         assert!(error_msg.contains("Unknown region") || error_msg.contains("nonexistent"));
+    }
+
+    // ====================================================================================
+    // BOOK EXTRACTION TESTS
+    // ====================================================================================
+
+    fn chest_with(pos: (i32, i32, i32), items: Vec<NbtValue>) -> UniversalSchematic {
+        let mut schematic = UniversalSchematic::new("Books".to_string());
+        schematic.set_block(pos.0, pos.1, pos.2, &BlockState::new("minecraft:chest"));
+        let mut chest = BlockEntity::new("minecraft:chest".to_string(), pos);
+        chest
+            .nbt_mut()
+            .insert("Items".to_string(), NbtValue::List(items));
+        schematic.default_region.block_entities.insert(pos, chest);
+        schematic
+    }
+
+    #[test]
+    fn component_book_pages_join_into_one_program() {
+        let book = compound([
+            ("Slot", NbtValue::Byte(3)),
+            ("id", string("minecraft:written_book")),
+            (
+                "components",
+                compound([(
+                    "minecraft:written_book_content",
+                    compound([(
+                        "pages",
+                        NbtValue::List(vec![
+                            // 1.20.5-1.21.4 JSON string, 1.21.5+ NBT literal
+                            // and compound, and the unwrapped (non-filterable) form.
+                            compound([("raw", string(r##"{"text":"#$global:a=1"}"##))]),
+                            compound([("raw", string("#$global:b=2"))]),
+                            compound([(
+                                "raw",
+                                compound([
+                                    ("text", string("#$global:")),
+                                    (
+                                        "extra",
+                                        NbtValue::List(vec![compound([("text", string("c=3"))])]),
+                                    ),
+                                ]),
+                            )]),
+                            string(r##"["#$global:",{"text":"d=4"}]"##),
+                        ]),
+                    )]),
+                )]),
+            ),
+        ]);
+        let texts = extract_insign(&chest_with((4, 5, 6), vec![book]));
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].pos, [4, 5, 6]);
+        assert_eq!(
+            texts[0].carrier,
+            InsignCarrier::Book {
+                slot: Some(3),
+                title: None
+            }
+        );
+        assert_eq!(
+            texts[0].text,
+            "#$global:a=1\n#$global:b=2\n#$global:c=3\n#$global:d=4"
+        );
+    }
+
+    #[test]
+    fn legacy_tag_books_and_writable_books_are_read() {
+        let written = compound([
+            ("id", string("minecraft:written_book")),
+            (
+                "tag",
+                compound([(
+                    "pages",
+                    NbtValue::List(vec![string(r##"{"text":"#$global:a=1"}"##)]),
+                )]),
+            ),
+        ]);
+        // Writable pages are literal, even when they look like JSON.
+        let writable = compound([
+            ("Slot", NbtValue::Byte(1)),
+            ("id", string("minecraft:writable_book")),
+            (
+                "tag",
+                compound([(
+                    "pages",
+                    NbtValue::List(vec![string("#$global:b={\"x\":1}")]),
+                )]),
+            ),
+        ]);
+        let json =
+            compile_schematic_insign(&chest_with((0, 0, 0), vec![written, writable])).unwrap();
+        assert_eq!(json["$global"]["metadata"]["a"], 1);
+        assert_eq!(json["$global"]["metadata"]["b"]["x"], 1);
+    }
+
+    #[test]
+    fn prose_books_are_not_insign() {
+        let lore = insign_book("Diary", "Dear diary, @home we built #1 of many adders.");
+        assert!(extract_insign(&chest_with((0, 0, 0), vec![lore])).is_empty());
+    }
+
+    #[test]
+    fn authored_carriers_survive_a_schem_round_trip() {
+        let program: String = (0..60)
+            .map(|i| format!("#$global:test.v{i}={{\"in\":{{\"a\":{i}}}}}\n"))
+            .collect();
+        assert!(paginate(&program).len() > 1, "must span pages");
+        let mut schematic = UniversalSchematic::new("Carriers".to_string());
+        schematic.metadata.mc_version = Some(4189);
+        place_insign_chest(
+            &mut schematic,
+            [0, 0, 0],
+            "north",
+            &[("tests", &program), ("doc", "; nothing\n#$global:doc=1")],
+        )
+        .unwrap();
+        place_insign_lectern(&mut schematic, [2, 0, 0], "north", "bench", "#$global:l=1").unwrap();
+        place_insign_sign(&mut schematic, [4, 0, 0], 0, "@io.a=rc([0,0,0],\n[1,0,0])").unwrap();
+
+        let back = UniversalSchematic::from_schematic(&schematic.to_schematic().unwrap()).unwrap();
+        let texts = extract_insign(&back);
+        let got: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                program.trim_end(),
+                "; nothing\n#$global:doc=1",
+                "#$global:l=1",
+                "@io.a=rc([0,0,0],\n[1,0,0])",
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_removes_carriers_but_keeps_machine_containers() {
+        let mut schematic = chest_with(
+            (0, 0, 0),
+            vec![
+                insign_book("t", "#$global:a=1"),
+                compound([
+                    ("Slot", NbtValue::Byte(1)),
+                    ("id", string("minecraft:redstone")),
+                    ("count", NbtValue::Int(64)),
+                ]),
+            ],
+        );
+        place_insign_lectern(&mut schematic, [2, 0, 0], "north", "b", "#$global:b=1").unwrap();
+        strip_insign(&mut schematic);
+        assert_eq!(
+            schematic.get_block(0, 0, 0).unwrap().name,
+            "minecraft:chest"
+        );
+        assert_eq!(schematic.get_block(2, 0, 0).unwrap().name, "minecraft:air");
+        assert_eq!(schematic.get_block_entities_as_list().len(), 1);
     }
 }
