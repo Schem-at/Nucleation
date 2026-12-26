@@ -2237,17 +2237,19 @@
       syncCoreRegionSelects();
 
       if (state.selectedRegion) {
-        const cur = state.regions.find((r) => r.name === state.selectedRegion);
+        // The user may select another region while these requests are in flight.
+        const region = state.selectedRegion;
+        const cur = state.regions.find((r) => r.name === region);
         const regionHasFuzz = !!(cur && cur.fuzzRunning !== undefined);
         const regionHasEvolve = !!(cur && cur.evolveRunning !== undefined);
         const needFuzz = regionHasFuzz && state.fuzzSupported !== false && (
           forceReports || cur.fuzzRunning
-          || (state.wasFuzzRunning[state.selectedRegion] && !cur.fuzzRunning)
+          || (state.wasFuzzRunning[region] && !cur.fuzzRunning)
           || (state.pollTick % 4 === 0)
         );
         const needEvolve = regionHasEvolve && state.evolveSupported !== false && (
           forceReports || cur.evolveRunning
-          || (state.wasEvolveRunning[state.selectedRegion] && !cur.evolveRunning)
+          || (state.wasEvolveRunning[region] && !cur.evolveRunning)
           || (state.pollTick % 4 === 0)
         );
 
@@ -2257,13 +2259,15 @@
         }
 
         const tasks = [
-          apiFetch(regionUrl(state.selectedRegion, 'probes')).then((p) => { state.probes = p; }).catch(() => {})
+          apiFetch(regionUrl(region, 'probes')).then((p) => {
+            if (state.selectedRegion === region) state.probes = p;
+          }).catch(() => {})
         ];
         if (needFuzz) {
           tasks.push(
-            apiFetch(regionUrl(state.selectedRegion, 'fuzz')).then((f) => {
+            apiFetch(regionUrl(region, 'fuzz')).then((f) => {
               state.fuzzSupported = true;
-              state.fuzzByRegion[state.selectedRegion] = f;
+              state.fuzzByRegion[region] = f;
             }).catch((e) => {
               if (e && e.status === 404) state.fuzzSupported = false;
             })
@@ -2271,9 +2275,9 @@
         }
         if (needEvolve) {
           tasks.push(
-            apiFetch(regionUrl(state.selectedRegion, 'evolve')).then((ev) => {
+            apiFetch(regionUrl(region, 'evolve')).then((ev) => {
               state.evolveSupported = true;
-              state.evolveByRegion[state.selectedRegion] = ev;
+              state.evolveByRegion[region] = ev;
             }).catch((e) => {
               if (e && e.status === 404) state.evolveSupported = false;
             })
