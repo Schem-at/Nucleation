@@ -82,7 +82,6 @@ const INERT: &[&str] = &[
     "minecraft:red_wool",
     "minecraft:oak_wood",
     "minecraft:smooth_stone_slab",
-    "minecraft:composter",
     // Shulker boxes are matched by kind in the second registration pass.
     "minecraft:birch_wall_sign",
     "minecraft:player_wall_head",
@@ -494,6 +493,7 @@ pub fn register_all_at(
                     .and_then(|l| l.parse().ok())
                     .unwrap_or(0);
                 rules.state_analog.insert(*id, level);
+                rules.composters.insert(*id, level);
             }
             _ => {
                 if descriptor.get("waterlogged") == Some("true") {
@@ -913,6 +913,8 @@ pub fn register_all_at(
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
+                let next_delay = if delay >= 4 { 1 } else { delay + 1 };
+                let cycled = registry.get(&descriptor.with("delay", &next_delay.to_string()));
                 table.register_vanilla_repeater(
                     *id,
                     Repeater {
@@ -920,6 +922,7 @@ pub fn register_all_at(
                         delay,
                         powered: descriptor.flag("powered"),
                         states,
+                        cycled,
                         locked: descriptor.flag("locked"),
                         locked_twin: registry.get(&descriptor.with(
                             "locked",
@@ -1225,25 +1228,26 @@ pub fn register_all_at(
                 let Some(cycled) = registry.get(&descriptor.with("note", &next.to_string())) else {
                     continue;
                 };
-                let instrument_states = [
-                    registry.get(&descriptor.with("instrument", "harp")),
-                    registry.get(&descriptor.with("instrument", "basedrum")),
-                    registry.get(&descriptor.with("instrument", "snare")),
-                ];
-                let (instrument, instrument_id) = match descriptor.get("instrument") {
-                    Some("basedrum") => ("basedrum", 1u8),
-                    Some("snare") => ("snare", 2u8),
-                    _ => ("harp", 0u8),
+                let instrument_states = std::array::from_fn(|i| {
+                    registry.get(&descriptor.with("instrument", super::NOTE_INSTRUMENTS[i]))
+                });
+                let raw_instrument = descriptor.get("instrument").unwrap_or("harp");
+                let (instrument, instrument_id) = match super::NOTE_INSTRUMENTS
+                    .iter()
+                    .position(|&known| known == raw_instrument)
+                {
+                    Some(idx) => (super::NOTE_INSTRUMENTS[idx], idx as u8),
+                    None => ("harp", 0u8),
                 };
                 let instrument_table = note_instrument_table
                     .get_or_insert_with(|| {
                         let table: Vec<u8> = registry
                             .descriptors_slice()
                             .iter()
-                            .map(|desc| match super::environment::instrument_below(desc) {
-                                "basedrum" => 1u8,
-                                "snare" => 2u8,
-                                _ => 0u8,
+                            .map(|desc| {
+                                super::note_instrument_id(super::environment::instrument_below(
+                                    desc,
+                                ))
                             })
                             .collect();
                         table.into()
@@ -1529,6 +1533,32 @@ pub fn register_all_at(
                     Box::new(crate::components::Jukebox),
                     FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
                 );
+            }
+            "minecraft:composter" => {
+                let level = descriptor
+                    .get("level")
+                    .and_then(|l| l.parse().ok())
+                    .unwrap_or(0u8)
+                    .min(8);
+                let mut levels = [StateId::AIR; 9];
+                let mut complete = true;
+                for (l, slot) in levels.iter_mut().enumerate() {
+                    if let Some(sid) = registry.get(&format!("minecraft:composter[level={l}]")) {
+                        *slot = sid;
+                    } else {
+                        complete = false;
+                        break;
+                    }
+                }
+                if complete {
+                    table.register_vanilla(
+                        *id,
+                        Box::new(crate::components::Composter { level, levels }),
+                        FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_NON_TOPO_BOUNDARY,
+                    );
+                } else {
+                    table.register_inert(*id, Inert::new("composter"));
+                }
             }
             "minecraft:hopper" => {
                 let Some(facing) = descriptor.facing() else {

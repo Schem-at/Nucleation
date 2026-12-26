@@ -412,6 +412,16 @@ pub fn entity_table() -> EntityTable {
         motion: Frozen,
         seats: &[],
     });
+    for name in ["minecraft:item_frame", "minecraft:glow_item_frame"] {
+        table.add(EntityKind {
+            name,
+            width: 0.75,
+            height: 0.75,
+            obstructs_a_cart: false,
+            motion: Frozen,
+            seats: &[],
+        });
+    }
 
     table
 }
@@ -432,7 +442,7 @@ pub(super) fn slots_for(name: &str, shulker: bool) -> Option<u32> {
         "minecraft:barrel" | "minecraft:chest" | "minecraft:trapped_chest" => Some(27),
         _ if shulker => Some(27),
         "minecraft:hopper" => Some(5),
-        "minecraft:jukebox" => Some(1),
+        "minecraft:jukebox" | "minecraft:decorated_pot" => Some(1),
         "minecraft:dropper" | "minecraft:dispenser" | "minecraft:crafter" => Some(9),
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => Some(3),
         "minecraft:chiseled_bookshelf" => Some(6),
@@ -743,7 +753,9 @@ pub(super) fn is_material(d: &DescriptorRef<'_>) -> bool {
             | "minecraft:wall_hanging_sign"
             | "minecraft:wall_sign"
             | "minecraft:wall_skull"
+            | "minecraft:waterlogged_transparent"
             | "minecraft:weathering_copper_bar"
+            | "minecraft:weathering_copper_grate"
             | "minecraft:weathering_copper_slab"
             | "minecraft:weathering_copper_stair"
             | "minecraft:weathering_lantern"
@@ -871,6 +883,7 @@ pub fn is_simulation_component(descriptor: &str) -> bool {
             | "brewing_stand"
             | "chiseled_bookshelf"
             | "decorated_pot"
+            | "composter"
             | "tripwire"
             | "tripwire_hook"
             | "powered_rail"
@@ -893,14 +906,53 @@ pub fn is_simulation_component(descriptor: &str) -> bool {
     !is_material(&d)
 }
 
-/// Instrument supplied by a supporting block. Match the instruments for which
-/// `NoteBlock` interns shape-update states. Instruments played by mob heads
-/// above the note block are outside this model.
+/// All ground note-block instruments (`!NoteBlockInstrument.worksAboveNoteBlock()`),
+/// matching Vanilla's `NoteBlockInstrument` enum in MC 26.2.
+pub const NOTE_INSTRUMENTS: [&str; 20] = [
+    "harp",
+    "basedrum",
+    "snare",
+    "hat",
+    "bass",
+    "flute",
+    "bell",
+    "guitar",
+    "chime",
+    "xylophone",
+    "iron_xylophone",
+    "cow_bell",
+    "didgeridoo",
+    "bit",
+    "banjo",
+    "pling",
+    "trumpet",
+    "trumpet_exposed",
+    "trumpet_weathered",
+    "trumpet_oxidized",
+];
+
+/// Map a ground note-block instrument name to its dense index in [`NOTE_INSTRUMENTS`].
+/// Returns `0` (`"harp"`) for mob-head or unknown instruments.
+#[inline]
+pub fn note_instrument_id(instrument: &str) -> u8 {
+    NOTE_INSTRUMENTS
+        .iter()
+        .position(|&name| name == instrument)
+        .unwrap_or(0) as u8
+}
+
+/// Instrument supplied by a supporting block (`NoteBlockInstrument.byState`).
+/// Mob-head instruments only activate when placed *above* a note block; when
+/// placed underneath they fall back to `"harp"`.
 pub fn instrument_below(name: &str) -> &'static str {
-    match physics::descriptor(name).map(|p| p.instrument()) {
-        Some(instrument @ ("basedrum" | "snare")) => instrument,
-        _ => "harp",
-    }
+    let Some(instrument) = physics::descriptor(name).map(|p| p.instrument()) else {
+        return "harp";
+    };
+    NOTE_INSTRUMENTS
+        .iter()
+        .copied()
+        .find(|&known| known == instrument)
+        .unwrap_or("harp")
 }
 
 /// Whether flowing water destroys this block: one that neither blocks motion

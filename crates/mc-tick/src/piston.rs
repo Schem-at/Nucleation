@@ -725,8 +725,11 @@ fn can_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> bool {
     if start_f & MOV_EMPTY != 0 {
         return true;
     }
+    if start_f & MOV_DESTROYS != 0 {
+        return true;
+    }
     if start_f & MOV_MOVABLE == 0 {
-        return start_f & MOV_DESTROYS != 0;
+        return false;
     }
     if start_f & (MOV_DESTROYS | MOV_STICKY_MASK) == 0 {
         let after = start.offset(dir);
@@ -779,12 +782,12 @@ fn resolve_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> Sma
     if start_f & MOV_EMPTY != 0 {
         return SmallPushPlan::empty(true);
     }
+    if start_f & MOV_DESTROYS != 0 {
+        let mut p = SmallPushPlan::empty(true);
+        p.to_destroy.push(start);
+        return p;
+    }
     if start_f & MOV_MOVABLE == 0 {
-        if start_f & MOV_DESTROYS != 0 {
-            let mut p = SmallPushPlan::empty(true);
-            p.to_destroy.push(start);
-            return p;
-        }
         return SmallPushPlan::empty(false);
     }
     // Fast 1-block non-sticky push shortcut (air right behind `start`).
@@ -944,11 +947,11 @@ fn resolve_push_small(
     let mut to_push = SmallPosVec::new();
     let mut to_destroy = SmallPosVec::new();
 
+    if !movability.is_empty(world, start) && movability.destroys(world, start) {
+        to_destroy.push(start);
+        return plan_from_small_vecs(world, to_push, to_destroy, true);
+    }
     if !movability.is_empty(world, start) && !movability.is_movable(world, start) {
-        if movability.destroys(world, start) {
-            to_destroy.push(start);
-            return plan_from_small_vecs(world, to_push, to_destroy, true);
-        }
         return SmallPushPlan::empty(false);
     }
     if !add_block_line(
@@ -1948,6 +1951,11 @@ impl<P: PowerSource, M: Movability> Piston<P, M> {
                         if !carried.is_empty() {
                             ctx.item_entities.contents.insert(entity, carried);
                         }
+                    } else if let Some(desc) = ctx.states.descriptor(destroyed) {
+                        let block_name = desc.split('[').next().unwrap_or(desc);
+                        if let Some(drop_item) = piston_destroyed_drop(block_name) {
+                            ctx.pop_item(pos, &drop_item);
+                        }
                     }
                     destroyed_states.push(destroyed);
                     ctx.set_quiet(pos, StateId::AIR);
@@ -2420,6 +2428,42 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
         } else {
             "piston"
         }
+    }
+}
+
+/// Vanilla tool-free item drop when a piston breaks a `PushReaction.DESTROY` block.
+/// Blocks whose loot table requires a tool (e.g. `snow`, `cobweb`, tall grass, vines)
+/// or have no drop (`fire`, `water`, `lava`, `cake`) return `None`.
+fn piston_destroyed_drop(name: &str) -> Option<String> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    if bare == "cobweb" {
+        return None;
+    }
+    if let Some(item) = crate::vanilla::washed_item(name) {
+        return Some(item);
+    }
+    match bare {
+        "bamboo" | "sugar_cane" | "cactus" | "pumpkin" | "carved_pumpkin" | "jack_o_lantern"
+        | "ladder" | "bell" | "lantern" | "soul_lantern" | "end_rod" | "lightning_rod"
+        | "heavy_core" | "decorated_pot" | "dragon_egg" | "conduit" | "beacon"
+        | "amethyst_cluster" => Some(name.to_string()),
+        "bamboo_sapling" => Some("minecraft:bamboo".into()),
+        _ if bare.ends_with("_pressure_plate")
+            || bare.ends_with("_door")
+            || bare.ends_with("_candle")
+            || bare.ends_with("_lantern")
+            || bare.ends_with("_lightning_rod") =>
+        {
+            Some(name.to_string())
+        }
+        _ if bare.ends_with("_wall_sign")
+            || bare.ends_with("_wall_banner")
+            || bare.ends_with("_wall_head")
+            || bare.ends_with("_wall_skull") =>
+        {
+            Some(name.replace("_wall_", "_"))
+        }
+        _ => None,
     }
 }
 

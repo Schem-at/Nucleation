@@ -191,9 +191,13 @@ impl VanillaRules {
         let mut extra = vec![0u8; state_count];
         let mut analog_kind = vec![0u8; state_count];
         let mut container_slots_table = vec![0u16; state_count];
+        let mut composter_level_table = vec![u8::MAX; state_count];
         for raw in 0..state_count {
             let id = StateId(raw as u16);
             pr_table[raw] = self.powered_rails.get(&id).copied();
+            if let Some(&lvl) = self.composters.get(&id) {
+                composter_level_table[raw] = lvl;
+            }
             let mut ef = 0u8;
             if self.scaffold_supports.contains(&id) || self.moving_pistons.contains(&id) {
                 ef |= 1 << 0;
@@ -232,6 +236,7 @@ impl VanillaRules {
         self.extra_flags = extra;
         self.analog_kind = analog_kind;
         self.container_slots_table = container_slots_table;
+        self.composter_level_table = composter_level_table;
         let mut finfo = vec![0u8; state_count];
         let mut wet_table = vec![StateId::AIR; state_count];
         for (raw, slot) in finfo.iter_mut().enumerate() {
@@ -2402,6 +2407,20 @@ impl PowerSource for VanillaRules {
         self.crafters.contains(&state)
     }
 
+    #[inline]
+    fn composter_level(&self, world: &World, pos: Pos) -> Option<u8> {
+        let state = world.get(pos);
+        if !self.composter_level_table.is_empty() {
+            let lvl = self
+                .composter_level_table
+                .get(state.raw() as usize)
+                .copied()
+                .unwrap_or(u8::MAX);
+            return (lvl != u8::MAX).then_some(lvl);
+        }
+        self.composters.get(&state).copied()
+    }
+
     fn max_stack_of(&self, id: &str) -> u8 {
         max_stack(id)
     }
@@ -3125,6 +3144,11 @@ impl PowerSource for Arc<VanillaRules> {
     #[inline]
     fn hopper_at(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::hopper_at(self.as_ref(), world, pos)
+    }
+
+    #[inline]
+    fn composter_level(&self, world: &World, pos: Pos) -> Option<u8> {
+        <VanillaRules as PowerSource>::composter_level(self.as_ref(), world, pos)
     }
 
     #[inline]

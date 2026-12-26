@@ -187,6 +187,8 @@ pub struct World {
     pub(crate) jukebox_ticks: std::collections::HashMap<Pos, u32, crate::pos::PosBuildHasher>,
     /// Linked entity id and cached comparator strength at each awake heart.
     pub(crate) creaking_hearts: std::collections::HashMap<Pos, (u32, u8), crate::pos::PosBuildHasher>,
+    /// Static item frames `(block_pos, facing, analog_output)` for comparator reads.
+    pub(crate) item_frames: Vec<(Pos, Dir, u8)>,
     /// Furnaces with something to do and crafters showing `crafting=true`.
     pub(crate) working: std::collections::HashMap<Pos, Working, crate::pos::PosBuildHasher>,
     /// Dust loaded with nothing under it, which stays there. `None` until the
@@ -269,6 +271,7 @@ impl PartialEq for World {
             && self.layer_stride == other.layer_stride
             && self.jukebox_ticks == other.jukebox_ticks
             && self.creaking_hearts == other.creaking_hearts
+            && self.item_frames == other.item_frames
             && self.working == other.working
             && self.growth_limit == other.growth_limit
     }
@@ -283,6 +286,7 @@ impl std::fmt::Debug for World {
             .field("size", &self.size).field("layer_stride", &self.layer_stride)
             .field("jukebox_ticks", &self.jukebox_ticks)
             .field("creaking_hearts", &self.creaking_hearts)
+            .field("item_frames", &self.item_frames)
             .field("working", &self.working)
             .field("growth_limit", &self.growth_limit).finish()
     }
@@ -347,6 +351,7 @@ impl World {
             growth_limit: DEFAULT_GROWTH_LIMIT,
             jukebox_ticks: Default::default(),
             creaking_hearts: Default::default(),
+            item_frames: Vec::new(),
             working: Default::default(),
             floating_dust: None,
             dirty_pages: Vec::new(),
@@ -2619,6 +2624,26 @@ impl World {
     // StateId is a newtype, so Vec's specialized equality for primitive
     // integers isn't available. A reduction lets LLVM compare many IDs at
     // once. This checks every bit, without any probabilistic fingerprint.
+    /// Read the comparator analog signal of a unique item frame in `pos` whose
+    /// `Facing` equals `facing` (`ComparatorBlock.getItemFrame`).
+    #[inline]
+    pub(crate) fn item_frame_signal(&self, pos: Pos, facing: Dir) -> Option<u8> {
+        if self.item_frames.is_empty() {
+            return None;
+        }
+        let mut found: Option<u8> = None;
+        for &(fpos, fdir, signal) in &self.item_frames {
+            if fpos == pos && fdir == facing {
+                if found.is_some() {
+                    // `ComparatorBlock.getItemFrame`: returns null when multiple match.
+                    return None;
+                }
+                found = Some(signal);
+            }
+        }
+        found
+    }
+
     #[cfg(feature = "live-wire-plans")]
     #[allow(dead_code)]
     pub(crate) fn matches_frame(&self, other: &Self) -> bool {
@@ -2626,6 +2651,7 @@ impl World {
             && self.growth_limit == other.growth_limit
             && self.jukebox_ticks == other.jukebox_ticks
             && self.creaking_hearts == other.creaking_hearts
+            && self.item_frames == other.item_frames
             && self.working == other.working
             && self.states.len() == other.states.len()
             && self.states.iter().zip(&other.states)

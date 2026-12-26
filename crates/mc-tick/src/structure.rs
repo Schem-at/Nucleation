@@ -329,6 +329,9 @@ pub struct SpawnedBody {
     /// frozen body. The rider's authored position is retained for diagnostics;
     /// simulation derives its live position from the measured seat.
     pub passengers: Vec<SpawnedEntity>,
+    /// For static `item_frame` / `glow_item_frame` entities: `(facing, analog_output)`
+    /// where `analog_output` is `0` when empty or `(ItemRotation % 8) + 1` (`1..=8`).
+    pub item_frame: Option<(crate::pos::Dir, u8)>,
 }
 
 /// One authored item entity.
@@ -1213,6 +1216,7 @@ impl<'a> Parser<'a> {
                 motion,
                 leashed: false,
                 passengers: nested_passengers,
+                item_frame: None,
             })),
             _ => Err(StructureError::UnsupportedEntity {
                 entity_type: if id.is_empty() {
@@ -1266,6 +1270,8 @@ impl<'a> Parser<'a> {
         let mut damage = 2.0f64;
         let mut left_owner = false;
         let mut acceleration_power = 0.0f64;
+        let mut frame_facing: Option<crate::pos::Dir> = None;
+        let mut item_rotation: i64 = 0;
         loop {
             if self.peek() == Some(b'}') {
                 self.at += 1;
@@ -1354,6 +1360,18 @@ impl<'a> Parser<'a> {
                                 let stack = self.item_entry()?;
                                 item = Some((stack.id, stack.count));
                             }
+                            "Facing" => {
+                                frame_facing = match self.int()? {
+                                    0 => Some(crate::pos::Dir::Down),
+                                    1 => Some(crate::pos::Dir::Up),
+                                    2 => Some(crate::pos::Dir::North),
+                                    3 => Some(crate::pos::Dir::South),
+                                    4 => Some(crate::pos::Dir::West),
+                                    5 => Some(crate::pos::Dir::East),
+                                    _ => None,
+                                };
+                            }
+                            "ItemRotation" => item_rotation = self.int()?,
                             // 26.2 writes `leash`; older saves used `Leash`.
                             // The payload can be a block position or an entity
                             // reference and is not portable across every
@@ -1457,6 +1475,7 @@ impl<'a> Parser<'a> {
                     motion,
                     leashed,
                     passengers,
+                    item_frame: None,
                 }))
             }
             Some(crate::entity_kind::EntityMotion::Passenger) if entity_id == "minecraft:armadillo" => {
@@ -1475,6 +1494,7 @@ impl<'a> Parser<'a> {
                     motion,
                     leashed,
                     passengers,
+                    item_frame: None,
                 }))
             }
             Some(crate::entity_kind::EntityMotion::Passenger) if entity_id == "minecraft:breeze" => {
@@ -1493,6 +1513,7 @@ impl<'a> Parser<'a> {
                     motion,
                     leashed,
                     passengers,
+                    item_frame: None,
                 }))
             }
             Some(crate::entity_kind::EntityMotion::Passenger) => Err(StructureError::UnsupportedEntityState {
@@ -1501,14 +1522,31 @@ impl<'a> Parser<'a> {
                 offset: self.at,
             }),
             Some(crate::entity_kind::EntityMotion::Frozen) => match pos {
-                Some(pos) => Ok(SpawnedEntity::Body(SpawnedBody {
-                    egg_lay_time: None,
-                    kind: entity_id,
-                    pos,
-                    motion,
-                    leashed,
-                    passengers,
-                })),
+                Some(pos) => {
+                    let item_frame = if matches!(
+                        entity_id.as_str(),
+                        "minecraft:item_frame" | "minecraft:glow_item_frame"
+                    ) {
+                        let facing = frame_facing.unwrap_or(crate::pos::Dir::South);
+                        let analog = if item.as_ref().is_some_and(|(_, count)| *count > 0) {
+                            (item_rotation.rem_euclid(8) + 1) as u8
+                        } else {
+                            0
+                        };
+                        Some((facing, analog))
+                    } else {
+                        None
+                    };
+                    Ok(SpawnedEntity::Body(SpawnedBody {
+                        egg_lay_time: None,
+                        kind: entity_id,
+                        pos,
+                        motion,
+                        leashed,
+                        passengers,
+                        item_frame,
+                    }))
+                }
                 None => self.err("entity needs `pos`"),
             },
             Some(crate::entity_kind::EntityMotion::Projectile) => match entity_id.as_str() {
@@ -1658,6 +1696,13 @@ impl<'a> Parser<'a> {
                     if self.peek() == Some(b',') {
                         self.at += 1;
                     }
+                }
+            } else if key == "item" {
+                // `DecoratedPotBlockEntity` stores its single stack under `item`.
+                let mut stack = self.item_entry()?;
+                stack.slot = 0;
+                if stack.count > 0 {
+                    items.push(stack);
                 }
             } else if key == "RecordItem" {
                 let record = self.item_entry()?;
