@@ -152,9 +152,88 @@ impl PaletteBuilder {
     }
 }
 
+/// Oklab colors in groups of eight, one array per component, so a whole group's
+/// distances to a target compute in a few vector instructions.
+struct Swatches(Vec<[[f32; Self::LANES]; 3]>);
+
+impl Swatches {
+    const LANES: usize = 8;
+
+    fn new(blocks: &[(ExtendedColorData, String)]) -> Self {
+        Self(
+            blocks
+                .chunks(Self::LANES)
+                .map(|group| {
+                    // Unused lanes are infinitely far from every target.
+                    let mut lanes = [[f32::INFINITY; Self::LANES]; 3];
+                    for (lane, (color, _)) in group.iter().enumerate() {
+                        for (axis, values) in lanes.iter_mut().enumerate() {
+                            values[lane] = color.oklab[axis];
+                        }
+                    }
+                    lanes
+                })
+                .collect(),
+        )
+    }
+
+    /// Visit `(index, distance)` in index order, leaving out groups in which
+    /// nothing is nearer than `limit`. `visit` returns the new limit.
+    #[inline(always)]
+    fn scan(&self, target: [f32; 3], mut visit: impl FnMut(usize, f32) -> f32) {
+        let mut limit = f32::MAX;
+        for (group, [l, a, b]) in self.0.iter().enumerate() {
+            let mut distances = [0.0f32; Self::LANES];
+            let mut nearer = false;
+            for i in 0..Self::LANES {
+                let (dl, da, db) = (target[0] - l[i], target[1] - a[i], target[2] - b[i]);
+                distances[i] = (dl * dl + da * da + db * db).sqrt();
+                nearer |= distances[i] < limit;
+            }
+            if nearer {
+                for (i, &distance) in distances.iter().enumerate() {
+                    limit = visit(group * Self::LANES + i, distance);
+                }
+            }
+        }
+    }
+
+    /// The nearest color; the first of equally near ones.
+    fn nearest(&self, target: [f32; 3]) -> Option<usize> {
+        let mut best = (None, f32::MAX);
+        self.scan(target, |i, distance| {
+            if distance < best.1 {
+                best = (Some(i), distance);
+            }
+            best.1
+        });
+        best.0
+    }
+
+    /// The two nearest colors as `(index, distance)`, nearest first. A missing
+    /// one has distance `f32::MAX`.
+    fn nearest_two(&self, target: [f32; 3]) -> [(usize, f32); 2] {
+        let [mut first, mut second] = [(0, f32::MAX); 2];
+        self.scan(target, |i, distance| {
+            if distance < first.1 {
+                second = first;
+                first = (i, distance);
+            } else if distance < second.1 {
+                second = (i, distance);
+            }
+            second.1
+        });
+        [first, second]
+    }
+}
+
 /// A palette of blocks used for color matching
 pub struct BlockPalette {
     blocks: Vec<(ExtendedColorData, String)>,
+    /// `blocks`' colors, laid out for searching.
+    swatches: Swatches,
+    /// `blocks` as placeable states; cloning one does not allocate.
+    states: Vec<BlockState>,
     /// When set, brush snapping uses ordered (Bayer 4x4) dithering between
     /// the two nearest blocks instead of a hard nearest pick.
     dither: bool,
@@ -192,56 +271,61 @@ fn is_buildable(facts: &BlockFacts) -> bool {
 }
 
 impl BlockPalette {
+    fn from_entries(blocks: Vec<(ExtendedColorData, String)>, dither: bool) -> Self {
+        Self {
+            swatches: Swatches::new(&blocks),
+            states: blocks
+                .iter()
+                .map(|(_, id)| BlockState::new(id.as_str()))
+                .collect(),
+            blocks,
+            dither,
+        }
+    }
+
     /// Opaque building blocks plus full glass blocks. Pair with `for_material`
     /// so a close colour never substitutes glass for an opaque surface.
     pub fn new_materials() -> Self {
-        let mut palette = Self::new_solid();
+        let mut blocks = Self::new_solid().blocks;
         for facts in all_blocks().filter(|f| f.is_glass()) {
             if let Some(color) = &facts.extras.color {
-                palette
-                    .blocks
-                    .push((color.to_extended(), facts.id.to_string()));
+                blocks.push((color.to_extended(), facts.id.to_string()));
             }
         }
-        palette
+        Self::from_entries(blocks, false)
     }
 
     /// Restrict matching (including dithering) to the requested surface type.
     /// Never adds blocks or falls back to the opposite material. Callers can
     /// detect an empty result and explain which palette choice is missing.
     pub fn for_material(&self, translucent: bool) -> Self {
-        let mut palette = Self {
-            blocks: self
-                .blocks
-                .iter()
-                .filter(|(_, id)| {
-                    crate::blockpedia::get_block(id).is_some_and(|f| {
-                        if translucent {
-                            f.is_glass()
-                        } else {
-                            !f.transparent
-                        }
-                    })
-                })
-                .map(|(color, id)| {
-                    let color = if translucent && id == "minecraft:glass" {
-                        ExtendedColorData::from_rgb(255, 255, 255)
+        let mut blocks: Vec<_> = self
+            .blocks
+            .iter()
+            .filter(|(_, id)| {
+                crate::blockpedia::get_block(id).is_some_and(|f| {
+                    if translucent {
+                        f.is_glass()
                     } else {
-                        *color
-                    };
-                    (color, id.clone())
+                        !f.transparent
+                    }
                 })
-                .collect(),
-            dither: self.dither,
-        };
+            })
+            .map(|(color, id)| {
+                let color = if translucent && id == "minecraft:glass" {
+                    ExtendedColorData::from_rgb(255, 255, 255)
+                } else {
+                    *color
+                };
+                (color, id.clone())
+            })
+            .collect();
         if translucent {
             // Neutral white is clear glass, even if white stained glass has
             // the same measured colour and appeared earlier in a custom list.
-            palette
-                .blocks
-                .sort_by_key(|(_, id)| id != "minecraft:glass");
+            blocks.sort_by_key(|(_, id)| id != "minecraft:glass");
         }
-        palette
+        Self::from_entries(blocks, self.dither)
     }
 
     /// Every colored block except the technical non-buildables
@@ -287,10 +371,7 @@ impl BlockPalette {
                 }
             }
         }
-        Self {
-            blocks,
-            dither: false,
-        }
+        Self::from_entries(blocks, false)
     }
 
     /// Create a palette containing only concrete blocks (full cubes: not
@@ -352,10 +433,7 @@ impl BlockPalette {
                 .partial_cmp(&b.0.oklab[0])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        Self {
-            blocks,
-            dither: false,
-        }
+        Self::from_entries(blocks, false)
     }
 
     /// Sample an N-step color gradient from `start` to `end` (Oklab
@@ -511,10 +589,7 @@ impl BlockPalette {
                 }
             }
         }
-        Self {
-            blocks,
-            dither: false,
-        }
+        Self::from_entries(blocks, false)
     }
 
     pub fn len(&self) -> usize {
@@ -534,10 +609,7 @@ impl BlockPalette {
     /// voxel (4x4 Bayer), which reads as intermediate shades at a distance
     /// — the classic map-art trick. Ramp/list queries are unaffected.
     pub fn dithered(&self) -> Self {
-        Self {
-            blocks: self.blocks.clone(),
-            dither: true,
-        }
+        Self::from_entries(self.blocks.clone(), true)
     }
 
     /// Whether brush snapping dithers.
@@ -555,11 +627,25 @@ impl BlockPalette {
     /// Allocation-free position-aware snap returning the palette entry index.
     #[inline]
     pub fn snap_index(&self, target: &ExtendedColorData, x: i32, y: i32, z: i32) -> Option<usize> {
+        self.snap_oklab(target.oklab, x, y, z)
+    }
+
+    /// [`Self::snap_index`] for a bare Oklab color.
+    #[inline]
+    pub(crate) fn snap_oklab(&self, target: [f32; 3], x: i32, y: i32, z: i32) -> Option<usize> {
         if self.dither {
-            self.find_closest_dithered_index(target, x, y, z)
+            let pair = self.dither_pair(target)?;
+            Some(Self::pick_dither_pair(pair, x, y, z))
         } else {
-            self.find_closest_index(target)
+            self.swatches.nearest(target)
         }
+    }
+
+    /// The block [`Self::snap_oklab`] picks, as a placeable state.
+    #[inline]
+    pub(crate) fn snap_state(&self, target: [f32; 3], x: i32, y: i32, z: i32) -> Option<BlockState> {
+        self.snap_oklab(target, x, y, z)
+            .map(|index| self.states[index].clone())
     }
 
     /// Allocation-free pair `(primary_idx, secondary_idx, blend_factor)` for
@@ -568,30 +654,21 @@ impl BlockPalette {
     /// gradient row) and apply the 4×4 Bayer threshold per voxel.
     #[inline]
     pub fn find_dither_pair(&self, target: &ExtendedColorData) -> Option<(usize, usize, f32)> {
+        self.dither_pair(target.oklab)
+    }
+
+    /// [`Self::find_dither_pair`] for a bare Oklab color.
+    pub(crate) fn dither_pair(&self, t: [f32; 3]) -> Option<(usize, usize, f32)> {
         if self.blocks.is_empty() {
             return None;
         }
         if !self.dither || self.blocks.len() < 2 {
-            let idx = self.find_closest_index(target)?;
+            let idx = self.swatches.nearest(t)?;
             return Some((idx, idx, 0.0));
         }
-        let (mut ai, mut ad) = (0usize, f32::MAX);
-        let (mut bi, mut bd) = (0usize, f32::MAX);
-        for (i, (color, _)) in self.blocks.iter().enumerate() {
-            let d = target.distance_oklab(color);
-            if d < ad {
-                bi = ai;
-                bd = ad;
-                ai = i;
-                ad = d;
-            } else if d < bd {
-                bi = i;
-                bd = d;
-            }
-        }
+        let [(ai, _), (bi, _)] = self.swatches.nearest_two(t);
         let a = &self.blocks[ai].0.oklab;
         let b = &self.blocks[bi].0.oklab;
-        let t = &target.oklab;
         let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let len_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
         if len_sq < 1e-9 {
@@ -654,16 +731,23 @@ impl BlockPalette {
     /// the palette is empty. Allocation free, so a caller resolving many
     /// voxels can keep indices and clone the ids once at the end.
     pub fn find_closest_index(&self, target: &ExtendedColorData) -> Option<usize> {
-        let mut best_dist = f32::MAX;
-        let mut best = None;
-        for (index, (color, _)) in self.blocks.iter().enumerate() {
-            let dist = target.distance_oklab(color);
-            if dist < best_dist {
-                best_dist = dist;
-                best = Some(index);
-            }
-        }
-        best
+        self.swatches.nearest(target.oklab)
+    }
+
+    /// [`Self::find_closest_index`] for a bare Oklab color.
+    #[inline]
+    pub(crate) fn nearest_oklab(&self, target: [f32; 3]) -> Option<usize> {
+        self.swatches.nearest(target)
+    }
+
+    /// The two entries nearest `target` in Oklab as `(index, distance)`,
+    /// nearest first; the second is None in a one-block palette.
+    pub(crate) fn find_closest_two(
+        &self,
+        target: [f32; 3],
+    ) -> Option<((usize, f32), Option<(usize, f32)>)> {
+        let [first, second] = self.swatches.nearest_two(target);
+        (first.1 < f32::MAX).then_some((first, (second.1 < f32::MAX).then_some(second)))
     }
 
     /// The block id at a palette index, for resolving a batch of indices.
@@ -750,9 +834,7 @@ impl ColorBrush {
 
 impl Brush for ColorBrush {
     fn get_block(&self, x: i32, y: i32, z: i32, _normal: (f64, f64, f64)) -> Option<BlockState> {
-        self.palette
-            .snap(&self.target_color, x, y, z)
-            .map(BlockState::new)
+        self.palette.snap_state(self.target_color.oklab, x, y, z)
     }
 
     fn uses_normal(&self) -> bool {
@@ -843,7 +925,7 @@ impl Brush for LinearGradientBrush {
                     + self.end_color.rgb[1] as f64 * t) as u8;
                 let b = (self.start_color.rgb[2] as f64 * (1.0 - t)
                     + self.end_color.rgb[2] as f64 * t) as u8;
-                ExtendedColorData::from_rgb(r, g, b)
+                ExtendedColorData::oklab_from_rgb(r, g, b)
             }
             InterpolationSpace::Oklab => {
                 let l = self.start_color.oklab[0] * (1.0 - t) as f32
@@ -853,16 +935,11 @@ impl Brush for LinearGradientBrush {
                 let b_val = self.start_color.oklab[2] * (1.0 - t) as f32
                     + self.end_color.oklab[2] * t as f32;
 
-                // We construct a dummy ExtendedColorData that has the correct Oklab values.
-                // Note: find_closest ONLY uses oklab, so the other fields can be junk or approximated.
-                // But for correctness if we ever change that, let's just zero them or clone start.
-                let mut c = self.start_color;
-                c.oklab = [l, a, b_val];
-                c
+                [l, a, b_val]
             }
         };
 
-        self.palette.snap(&color, x, y, z).map(BlockState::new)
+        self.palette.snap_state(color, x, y, z)
     }
 
     fn uses_normal(&self) -> bool {
@@ -957,17 +1034,11 @@ impl Brush for MultiPointGradientBrush {
 
         // If t is before first stop
         if t <= start_stop.position {
-            return self
-                .palette
-                .snap(&start_stop.color, x, y, z)
-                .map(BlockState::new);
+            return self.palette.snap_state(start_stop.color.oklab, x, y, z);
         }
         // If t is after last stop
         if t >= end_stop.position {
-            return self
-                .palette
-                .snap(&end_stop.color, x, y, z)
-                .map(BlockState::new);
+            return self.palette.snap_state(end_stop.color.oklab, x, y, z);
         }
 
         // Find the two stops surrounding t
@@ -990,7 +1061,7 @@ impl Brush for MultiPointGradientBrush {
                     + end_stop.color.rgb[1] as f64 * local_t) as u8;
                 let b = (start_stop.color.rgb[2] as f64 * (1.0 - local_t)
                     + end_stop.color.rgb[2] as f64 * local_t) as u8;
-                ExtendedColorData::from_rgb(r, g, b)
+                ExtendedColorData::oklab_from_rgb(r, g, b)
             }
             InterpolationSpace::Oklab => {
                 let l = start_stop.color.oklab[0] * (1.0 - local_t) as f32
@@ -999,14 +1070,11 @@ impl Brush for MultiPointGradientBrush {
                     + end_stop.color.oklab[1] * local_t as f32;
                 let b_val = start_stop.color.oklab[2] * (1.0 - local_t) as f32
                     + end_stop.color.oklab[2] * local_t as f32;
-
-                let mut c = start_stop.color;
-                c.oklab = [l, a, b_val];
-                c
+                [l, a, b_val]
             }
         };
 
-        self.palette.snap(&color, x, y, z).map(BlockState::new)
+        self.palette.snap_state(color, x, y, z)
     }
 
     fn uses_normal(&self) -> bool {
@@ -1183,10 +1251,7 @@ impl Brush for PointGradientBrush {
             let dist = dist_sq.sqrt();
 
             if dist < 1e-6 {
-                return self
-                    .palette
-                    .snap(&point.color, x, y, z)
-                    .map(BlockState::new);
+                return self.palette.snap_state(point.color.oklab, x, y, z);
             }
 
             let weight = 1.0 / dist.powf(self.falloff);
@@ -1212,24 +1277,21 @@ impl Brush for PointGradientBrush {
                     let r = (sum_r / total_weight) as u8;
                     let g = (sum_g / total_weight) as u8;
                     let b = (sum_b / total_weight) as u8;
-                    ExtendedColorData::from_rgb(r, g, b)
+                    ExtendedColorData::oklab_from_rgb(r, g, b)
                 }
                 InterpolationSpace::Oklab => {
                     let l = (sum_l / total_weight) as f32;
                     let a = (sum_a / total_weight) as f32;
                     let b = (sum_ok_b / total_weight) as f32;
-
-                    let mut c = self.points[0].color; // Dummy clone for layout
-                    c.oklab = [l, a, b];
-                    c
+                    [l, a, b]
                 }
             }
         } else {
             // Should be unreachable if points is not empty, but fallback to first point
-            self.points[0].color
+            self.points[0].color.oklab
         };
 
-        self.palette.snap(&color, x, y, z).map(BlockState::new)
+        self.palette.snap_state(color, x, y, z)
     }
 
     fn uses_normal(&self) -> bool {
@@ -1280,7 +1342,7 @@ impl Brush for BilinearGradientBrush {
                 let g = (g_top * (1.0 - v) + g_bot * v) as u8;
                 let b = (b_top * (1.0 - v) + b_bot * v) as u8;
 
-                ExtendedColorData::from_rgb(r, g, b)
+                ExtendedColorData::oklab_from_rgb(r, g, b)
             }
             InterpolationSpace::Oklab => {
                 // Similar logic but in Oklab space
@@ -1295,14 +1357,11 @@ impl Brush for BilinearGradientBrush {
                 let l = l_top * (1.0 - v) as f32 + l_bot * v as f32;
                 let a = a_top * (1.0 - v) as f32 + a_bot * v as f32;
                 let b = b_top * (1.0 - v) as f32 + b_bot * v as f32;
-
-                let mut c = self.c00;
-                c.oklab = [l, a, b];
-                c
+                [l, a, b]
             }
         };
 
-        self.palette.snap(&color, x, y, z).map(BlockState::new)
+        self.palette.snap_state(color, x, y, z)
     }
 
     fn uses_normal(&self) -> bool {
@@ -1361,9 +1420,9 @@ impl Brush for ShadedBrush {
         let g = (self.base_color.rgb[1] as f64 * intensity) as u8;
         let b = (self.base_color.rgb[2] as f64 * intensity) as u8;
 
-        let color = ExtendedColorData::from_rgb(r, g, b);
+        let color = ExtendedColorData::oklab_from_rgb(r, g, b);
 
-        self.palette.snap(&color, x, y, z).map(BlockState::new)
+        self.palette.snap_state(color, x, y, z)
     }
 }
 
@@ -1452,8 +1511,8 @@ impl Brush for SpotlightBrush {
         let r = (self.base_color.rgb[0] as f64 * intensity) as u8;
         let g = (self.base_color.rgb[1] as f64 * intensity) as u8;
         let b = (self.base_color.rgb[2] as f64 * intensity) as u8;
-        let color = ExtendedColorData::from_rgb(r, g, b);
-        self.palette.snap(&color, x, y, z).map(BlockState::new)
+        let color = ExtendedColorData::oklab_from_rgb(r, g, b);
+        self.palette.snap_state(color, x, y, z)
     }
 }
 
@@ -1516,16 +1575,17 @@ impl CurveGradientBrush {
         self
     }
 
-    fn interpolate_color(&self, t: f64) -> Option<ExtendedColorData> {
+    /// The Oklab color at `t`.
+    fn interpolate_color(&self, t: f64) -> Option<[f32; 3]> {
         if self.stops.is_empty() {
             return None;
         }
         if t <= self.stops[0].position {
-            return Some(self.stops[0].color);
+            return Some(self.stops[0].color.oklab);
         }
         let last = self.stops.len() - 1;
         if t >= self.stops[last].position {
-            return Some(self.stops[last].color);
+            return Some(self.stops[last].color.oklab);
         }
 
         let mut start_stop = &self.stops[0];
@@ -1552,7 +1612,7 @@ impl CurveGradientBrush {
                     + end_stop.color.rgb[1] as f64 * local_t) as u8;
                 let b = (start_stop.color.rgb[2] as f64 * (1.0 - local_t)
                     + end_stop.color.rgb[2] as f64 * local_t) as u8;
-                ExtendedColorData::from_rgb(r, g, b)
+                ExtendedColorData::oklab_from_rgb(r, g, b)
             }
             InterpolationSpace::Oklab => {
                 let l = start_stop.color.oklab[0] * (1.0 - local_t) as f32
@@ -1561,9 +1621,7 @@ impl CurveGradientBrush {
                     + end_stop.color.oklab[1] * local_t as f32;
                 let b_val = start_stop.color.oklab[2] * (1.0 - local_t) as f32
                     + end_stop.color.oklab[2] * local_t as f32;
-                let mut c = start_stop.color;
-                c.oklab = [l, a, b_val];
-                c
+                [l, a, b_val]
             }
         })
     }
@@ -1593,8 +1651,7 @@ impl CurveGradientBrush {
     ) -> Option<BlockState> {
         let param = t.unwrap_or_else(|| self.spatial_t(x, y, z));
         self.interpolate_color(param)
-            .and_then(|color| self.palette.snap(&color, x, y, z))
-            .map(BlockState::new)
+            .and_then(|color| self.palette.snap_state(color, x, y, z))
     }
 }
 
@@ -1605,17 +1662,18 @@ impl Brush for CurveGradientBrush {
 }
 
 /// Sample a multi-stop color gradient at `t` in [0, 1], interpolating in `space`.
-fn sample_stops(stops: &[GradientStop], t: f64, space: InterpolationSpace) -> ExtendedColorData {
+/// Returns the Oklab color.
+pub(crate) fn sample_stops(stops: &[GradientStop], t: f64, space: InterpolationSpace) -> [f32; 3] {
     if stops.is_empty() {
-        return ExtendedColorData::from_rgb(0, 0, 0);
+        return ExtendedColorData::oklab_from_rgb(0, 0, 0);
     }
     let t = t.clamp(0.0, 1.0);
     if t <= stops[0].position {
-        return stops[0].color;
+        return stops[0].color.oklab;
     }
     let last = &stops[stops.len() - 1];
     if t >= last.position {
-        return last.color;
+        return last.color.oklab;
     }
     let (mut a, mut b) = (&stops[0], last);
     for i in 0..stops.len() - 1 {
@@ -1634,14 +1692,11 @@ fn sample_stops(stops: &[GradientStop], t: f64, space: InterpolationSpace) -> Ex
         InterpolationSpace::Rgb => {
             let mix =
                 |i: usize| (a.color.rgb[i] as f32 * (1.0 - lt) + b.color.rgb[i] as f32 * lt) as u8;
-            ExtendedColorData::from_rgb(mix(0), mix(1), mix(2))
+            ExtendedColorData::oklab_from_rgb(mix(0), mix(1), mix(2))
         }
         InterpolationSpace::Oklab => {
-            let mut c = a.color;
-            for i in 0..3 {
-                c.oklab[i] = a.color.oklab[i] * (1.0 - lt) + b.color.oklab[i] * lt;
-            }
-            c
+            let (a, b) = (a.color.oklab, b.color.oklab);
+            std::array::from_fn(|i| a[i] * (1.0 - lt) + b[i] * lt)
         }
     }
 }
@@ -1721,12 +1776,59 @@ impl Brush for FieldBrush {
         } else {
             0.0
         };
-        self.palette
-            .snap(&sample_stops(&self.stops, t, self.space), x, y, z)
-            .map(BlockState::new)
+        self.palette.snap_state(sample_stops(&self.stops, t, self.space), x, y, z)
     }
 
     fn uses_normal(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod swatch_tests {
+    use super::*;
+
+    /// The obvious scans the grouped search must agree with, ties included.
+    fn nearest_two_plain(palette: &BlockPalette, target: &ExtendedColorData) -> [(usize, f32); 2] {
+        let [mut a, mut b] = [(0, f32::MAX); 2];
+        for (i, (color, _)) in palette.entries().iter().enumerate() {
+            let d = target.distance_oklab(color);
+            if d < a.1 {
+                b = a;
+                a = (i, d);
+            } else if d < b.1 {
+                b = (i, d);
+            }
+        }
+        [a, b]
+    }
+
+    #[test]
+    fn grouped_search_matches_a_plain_scan() {
+        let all = BlockPalette::new_all();
+        // Repeated colors make ties; sizes cover partly filled groups.
+        let tied: Vec<_> = (0..3).flat_map(|_| all.entries()[..5].to_vec()).collect();
+        for palette in [
+            BlockPalette::from_entries(tied, true),
+            BlockPalette::from_block_ids(["minecraft:stone", "minecraft:dirt"]),
+            BlockPalette::new_concrete(),
+            all,
+        ] {
+            for i in 0..4096u32 {
+                let rgb = i.wrapping_mul(2_654_435_761);
+                let target =
+                    ExtendedColorData::from_rgb((rgb >> 24) as u8, (rgb >> 16) as u8, (rgb >> 8) as u8);
+                let plain = nearest_two_plain(&palette, &target);
+                assert_eq!(palette.swatches.nearest_two(target.oklab), plain);
+                assert_eq!(palette.find_closest_index(&target), Some(plain[0].0));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_palettes_and_nan_targets_match_nothing() {
+        let empty = BlockPalette::from_block_ids([]).dithered();
+        assert_eq!(empty.snap_oklab([0.5; 3], 0, 0, 0), None);
+        assert_eq!(BlockPalette::new_wool().nearest_oklab([f32::NAN; 3]), None);
     }
 }

@@ -130,9 +130,10 @@ pub fn voxelize_textured(
             return None;
         }
         let material = ((key >> 24) & 1) as usize;
-        let target = ExtendedColorData::from_rgb((key >> 16) as u8, (key >> 8) as u8, key as u8);
+        let target =
+            ExtendedColorData::oklab_from_rgb((key >> 16) as u8, (key >> 8) as u8, key as u8);
         materials[material]
-            .find_closest_index(&target)
+            .nearest_oklab(target)
             .map(|i| indices[material][i])
     };
     #[cfg(not(target_arch = "wasm32"))]
