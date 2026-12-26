@@ -639,28 +639,26 @@ fn extract_first_face(
     atlas: &TextureAtlas,
     tiles: &mut TileTable,
 ) -> Option<FastFace> {
-    for elem in &model.elements {
-        let face = elem
-            .faces
-            .get(&Direction::Up)
-            .or_else(|| elem.faces.values().next())?;
-        let resolved = resolve_face_texture(&face.texture, resolved_textures)?;
-        let clean = resolved.strip_prefix("minecraft:").unwrap_or(&resolved);
-        let region_uv = atlas
-            .get_region(&resolved)
-            .or_else(|| atlas.get_region(clean))?;
-        let tile_id = tiles.intern(clean, region_uv);
-        let tint = mesher_config.tint_provider.get_tint(input, face.tintindex);
-        return Some(FastFace {
-            tile_id,
-            tint_rgb: [
-                (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-            ],
-        });
-    }
-    None
+    let elem = model.elements.first()?;
+    let face = elem
+        .faces
+        .get(&Direction::Up)
+        .or_else(|| elem.faces.values().next())?;
+    let resolved = resolve_face_texture(&face.texture, resolved_textures)?;
+    let clean = resolved.strip_prefix("minecraft:").unwrap_or(&resolved);
+    let region_uv = atlas
+        .get_region(&resolved)
+        .or_else(|| atlas.get_region(clean))?;
+    let tile_id = tiles.intern(clean, region_uv);
+    let tint = mesher_config.tint_provider.get_tint(input, face.tintindex);
+    Some(FastFace {
+        tile_id,
+        tint_rgb: [
+            (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ],
+    })
 }
 
 fn resolve_lod_face(

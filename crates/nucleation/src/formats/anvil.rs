@@ -1193,17 +1193,20 @@ mod tests {
 
     #[test]
     fn test_chunk_index_formula() {
+        fn index(x: u32, z: u32) -> u32 {
+            (x & 31) + (z & 31) * 32
+        }
         // Spec: headerIndex = (x & 31) + (z & 31) * 32
         // Chunk (0, 0) in region → index 0
-        assert_eq!((0u32 & 31) + (0u32 & 31) * 32, 0);
+        assert_eq!(index(0, 0), 0);
         // Chunk (1, 0) → index 1
-        assert_eq!((1u32 & 31) + (0u32 & 31) * 32, 1);
+        assert_eq!(index(1, 0), 1);
         // Chunk (0, 1) → index 32
-        assert_eq!((0u32 & 31) + (1u32 & 31) * 32, 32);
+        assert_eq!(index(0, 1), 32);
         // Chunk (31, 31) → index 1023
-        assert_eq!((31u32 & 31) + (31u32 & 31) * 32, 1023);
+        assert_eq!(index(31, 31), 1023);
         // Chunk (5, 10) → index 325
-        assert_eq!((5u32 & 31) + (10u32 & 31) * 32, 325);
+        assert_eq!(index(5, 10), 325);
 
         // Verify our read path mapping matches: i % 32 = x, i / 32 = z
         for i in 0..1024u32 {
