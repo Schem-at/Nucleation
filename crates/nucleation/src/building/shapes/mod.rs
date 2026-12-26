@@ -51,6 +51,67 @@ pub trait Shape {
         F: FnMut(i32, i32, i32);
 }
 
+/// Largest bounding box, in voxels, that [`check_shape_bounds`] accepts.
+pub const MAX_SHAPE_VOLUME: i64 = 128_000_000;
+/// Longest bounding-box side, in voxels, that [`check_shape_bounds`] accepts.
+pub const MAX_SHAPE_DIMENSION: i64 = 16_384;
+/// Largest coordinate, radius or length accepted from a JSON shape spec: the
+/// Minecraft world border. Shape bounds are `i32`, so anything much larger
+/// overflows before it can be measured.
+const MAX_SHAPE_COORD: f64 = 30_000_000.0;
+
+/// Reject out-of-range numbers in an untrusted JSON shape spec.
+///
+/// Call this before constructing the shape, then [`check_shape_bounds`] after.
+pub fn check_shape_args(args: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    match args {
+        Value::Number(n) => match n.as_f64() {
+            Some(v) if v.abs() <= MAX_SHAPE_COORD => Ok(()),
+            _ => Err(format!("shape value {n} is outside +/-30,000,000")),
+        },
+        Value::Array(items) => items.iter().try_for_each(check_shape_args),
+        Value::Object(fields) => fields.values().try_for_each(check_shape_args),
+        _ => Ok(()),
+    }
+}
+
+/// Reject a shape whose bounding box is too large to fill safely.
+pub fn check_shape_bounds(shape: &impl Shape) -> Result<(), String> {
+    let (x0, y0, z0, x1, y1, z1) = shape.bounds();
+    let span = |lo: i32, hi: i32| (i64::from(hi) - i64::from(lo) + 1).max(0);
+    let (x, y, z) = (span(x0, x1), span(y0, y1), span(z0, z1));
+    if x.max(y).max(z) > MAX_SHAPE_DIMENSION {
+        return Err(format!(
+            "shape spans {x}x{y}x{z}; each side is limited to {MAX_SHAPE_DIMENSION} blocks"
+        ));
+    }
+    if x * y * z > MAX_SHAPE_VOLUME {
+        return Err(format!(
+            "shape spans {x}x{y}x{z}, over the {MAX_SHAPE_VOLUME}-voxel limit"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn oversized_specs_are_refused_and_ordinary_ones_are_not() {
+        assert!(check_shape_args(&json!({"center":[0,64,0],"radius":12.5})).is_ok());
+        assert!(check_shape_args(&json!({"center":[2_000_000_000,0,0]})).is_err());
+        assert!(check_shape_args(&json!({"brush":{"from":[0,1e12,0]}})).is_err());
+
+        assert!(check_shape_bounds(&Sphere::new((0, 0, 0), 64.0)).is_ok());
+        assert!(check_shape_bounds(&Sphere::new((0, 0, 0), 2_000.0)).is_err());
+        let tower = Cylinder::new((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0e7);
+        assert!(check_shape_bounds(&tower).is_err());
+    }
+}
+
 pub trait ParametricShape: Shape {
     /// Returns parametric position t in [0, 1] for the given voxel.
     fn parameter_at(&self, x: i32, y: i32, z: i32) -> f64;
