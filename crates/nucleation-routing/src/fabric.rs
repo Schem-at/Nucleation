@@ -99,7 +99,7 @@ pub struct RedstoneFabric<'a> {
 
 impl<'a> RedstoneFabric<'a> {
     fn in_bounds(&self, p: Pos) -> bool {
-        self.bounds.map_or(true, |b| b.contains(p)) && self.region.map_or(true, |r| r.contains(p))
+        self.bounds.is_none_or(|b| b.contains(p)) && self.region.is_none_or(|r| r.contains(p))
     }
 
     /// Design rules for placing (or reusing) a dust cell at `p` for a net
@@ -437,6 +437,8 @@ const FLAG_SOLID: u8 = 1 << 2;
 const FLAG_STURDY: u8 = 1 << 3;
 const FLAG_WIRE_CLIMB: u8 = 1 << 4;
 const FLAG_DIAG_DUST: u8 = 1 << 5;
+const FLAG_PIN: u8 = 1 << 6;
+const FLAG_STATIC_OK: u8 = 1 << 7;
 
 #[derive(Clone, Copy, Default)]
 struct CellEntry {
@@ -458,11 +460,11 @@ impl Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.hash;
-        for chunk in bytes.chunks_exact(8) {
-            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let v = u64::from_ne_bytes(*chunk);
             h = (h.rotate_left(5) ^ v).wrapping_mul(K);
         }
-        let rem = bytes.chunks_exact(8).remainder();
         if !rem.is_empty() {
             let mut v = 0u64;
             for &b in rem {
@@ -519,6 +521,31 @@ impl CellStore {
             CellStore::Sparse(map) => map.get(&p).copied().unwrap_or_default(),
         }
     }
+
+    #[inline]
+    fn set(&mut self, p: Pos, entry: CellEntry) {
+        match self {
+            CellStore::Dense {
+                ox,
+                oy,
+                oz,
+                sx,
+                sy,
+                sz,
+                data,
+            } => {
+                let dx = p.x.wrapping_sub(*ox) as usize;
+                let dy = p.y.wrapping_sub(*oy) as usize;
+                let dz = p.z.wrapping_sub(*oz) as usize;
+                if dx < *sx && dy < *sy && dz < *sz {
+                    data[(dy * *sz + dz) * *sx + dx] = entry;
+                }
+            }
+            CellStore::Sparse(map) => {
+                map.insert(p, entry);
+            }
+        }
+    }
 }
 
 /// Precompiled read-only snapshot of [`RedstoneFabric`] used internally by
@@ -536,6 +563,13 @@ pub(crate) struct CompiledFabric<'a> {
 
 impl<'a> CompiledFabric<'a> {
     pub(crate) fn compile(f: &RedstoneFabric<'a>) -> Self {
+        Self::compile_with_pins(f, &[])
+    }
+
+    /// Compile `f` and stamp every `(net_idx, pin_pos)` virtual endpoint keepout
+    /// so no foreign net can step on, adjacent to, or place a support/via on
+    /// another net's source or destination pin.
+    pub(crate) fn compile_with_pins(f: &RedstoneFabric<'a>, pin_keepouts: &[(usize, Pos)]) -> Self {
         let mut interner: HashMap<&'a str, u32> = HashMap::new();
         let mut next_id = 1u32;
         let mut intern = |s: &'a str| -> u32 {
@@ -569,11 +603,10 @@ impl<'a> CompiledFabric<'a> {
             })
             .collect();
 
-        // Decide dense vs sparse store: only allocate a dense 3D array when
-        // the padded bounding box is small enough to stay hot in cache and not
-        // overwhelmingly sparse.
+        // Decide dense vs sparse store: allocate a dense 3D array when the
+        // padded bounding box fits cleanly in L2 cache.
         let cells = f.ws.cells();
-        let max_dense: usize = 65_536;
+        let max_dense: usize = 131_072;
         let dense_dims = f.bounds.and_then(|bb| {
             let pad_xz = 2;
             let pad_y_lo = 3;
@@ -585,7 +618,7 @@ impl<'a> CompiledFabric<'a> {
             let sy = (bb.max.y - bb.min.y + 1 + pad_y_lo + pad_y_hi) as usize;
             let sz = (bb.max.z - bb.min.z + 1 + 2 * pad_xz) as usize;
             let vol = sx.checked_mul(sy)?.checked_mul(sz)?;
-            (vol <= max_dense && (vol <= 8_192 || cells.len() * 16 >= vol))
+            (vol <= max_dense && (vol <= 32_768 || cells.len() * 16 >= vol))
                 .then_some((ox, oy, oz, sx, sy, sz, vol))
         });
 
@@ -611,7 +644,7 @@ impl<'a> CompiledFabric<'a> {
             }
         } else {
             let mut map: FastMap<Pos, CellEntry> =
-                FastMap::with_capacity_and_hasher(cells.len(), Default::default());
+                FastMap::with_capacity_and_hasher(cells.len() + pin_keepouts.len(), Default::default());
             for (&p, blk) in cells {
                 map.insert(p, Self::make_entry(p, blk, f.ws, &interner));
             }
@@ -639,29 +672,84 @@ impl<'a> CompiledFabric<'a> {
                 }
             }
             if has_diag {
-                match &mut store {
-                    CellStore::Dense {
-                        ox,
-                        oy,
-                        oz,
-                        sx,
-                        sy,
-                        sz,
-                        data,
-                    } => {
-                        let dx = p.x.wrapping_sub(*ox) as usize;
-                        let dy = p.y.wrapping_sub(*oy) as usize;
-                        let dz = p.z.wrapping_sub(*oz) as usize;
-                        if dx < *sx && dy < *sy && dz < *sz {
-                            data[(dy * *sz + dz) * *sx + dx].flags |= FLAG_DIAG_DUST;
+                let mut e = store.get(p);
+                e.flags |= FLAG_DIAG_DUST;
+                store.set(p, e);
+            }
+        }
+
+        // Stamp virtual pin keepouts so foreign nets cannot walk on, adjacent to,
+        // or place supports/vias across another net's source/destination pin.
+        for &(net_idx, pin_pos) in pin_keepouts {
+            let Some(&label_id) = ok_ids.get(net_idx).and_then(|v| v.first()) else {
+                continue;
+            };
+            let cur = store.get(pin_pos);
+            if (cur.flags & FLAG_OCCUPIED) == 0 && (cur.flags & FLAG_PIN) == 0 {
+                store.set(
+                    pin_pos,
+                    CellEntry {
+                        flags: FLAG_PIN | FLAG_DUST,
+                        label_id,
+                    },
+                );
+            }
+        }
+
+        // Precompute FLAG_STATIC_OK for empty cells inside bounds on dense stores
+        // so the hot A* `dust_ok` check resolves in a single bitmask test.
+        if let (Some(bb), CellStore::Dense { .. }) = (f.bounds, &store) {
+            let mut static_ok_cells = Vec::new();
+            for y in bb.min.y..=bb.max.y {
+                for z in bb.min.z..=bb.max.z {
+                    for x in bb.min.x..=bb.max.x {
+                        let p = Pos::new(x, y, z);
+                        let cell = store.get(p);
+                        if (cell.flags & (FLAG_OCCUPIED | FLAG_PIN)) != 0 {
+                            continue;
                         }
-                    }
-                    CellStore::Sparse(map) => {
-                        if let Some(e) = map.get_mut(&p) {
-                            e.flags |= FLAG_DIAG_DUST;
+                        let sup = store.get(Pos::new(x, y - 1, z));
+                        if (sup.flags & (FLAG_OCCUPIED | FLAG_PIN)) != 0 {
+                            if (sup.flags & FLAG_STURDY) == 0 {
+                                continue;
+                            }
+                        } else if (store.get(Pos::new(x, y - 2, z)).flags & FLAG_DIAG_DUST) != 0 {
+                            continue;
+                        }
+                        let above_solid =
+                            (store.get(Pos::new(x, y + 1, z)).flags & FLAG_SOLID) != 0;
+                        let mut any_labeled_dust = false;
+                        for (dx, dz) in H_MOVES {
+                            let side = store.get(Pos::new(x + dx, y, z + dz));
+                            if (side.flags & FLAG_DUST) != 0 && side.label_id != 0 {
+                                any_labeled_dust = true;
+                                break;
+                            }
+                            if (side.flags & FLAG_SOLID) == 0 {
+                                let low = store.get(Pos::new(x + dx, y - 1, z + dz));
+                                if (low.flags & FLAG_DUST) != 0 && low.label_id != 0 {
+                                    any_labeled_dust = true;
+                                    break;
+                                }
+                            }
+                            if !above_solid {
+                                let high = store.get(Pos::new(x + dx, y + 1, z + dz));
+                                if (high.flags & FLAG_DUST) != 0 && high.label_id != 0 {
+                                    any_labeled_dust = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !any_labeled_dust {
+                            static_ok_cells.push(p);
                         }
                     }
                 }
+            }
+            for p in static_ok_cells {
+                let mut e = store.get(p);
+                e.flags |= FLAG_STATIC_OK;
+                store.set(p, e);
             }
         }
 
@@ -719,9 +807,12 @@ impl<'a> CompiledFabric<'a> {
     }
 
     #[inline]
-    fn col_free(&self, x: i32, z: i32, y0: i32, y1: i32) -> bool {
+    fn col_free(&self, x: i32, z: i32, y0: i32, y1: i32, net: usize) -> bool {
         for y in y0..=y1 {
-            if (self.store.get(Pos::new(x, y, z)).flags & FLAG_OCCUPIED) != 0 {
+            let e = self.store.get(Pos::new(x, y, z));
+            if (e.flags & FLAG_OCCUPIED) != 0
+                || ((e.flags & FLAG_PIN) != 0 && !self.label_ok(net, e.label_id))
+            {
                 return false;
             }
         }
@@ -764,11 +855,14 @@ impl<'a> CompiledFabric<'a> {
     #[inline]
     fn dust_ok(&self, p: Pos, net: usize) -> bool {
         let cell = self.store.get(p);
-        if (cell.flags & FLAG_OCCUPIED) != 0 {
+        if (cell.flags & FLAG_STATIC_OK) != 0 {
+            return true;
+        }
+        if (cell.flags & (FLAG_OCCUPIED | FLAG_PIN)) != 0 {
             return self.label_ok(net, cell.label_id);
         }
         let sup = self.store.get(p.offset(0, -1, 0));
-        if (sup.flags & FLAG_OCCUPIED) != 0 {
+        if (sup.flags & (FLAG_OCCUPIED | FLAG_PIN)) != 0 {
             if (sup.flags & FLAG_STURDY) == 0 {
                 return false;
             }
@@ -894,12 +988,18 @@ impl<'a> CompiledFabric<'a> {
                             let entry = base.offset(dx, 0, dz);
                             self.in_bounds(entry)
                                 && self.dust_ok(entry, net)
-                                && self.col_free(top_col.x, top_col.z, base.y, base.y + via.column_top())
+                                && self.col_free(
+                                    top_col.x,
+                                    top_col.z,
+                                    base.y,
+                                    base.y + via.column_top(),
+                                    net,
+                                )
                         }
                         ViaKind::GlassTower { rise: r } => {
                             let base = if forward { p } else { np };
-                            self.col_free(base.x + dx, base.z + dz, base.y, base.y + r)
-                                && self.col_free(base.x, base.z, base.y + 1, base.y + r)
+                            self.col_free(base.x + dx, base.z + dz, base.y, base.y + r, net)
+                                && self.col_free(base.x, base.z, base.y + 1, base.y + r, net)
                         }
                     };
                     if ok_via {
@@ -1108,7 +1208,7 @@ impl<'a> Fabric for CompiledFabric<'a> {
                         if !self.in_bounds(entry)
                             || !self.dust_ok(exit, net)
                             || !self.dust_ok(entry, net)
-                            || !self.col_free(exit.x, exit.z, p.y, p.y + col_top)
+                            || !self.col_free(exit.x, exit.z, p.y, p.y + col_top, net)
                         {
                             continue;
                         }
@@ -1139,8 +1239,8 @@ impl<'a> Fabric for CompiledFabric<'a> {
                         if !self.in_bounds(exit) {
                             continue;
                         }
-                        if !self.col_free(p.x + dx, p.z + dz, p.y, p.y + rise)
-                            || !self.col_free(p.x, p.z, p.y + 1, p.y + rise)
+                        if !self.col_free(p.x + dx, p.z + dz, p.y, p.y + rise, net)
+                            || !self.col_free(p.x, p.z, p.y + 1, p.y + rise, net)
                         {
                             continue;
                         }

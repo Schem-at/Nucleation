@@ -344,8 +344,8 @@ pub fn decay_check(cells: &BTreeMap<Pos, String>, full: u32) -> Vec<Violation> {
         for p in frontier {
             let d = dist[&p];
             for q in nets::neighbours(cells, p) {
-                if !dist.contains_key(&q) {
-                    dist.insert(q, d + 1);
+                if let std::collections::btree_map::Entry::Vacant(e) = dist.entry(q) {
+                    e.insert(d + 1);
                     next.push(q);
                 }
             }

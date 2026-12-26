@@ -2482,7 +2482,7 @@ fn nudge_waypoint_cell(
         let sup = cand.offset(0, -1, 0);
         base_cells
             .get(&sup)
-            .map_or(true, |b| rblocks::is_sturdy_support(b))
+            .is_none_or(|b| rblocks::is_sturdy_support(b))
     };
     let mut fallback = None;
     for dy in [0, 1, -1, 2] {
@@ -2523,7 +2523,7 @@ fn resolve_terminal_pin(
                 } else {
                     p.offset(dx, dy, dz) // input back
                 };
-                if base_cells.get(&adj).map_or(true, |b| rblocks::is_dust(b)) {
+                if base_cells.get(&adj).is_none_or(|b| rblocks::is_dust(b)) {
                     return adj;
                 }
             }
@@ -2546,10 +2546,10 @@ fn resolve_terminal_pin(
                 continue;
             }
             let cand = p.offset(dx, dy, dz);
-            let cell_ok = base_cells.get(&cand).map_or(true, |b| rblocks::is_dust(b));
+            let cell_ok = base_cells.get(&cand).is_none_or(|b| rblocks::is_dust(b));
             let sup_ok = base_cells
                 .get(&cand.offset(0, -1, 0))
-                .map_or(true, |b| rblocks::is_sturdy_support(b));
+                .is_none_or(|b| rblocks::is_sturdy_support(b));
             if cell_ok && sup_ok {
                 let dist = (cand.x - toward.x).abs()
                     + (cand.y - toward.y).abs()
@@ -3495,6 +3495,346 @@ fn compute_bus_waypoints(
     out
 }
 
+type DetourDeckGroup = Vec<(usize, Vec<RPos>)>;
+
+/// Detect a head-on tall solid obstacle blocking a planar multi-bit bus when no
+/// manual waypoints were supplied, and synthesize a clean, zero-crossing
+/// split-flank / multi-deck detour plan grouped by deck elevation (Deck 0 first,
+/// then Deck 1 at `y + 3`, etc.).
+///
+/// Returns `None` for non-blocked corridors, low obstacles/crossing buses that
+/// can cleanly over-bridge in 3D, or when no valid detour channel fits inside
+/// the routing bounds.
+fn plan_tall_obstacle_detour(
+    src_positions: &[RPos],
+    dst_positions: &[RPos],
+    base_cells: &BTreeMap<RPos, String>,
+    bounds: nucleation::routing::Aabb,
+    bridge: bool,
+) -> Option<Vec<DetourDeckGroup>> {
+    let bits = src_positions.len();
+    if bits < 2 || dst_positions.len() != bits {
+        return None;
+    }
+    let y0 = src_positions[0].y;
+    if !src_positions.iter().all(|p| p.y == y0) || !dst_positions.iter().all(|p| p.y == y0) {
+        return None;
+    }
+
+    let denom = bits as f64;
+    let s_avg_x = src_positions.iter().map(|p| p.x as f64).sum::<f64>() / denom;
+    let s_avg_z = src_positions.iter().map(|p| p.z as f64).sum::<f64>() / denom;
+    let d_avg_x = dst_positions.iter().map(|p| p.x as f64).sum::<f64>() / denom;
+    let d_avg_z = dst_positions.iter().map(|p| p.z as f64).sum::<f64>() / denom;
+    let run_x = (d_avg_x - s_avg_x).abs() >= (d_avg_z - s_avg_z).abs();
+
+    let to_uv = |p: RPos| -> (i32, i32) {
+        if run_x { (p.x, p.z) } else { (p.z, p.x) }
+    };
+    let from_uv = |u: i32, y: i32, v: i32| -> RPos {
+        if run_x {
+            RPos::new(u, y, v)
+        } else {
+            RPos::new(v, y, u)
+        }
+    };
+
+    let s_uv: Vec<(i32, i32)> = src_positions.iter().map(|&p| to_uv(p)).collect();
+    let d_uv: Vec<(i32, i32)> = dst_positions.iter().map(|&p| to_uv(p)).collect();
+
+    let s_u_min = s_uv.iter().map(|&(u, _)| u).min()?;
+    let s_u_max = s_uv.iter().map(|&(u, _)| u).max()?;
+    let d_u_min = d_uv.iter().map(|&(u, _)| u).min()?;
+    let d_u_max = d_uv.iter().map(|&(u, _)| u).max()?;
+    if s_u_max - s_u_min > 2 || d_u_max - d_u_min > 2 {
+        return None;
+    }
+    let avg_du = if run_x { d_avg_x - s_avg_x } else { d_avg_z - s_avg_z };
+    if avg_du.abs() < 6.0 {
+        return None;
+    }
+    let dir: i32 = if avg_du >= 0.0 { 1 } else { -1 };
+
+    // Require predominantly straight parallel lanes (v aligned within <= 2).
+    if (0..bits).any(|i| (s_uv[i].1 - d_uv[i].1).abs() > 2) {
+        return None;
+    }
+
+    let mut v_sorted: Vec<usize> = (0..bits).collect();
+    v_sorted.sort_by_key(|&i| (s_uv[i].1, i));
+    let bus_v_min = s_uv[v_sorted[0]].1;
+    let bus_v_max = s_uv[v_sorted[bits - 1]].1;
+
+    let (u_lo, u_hi) = if dir > 0 {
+        (s_u_max + 1, d_u_min - 1)
+    } else {
+        (d_u_max + 1, s_u_min - 1)
+    };
+    if u_lo > u_hi {
+        return None;
+    }
+
+    // Detect whether a TALL head-on obstacle blocks at least half the bus lanes
+    // (blocking y0..=y0+5 so a normal 3D bridge cannot simply hop over it).
+    let mut blocked_lanes = 0usize;
+    let mut tall_blocked_lanes = 0usize;
+    for &(_, v) in s_uv.iter().take(bits) {
+        let mut lane_blocked = false;
+        let mut lane_tall = false;
+        for u in u_lo..=u_hi {
+            if base_cells.contains_key(&from_uv(u, y0, v)) {
+                lane_blocked = true;
+                let tall_hits = (y0..=(y0 + 5))
+                    .filter(|&y| base_cells.contains_key(&from_uv(u, y, v)))
+                    .count();
+                if tall_hits >= 5 {
+                    lane_tall = true;
+                    break;
+                }
+            }
+        }
+        if lane_blocked {
+            blocked_lanes += 1;
+        }
+        if lane_tall {
+            tall_blocked_lanes += 1;
+        }
+    }
+    if blocked_lanes * 2 < bits || tall_blocked_lanes * 2 < bits {
+        return None;
+    }
+
+    // Measure obstacle's u-extent across the bus corridor at y0..=y0+2.
+    let mut obs_u_min = i32::MAX;
+    let mut obs_u_max = i32::MIN;
+    for u in u_lo..=u_hi {
+        let mut any_occ = false;
+        for v in bus_v_min..=bus_v_max {
+            if base_cells.contains_key(&from_uv(u, y0, v)) {
+                any_occ = true;
+                break;
+            }
+        }
+        if any_occ {
+            obs_u_min = obs_u_min.min(u);
+            obs_u_max = obs_u_max.max(u);
+        }
+    }
+    if obs_u_min > obs_u_max {
+        return None;
+    }
+
+    let (b_u_min, b_v_min) = to_uv(bounds.min);
+    let (b_u_max, b_v_max) = to_uv(bounds.max);
+    let b_y_max = bounds.max.y;
+
+    // Expand obstacle's v-extent outward while continuous obstacle blocks sit at y0.
+    let mut obs_v_min = bus_v_min;
+    while obs_v_min > b_v_min {
+        let cand_v = obs_v_min - 1;
+        let occ = (obs_u_min..=obs_u_max).any(|u| base_cells.contains_key(&from_uv(u, y0, cand_v)));
+        if occ {
+            obs_v_min = cand_v;
+        } else {
+            break;
+        }
+    }
+    let mut obs_v_max = bus_v_max;
+    while obs_v_max < b_v_max {
+        let cand_v = obs_v_max + 1;
+        let occ = (obs_u_min..=obs_u_max).any(|u| base_cells.contains_key(&from_uv(u, y0, cand_v)));
+        if occ {
+            obs_v_max = cand_v;
+        } else {
+            break;
+        }
+    }
+
+    let cell_ok = |p: RPos| -> bool {
+        if base_cells.contains_key(&p) {
+            return false;
+        }
+        let sup = p.offset(0, -1, 0);
+        base_cells
+            .get(&sup)
+            .is_none_or(|b| rblocks::is_sturdy_support(b))
+    };
+
+    let strip_u_lo = (obs_u_min - 1).max(b_u_min);
+    let strip_u_hi = (obs_u_max + 1).min(b_u_max);
+    let strip_clear = |y: i32, v: i32| -> bool {
+        (strip_u_lo..=strip_u_hi).all(|u| cell_ok(from_uv(u, y, v)))
+    };
+
+    // Collect pitch-2 lateral slots on -v and +v flanks at base elevation y0.
+    let mut lo_slots = Vec::new();
+    let mut v = obs_v_min - 1;
+    while v >= b_v_min {
+        if strip_clear(y0, v) {
+            lo_slots.push(v);
+            v -= 2;
+        } else {
+            v -= 1;
+        }
+    }
+    let mut hi_slots = Vec::new();
+    let mut v = obs_v_max + 1;
+    while v <= b_v_max {
+        if strip_clear(y0, v) {
+            hi_slots.push(v);
+            v += 2;
+        } else {
+            v += 1;
+        }
+    }
+    let cap_lo = lo_slots.len();
+    let cap_hi = hi_slots.len();
+    let total_cap = cap_lo + cap_hi;
+    if total_cap == 0 {
+        return None;
+    }
+
+    let max_decks: usize = if bridge && b_y_max >= y0 + 3 {
+        (((b_y_max - y0) / 3) + 1) as usize
+    } else {
+        1
+    };
+    if bits > total_cap * max_decks {
+        return None;
+    }
+
+    let mut split = if cap_lo == 0 {
+        0
+    } else if cap_hi == 0 {
+        bits
+    } else {
+        (bits * cap_lo + total_cap / 2) / total_cap
+    };
+    split = split.min(cap_lo * max_decks);
+    if bits - split > cap_hi * max_decks {
+        split = bits - cap_hi * max_decks;
+    }
+    if split > cap_lo * max_decks || bits - split > cap_hi * max_decks {
+        return None;
+    }
+
+    let u_near_src = if dir > 0 { obs_u_min } else { obs_u_max };
+    let u_near_dst = if dir > 0 { obs_u_max } else { obs_u_min };
+    let first_u_in = u_near_src - dir;
+    let first_u_out = u_near_dst + dir;
+
+    let mut decks: Vec<Vec<(usize, Vec<RPos>)>> = vec![Vec::new(); max_decks];
+
+    // Helper to build anchor chain for a single lane on side (-v or +v) and deck `d`.
+    let build_lane_anchors =
+        |bit: usize, d: usize, rank: usize, lane_v: i32| -> Option<Vec<RPos>> {
+            let deck_y = y0 + 3 * (d as i32);
+            let s_p = src_positions[bit];
+            let d_p = dst_positions[bit];
+            let (s_u, s_v) = s_uv[bit];
+            let (d_u, d_v) = d_uv[bit];
+            let climb = 3 * (d as i32);
+
+            let u_in = first_u_in - dir * (2 * rank as i32);
+            let u_out = first_u_out + dir * (2 * rank as i32);
+            let min_run_in = climb.max(1);
+            let min_run_out = climb.max(1);
+            let miter_in_ok = (u_in - s_u) * dir >= min_run_in
+                && u_in >= b_u_min
+                && u_in <= b_u_max;
+            let miter_out_ok = (d_u - u_out) * dir >= min_run_out
+                && u_out >= b_u_min
+                && u_out <= b_u_max;
+
+            if miter_in_ok && miter_out_ok {
+                let turn_in = from_uv(u_in, deck_y, s_v);
+                let det_in = from_uv(u_in, deck_y, lane_v);
+                let det_out = from_uv(u_out, deck_y, lane_v);
+                let turn_out = from_uv(u_out, deck_y, d_v);
+                if cell_ok(turn_in) && cell_ok(det_in) && cell_ok(det_out) && cell_ok(turn_out) {
+                    return Some(vec![s_p, turn_in, det_in, det_out, turn_out, d_p]);
+                }
+            }
+            // Fallback when obstacle sits very close to src or dst: use 2 pass-by
+            // flank anchors so route_all negotiates the tight approach cleanly.
+            let det_in = from_uv(first_u_in, deck_y, lane_v);
+            let det_out = from_uv(first_u_out, deck_y, lane_v);
+            if cell_ok(det_in) && cell_ok(det_out) {
+                Some(vec![s_p, det_in, det_out, d_p])
+            } else {
+                None
+            }
+        };
+
+    // Assign -v side lanes: outermost bits on Deck 0, inner bits stacked onto Deck 1+.
+    let mut lo_cursor = 0usize;
+    for (d, deck) in decks.iter_mut().enumerate().take(max_decks) {
+        if lo_cursor >= split {
+            break;
+        }
+        let deck_y = y0 + 3 * (d as i32);
+        let deck_slots: Vec<i32> = lo_slots
+            .iter()
+            .copied()
+            .filter(|&sv| strip_clear(deck_y, sv))
+            .collect();
+        let take = (split - lo_cursor).min(deck_slots.len());
+        if take == 0 {
+            return None;
+        }
+        let slice = &v_sorted[lo_cursor..(lo_cursor + take)];
+        for (idx_in_slice, &bit) in slice.iter().enumerate() {
+            // Innermost of this deck slice (take - 1) takes slot 0 (closest to tower);
+            // outermost (0) takes slot (take - 1) so lanes nest with zero crossings!
+            let rank = take - 1 - idx_in_slice;
+            let lane_v = deck_slots[rank];
+            let chain = build_lane_anchors(bit, d, rank, lane_v)?;
+            deck.push((bit, chain));
+        }
+        lo_cursor += take;
+    }
+    if lo_cursor < split {
+        return None;
+    }
+
+    // Assign +v side lanes: mirror image (outermost bits on Deck 0, inner bits on Deck 1+).
+    let mut hi_cursor = bits;
+    for (d, deck) in decks.iter_mut().enumerate().take(max_decks) {
+        if hi_cursor <= split {
+            break;
+        }
+        let deck_y = y0 + 3 * (d as i32);
+        let deck_slots: Vec<i32> = hi_slots
+            .iter()
+            .copied()
+            .filter(|&sv| strip_clear(deck_y, sv))
+            .collect();
+        let take = (hi_cursor - split).min(deck_slots.len());
+        if take == 0 {
+            return None;
+        }
+        let slice = &v_sorted[(hi_cursor - take)..hi_cursor];
+        for (rank, &bit) in slice.iter().enumerate() {
+            // Innermost of this deck slice (rank 0) takes slot 0 (closest to tower);
+            // outermost (rank take - 1) takes slot (take - 1).
+            let lane_v = deck_slots[rank];
+            let chain = build_lane_anchors(bit, d, rank, lane_v)?;
+            deck.push((bit, chain));
+        }
+        hi_cursor -= take;
+    }
+    if hi_cursor > split {
+        return None;
+    }
+
+    decks.retain(|g| !g.is_empty());
+    if decks.is_empty() {
+        None
+    } else {
+        Some(decks)
+    }
+}
+
 pub fn route_net(
     obstacles_grid: &[u8],
     src: &[i32],
@@ -3778,10 +4118,16 @@ pub fn route_bus(
     }
     let router = configure_router(&all_pins, &opts);
 
-    let mut anchors: Vec<Vec<RPos>> = Vec::with_capacity(bus_waypoints.len() + 2);
-    anchors.push(src_positions);
-    anchors.extend(bus_waypoints);
-    anchors.push(dst_positions);
+    // When no manual waypoints were supplied and a tall head-on obstacle blocks
+    // the direct corridor, auto-plan a zero-crossing split-flank / multi-deck
+    // detour so wide buses (8-bit, 16-bit, ...) route cleanly in milliseconds!
+    let auto_detour = if raw_waypoints.is_empty() {
+        router.bounds.and_then(|bb| {
+            plan_tall_obstacle_detour(&src_positions, &dst_positions, &base_cells, bb, bridge)
+        })
+    } else {
+        None
+    };
 
     let mut lane_paths: Vec<Vec<RPos>> = vec![Vec::new(); bits];
     let mut lane_ok: Vec<bool> = vec![true; bits];
@@ -3789,15 +4135,14 @@ pub fn route_bus(
     let mut failed_pins: Vec<FailedPin> = Vec::new();
     let mut support_owners: HashMap<RPos, usize> = HashMap::new();
 
-    for pair in anchors.windows(2) {
+    // Helper closure to execute one simultaneous leg for a set of (bit, leg_src, leg_dst).
+    let mut run_leg = |leg_pairs: &[(usize, RPos, RPos)]| {
         let mut active_indices = Vec::new();
         let mut leg_nets = Vec::new();
-        for i in 0..bits {
+        for &(i, leg_src, leg_dst) in leg_pairs {
             if !lane_ok[i] {
                 continue;
             }
-            let leg_src = pair[0][i];
-            let leg_dst = pair[1][i];
             if leg_src == leg_dst {
                 stitch_path(&mut lane_paths[i], &[leg_src]);
                 continue;
@@ -3811,14 +4156,13 @@ pub fn route_bus(
             });
         }
         if leg_nets.is_empty() {
-            continue;
+            return;
         }
 
-        // Primary path: simultaneous negotiated-congestion routing for zero-crosstalk clearance.
         let mut leg_routed: Vec<(usize, Vec<RPos>)> = Vec::new();
         match router.route_all(&mut ws, &leg_nets) {
             Ok(results) => {
-                for (&i, res) in active_indices.iter().zip(results.into_iter()) {
+                for (&i, res) in active_indices.iter().zip(results) {
                     record_path_support_ownership(
                         &ws,
                         &base_cells,
@@ -3833,7 +4177,6 @@ pub fn route_bus(
             }
             Err(batch_err) => {
                 let batch_msg = format!("{batch_err}");
-                // Fallback: route sequentially keeping committed lanes to report exact per-bit status.
                 for (&i, net) in active_indices.iter().zip(leg_nets.iter()) {
                     match router.route(&mut ws, net.src, net.dsts[0], &net.label, &net.friendly) {
                         Ok(res) => {
@@ -3858,6 +4201,37 @@ pub fn route_bus(
             }
         }
         assign_unclaimed_leg_supports(&ws, &base_cells, &leg_routed, &mut support_owners);
+    };
+
+    if let Some(deck_groups) = auto_detour {
+        // Route deck by deck (Deck 0 planar first, then Deck 1+ above it).
+        for group in &deck_groups {
+            let max_legs = group
+                .iter()
+                .map(|(_, ch)| ch.len().saturating_sub(1))
+                .max()
+                .unwrap_or(0);
+            for leg_idx in 0..max_legs {
+                let mut pairs = Vec::with_capacity(group.len());
+                for (bit, chain) in group {
+                    if leg_idx + 1 < chain.len() {
+                        pairs.push((*bit, chain[leg_idx], chain[leg_idx + 1]));
+                    }
+                }
+                run_leg(&pairs);
+            }
+        }
+    } else {
+        let mut anchors: Vec<Vec<RPos>> = Vec::with_capacity(bus_waypoints.len() + 2);
+        anchors.push(src_positions);
+        anchors.extend(bus_waypoints);
+        anchors.push(dst_positions);
+
+        for pair in anchors.windows(2) {
+            let pairs: Vec<(usize, RPos, RPos)> =
+                (0..bits).map(|i| (i, pair[0][i], pair[1][i])).collect();
+            run_leg(&pairs);
+        }
     }
 
     // Post-stitch emission: analog zero-loss comparator conversion OR digital

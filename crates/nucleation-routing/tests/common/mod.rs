@@ -12,6 +12,7 @@ pub const PIVOT_AT: Pos = Pos { x: 6, y: 0, z: 0 };
 /// Levers, their connection dusts, and the target rail cells (bit order).
 pub struct Scene {
     pub ws: Workspace,
+    #[allow(dead_code)]
     pub levers: Vec<Pos>,
     pub from: BusPort,
     pub to: BusPort,

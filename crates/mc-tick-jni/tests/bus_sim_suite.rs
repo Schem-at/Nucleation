@@ -293,12 +293,12 @@ fn verify_bus_in_mc_tick(
         if sim.on(dsts[i]) {
             arrived_gt = Some(0);
         }
-        for j in 0..bits {
+        for (j, &dj) in dsts.iter().enumerate() {
             if j != i {
                 assert!(
-                    !sim.on(dsts[j]),
+                    !sim.on(dj),
                     "[{name}] CROSSTALK at t=0: driving bit {i} lit bit {j} at {:?}",
-                    dsts[j]
+                    dj
                 );
             }
         }
@@ -307,12 +307,12 @@ fn verify_bus_in_mc_tick(
             if arrived_gt.is_none() && sim.on(dsts[i]) {
                 arrived_gt = Some(gt);
             }
-            for j in 0..bits {
+            for (j, &dj) in dsts.iter().enumerate() {
                 if j != i {
                     assert!(
-                        !sim.on(dsts[j]),
+                        !sim.on(dj),
                         "[{name}] CROSSTALK at gt={gt}: driving bit {i} lit bit {j} at {:?}",
-                        dsts[j]
+                        dj
                     );
                 }
             }
@@ -357,14 +357,14 @@ fn verify_bus_in_mc_tick(
             }
         }
         assert!(sim.settle(600), "[{name}] pattern {mask:#x} settle timed out");
-        for i in 0..bits {
+        for (i, &di) in dsts.iter().enumerate() {
             let want = ((mask >> (i % 32)) & 1) == 1;
             assert_eq!(
-                sim.on(dsts[i]),
+                sim.on(di),
                 want,
                 "[{name}] pattern {mask:#x} bit {i} at {:?}: got {}, want {}",
-                dsts[i],
-                sim.on(dsts[i]),
+                di,
+                sim.on(di),
                 want
             );
         }
@@ -1038,14 +1038,14 @@ fn verify_analog_bus_in_mc_tick(
             if arrived.is_none() && sim.power(dsts[i]) > 0 {
                 arrived = Some(gt);
             }
-            for j in 0..bits {
+            for (j, &dj) in dsts.iter().enumerate() {
                 if j != i {
                     assert_eq!(
-                        sim.power(dsts[j]),
+                        sim.power(dj),
                         0,
                         "[{name}] ANALOG CROSSTALK at gt={gt}: driving bit {i} (SS={}) lit bit {j} (power={})",
                         strengths[i],
-                        sim.power(dsts[j])
+                        sim.power(dj)
                     );
                 }
             }
@@ -1156,4 +1156,80 @@ fn sim_16_structured_failed_pins_diagnostics() {
     assert_eq!(fps2.len(), 2, "meta2={meta2}");
     assert_eq!(fps2[0]["pos"], serde_json::json!([0, 1, 0]));
     assert_eq!(fps2[1]["pos"], serde_json::json!([0, 1, 1]));
+}
+
+#[test]
+fn sim_17_8bit_tall_tower_obstacle_no_waypoints() {
+    // 8-bit bus on a solid ground floor (y = -4..=0) blocked head-on by a tall solid
+    // stone tower (y = 1..=20, impossible to climb over or tunnel under) with ZERO
+    // manual waypoints -> must detour laterally in <150ms (release) with 0 skew, 0 crosstalk, 0 DRC!
+    let mut tower8 = BlockMap::new();
+    for x in -4..=28 {
+        for z in -12..=26 {
+            for y in -4..=0 {
+                tower8.insert((x, y, z), STONE.to_string());
+            }
+        }
+    }
+    for x in 9..=13 {
+        for y in 1..=20 {
+            for z in 0..=14 {
+                tower8.insert((x, y, z), STONE.to_string());
+            }
+        }
+    }
+    let srcs8: Vec<_> = (0..8).map(|i| (0, 1, i * 2)).collect();
+    let dsts8: Vec<_> = (0..8).map(|i| (24, 1, i * 2)).collect();
+    let (meta8, _, _) = run_bus_scenario(
+        "8bit_tall_tower_no_waypoints",
+        tower8,
+        &srcs8,
+        &dsts8,
+        (-1, 0, 0),
+        r#"{"equalize":true,"margin":8,"refresh":13,"supportBlock":"wool"}"#,
+        true,
+    );
+    let ms8 = meta8["elapsedMs"].as_f64().unwrap_or(9999.0);
+    if !cfg!(debug_assertions) {
+        assert!(
+            ms8 < 150.0,
+            "8-bit tall tower detour exceeded 150ms release budget: {ms8:.2}ms"
+        );
+    }
+
+    // 16-bit variant on a solid ground floor blocked head-on by a tall solid stone tower
+    // with NO manual waypoints!
+    let mut tower16 = BlockMap::new();
+    for x in -4..=30 {
+        for z in -18..=48 {
+            for y in -4..=0 {
+                tower16.insert((x, y, z), STONE.to_string());
+            }
+        }
+    }
+    for x in 10..=14 {
+        for y in 1..=20 {
+            for z in 0..=30 {
+                tower16.insert((x, y, z), STONE.to_string());
+            }
+        }
+    }
+    let srcs16: Vec<_> = (0..16).map(|i| (0, 1, i * 2)).collect();
+    let dsts16: Vec<_> = (0..16).map(|i| (26, 1, i * 2)).collect();
+    let (meta16, _, _) = run_bus_scenario(
+        "16bit_tall_tower_no_waypoints",
+        tower16,
+        &srcs16,
+        &dsts16,
+        (-1, 0, 0),
+        r#"{"equalize":true,"margin":8,"refresh":13,"supportBlock":"concrete"}"#,
+        true,
+    );
+    let ms16 = meta16["elapsedMs"].as_f64().unwrap_or(9999.0);
+    if !cfg!(debug_assertions) {
+        assert!(
+            ms16 < 150.0,
+            "16-bit tall tower detour exceeded 150ms release budget: {ms16:.2}ms"
+        );
+    }
 }
