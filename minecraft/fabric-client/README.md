@@ -1,6 +1,14 @@
-# Nucleation Client Companion (Fabric 26.3)
+<div align="center">
 
-An **optional, lightweight Fabric 26.3 client mod** (`~27 KB`) that pairs with [`nucleation-tick`](../fabric-server/README.md) and **G4mespeed** to give every bound Nucleation region its own isolated client-side tick clock.
+# Nucleation Client Companion
+
+**Smooth per-region slow motion for Fabric 26.3 clients.** Optional, and only useful with the [server mod](../fabric-server/README.md).
+
+[Why install it](#why-install-it) · [Install](#requirements--installation) · [Build](#building-from-source) · [All modules](../README.md)
+
+</div>
+
+An **optional, lightweight Fabric 26.3 client mod** that pairs with [`nucleation-tick`](../fabric-server/README.md) and **G4mespeed** to give every bound Nucleation region its own isolated client-side tick clock.
 
 ## Why Install It?
 
@@ -13,13 +21,21 @@ However, when you slow down a single region (e.g. `/nuc tps 2`) while G4mespeed 
 - Runs an **independent local client tick clock per region** so pistons, entities, and pitch-shifted sounds inside a slow-motion region glide smoothly while everything outside the box stays at full **20 TPS**.
 - Hooks automatically into **G4mespeed (`>= 1.6.1`)** if installed (not required).
 
+```mermaid
+flowchart LR
+  S["nucleation-tick on the server"] -- "tick rate per region" --> C["nucleation-client"]
+  C --> A["Inside region A: 2 TPS clock"]
+  C --> B["Inside region B: 200 TPS clock"]
+  C --> W["Everywhere else: normal 20 TPS clock"]
+```
+
 ## Requirements & Installation
 
 - **Minecraft:** `26.3` (Java `25`)
 - **Required:** Fabric Loader `>= 0.18.0`, Fabric API
 - **Suggested:** G4mespeed `>= 1.6.1`
 
-1. Download `nucleation-client-fabric-v*.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
+1. Download `nucleation-client-<version>.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**. Releases up to v0.22.0 do not include it; [build it from source](#building-from-source) until a later one is published.
 2. Drop it into your Minecraft client's `mods/` folder (e.g. Prism Launcher instance `mods/`).
 3. Join any server running `nucleation-tick` — the server automatically detects the companion mod and enables per-region client tick clocks.
 

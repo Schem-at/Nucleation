@@ -1,9 +1,19 @@
-# Nucleation Tick Engine — Fabric 26.3 Server Mod
+<div align="center">
 
-**Run individual 3D regions of a live Minecraft 26.3 Fabric server from 0.2 TPS slow-motion up to 100,000+ TPS** on Nucleation's native Rust `mc-tick` + **Cranelift JIT** engine, while the rest of the server stays untouched at 20 TPS.
+# Nucleation for Fabric Servers
+
+**Run individual 3D regions of a Minecraft 26.3 server at their own tick rate, from 0.2 TPS slow motion to thousands of TPS, while everything else stays at 20.**
+
+[Install](#requirements--installation) · [Quickstart](#60-second-quickstart) · [Commands](#command-reference) · [Tiers](#execution-tiers) · [Config](#configuration) · [Build](#building-from-source) · [All modules](../README.md)
+
+<img src="../../docs/media/mctick-sim.gif" width="720" alt="A 6x6 sliding piston door closing and reopening one game tick at a time, with a bar chart of blocks changed on each tick">
+
+</div>
 
 - **Vanilla tick-exact** redstone, pistons, observers, hoppers, comparators, containers, minecarts, items, arrows, wind charges, and flying machines.
-- **All-in-one JAR** — ships with bundled `libmc_tick_jni` native libraries for Linux (`x86_64`, `arm64`), macOS (`arm64`), and Windows (`x86_64`).
+- **Omni-Wand, Auto-Bus and in-world building** — one tool for bus routing, waypoints, probes, auto-stack and inspection, plus SDF, voxelizer and recolor commands.
+- **[Web workbench](../README.md#web-workbench)** — live telemetry, oscilloscope and building tools in the browser, served by the mod.
+- **All-in-one JAR** — ships with bundled `libmc_tick_jni` native libraries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`).
 - **Built-in 2× HiDPI glass HUD & custom shaders** — modular `HudKit` presets (`compact`, `cockpit`, `debug`, `sidebar`, `boss`), 3D surface-pinned telemetry panels, unlimited redstone multimeter probes + floating 3D oscilloscope, and bright 3D schematic placement ghosts.
 - **Optional G4mespeed & remote compute offloading** — integrates natively with G4mespeed (plus optional [`nucleation-client`](../fabric-client/README.md)) and can offload heavy regions to standalone [`nucleation-worker`](../../services/worker/README.md) daemons.
 
@@ -22,7 +32,11 @@
   - **[`nucleation-client`](../fabric-client/README.md)** — optional client mod for per-region isolated smooth slow-motion animations
 
 ### Install
-1. Download `nucleation-tick-fabric-v*.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
+
+> [!NOTE]
+> These docs track `master`. The Omni-Wand, Auto-Bus router, core building commands and web workbench are newer than the v0.22.0 release; until a later release is published, [build from source](#building-from-source) to get them.
+
+1. Download `nucleation-tick-<version>.jar` (named `nucleation-tick-fabric-v*.jar` up to v0.22.0) from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
 2. Drop it into `<server>/mods/`.
 3. Start the server and check for:
    ```text
@@ -66,9 +80,9 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 | `/nuc list` · `/nuc status [name]` | List all bound regions or inspect TPS, execution tier, JIT bytes, and bottleneck |
 | `/nuc bind [name]` · `/nuc bind <name> <from> <to>` | Bind your WorldEdit selection or explicit coordinates |
 | `/nuc unbind [name\|all]` | Flush final blocks & pending ticks back to vanilla and unbind |
-| `/nuc paste <file>` (alias `/nuc load`) | Aim & preview `.schem`, `.litematic`, or `.snbt` files placed in `config/nucleation/schematics/` (or WorldEdit schematics) |
+| `/nuc paste <file>` (alias `/nuc load`) | Aim & preview `.schem`, `.litematic`, or `.snbt` and other schematic files from `config/nucleation/structures/`, `config/worldedit/schematics/` or `<server>/schematics/` |
 | `/nuc confirm` · `/nuc rotate` · `/nuc lock` · `/nuc nudge <dx dy dz>` · `/nuc cancel` · `/nuc undo` | Place, rotate, lock, nudge, cancel, or undo the 3D ghost |
-| `/nuc follow <true\|false> [name]` | Auto-expand & shift region bounds to track flying machines |
+| `/nuc set follow <true\|false> [name]` | Auto-expand & shift region bounds to track flying machines |
 
 ### Speed, Warping, Checkpoints & Time-Travel Scrubbing
 | Command | Description |
@@ -76,7 +90,7 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 | `/nuc tps <0.2..2000000\|reset> [name]` | Set target TPS directly (fractional slow-mo or ultra-fast) |
 | `/nuc rate <multiplier> [name]` | Set raw tick multiplier (`0.1` = 2 TPS, `200` = 4,000 TPS) |
 | `/nuc pause [name]` · `/nuc resume [name]` · `/nuc step [ticks] [name]` | Freeze, resume, or step exact gameticks |
-| `/nuc warp <ticks\|quiescent> [name]` · `/nuc stop [name]` | Background async warp with live 20 Hz updates; `quiescent` stops when settled |
+| `/nuc warp <ticks\|idle> [name]` · `/nuc stop [name]` | Background async warp with live 20 Hz updates; `idle` stops when settled |
 | `/nuc save [name]` · `/nuc rewind [name]` | Instant in-memory checkpoint & sub-millisecond rewind |
 | `/nuc record <on\|off\|clear> [name]` | Record a ring buffer of tick frames for scrubbing |
 | `/nuc back [ticks]` · `/nuc fwd [ticks]` · `/nuc scrub <frame>` | Scrub backward and forward through recorded ticks |
@@ -92,7 +106,7 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 | `/nuc shader activity [true\|false] [name]` | Toggle live redstone activity highlight voxels |
 | `/nuc visual <all\|nodust\|display\|map> [name]` | Filter visual block updates for massive builds (simulation remains 100% vanilla-exact) |
 | `/nuc visual skip <wire\|diodes\|torches\|internal\|maponly> <true\|false> [name]` | Fine-grained visual skip flags |
-| `/nuc flush <ticks>` · `/nuc budget <ms>` · `/nuc sync [name]` | Tune visual flush cadence/budget or force immediate full sync |
+| `/nuc set flush <1..200> [name]` · `/nuc set budget <ms> [name]` · `/nuc sync [name]` | Tune visual flush cadence/budget or force immediate full sync |
 
 ### Multimeter Probes, Oscilloscope, Fuzzing & Genetic Optimizer
 | Command | Description |
@@ -106,6 +120,25 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 | `/nuc fuzz seeds <N>` · `locationality <WxHxL>` · `spam <delays>` · `replay <seed>` | Targeted reliability tests and deterministic seed replay |
 | `/nuc evolve [gens] [pop] [fast\|door\|storage\|shulker\|repair]` · `/nuc evolve apply` | Evolutionary timing/layout optimizer with one-click world apply |
 
+### Omni-Wand, Building and Routing
+
+<div align="center">
+<img src="../../docs/media/omni-wand-dock.png" width="820" alt="The five Omni-Wand modes with their in-game models, controls, and the glass toolbar shown above the hotbar">
+</div>
+
+| Command | Description |
+|---|---|
+| `/nuc wand [bus\|path\|probe\|stack\|inspect]` | Give yourself the Omni-Wand, or switch its mode. **`F`** / **`Shift+F`** cycles modes in hand |
+| `/nuc bus [wand\|go\|pin src\|dst <pos>\|swap\|list\|clear\|undo]` (aliases `route`, `autobus`) | Pick pins and route a multi-bit redstone bus |
+| `/nuc bus wp [list\|add [pos]\|pop\|clear]` · `/nuc bus set <block\|equalize\|margin\|refresh\|staircap> <value>` | Waypoints and [router settings](../README.md#auto-bus-router) |
+| `/nuc sdf [list\|<preset\|expression>] [radius] [material]` · `/nuc shape <type> [radius] [height] [hollow] [material]` | Generate SDF and parametric shapes |
+| `/nuc voxelize <file> [size] [palette] [shell]` | Turn a `.glb`, `.gltf` or `.obj` into blocks |
+| `/nuc stack [detect] [region]` · `/nuc stack resize [index] <units>` | Detect repeating structure and change its length |
+| `/nuc palette <from> <to> [steps] [palette] [distinct]` · `/nuc recolor <palette> [structures\|all\|tint:#hex] [region]` | OKLab block gradients and in-place recoloring |
+| `/nuc drc [region]` · `/nuc inspect [region]` · `/nuc diff <a> [b] [preset]` | Design-rule check, statistics, structural diff |
+| `/nuc export <file> [format] [region]` · `/nuc save <file> [format] [region]` | Write `schem`, `litematic`, `nbt`, `snbt`, `mcstructure`, `glb` or `usdz` |
+| `/nuc blockinfo [id]` · `/nuc normalize [canonical\|registry_safe] [region]` | Block lookup and palette cleanup |
+
 ### Remote Compute Workers (`nucleation-worker`)
 | Command | Description |
 |---|---|
@@ -115,15 +148,16 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 | `/nuc worker local` · `/nuc worker disconnect` | Keep local default or migrate all remote regions home and disconnect |
 
 ### Engine Flags
-- `/nuc jit <true|false> [name]` — toggle Tier 2 Cranelift native machine-code JIT
-- `/nuc fastwire <true|false> [name]` — toggle opt-in fast redstone wire-network collapsing
-- `/nuc stretch <true|false> [name]` — stretch fast (`>20 TPS`) boundary pulses onto 20 TPS vanilla buses
-- `/nuc autocompile <true|false> [name]` — toggle automatic tier promotion after edits
-- `/nuc keeploaded <true|false> [name]` — keep region chunks force-loaded
+- `/nuc set jit <true|false> [name]` — toggle Tier 2 Cranelift native machine-code JIT
+- `/nuc set fastwire <true|false> [name]` — toggle opt-in fast redstone wire-network collapsing
+- `/nuc set stretch <true|false> [name]` — stretch fast (`>20 TPS`) boundary pulses onto 20 TPS vanilla buses
+- `/nuc set autocompile <true|false> [name]` — toggle automatic tier promotion after edits
+- `/nuc set keeploaded <true|false> [name]` — keep region chunks force-loaded
+- `/nuc set reload [name]` · `/nuc set outline [seconds] [name]` — re-read blocks from the world, or flash the region border
 
 ---
 
-## Automatic Execution Tiers
+## Execution Tiers
 
 1. **Tier 2 (`CraneliftJIT`)** — Pure logic networks (repeaters, comparators, torches, wires, lamps, levers, buttons, static containers) compile automatically to native `x86_64` / `aarch64` machine code.
 2. **Tier 1 (`LiveCompiled`)** — Complex redstone + pistons + observers + crafters + hoppers run on `mc-tick`'s hybrid compiled engine with seamless bailout/re-entry.
@@ -134,7 +168,7 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 ## Configuration
 
 Created automatically at `<server>/config/nucleation/config.json`:
-- Built-in HTTP resource-pack server (`packEnabled`, `packPort`, `packPublicHost`, `packUrl`) serving GLSL shaders and 2× HiDPI `HudKit` sprites automatically to joining players.
+- Built-in HTTP resource-pack server (`packEnabled`, `packPort`, `packPublicHost`, `packUrl`) serving GLSL shaders and 2× HiDPI `HudKit` sprites automatically to joining players. It also hosts the [web workbench](../README.md#web-workbench) and live API (`apiEnabled`, `apiToken`, `apiAllowRemote`).
 - Optional **LuckPerms Fabric** default rank limits (`defaultMaxRegions`, `defaultMaxTps`, `defaultMaxVolume`, `defaultMaxWarp`), dynamically overridable per group via LuckPerms meta (`nucleation.max-tps`, `nucleation.max-volume`, `nucleation.max-warp`, `nucleation.max-regions`) or permission suffixes (`nucleation.limit.tps.<N>`, etc.). Bypassed by `nucleation.admin` / `nucleation.bypass.limits` or OP level 2 when LuckPerms is absent.
 - Optional startup remote worker (`workerEndpoint`, `workerToken`, `workerDefault`, or env vars `NUCLEATION_WORKER_ENDPOINT`, `NUCLEATION_WORKER_TOKEN`, `NUCLEATION_WORKER_DEFAULT`).
 - Persisted regions & 3D pinned HUDs are saved automatically per world in `nucleation-regions.json`.
