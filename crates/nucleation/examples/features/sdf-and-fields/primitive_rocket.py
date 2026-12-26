@@ -7,7 +7,7 @@ from pathlib import Path
 
 from nucleation import AnimationEffect, BuildAnimation, Field, RenderConfig
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[5]
 FPS = 20.0
 EFFECT_MS = 5_000.0
 STAGGER_MS = 1_500.0

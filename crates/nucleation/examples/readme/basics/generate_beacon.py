@@ -32,7 +32,7 @@ camera = AnimationEffect.create(2_400)
 camera.add_tween("rotateY", -4, 4, "inOutSine")
 animation.animate_camera(camera, 0)
 
-root = Path(__file__).resolve().parents[3]
+root = Path(__file__).resolve().parents[5]
 pack = Path(
     os.environ.get("NUCLEATION_PACK", root / "render_work/pack.zip")
 ).read_bytes()

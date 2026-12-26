@@ -38,7 +38,7 @@ for y in range(HEIGHT):
             if eye or nose or jaw or notch:
                 pixels[x, y] = rgb4(1, 2, 1)
 
-root = Path(__file__).resolve().parents[3]
+root = Path(__file__).resolve().parents[5]
 example = Path(__file__).with_name("rom-input.png")
 published = root / "docs/media/readme/data-driven-generation/rom-input.png"
 published.parent.mkdir(parents=True, exist_ok=True)

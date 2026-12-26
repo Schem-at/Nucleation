@@ -2,7 +2,7 @@
 # Execute all guide sources, mesh the shared fixture, and regenerate media.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 WORK_DIR="$(mktemp -d /tmp/nucleation-meshing-rendering-docs.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -15,14 +15,14 @@ mkdir -p "$WORK_DIR/python/work" "$WORK_DIR/javascript/work/node_modules" "$WORK
   MESH_RENDER_GLB_OUT="$WORK_DIR/python/render-lab.glb" \
   MESH_RENDER_SCHEM_OUT="$WORK_DIR/python/render-lab.schem" \
   MESH_RENDER_PNG_OUT="$WORK_DIR/python/render-lab.png" \
-    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/examples/readme/meshing-and-rendering/mesh_render.py"
+    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/crates/nucleation/examples/readme/meshing-and-rendering/mesh_render.py"
 ) >"$WORK_DIR/python.log" 2>&1
 
 if ! ./tools/package-npm.sh dist/npm >"$WORK_DIR/package.log" 2>&1; then
   cat "$WORK_DIR/package.log"
   exit 1
 fi
-cp examples/readme/meshing-and-rendering/mesh_render.mjs "$WORK_DIR/javascript/work/"
+cp crates/nucleation/examples/readme/meshing-and-rendering/mesh_render.mjs "$WORK_DIR/javascript/work/"
 ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
 (
   cd "$WORK_DIR/javascript/work"
@@ -39,7 +39,7 @@ ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
   MESH_RENDER_SCHEM_OUT="$WORK_DIR/rust/render-lab.schem" \
   MESH_RENDER_PNG_OUT="$WORK_DIR/rust/render-lab.png" \
     cargo run --quiet \
-      --manifest-path "$REPO_ROOT/examples/readme/meshing-and-rendering/rust/Cargo.toml" \
+      --manifest-path "$REPO_ROOT/crates/nucleation/examples/readme/meshing-and-rendering/rust/Cargo.toml" \
       --target-dir "$REPO_ROOT/target/meshing-rendering-docs"
 ) >"$WORK_DIR/rust.log" 2>&1
 
@@ -48,7 +48,7 @@ NUCLEATION_STILL_OUT="$WORK_DIR/media/render-lab.png" \
 NUCLEATION_OUT="$WORK_DIR/media/render-lab-turntable.gif" \
 NUCLEATION_SCHEM_OUT="$WORK_DIR/media/render-lab.schem" \
 NUCLEATION_GLB_OUT="$WORK_DIR/media/render-lab.glb" \
-  .venv/bin/python examples/readme/meshing-and-rendering/generate.py \
+  .venv/bin/python crates/nucleation/examples/readme/meshing-and-rendering/generate.py \
   >"$WORK_DIR/media.log" 2>&1
 
 .venv/bin/python - "$WORK_DIR" <<'PY'

@@ -34,7 +34,7 @@ def make_scene():
     return scene
 
 
-root = Path(__file__).resolve().parents[3]
+root = Path(__file__).resolve().parents[5]
 pack_bytes = Path(os.environ.get("NUCLEATION_PACK", root / "render_work/pack.zip")).read_bytes()
 still_out = Path(os.environ.get(
     "NUCLEATION_STILL_OUT",

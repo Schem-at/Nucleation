@@ -25,7 +25,7 @@ scene.set_block(3, 1, 0, "minecraft:azalea_leaves[persistent=true]")
 # --8<-- [end:build]
 
 
-pack_path = Path(os.environ.get("NUCLEATION_PACK", Path(__file__).resolve().parents[3] / "render_work/pack.zip"))
+pack_path = Path(os.environ.get("NUCLEATION_PACK", Path(__file__).resolve().parents[5] / "render_work/pack.zip"))
 pack_bytes = pack_path.read_bytes()
 
 # --8<-- [start:mesh]

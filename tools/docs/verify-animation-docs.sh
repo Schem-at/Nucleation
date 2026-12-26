@@ -2,7 +2,7 @@
 # Run the sources embedded in docs/features/animation.md and regenerate its hero in /tmp.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 
 WORK_DIR="$(mktemp -d /tmp/nucleation-animation-docs.XXXXXX)"
@@ -11,14 +11,14 @@ mkdir -p "$WORK_DIR/python" "$WORK_DIR/javascript/node_modules" "$WORK_DIR/works
 
 (
   cd "$WORK_DIR/python"
-  "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/examples/readme/animation/engine.py"
+  "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/crates/nucleation/examples/readme/animation/engine.py"
 ) >"$WORK_DIR/python.log" 2>&1
 
 if ! ./tools/package-npm.sh dist/npm >"$WORK_DIR/package.log" 2>&1; then
   cat "$WORK_DIR/package.log"
   exit 1
 fi
-cp "$REPO_ROOT/examples/readme/animation/engine.mjs" "$WORK_DIR/javascript/engine.mjs"
+cp "$REPO_ROOT/crates/nucleation/examples/readme/animation/engine.mjs" "$WORK_DIR/javascript/engine.mjs"
 ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/node_modules/nucleation"
 (
   cd "$WORK_DIR/javascript"
@@ -30,7 +30,7 @@ cargo test --quiet --test animation_docs_examples \
 
 NUCLEATION_OUT="$WORK_DIR/workshop/workshop.gif" \
 NUCLEATION_SCHEM_OUT="$WORK_DIR/workshop/workshop.schem" \
-  .venv/bin/python examples/readme/animation/workshop.py \
+  .venv/bin/python crates/nucleation/examples/readme/animation/workshop.py \
   >"$WORK_DIR/workshop.log" 2>&1
 
 "$REPO_ROOT/.venv/bin/python" - \

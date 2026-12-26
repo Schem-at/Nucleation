@@ -9,8 +9,8 @@ from pathlib import Path
 
 from nucleation import AnimationEffect, BuildAnimation, RenderConfig
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "examples"))
+ROOT = Path(__file__).resolve().parents[5]
+sys.path.insert(0, str(ROOT / "crates/nucleation/examples"))
 from field_program_mandelbulb import mandelbulb  # noqa: E402
 
 SCALE = 13.5

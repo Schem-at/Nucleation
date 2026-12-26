@@ -2,7 +2,7 @@
 # Execute every source in docs/features/formats-and-io.md and regenerate its artifacts.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 WORK_DIR="$(mktemp -d /tmp/nucleation-formats-io-docs.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -11,14 +11,14 @@ mkdir -p "$WORK_DIR/python/work" "$WORK_DIR/javascript/work/node_modules" "$WORK
 (
   cd "$WORK_DIR/python/work"
   FORMATS_IO_OUT_DIR="$WORK_DIR/python/out" \
-    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/examples/readme/formats-and-io/formats_io.py"
+    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/crates/nucleation/examples/readme/formats-and-io/formats_io.py"
 ) >"$WORK_DIR/python.log" 2>&1
 
 if ! ./tools/package-npm.sh dist/npm >"$WORK_DIR/package.log" 2>&1; then
   cat "$WORK_DIR/package.log"
   exit 1
 fi
-cp examples/readme/formats-and-io/formats_io.mjs "$WORK_DIR/javascript/work/"
+cp crates/nucleation/examples/readme/formats-and-io/formats_io.mjs "$WORK_DIR/javascript/work/"
 ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
 (
   cd "$WORK_DIR/javascript/work"
@@ -29,14 +29,14 @@ ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
   cd "$WORK_DIR/rust/work"
   FORMATS_IO_OUT_DIR="$WORK_DIR/rust/out" \
     cargo run --quiet \
-      --manifest-path "$REPO_ROOT/examples/readme/formats-and-io/rust/Cargo.toml" \
+      --manifest-path "$REPO_ROOT/crates/nucleation/examples/readme/formats-and-io/rust/Cargo.toml" \
       --target-dir "$REPO_ROOT/target/formats-io-docs"
 ) >"$WORK_DIR/rust.log" 2>&1
 
 NUCLEATION_OUT="$WORK_DIR/media/round-trip-build.gif" \
 NUCLEATION_STILL_OUT="$WORK_DIR/media/format-fixture.png" \
 NUCLEATION_DOWNLOAD_DIR="$WORK_DIR/media/downloads" \
-  .venv/bin/python examples/readme/formats-and-io/generate.py \
+  .venv/bin/python crates/nucleation/examples/readme/formats-and-io/generate.py \
   >"$WORK_DIR/media.log" 2>&1
 
 .venv/bin/python - "$WORK_DIR" <<'PY'

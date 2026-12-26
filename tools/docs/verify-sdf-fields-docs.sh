@@ -2,7 +2,7 @@
 # Execute all guide sources and regenerate the shared SDF/field fixture and media.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 WORK_DIR="$(mktemp -d /tmp/nucleation-sdf-fields-docs.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -12,14 +12,14 @@ mkdir -p "$WORK_DIR/python/work" "$WORK_DIR/javascript/work/node_modules" "$WORK
 (
   cd "$WORK_DIR/python/work"
   SDF_FIELDS_OUT="$WORK_DIR/python/field-observatory.schem" \
-    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/examples/readme/sdf-and-fields/sdf_fields.py"
+    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.py"
 ) >"$WORK_DIR/python.log" 2>&1
 
 if ! ./tools/package-npm.sh dist/npm >"$WORK_DIR/package.log" 2>&1; then
   cat "$WORK_DIR/package.log"
   exit 1
 fi
-cp examples/readme/sdf-and-fields/sdf_fields.mjs "$WORK_DIR/javascript/work/"
+cp crates/nucleation/examples/readme/sdf-and-fields/sdf_fields.mjs "$WORK_DIR/javascript/work/"
 ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
 (
   cd "$WORK_DIR/javascript/work"
@@ -30,7 +30,7 @@ ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
   cd "$WORK_DIR/rust/work"
   SDF_FIELDS_OUT="$WORK_DIR/rust/field-observatory.schem" \
     cargo run --quiet \
-      --manifest-path "$REPO_ROOT/examples/readme/sdf-and-fields/rust/Cargo.toml" \
+      --manifest-path "$REPO_ROOT/crates/nucleation/examples/readme/sdf-and-fields/rust/Cargo.toml" \
       --target-dir "$REPO_ROOT/target/sdf-fields-docs"
 ) >"$WORK_DIR/rust.log" 2>&1
 
@@ -38,7 +38,7 @@ NUCLEATION_PACK="$PACK_PATH" \
 NUCLEATION_STILL_OUT="$WORK_DIR/media/field-observatory.png" \
 NUCLEATION_OUT="$WORK_DIR/media/field-observatory-build.gif" \
 NUCLEATION_SCHEM_OUT="$WORK_DIR/media/field-observatory.schem" \
-  .venv/bin/python examples/readme/sdf-and-fields/generate.py \
+  .venv/bin/python crates/nucleation/examples/readme/sdf-and-fields/generate.py \
   >"$WORK_DIR/media.log" 2>&1
 
 .venv/bin/python - "$WORK_DIR" <<'PY'

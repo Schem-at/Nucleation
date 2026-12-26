@@ -1,5 +1,5 @@
 // Parity of the WASM build-animation engine with the native fixtures under
-// tests/fixtures/build-animation. Run via tools/verify-build-animation.sh,
+// tests/fixtures/build-animation. Run via tools/docs/verify-build-animation.sh,
 // which packages dist/npm and links it as node_modules/nucleation.
 import { test } from "node:test";
 import assert from "node:assert/strict";

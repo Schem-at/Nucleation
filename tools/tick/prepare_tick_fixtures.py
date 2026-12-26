@@ -8,7 +8,7 @@ Downloaded and generated structures stay outside Git; provenance stays here.
 import argparse, hashlib, json, pathlib, subprocess, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-LITHIUM = ROOT / 'tests/corpus/lithium-litematic/gametest/structure'
+LITHIUM = ROOT / 'crates/nucleation/tests/corpus/lithium-litematic/gametest/structure'
 SOURCES = {
     'item_sorter': ('153dfbd644afd9188bbeb126cf71c9f2a61bb22e9400c56bdca8ca45315b7509', None),
     'hopper_transfer_speed': ('ecedb38e736d63df79b368bae3bf91d4026dd143550e8b52550f7177c0055517', None),

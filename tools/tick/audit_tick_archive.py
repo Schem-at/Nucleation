@@ -9,9 +9,9 @@ the downloader's aggregate index.json after a successful audit.
 Recovery (choose a new ARCHIVE directory):
   --restore-sources SNAPSHOT restores source.json configurations, without fetching.
   Fetch each snapshot source's tree.url into sources/ID/tree.json, then run
-  tools/archive_tick_schematics.py --archive ARCHIVE (preserve the disk reserve).
+  tools/tick/archive_tick_schematics.py --archive ARCHIVE (preserve the disk reserve).
   --restore-curation SNAPSHOT expands the verified tracked catalog/*.json.gz.
-  For manual candidates, run tools/prepare_tick_dynamic_candidates.py --output
+  For manual candidates, run tools/tick/prepare_tick_dynamic_candidates.py --output
   ARCHIVE/sources/curated-candidates/files. For local_only sources, explicitly
   copy the preserved local original into the manifest's local_path under ARCHIVE.
   Then --register-manual SNAPSHOT verifies all supplied bytes and restores

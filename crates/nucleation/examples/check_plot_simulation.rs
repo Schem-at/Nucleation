@@ -1,6 +1,6 @@
 //! Bounded, observational simulation assessment, not a door/vanilla pass.
 //! check_plot_simulation INPUT SOURCE_SHA256 [TICKS=320] [IDLE_SETUP=80]
-//! Run through tools/check_tick_plot_simulation.py for the external timeout.
+//! Run through tools/tick/check_tick_plot_simulation.py for the external timeout.
 use mc_test::{try_build_sim, SettleMode};
 use mc_tick::{Pos, Simulation, StopReason, Structure};
 use serde_json::{json, Value};

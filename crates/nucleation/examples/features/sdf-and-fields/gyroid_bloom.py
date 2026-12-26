@@ -98,7 +98,7 @@ def build_animation() -> BuildAnimation:
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[5]
     media = root / "docs/media/features/sdf-and-fields"
     downloads = root / "docs/downloads/features/sdf-and-fields"
     media.mkdir(parents=True, exist_ok=True)

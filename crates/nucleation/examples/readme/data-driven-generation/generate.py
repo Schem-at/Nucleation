@@ -77,7 +77,7 @@ def make_animation(width, image_pixels):
     return animation
 
 
-root = Path(__file__).resolve().parents[3]
+root = Path(__file__).resolve().parents[5]
 input_path = Path(os.environ.get(
     "DATA_DRIVEN_INPUT",
     Path(__file__).with_name("rom-input.png"),

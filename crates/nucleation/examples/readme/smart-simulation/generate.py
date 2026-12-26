@@ -14,7 +14,7 @@ from nucleation import (
 from smart_simulation import scene
 
 
-root = Path(__file__).resolve().parents[3]
+root = Path(__file__).resolve().parents[5]
 pack = Path(os.environ.get("NUCLEATION_PACK", root / "render_work/pack.zip")).read_bytes()
 gif_out = Path(os.environ.get(
     "NUCLEATION_OUT",

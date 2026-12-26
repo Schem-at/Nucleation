@@ -2,7 +2,7 @@
 # Execute all guide sources and regenerate the shared color fixture and media.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 WORK_DIR="$(mktemp -d /tmp/nucleation-palettes-color-docs.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -12,14 +12,14 @@ mkdir -p "$WORK_DIR/python/work" "$WORK_DIR/javascript/work/node_modules" "$WORK
 (
   cd "$WORK_DIR/python/work"
   PALETTES_COLOR_OUT="$WORK_DIR/python/color-atlas.schem" \
-    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/examples/readme/palettes-and-color/palettes_color.py"
+    "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/crates/nucleation/examples/readme/palettes-and-color/palettes_color.py"
 ) >"$WORK_DIR/python.log" 2>&1
 
 if ! ./tools/package-npm.sh dist/npm >"$WORK_DIR/package.log" 2>&1; then
   cat "$WORK_DIR/package.log"
   exit 1
 fi
-cp examples/readme/palettes-and-color/palettes_color.mjs "$WORK_DIR/javascript/work/"
+cp crates/nucleation/examples/readme/palettes-and-color/palettes_color.mjs "$WORK_DIR/javascript/work/"
 ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
 (
   cd "$WORK_DIR/javascript/work"
@@ -30,7 +30,7 @@ ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/work/node_modules/nucleation"
   cd "$WORK_DIR/rust/work"
   PALETTES_COLOR_OUT="$WORK_DIR/rust/color-atlas.schem" \
     cargo run --quiet \
-      --manifest-path "$REPO_ROOT/examples/readme/palettes-and-color/rust/Cargo.toml" \
+      --manifest-path "$REPO_ROOT/crates/nucleation/examples/readme/palettes-and-color/rust/Cargo.toml" \
       --target-dir "$REPO_ROOT/target/palettes-color-docs"
 ) >"$WORK_DIR/rust.log" 2>&1
 
@@ -38,7 +38,7 @@ NUCLEATION_PACK="$PACK_PATH" \
 NUCLEATION_STILL_OUT="$WORK_DIR/media/color-atlas.png" \
 NUCLEATION_OUT="$WORK_DIR/media/color-atlas-build.gif" \
 NUCLEATION_SCHEM_OUT="$WORK_DIR/media/color-atlas.schem" \
-  .venv/bin/python examples/readme/palettes-and-color/generate.py \
+  .venv/bin/python crates/nucleation/examples/readme/palettes-and-color/generate.py \
   >"$WORK_DIR/media.log" 2>&1
 
 .venv/bin/python - "$WORK_DIR" <<'PY'

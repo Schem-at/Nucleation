@@ -34,4 +34,4 @@ ibm=accessor([(1,0,0,0,0,1,0,0,0,0,1,0,-1,-2,-3,1)],'f','MAT4',5126)
 doc.update(meshes=[{'primitives':prims}],nodes=[{'mesh':0,'skin':0,'translation':[100,0,0]},{'translation':[2,3,4]},{'mesh':0,'translation':[1000,0,0]}],skins=[{'joints':[1],'inverseBindMatrices':ibm}],scenes=[{'nodes':[0,1]},{'nodes':[2]}],scene=0,buffers=[{'byteLength':len(blob)}])
 j=json.dumps(doc,separators=(',',':')).encode();j+=b' '*((-len(j))%4);blob+=b'\0'*((-len(blob))%4)
 out=struct.pack('<III',0x46546c67,2,28+len(j)+len(blob))+struct.pack('<II',len(j),0x4e4f534a)+j+struct.pack('<II',len(blob),0x004e4942)+blob
-pathlib.Path('tests/fixtures/voxelize-materials.glb').write_bytes(out)
+pathlib.Path('crates/nucleation/tests/fixtures/voxelize-materials.glb').write_bytes(out)

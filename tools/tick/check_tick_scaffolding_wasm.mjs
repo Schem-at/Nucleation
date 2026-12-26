@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Exercise the exact Atlas engine and existing JS glue, without a renderer.
-// Usage: node tools/check_tick_scaffolding_wasm.mjs [engine-directory]
+// Usage: node tools/tick/check_tick_scaffolding_wasm.mjs [engine-directory]
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';

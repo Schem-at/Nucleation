@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Fetch lithium's gametest structures into tests/corpus/lithium/ (git-ignored).
+# Fetch lithium's gametest structures into crates/nucleation/tests/corpus/lithium/ (git-ignored).
 #
 # Lithium is LGPL-3.0 and this repository is MIT, so the structures are
 # fetched at a pinned commit rather than vendored. Our test descriptors for
-# them live in tests/corpus/lithium-specs/, matched by relative path; run the
+# them live in crates/nucleation/tests/corpus/lithium-specs/, matched by relative path; run the
 # pair with:
 #
 #   cargo run -p nucleation-cli -- \
-#       test tests/corpus/lithium --specs tests/corpus/lithium-specs
+#       test crates/nucleation/tests/corpus/lithium --specs crates/nucleation/tests/corpus/lithium-specs
 set -euo pipefail
 
 # develop HEAD as of 2026-08-03. Override with LITHIUM_REF=<commit> to move.
 PIN="${LITHIUM_REF:-c42972b6e9d21c8ff45559df6b271802050a22e2}"
 SRC_SUBDIR="common/src/gametest/resources/data/lithium-gametest"
-DEST="$(cd "$(dirname "$0")/.." && pwd)/tests/corpus/lithium"
+DEST="$(cd "$(dirname "$0")/.." && pwd)/crates/nucleation/tests/corpus/lithium"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

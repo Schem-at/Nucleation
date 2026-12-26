@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loopback Circuit Atlas server over retained originals and evidence.
 
-python3 tools/serve_tick_archive.py --archive /path/to/archive --port 8767
+python3 tools/tick/serve_tick_archive.py --archive /path/to/archive --port 8767
 Rust/WASM builds are separate; this server never compiles or executes downloads.
 Saved Mojang skin PNGs are cached separately without changing any original.
 """

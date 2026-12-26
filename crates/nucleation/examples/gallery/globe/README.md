@@ -43,5 +43,5 @@ The script builds one schematic. Nucleation then meshes it once, rotates it as a
 single animation group, applies a fixed world-space directional light, reuses one
 GPU renderer, and streams RGBA frames to FFmpeg without intermediate PNG files.
 
-See [`docs/animation-video-api.md`](../../../docs/animation-video-api.md) for the
+See [`docs/animation-video-api.md`](../../../../../docs/animation-video-api.md) for the
 complete API contract, transparency requirements, and troubleshooting.
