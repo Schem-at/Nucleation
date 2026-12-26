@@ -2010,25 +2010,40 @@ impl<P: PowerSource> PoweredRail<P> {
 }
 
 impl<P: PowerSource + 'static> BlockBehaviour for PoweredRail<P> {
-    /// `BaseRailBlock.onPlace` ends in the same `updateState` the neighbour
-    /// path runs — a rail a command block sets next to a redstone block must
-    /// light up on placement, not wait for a poke that may never come.
+    /// `BaseRailBlock.onPlace` ends in `updateState` (power update without
+    /// `shouldBeRemoved` pop-off, which vanilla runs only in `neighborChanged` —
+    /// important during `StructureTemplate` placement when a dispenser or
+    /// block-entity neighbor hasn't landed yet).
     fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        self.on_neighbor_changed(ctx, pos, Dir::Up);
+        self.update_power(ctx, pos, Dir::Up);
     }
 
     /// The same hook off a *write* — `LevelChunk.setBlockState` runs
     /// `onPlace` for a `/setblock` too, and that is the only poke a rail a
     /// command placed ever gets. Self-flips use `set_skip_on_state_changed` so
-    /// this only fires on external writes.
+    /// this only fires on external writes (including a neighbouring plain rail
+    /// tilting this rail onto an unsupported slope, which must pop off).
     fn on_state_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        self.on_neighbor_changed(ctx, pos, Dir::Up);
+        if crate::components::rail_pops_off(&self.power, ctx, pos, self.block) {
+            return;
+        }
+        self.update_power(ctx, pos, Dir::Up);
     }
 
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
         if crate::components::rail_pops_off(&self.power, ctx, pos, self.block) {
             return;
         }
+        self.update_power(ctx, pos, from);
+    }
+
+    fn name(&self) -> &'static str {
+        self.block
+    }
+}
+
+impl<P: PowerSource + 'static> PoweredRail<P> {
+    fn update_power(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
         // Check the direction the triggering update came from FIRST so power
         // waves propagating along a rail line short-circuit on step 1!
         let first_fwd = match self.shape {
@@ -2061,9 +2076,5 @@ impl<P: PowerSource + 'static> BlockBehaviour for PoweredRail<P> {
         if self.shape.is_ascending() {
             ctx.update_neighbors_except_skip_inert(pos.offset(Dir::Up), Dir::Down);
         }
-    }
-
-    fn name(&self) -> &'static str {
-        self.block
     }
 }

@@ -3492,6 +3492,7 @@ impl Simulation {
                 if !any_cart_changed
                     && !any_body_moved
                     && !has_chick
+                    && !self.minecarts.iter().any(|c| !c.removed && c.damage > 0.0)
                     && moves_clear
                     && self.item_entities.items.is_empty()
                     && self.tnts.is_empty()

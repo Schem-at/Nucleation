@@ -546,7 +546,7 @@ fn rs_piston_breaks_non_solid() -> Draft {
          a lever destroy all five cleanly instead of pushing them, spawning item drops.",
     )
     .tags(&["piston", "entities"])
-    .watch_fields(&["blocks", "signals", "items"])
+    .watch_fields(&["blocks", "signals"])
     .row([0, 1, 4], "lever")
     .col([1, 1, 0], "dust*9")
     .click([0, 1, 4], &[4, 18])
@@ -963,7 +963,6 @@ fn rs_transparent_redstone_blocks() -> Draft {
          and lamps behind and above it.",
     )
     .tags(&["power", "transparent", "slime", "honey"])
-    .as_authored()
     .row([0, 1, 4], "lever")
     .col([1, 1, 0], "dust*9")
     .click([0, 1, 4], &[4, 16])

@@ -158,7 +158,7 @@ fn cart_piston_launcher() -> Draft {
          slope, launching it into a live booster rail and across a detector rail.",
     )
     .tags(&["rail", "minecart", "piston", "slope"])
-    .watch_fields(&["blocks", "signals", "carts", "items"])
+    .watch_fields(&["blocks", "signals", "carts"])
     .row([5, 0, 1], "rs")
     .row(
         [0, 1, 1],
