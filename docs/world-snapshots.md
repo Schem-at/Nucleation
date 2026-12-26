@@ -6,7 +6,7 @@ Build the owned standalone worker for the queue host's architecture:
 cargo build --release --no-default-features --features world-segment,store-fs,store-ssh --bin segment_world
 ```
 
-Existing `--example segment_world` builds remain supported. The library's existing
+`segment_world` used to be an example; build it with `--bin` now. The library's existing
 streaming API is preserved; workers should use `WorldSegmenter::try_run_streaming`
 so source errors cannot be confused with an empty result.
 

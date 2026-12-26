@@ -37,7 +37,7 @@ Tailscale addresses, `ProxyJump`, and other policy remain in `~/.ssh/config`.
 It uses atomic temporary-file replacement and multiplexes connections. Keys
 are always relative to the configured root and traversal is rejected.
 
-For large extraction jobs, the compiled `segment_world` example does the hot
+For large extraction jobs, the compiled `segment_world` binary does the hot
 Anvil/segmentation work and writes schematics plus per-build provenance through
 `Store`. `crates/nucleation/examples/distributed_world_extract.py` is the optional Python control
 plane: it creates deterministic, resumable shards and invokes that Rust worker.

@@ -327,7 +327,7 @@ not duplicated into every output.
 
 ### Compiled worker and Python control plane
 
-`examples/segment_world.rs` is a compiled extraction worker. It accepts a world
+`tools/segment_world.rs` is a compiled extraction worker. It accepts a world
 directory or tar archive, an inclusive rectangle, either uniform-grid or
 arbitrary partition hints, pinned-substrate settings, a detached-component
 attachment policy, and an output Store URL. It writes:
