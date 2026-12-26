@@ -199,13 +199,21 @@ fn plot_functions(plot: &Plot) -> Vec<(String, String)> {
         ),
     ));
     let [dx, dy, dz] = spec.size().map(|n| n - 1);
-    let clear: String = ["item", "armor_stand", "falling_block", "item_frame"]
-        .iter()
-        .map(|kind| {
-            let [x, y, z] = origin;
-            format!("kill @e[type=minecraft:{kind},x={x},y={y},z={z},dx={dx},dy={dy},dz={dz}]\n")
-        })
-        .collect();
+    let clear: String = [
+        "item",
+        "armor_stand",
+        "falling_block",
+        "item_frame",
+        "arrow",
+        "wind_charge",
+        "breeze_wind_charge",
+    ]
+    .iter()
+    .map(|kind| {
+        let [x, y, z] = origin;
+        format!("kill @e[type=minecraft:{kind},x={x},y={y},z={z},dx={dx},dy={dy},dz={dz}]\n")
+    })
+    .collect();
     functions.push((
         "reset".to_string(),
         format!(
@@ -267,6 +275,37 @@ fn commands(
         return vec![(
             tick,
             format!("summon minecraft:armor_stand {x}.5 {y} {z}.5"),
+        )];
+    }
+    if let Some(arrow) = &action.arrow {
+        let pos: Vec<String> = (0..3)
+            .map(|i| format!("{:?}", arrow.at[i] + f64::from(plot.spec.origin()[i])))
+            .collect();
+        let [vx, vy, vz] = arrow.motion;
+        let owner = arrow
+            .owner
+            .map(|[a, b, c, d]| format!(",Owner:[I;{a},{b},{c},{d}]"))
+            .unwrap_or_default();
+        return vec![(
+            tick,
+            format!(
+                "summon minecraft:arrow {} {{Motion:[{vx:?}d,{vy:?}d,{vz:?}d]{owner}}}",
+                pos.join(" ")
+            ),
+        )];
+    }
+    if let Some(wc) = &action.wind_charge {
+        let pos: Vec<String> = (0..3)
+            .map(|i| format!("{:?}", wc.at[i] + f64::from(plot.spec.origin()[i])))
+            .collect();
+        let [vx, vy, vz] = wc.motion;
+        return vec![(
+            tick,
+            format!(
+                "summon {} {} {{Motion:[{vx:?}d,{vy:?}d,{vz:?}d],acceleration_power:0.0d}}",
+                wc.kind,
+                pos.join(" ")
+            ),
         )];
     }
     let Some(pos) = action.use_pos else {

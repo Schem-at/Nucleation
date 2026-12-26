@@ -28,8 +28,8 @@ pub use eval::{
     build_sim, report, run, run_observed, run_with, try_build_sim, CaseResult, Engine, RunOptions,
 };
 pub use spec::{
-    parse_suite, state_matches, Action, Case, Check, ContentExpect, DropStack, EntityExpect,
-    EventExpect, Expect, InsertStack, SettleMode, Snapshot, MARGIN,
+    parse_suite, state_matches, Action, ArrowSpawn, Case, Check, ContentExpect, DropStack,
+    EntityExpect, EventExpect, Expect, InsertStack, SettleMode, Snapshot, WindChargeSpawn, MARGIN,
 };
 
 /// The engine, re-exported so a carrier needs only this crate.

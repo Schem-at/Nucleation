@@ -29,6 +29,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.GameTestServer;
@@ -46,9 +47,17 @@ import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityReference;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
+import net.minecraft.world.entity.projectile.arrow.Arrow;
+import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.AbstractWindCharge;
+import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.BreezeWindCharge;
+import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.WindCharge;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
@@ -92,6 +101,29 @@ public final class VanillaOracle {
         final TreeMap<String, String> signals = new TreeMap<>();
         final TreeMap<String, String> inventories = new TreeMap<>();
         final TreeMap<String, String> carts = new TreeMap<>();
+        final TreeMap<String, String> items = new TreeMap<>();
+        final TreeMap<String, String> projectiles = new TreeMap<>();
+        final TreeMap<String, String> bodies = new TreeMap<>();
+
+        JsonObject toJson() {
+            JsonObject json = new JsonObject();
+            json.add("blocks", GSON.toJsonTree(blocks));
+            json.add("signals", GSON.toJsonTree(signals));
+            json.add("inventories", GSON.toJsonTree(inventories));
+            if (!carts.isEmpty()) {
+                json.add("carts", GSON.toJsonTree(carts));
+            }
+            if (!items.isEmpty()) {
+                json.add("items", GSON.toJsonTree(items));
+            }
+            if (!projectiles.isEmpty()) {
+                json.add("projectiles", GSON.toJsonTree(projectiles));
+            }
+            if (!bodies.isEmpty()) {
+                json.add("bodies", GSON.toJsonTree(bodies));
+            }
+            return json;
+        }
     }
 
     private static final class Plot {
@@ -111,6 +143,9 @@ public final class VanillaOracle {
         final JsonArray ticks = new JsonArray();
         final JsonArray signals = new JsonArray();
         final JsonArray carts = new JsonArray();
+        final JsonArray items = new JsonArray();
+        final JsonArray projectiles = new JsonArray();
+        final JsonArray bodies = new JsonArray();
         final TreeSet<String> unrest = new TreeSet<>();
     }
 
@@ -242,6 +277,9 @@ public final class VanillaOracle {
                 note(plot.unrest, plot.last.signals, now.signals);
                 note(plot.unrest, plot.last.inventories, now.inventories);
                 note(plot.unrest, plot.last.carts, now.carts);
+                note(plot.unrest, plot.last.items, now.items);
+                note(plot.unrest, plot.last.projectiles, now.projectiles);
+                note(plot.unrest, plot.last.bodies, now.bodies);
                 plot.last = now;
             }
         }
@@ -311,6 +349,24 @@ public final class VanillaOracle {
 
     private static MethodHandle tickServer;
     private static Method waitUntilNextTick;
+    private static Method arrowIsInGround;
+    private static Method projectileSetOwner;
+
+    private static boolean isArrowInGround(AbstractArrow arrow) throws Exception {
+        if (arrowIsInGround == null) {
+            arrowIsInGround = AbstractArrow.class.getDeclaredMethod("isInGround");
+            arrowIsInGround.setAccessible(true);
+        }
+        return (boolean) arrowIsInGround.invoke(arrow);
+    }
+
+    private static void setProjectileOwner(Projectile projectile, EntityReference<Entity> owner) throws Exception {
+        if (projectileSetOwner == null) {
+            projectileSetOwner = Projectile.class.getDeclaredMethod("setOwner", EntityReference.class);
+            projectileSetOwner.setAccessible(true);
+        }
+        projectileSetOwner.invoke(projectile, owner);
+    }
 
     private static void tick(MinecraftServer server) throws Exception {
         if (tickServer == null) {
@@ -332,7 +388,7 @@ public final class VanillaOracle {
     }
 
     private static void act(MinecraftServer server, ServerLevel level, Plot plot, long tick)
-            throws CommandSyntaxException {
+            throws Exception {
         for (JsonElement element : plot.actions) {
             JsonObject action = element.getAsJsonObject();
             if (action.get("tick").getAsLong() != tick) {
@@ -367,6 +423,54 @@ public final class VanillaOracle {
                 ArmorStand stand = new ArmorStand(level, at.getX() + 0.5, at.getY(), at.getZ() + 0.5);
                 stand.setNoGravity(true);
                 level.addFreshEntity(stand);
+            } else if (action.has("arrow")) {
+                JsonObject spec = action.getAsJsonObject("arrow");
+                JsonArray at = spec.getAsJsonArray("at");
+                JsonArray motion = spec.has("motion") ? spec.getAsJsonArray("motion") : null;
+                Arrow arrow = new Arrow(EntityTypes.ARROW, level);
+                arrow.setPos(
+                        plot.origin.getX() + at.get(0).getAsDouble(),
+                        plot.origin.getY() + at.get(1).getAsDouble(),
+                        plot.origin.getZ() + at.get(2).getAsDouble());
+                if (motion != null) {
+                    arrow.setDeltaMovement(
+                            motion.get(0).getAsDouble(),
+                            motion.get(1).getAsDouble(),
+                            motion.get(2).getAsDouble());
+                }
+                if (spec.has("owner") && !spec.get("owner").isJsonNull()) {
+                    JsonArray owner = spec.getAsJsonArray("owner");
+                    int[] ints = new int[] {
+                            owner.get(0).getAsInt(), owner.get(1).getAsInt(),
+                            owner.get(2).getAsInt(), owner.get(3).getAsInt()
+                    };
+                    setProjectileOwner(arrow, EntityReference.of(UUIDUtil.uuidFromIntArray(ints)));
+                }
+                level.addFreshEntity(arrow);
+            } else if (action.has("wind_charge")) {
+                JsonObject spec = action.getAsJsonObject("wind_charge");
+                JsonArray at = spec.getAsJsonArray("at");
+                JsonArray motion = spec.has("motion") ? spec.getAsJsonArray("motion") : null;
+                String kind = spec.has("kind") ? spec.get("kind").getAsString() : "minecraft:wind_charge";
+                AbstractWindCharge wc;
+                if ("breeze_wind_charge".equals(kind) || "minecraft:breeze_wind_charge".equals(kind)) {
+                    wc = new BreezeWindCharge(EntityTypes.BREEZE_WIND_CHARGE, level);
+                } else if ("wind_charge".equals(kind) || "minecraft:wind_charge".equals(kind)) {
+                    wc = new WindCharge(EntityTypes.WIND_CHARGE, level);
+                } else {
+                    throw new IllegalArgumentException(plot.id + ": unknown wind_charge kind " + kind);
+                }
+                wc.setPos(
+                        plot.origin.getX() + at.get(0).getAsDouble(),
+                        plot.origin.getY() + at.get(1).getAsDouble(),
+                        plot.origin.getZ() + at.get(2).getAsDouble());
+                if (motion != null) {
+                    wc.setDeltaMovement(
+                            motion.get(0).getAsDouble(),
+                            motion.get(1).getAsDouble(),
+                            motion.get(2).getAsDouble());
+                }
+                level.addFreshEntity(wc);
             } else {
                 throw new IllegalArgumentException(plot.id + ": unknown action " + action);
             }
@@ -408,7 +512,7 @@ public final class VanillaOracle {
         }
     }
 
-    private static Frame look(ServerLevel level, Plot plot) {
+    private static Frame look(ServerLevel level, Plot plot) throws Exception {
         Frame frame = new Frame();
         for (BlockPos pos : BlockPos.betweenClosed(plot.low, plot.high)) {
             BlockState state = level.getBlockState(pos);
@@ -456,6 +560,55 @@ public final class VanillaOracle {
                     }
                 }
                 frame.carts.put(kind + "#" + (seen.merge(kind, 1, Integer::sum) - 1), text.toString());
+            }
+        }
+        if (plot.fields.contains("items")) {
+            List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, plot.box.inflate(1.5),
+                    e -> !e.isRemoved() && !e.getItem().isEmpty());
+            items.sort(Comparator.comparingInt(Entity::getId));
+            Map<String, Integer> seen = new TreeMap<>();
+            for (ItemEntity item : items) {
+                ItemStack stack = item.getItem();
+                Identifier key = BuiltInRegistries.ITEM.getKey(stack.getItem());
+                String kind = key.getPath();
+                String text = thousandths(item.getX() - plot.origin.getX()) + ","
+                        + thousandths(item.getY() - plot.origin.getY()) + ","
+                        + thousandths(item.getZ() - plot.origin.getZ()) + " "
+                        + stack.getCount() + "x " + key;
+                frame.items.put(kind + "#" + (seen.merge(kind, 1, Integer::sum) - 1), text);
+            }
+        }
+        if (plot.fields.contains("projectiles")) {
+            List<Entity> projectiles = level.getEntitiesOfClass(Entity.class, plot.box.inflate(1.5),
+                    e -> !e.isRemoved() && (e instanceof AbstractArrow || e instanceof AbstractWindCharge));
+            projectiles.sort(Comparator.comparingInt(Entity::getId));
+            Map<String, Integer> seen = new TreeMap<>();
+            for (Entity entity : projectiles) {
+                String kind = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).getPath();
+                String pos = thousandths(entity.getX() - plot.origin.getX()) + ","
+                        + thousandths(entity.getY() - plot.origin.getY()) + ","
+                        + thousandths(entity.getZ() - plot.origin.getZ());
+                String text = (entity instanceof AbstractArrow arrow)
+                        ? (pos + " ground=" + isArrowInGround(arrow))
+                        : pos;
+                frame.projectiles.put(kind + "#" + (seen.merge(kind, 1, Integer::sum) - 1), text);
+            }
+        }
+        if (plot.fields.contains("bodies")) {
+            List<Entity> bodies = level.getEntitiesOfClass(Entity.class, plot.box.inflate(1.5),
+                    e -> !e.isRemoved()
+                            && !(e instanceof AbstractMinecart)
+                            && !(e instanceof ItemEntity)
+                            && !(e instanceof Projectile)
+                            && !(e instanceof Player));
+            bodies.sort(Comparator.comparingInt(Entity::getId));
+            Map<String, Integer> seen = new TreeMap<>();
+            for (Entity entity : bodies) {
+                String kind = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).getPath();
+                String text = thousandths(entity.getX() - plot.origin.getX()) + ","
+                        + thousandths(entity.getY() - plot.origin.getY()) + ","
+                        + thousandths(entity.getZ() - plot.origin.getZ());
+                frame.bodies.put(kind + "#" + (seen.merge(kind, 1, Integer::sum) - 1), text);
             }
         }
         return frame;
@@ -538,6 +691,21 @@ public final class VanillaOracle {
             change.addProperty("to", to);
             plot.carts.add(change);
         });
+        recordEntityChanges(plot.items, tick, before.items, after.items);
+        recordEntityChanges(plot.projectiles, tick, before.projectiles, after.projectiles);
+        recordEntityChanges(plot.bodies, tick, before.bodies, after.bodies);
+    }
+
+    private static void recordEntityChanges(
+            JsonArray out, long tick, Map<String, String> before, Map<String, String> after) {
+        diff(before, after, "", (key, from, to) -> {
+            JsonObject change = new JsonObject();
+            change.addProperty("tick", tick);
+            change.addProperty("entity", key);
+            change.addProperty("from", from);
+            change.addProperty("to", to);
+            out.add(change);
+        });
     }
 
     private static JsonObject event(String kind, String cell) {
@@ -571,10 +739,19 @@ public final class VanillaOracle {
         origin.add(plot.origin.getZ());
         json.add("origin", origin);
         json.addProperty("horizon", plot.horizon);
-        json.add("initial", GSON.toJsonTree(plot.first));
+        json.add("initial", plot.first.toJson());
         json.add("ticks", plot.ticks);
         json.add("signals", plot.signals);
         json.add("carts", plot.carts);
+        if (!plot.items.isEmpty()) {
+            json.add("items", plot.items);
+        }
+        if (!plot.projectiles.isEmpty()) {
+            json.add("projectiles", plot.projectiles);
+        }
+        if (!plot.bodies.isEmpty()) {
+            json.add("bodies", plot.bodies);
+        }
         if (!plot.unrest.isEmpty()) {
             json.add("unrest", GSON.toJsonTree(plot.unrest));
         }

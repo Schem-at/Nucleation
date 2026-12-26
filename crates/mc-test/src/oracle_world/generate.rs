@@ -11,7 +11,7 @@ use mc_tick::Pos;
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
 use super::anvil::{compound, gzip_nbt, list, string, write_file, AnvilWorld};
-use super::book::{paginate, sign, written_book};
+use super::book::{paginate_books, sign, written_books};
 use super::scan::{scan_world, Plot};
 use super::spec::{add, cell_key, for_each_cell, sub, Box3, FORMAT};
 use super::state::{complete, split_state};
@@ -30,6 +30,8 @@ const BOX_AT: [i32; 3] = [1, 64, 1];
 /// Widest box in a one-chunk cell, and the deepest that stays clear of the chest.
 const MAX_WIDTH: i32 = 13;
 const MAX_DEPTH: i32 = 10;
+/// Tallest plot box (`y = 64..96`).
+const MAX_HEIGHT: i32 = 32;
 /// The chest's offset from the plot's low corner; its x can be moved.
 const CHEST_AT: [i32; 3] = [2, 1, 12];
 /// Longer than any authored build takes to come to rest.
@@ -219,6 +221,63 @@ impl Draft {
         ))
     }
 
+    /// Drop an item entity at rest.
+    pub fn drop_item(self, tick: u64, at: [f64; 3], id: &str, count: u8) -> Self {
+        self.act(
+            &serde_json::json!({
+                "tick": tick,
+                "drop": { "at": at, "id": id, "count": count },
+            })
+            .to_string(),
+        )
+    }
+
+    /// Spawn a live arrow projectile at plot-relative `at` with initial velocity `motion`.
+    pub fn arrow(
+        self,
+        tick: u64,
+        at: [f64; 3],
+        motion: [f64; 3],
+        owner: Option<[i32; 4]>,
+    ) -> Self {
+        let mut payload = serde_json::json!({
+            "at": at,
+            "motion": motion,
+        });
+        if let Some(owner) = owner {
+            payload["owner"] = serde_json::json!(owner);
+        }
+        self.act(&serde_json::json!({ "tick": tick, "arrow": payload }).to_string())
+    }
+
+    /// Spawn a live wind charge (`"wind_charge"`, default when `kind` is `None`)
+    /// or `"breeze_wind_charge"` at plot-relative `at` with velocity `motion`.
+    pub fn wind_charge(
+        self,
+        tick: u64,
+        at: [f64; 3],
+        motion: [f64; 3],
+        kind: Option<&str>,
+    ) -> Self {
+        let mut payload = serde_json::json!({
+            "at": at,
+            "motion": motion,
+        });
+        if let Some(kind) = kind {
+            payload["kind"] = serde_json::json!(kind);
+        }
+        self.act(&serde_json::json!({ "tick": tick, "wind_charge": payload }).to_string())
+    }
+
+    /// Select which capture channels (`blocks`, `signals`, `inventories`, `carts`,
+    /// `items`, `projectiles`, `bodies`) are compared for this plot.
+    pub fn watch_fields(self, fields: &[&str]) -> Self {
+        self.option(&format!(
+            "#watch={}",
+            serde_json::to_string(fields).expect("field names serialise")
+        ))
+    }
+
     /// Expect `state` (properties may be partial) after `tick` ticks.
     pub fn is(mut self, tick: u64, at: [i32; 3], state: &str) -> Self {
         let clash = self
@@ -281,6 +340,11 @@ impl Draft {
     fn width_in_cells(&self) -> i32 {
         // One cell, then another for every chunk or part of one past its width.
         1 + ((self.size[0] - MAX_WIDTH).max(0) + CELL - 1) / CELL
+    }
+
+    fn depth_in_cells(&self) -> i32 {
+        // One cell, then another for every chunk or part of one past its depth.
+        1 + ((self.size[2] - MAX_DEPTH).max(0) + CELL - 1) / CELL
     }
 
     /// The book, one directive per entry, for a plot whose chest sits at `chest`
@@ -447,7 +511,7 @@ fn items_nbt<'a>(stacks: impl Iterator<Item = (u8, &'a str, u8)>) -> NbtList {
 }
 
 /// Category → floor colour and heading, in row order.
-pub const CATEGORIES: [(&str, &str, &str); 10] = [
+pub const CATEGORIES: [(&str, &str, &str); 14] = [
     ("dust", "red", "Dust & power"),
     ("diodes", "orange", "Repeaters & comparators"),
     ("torches", "yellow", "Torches"),
@@ -458,20 +522,28 @@ pub const CATEGORIES: [(&str, &str, &str); 10] = [
     ("composites", "pink", "Composite machines"),
     ("rails", "brown", "Rails & minecarts"),
     ("sculk", "cyan", "Sculk"),
+    ("projectiles", "magenta", "Projectiles & Breeze"),
+    ("entities", "green", "Items, Mobs & Bodies"),
+    ("fluids", "black", "Fluids & Falling Blocks"),
+    ("machines", "white", "Doors & Contraptions"),
 ];
 
 /// Lay the drafts out and build the world.
 pub fn generate(drafts: &[Draft]) -> Result<AnvilWorld, String> {
     let mut world = AnvilWorld::default();
     let mut placed: Vec<(&Draft, [i32; 3])> = Vec::new();
-    for (row, (category, ..)) in CATEGORIES.iter().enumerate() {
+    let mut row_z_cells = 0;
+    for (category, ..) in CATEGORIES {
         let mut column = 0;
-        for draft in drafts.iter().filter(|d| d.category == *category) {
-            let cell = [column * CELL, 0, row as i32 * CELL];
+        let mut row_depth = 1;
+        for draft in drafts.iter().filter(|d| d.category == category) {
+            let cell = [column * CELL, 0, row_z_cells * CELL];
             place(&mut world, draft, cell)?;
             placed.push((draft, add(cell, BOX_AT)));
             column += draft.width_in_cells();
+            row_depth = row_depth.max(draft.depth_in_cells());
         }
+        row_z_cells += row_depth;
     }
     if let Some(lost) = drafts
         .iter()
@@ -511,9 +583,13 @@ fn place(world: &mut AnvilWorld, draft: &Draft, cell: [i32; 3]) -> Result<(), St
         .find(|(name, ..)| *name == draft.category)
         .ok_or_else(|| format!("{}: unknown category", draft.id))?;
     let cells = draft.width_in_cells();
-    if draft.size[0] > MAX_WIDTH + (cells - 1) * CELL
-        || draft.size[1] > 16
-        || draft.size[2] > MAX_DEPTH
+    let depth_cells = draft.depth_in_cells();
+    if draft.size[0] <= 0
+        || draft.size[1] <= 0
+        || draft.size[2] <= 0
+        || draft.size[0] > MAX_WIDTH + (cells - 1) * CELL
+        || draft.size[1] > MAX_HEIGHT
+        || draft.size[2] > MAX_DEPTH + (depth_cells - 1) * CELL
     {
         return Err(format!(
             "{}: {:?} does not fit its cell",
@@ -521,8 +597,8 @@ fn place(world: &mut AnvilWorld, draft: &Draft, cell: [i32; 3]) -> Result<(), St
         ));
     }
     for x in 0..cells * CELL {
-        for z in 0..CELL {
-            let path = x == cells * CELL - 1 || z == CELL - 1;
+        for z in 0..depth_cells * CELL {
+            let path = x == cells * CELL - 1 || z == depth_cells * CELL - 1;
             let block = if path {
                 "minecraft:gray_concrete".into()
             } else {
@@ -546,13 +622,13 @@ fn place(world: &mut AnvilWorld, draft: &Draft, cell: [i32; 3]) -> Result<(), St
     let chest = [
         draft.chest_x.unwrap_or(CHEST_AT[0]),
         CHEST_AT[1],
-        CHEST_AT[2],
+        CHEST_AT[2] + (depth_cells - 1) * CELL,
     ];
-    let pages = paginate(&draft.book(chest, origin))?;
+    let books = paginate_books(&draft.book(chest, origin))?;
     let mut nbt = NbtCompound::new();
     nbt.insert("id", "minecraft:chest");
     let title: String = draft.id.chars().take(32).collect();
-    nbt.insert("Items", list([written_book(0, &title, &pages)]));
+    nbt.insert("Items", written_books(&title, &books));
     let chest = add(origin, chest);
     world.set_block(chest, &complete("chest[facing=south]")?);
     world.set_block_entity(chest, nbt);
@@ -737,5 +813,37 @@ mod tests {
         assert!(canonical("obs:up").contains("facing=down"));
         assert!(canonical("sticky:north").contains("facing=north"));
         assert!(token("blorp").is_err());
+    }
+
+    #[test]
+    fn tall_and_deep_plots_in_new_categories_generate_and_scan() {
+        let tall = Draft::new("tall_tower", "fluids", "Tall tower", [5, 28, 5])
+            .doc("Height up to 32 blocks.")
+            .row([2, 27, 2], "stone")
+            .click([2, 1, 2], &[1])
+            .horizon(4);
+        let deep = Draft::new("deep_machine", "machines", "Deep machine", [5, 6, 16])
+            .doc("Multi-chunk depth.")
+            .row([2, 1, 15], "lever")
+            .click([2, 1, 15], &[1])
+            .horizon(4);
+        let world = generate(&[tall, deep]).expect("generates");
+        let scan = scan_world(&world).expect("scans");
+        assert!(scan.broken.is_empty(), "{:?}", scan.broken);
+        assert_eq!(scan.plots.len(), 2);
+        let tall_plot = scan
+            .plots
+            .iter()
+            .find(|p| p.spec.id == "tall_tower")
+            .expect("tall");
+        assert_eq!(tall_plot.spec.size(), [5, 28, 5]);
+        assert_eq!(tall_plot.block([2, 27, 2]), "minecraft:stone");
+        let deep_plot = scan
+            .plots
+            .iter()
+            .find(|p| p.spec.id == "deep_machine")
+            .expect("deep");
+        assert_eq!(deep_plot.spec.size(), [5, 6, 16]);
+        assert!(deep_plot.block([2, 1, 15]).starts_with("minecraft:lever"));
     }
 }

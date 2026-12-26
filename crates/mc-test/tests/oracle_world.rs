@@ -52,7 +52,7 @@ fn the_committed_world_is_what_the_generator_makes() {
             got.block_entities, want.block_entities,
             "block entities in chunk {at:?}"
         );
-        for y in 64..80 {
+        for y in 64..96 {
             for cell in 0..256 {
                 let pos = [at.0 * 16 + cell % 16, y, at.1 * 16 + cell / 16];
                 assert_eq!(

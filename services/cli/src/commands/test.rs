@@ -4,10 +4,13 @@
 //! subcommands share. See the crate docs for the discovery rules.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mc_test::mc_tick::Structure;
-use mc_test::{parse_suite, run_with, RunOptions};
+use mc_test::oracle_world::ledger::Truth;
+use mc_test::oracle_world::run::{run_plot, Outcome};
+use mc_test::oracle_world::scan::scan;
+use mc_test::{parse_suite, run_with, Engine, RunOptions};
 use nucleation::formats::gametest::to_gametest_snbt;
 
 use crate::usage_and_exit;
@@ -95,7 +98,15 @@ pub(crate) fn test_main(args: impl Iterator<Item = String>) {
     let files = discover_or_exit(&options.paths, &options.filter);
     let mut rows: Vec<(PathBuf, FileOutcome)> = Vec::new();
     for (root, file) in files {
-        rows.push((file.clone(), run_file_caught(&root, &file, &options)));
+        if is_anvil_world(&file) {
+            rows.extend(run_anvil_world_rows(&file, &options));
+        } else {
+            rows.push((file.clone(), run_file_caught(&root, &file, &options)));
+        }
+    }
+    if rows.is_empty() {
+        eprintln!("no test files matched");
+        std::process::exit(2);
     }
     let code = if options.json {
         print_json(&rows)
@@ -103,6 +114,15 @@ pub(crate) fn test_main(args: impl Iterator<Item = String>) {
         print_grid(&rows)
     };
     std::process::exit(code);
+}
+
+/// Whether `path` is an Anvil world directory (`level.dat` + `region/` or 26.x
+/// `dimensions/minecraft/overworld/region/`).
+pub(crate) fn is_anvil_world(path: &Path) -> bool {
+    path.is_dir()
+        && path.join("level.dat").is_file()
+        && (path.join("region").is_dir()
+            || path.join("dimensions/minecraft/overworld/region").is_dir())
 }
 
 /// [`run_file`], with the harness's panics (a structure it refuses to
@@ -156,6 +176,10 @@ pub(crate) fn discover(paths: &[PathBuf], filter: &str) -> Vec<(PathBuf, PathBuf
                 if name.starts_with('.') || name == "target" || name == "node_modules" {
                     continue;
                 }
+                if is_anvil_world(&child) {
+                    into.push((root.to_path_buf(), child));
+                    continue;
+                }
                 walk(root, &child, filter, into);
             } else if is_candidate(&child)
                 && (filter.is_empty() || child.to_string_lossy().contains(filter))
@@ -183,7 +207,9 @@ pub(crate) fn discover(paths: &[PathBuf], filter: &str) -> Vec<(PathBuf, PathBuf
     }
     let mut files = Vec::new();
     for path in paths {
-        if path.is_dir() {
+        if is_anvil_world(path) {
+            files.push((path.clone(), path.clone()));
+        } else if path.is_dir() {
             walk(path, path, filter, &mut files);
         } else if path.is_file() {
             // A file named directly bypasses the filter; its parent is its root.
@@ -195,6 +221,9 @@ pub(crate) fn discover(paths: &[PathBuf], filter: &str) -> Vec<(PathBuf, PathBuf
 }
 
 pub(crate) fn run_file(root: &Path, path: &Path, options: &Options) -> FileOutcome {
+    if is_anvil_world(path) {
+        return run_anvil_world_combined(path, options);
+    }
     let what = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -212,6 +241,81 @@ pub(crate) fn run_file(root: &Path, path: &Path, options: &Options) -> FileOutco
         run_snbt(root, path, &what, options)
     } else {
         run_schematic(path, &what, options)
+    }
+}
+
+/// Scan an Anvil oracle world and run each matching plot as its own row.
+fn run_anvil_world_rows(world_dir: &Path, options: &Options) -> Vec<(PathBuf, FileOutcome)> {
+    let scanned = match scan(world_dir) {
+        Ok(scanned) => scanned,
+        Err(why) => return vec![(world_dir.to_path_buf(), FileOutcome::Broken(why))],
+    };
+    let truth = Truth::load(world_dir).ok().flatten();
+    let fallback_version = format!("data-version-{}", scanned.data_version);
+    let version = match truth.as_ref() {
+        Some(t) => (t.mc_version.as_str(), t.data_version),
+        None => (fallback_version.as_str(), scanned.data_version),
+    };
+    let mut rows = Vec::new();
+    for (chest, why) in &scanned.broken {
+        let label = format!("chest@{},{},{}", chest[0], chest[1], chest[2]);
+        if options.filter.is_empty() || label.contains(&options.filter) {
+            rows.push((world_dir.join(label), FileOutcome::Broken(why.clone())));
+        }
+    }
+    for plot in &scanned.plots {
+        let id = &plot.spec.id;
+        let name = &plot.spec.case.name;
+        if !options.filter.is_empty()
+            && !id.contains(&options.filter)
+            && !name.contains(&options.filter)
+        {
+            continue;
+        }
+        let start = Instant::now();
+        let outcome = run_plot(plot, Engine::Interpreted, version);
+        let wall = start.elapsed();
+        let row_outcome = match outcome {
+            Outcome::Pass(_) => FileOutcome::Ran(vec![(
+                name.clone(),
+                plot.spec.horizon,
+                wall,
+                Ok(()),
+            )]),
+            Outcome::Fail(_, why) => FileOutcome::Ran(vec![(
+                name.clone(),
+                plot.spec.horizon,
+                wall,
+                Err(why),
+            )]),
+            Outcome::Unsupported(why) => FileOutcome::Broken(why),
+        };
+        rows.push((world_dir.join(id), row_outcome));
+    }
+    rows
+}
+
+/// Combined single-row view of an Anvil world (used by TUI `run_file_caught`).
+fn run_anvil_world_combined(world_dir: &Path, options: &Options) -> FileOutcome {
+    let rows = run_anvil_world_rows(world_dir, options);
+    let mut results = Vec::new();
+    for (path, outcome) in rows {
+        match outcome {
+            FileOutcome::Ran(mut cases) => results.append(&mut cases),
+            FileOutcome::Broken(why) => {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| display_path(&path));
+                results.push((label, 0, Duration::ZERO, Err(why)));
+            }
+            FileOutcome::Unported => {}
+        }
+    }
+    if results.is_empty() {
+        FileOutcome::Unported
+    } else {
+        FileOutcome::Ran(results)
     }
 }
 

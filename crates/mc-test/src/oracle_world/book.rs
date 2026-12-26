@@ -20,6 +20,8 @@ const PAGE_LINES: usize = 14;
 const LINE_CHARS: usize = 19;
 /// Vanilla syncs at most 100 pages of a written book.
 const MAX_PAGES: usize = 100;
+/// Single chest slot count; spillover books occupy slots `0, 1, ...` in order.
+const MAX_BOOKS: usize = 27;
 
 /// The text of every book a block entity holds, in slot order, one string per
 /// book. Covers containers (`Items`) and lecterns (`Book`).
@@ -100,6 +102,34 @@ fn json_text(value: &serde_json::Value) -> String {
 /// Split directives into pages that fit on screen, never breaking a line
 /// across pages: every page is then a readable run of whole statements.
 pub fn paginate(lines: &[String]) -> Result<Vec<String>, String> {
+    let pages = split_pages(lines);
+    if pages.len() > MAX_PAGES {
+        return Err(format!(
+            "{} pages is over a book's {MAX_PAGES}",
+            pages.len()
+        ));
+    }
+    Ok(pages)
+}
+
+/// Split directives into one or more books of at most [`MAX_PAGES`] pages each,
+/// spilling over into consecutive chest slots (up to [`MAX_BOOKS`] slots).
+pub fn paginate_books(lines: &[String]) -> Result<Vec<Vec<String>>, String> {
+    let pages = split_pages(lines);
+    let max_total = MAX_PAGES * MAX_BOOKS;
+    if pages.len() > max_total {
+        return Err(format!(
+            "{} pages exceeds a chest's {MAX_BOOKS}-book capacity ({max_total} pages)",
+            pages.len()
+        ));
+    }
+    if pages.is_empty() {
+        return Ok(vec![Vec::new()]);
+    }
+    Ok(pages.chunks(MAX_PAGES).map(ToOwned::to_owned).collect())
+}
+
+fn split_pages(lines: &[String]) -> Vec<String> {
     let mut pages: Vec<String> = Vec::new();
     let mut used = PAGE_LINES;
     for line in lines {
@@ -114,13 +144,22 @@ pub fn paginate(lines: &[String]) -> Result<Vec<String>, String> {
             used += height;
         }
     }
-    if pages.len() > MAX_PAGES {
-        return Err(format!(
-            "{} pages is over a book's {MAX_PAGES}",
-            pages.len()
-        ));
-    }
-    Ok(pages)
+    pages
+}
+
+/// Build chest `Items` NBT for one or more consecutive books in slots `0, 1, ...`.
+pub(crate) fn written_books(title: &str, books: &[Vec<String>]) -> NbtList {
+    list(books.iter().enumerate().map(|(slot, pages)| {
+        let book_title = if books.len() == 1 {
+            title.to_string()
+        } else {
+            let suffix = format!(" ({}/{})", slot + 1, books.len());
+            let prefix_len = 32usize.saturating_sub(suffix.chars().count());
+            let prefix: String = title.chars().take(prefix_len).collect();
+            format!("{prefix}{suffix}")
+        };
+        written_book(slot as i8, &book_title, pages)
+    }))
 }
 
 /// A chest item holding `pages`, in the 1.21.5+ component form.
@@ -225,5 +264,31 @@ mod tests {
         assert!(pages.len() > 1);
         let book = written_book(0, "t", &pages);
         assert_eq!(book_text(&book).expect("a book"), lines.join("\n"));
+    }
+
+    #[test]
+    fn multi_book_spillover_uses_consecutive_slots_and_round_trips() {
+        // Each long line fills several lines on a page so 500 lines exceed 100 pages.
+        let lines: Vec<String> = (0..500)
+            .map(|i| format!("#act.{i}={{\"tick\":{i},\"place\":[1,1,1],\"state\":\"stone\"}}"))
+            .collect();
+        assert!(paginate(&lines).is_err(), "exceeds a single 100-page book");
+        let books = paginate_books(&lines).expect("spills into multiple books");
+        assert!(books.len() >= 2 && books.len() <= MAX_BOOKS);
+        assert!(books.iter().all(|b| b.len() <= MAX_PAGES));
+
+        let mut chest_nbt = NbtCompound::new();
+        chest_nbt.insert("Items", written_books("huge_plot", &books));
+        let items = compounds(&chest_nbt, "Items");
+        for (slot, item) in items.iter().enumerate() {
+            assert_eq!(int(item, "Slot"), Some(slot as i64));
+        }
+        assert_eq!(books_in(&chest_nbt).join("\n"), lines.join("\n"));
+
+        // Exceeding all 27 chest slots is cleanly rejected.
+        let huge: Vec<String> = (0..(MAX_PAGES * MAX_BOOKS + 1))
+            .map(|i| format!("#k{i}=\"{}\"", "a".repeat(LINE_CHARS * PAGE_LINES)))
+            .collect();
+        assert!(paginate_books(&huge).is_err());
     }
 }

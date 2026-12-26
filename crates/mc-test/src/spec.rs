@@ -106,6 +106,48 @@ pub struct Action {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stand: Option<[i32; 3]>,
+    /// Spawn a live arrow projectile.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrow: Option<ArrowSpawn>,
+    /// Spawn a live wind charge or breeze wind charge projectile.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wind_charge: Option<WindChargeSpawn>,
+}
+
+/// Parameters for an `arrow` action.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArrowSpawn {
+    /// Plot-relative spawn position.
+    pub at: [f64; 3],
+    /// Initial velocity, blocks per tick.
+    #[serde(default)]
+    pub motion: [f64; 3],
+    /// Optional shooter UUID in vanilla 4-int NBT form.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<[i32; 4]>,
+}
+
+/// Parameters for a `wind_charge` action.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindChargeSpawn {
+    /// Plot-relative spawn position.
+    pub at: [f64; 3],
+    /// Initial velocity, blocks per tick.
+    #[serde(default)]
+    pub motion: [f64; 3],
+    /// Registry kind: `"wind_charge"` (default) or `"breeze_wind_charge"`
+    /// (with or without `minecraft:`).
+    #[serde(default = "default_wind_charge_kind")]
+    pub kind: String,
+}
+
+fn default_wind_charge_kind() -> String {
+    "minecraft:wind_charge".to_string()
 }
 
 /// The stack an `insert` action writes.

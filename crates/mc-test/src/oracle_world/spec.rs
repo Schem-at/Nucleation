@@ -23,13 +23,17 @@
 //!
 //! `worlds/mc-tick-oracle/README.md` documents every key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use insign::lexer::{filter_comments, split_statements};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::state::{namespaced, normalize, split_state};
-use crate::spec::{Action, Case, Check, DropStack, EventExpect, InsertStack, SettleMode};
+use crate::spec::{
+    Action, ArrowSpawn, Case, Check, DropStack, EventExpect, InsertStack, SettleMode,
+    WindChargeSpawn,
+};
 
 /// The format this build reads and writes.
 pub const FORMAT: i64 = 1;
@@ -48,18 +52,40 @@ pub struct WatchFields {
     pub inventories: bool,
     /// Minecarts anywhere in the plot.
     pub carts: bool,
+    /// Item entities in or near the plot.
+    pub items: bool,
+    /// Arrows and wind charges in or near the plot.
+    pub projectiles: bool,
+    /// Non-cart, non-item, non-projectile entities (mobs, boats, armor stands, falling blocks).
+    pub bodies: bool,
 }
 
 impl WatchFields {
-    const NAMES: [&'static str; 4] = ["blocks", "signals", "inventories", "carts"];
+    const NAMES: [&'static str; 7] = [
+        "blocks",
+        "signals",
+        "inventories",
+        "carts",
+        "items",
+        "projectiles",
+        "bodies",
+    ];
 
     /// The enabled fields' names, as the book spells them.
     pub fn names(self) -> Vec<&'static str> {
-        [self.blocks, self.signals, self.inventories, self.carts]
-            .into_iter()
-            .zip(Self::NAMES)
-            .filter_map(|(on, name)| on.then_some(name))
-            .collect()
+        [
+            self.blocks,
+            self.signals,
+            self.inventories,
+            self.carts,
+            self.items,
+            self.projectiles,
+            self.bodies,
+        ]
+        .into_iter()
+        .zip(Self::NAMES)
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
     }
 }
 
@@ -129,7 +155,7 @@ pub fn parse(
     chest: [i32; 3],
     block: &dyn Fn([i32; 3]) -> String,
 ) -> Result<PlotSpec, String> {
-    let map = insign::compile(&[(chest, text.to_string())]).map_err(|e| format!("Insign: {e}"))?;
+    let map = compile_signs(&[(chest, text.to_string())]).map_err(|e| format!("Insign: {e}"))?;
     let plot = map.get("plot").ok_or("no @plot region")?;
     let region = one_box(plot, "@plot")?;
     let origin = region[0];
@@ -169,6 +195,9 @@ pub fn parse(
             signals: true,
             inventories: true,
             carts: true,
+            items: false,
+            projectiles: false,
+            bodies: false,
         },
         Some(names) => {
             if let Some(bad) = names
@@ -183,6 +212,9 @@ pub fn parse(
                 signals: has("signals"),
                 inventories: has("inventories"),
                 carts: has("carts"),
+                items: has("items"),
+                projectiles: has("projectiles"),
+                bodies: has("bodies"),
             }
         }
     };
@@ -289,6 +321,8 @@ struct Step {
     insert: Option<InsertStack>,
     drop: Option<DropStack>,
     stand: Option<[i32; 3]>,
+    arrow: Option<ArrowSpawn>,
+    wind_charge: Option<WindChargeSpawn>,
     /// Input port → value.
     set: Option<BTreeMap<String, u64>>,
     /// Repeat period, with `times`.
@@ -307,6 +341,8 @@ impl Step {
             self.insert.is_some(),
             self.drop.is_some(),
             self.stand.is_some(),
+            self.arrow.is_some(),
+            self.wind_charge.is_some(),
             self.set.is_some(),
         ]
         .into_iter()
@@ -371,6 +407,27 @@ impl Step {
             out.push(Action {
                 tick,
                 stand: Some(pos),
+                ..Action::default()
+            });
+        }
+        if let Some(arrow) = self.arrow {
+            out.push(Action {
+                tick,
+                arrow: Some(arrow),
+                ..Action::default()
+            });
+        }
+        if let Some(mut wc) = self.wind_charge {
+            wc.kind = namespaced(&wc.kind);
+            if wc.kind != "minecraft:wind_charge" && wc.kind != "minecraft:breeze_wind_charge" {
+                return Err(format!(
+                    "tick {tick}: unknown wind_charge kind {:?}",
+                    wc.kind
+                ));
+            }
+            out.push(Action {
+                tick,
+                wind_charge: Some(wc),
                 ..Action::default()
             });
         }
@@ -567,6 +624,162 @@ pub(crate) fn for_each_cell([low, high]: Box3, mut visit: impl FnMut([i32; 3])) 
     }
 }
 
+/// `insign` adds a container's position to its coordinates: the sum of two this large fits.
+const MAX_COORDINATE: u32 = 1_000_000_000;
+
+/// Compile Insign texts defensively, refusing inputs that make `insign` 0.1.1
+/// hang, panic on non-ASCII slices, overflow coordinates, or blow up memory.
+fn compile_signs(signs: &[([i32; 3], String)]) -> Result<insign::DslMap, insign::Error> {
+    let mut checked = Vec::with_capacity(signs.len());
+    let mut regions = Regions::default();
+    for (pos, text) in signs {
+        if pos.iter().any(|v| v.unsigned_abs() > MAX_COORDINATE) {
+            return Err(refuse("a container inside the world", &format!("{pos:?}"), 0));
+        }
+        let text = filter_comments(text);
+        let mut kept = String::with_capacity(text.len());
+        let mut statements = Vec::new();
+        for statement in split_statements(&text) {
+            let statement = match statement.text.trim_start().as_bytes().first() {
+                Some(b'#') => check_metadata(statement.text)?,
+                Some(b'@') => regions.check_geometry(statement.text)?,
+                _ => statement.text,
+            };
+            kept.push_str(statement);
+            kept.push('\n');
+            statements.push(statement.trim());
+        }
+        let again = filter_comments(&kept);
+        let again = split_statements(&again).into_iter().map(|s| s.text.trim());
+        if !again
+            .filter(|s| !s.is_empty())
+            .eq(statements.into_iter().filter(|s| !s.is_empty()))
+        {
+            return Err(refuse("matching brackets and quotes", text.trim(), 0));
+        }
+        checked.push((*pos, kept));
+    }
+    regions.check_growth()?;
+    insign::compile(&checked)
+}
+
+fn refuse(expected: &'static str, found: &str, position: usize) -> insign::Error {
+    let found = found.chars().take(40).collect();
+    insign::Error::Parser(insign::ParseError::Expected {
+        expected,
+        found,
+        position,
+    })
+}
+
+fn check_metadata(statement: &str) -> Result<&str, insign::Error> {
+    let equals = statement.find('=');
+    let key = &statement[..equals.unwrap_or(statement.len())];
+    if !key.is_ascii() || key.len() > 1024 {
+        return Err(refuse("a short ASCII metadata key", key, 0));
+    }
+    let Some(equals) = equals else {
+        return Ok(statement);
+    };
+    let value = &statement[equals + 1..];
+    let mut values = serde_json::Deserializer::from_str(value).into_iter::<Value>();
+    match values.next() {
+        Some(Ok(_)) => Ok(&statement[..equals + 1 + values.byte_offset()]),
+        _ => Err(refuse("a JSON value", value.trim(), equals + 1)),
+    }
+}
+
+#[derive(Default)]
+struct Regions {
+    boxes: HashMap<String, usize>,
+    mentions: HashMap<String, Vec<String>>,
+}
+
+impl Regions {
+    const MAX_DEPTH: usize = 64;
+    const MAX_TERMS: usize = 256;
+    const MAX_BOXES: usize = 1_000_000;
+
+    fn check_geometry<'a>(&mut self, statement: &'a str) -> Result<&'a str, insign::Error> {
+        if !statement.trim_end().is_ascii() {
+            return Err(refuse("ASCII region names", statement, 0));
+        }
+        let mut depth = 0usize;
+        for (position, c) in statement.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth > Self::MAX_DEPTH {
+                return Err(refuse("at most 64 nested parentheses", "(", position));
+            }
+        }
+        for number in statement
+            .split('[')
+            .skip(1)
+            .flat_map(|v| v.split([',', ']']))
+        {
+            let far = |v: i64| v.unsigned_abs() > u64::from(MAX_COORDINATE);
+            if number.trim().parse().is_ok_and(far) {
+                return Err(refuse("a coordinate inside the world", number, 0));
+            }
+        }
+        let Some((name, body)) = statement.trim_start()[1..].split_once('=') else {
+            return Ok(statement);
+        };
+        let name = name.trim().trim_end_matches('+').trim_end();
+        let body = body.trim_start();
+        if body.starts_with("rc(") || body.starts_with("ac(") {
+            *self.boxes.entry(name.to_string()).or_default() += 1;
+            return Ok(statement);
+        }
+        let terms = body
+            .split(['+', '(', ')'])
+            .map(str::trim)
+            .filter(|term| !term.is_empty());
+        let mentions = self.mentions.entry(name.to_string()).or_default();
+        mentions.extend(terms.map(str::to_string));
+        if mentions.len() > Self::MAX_TERMS {
+            return Err(refuse("at most 256 regions in an expression", name, 0));
+        }
+        Ok(statement)
+    }
+
+    fn check_growth(&self) -> Result<(), insign::Error> {
+        let mut sizes = HashMap::new();
+        let mut total = 0usize;
+        for name in self.mentions.keys() {
+            total = total.saturating_add(self.size_of(name, 0, &mut sizes)?);
+        }
+        if total > Self::MAX_BOXES {
+            return Err(refuse("regions of at most 1000000 boxes", "more", 0));
+        }
+        Ok(())
+    }
+
+    fn size_of<'a>(
+        &'a self,
+        name: &'a str,
+        depth: usize,
+        sizes: &mut HashMap<&'a str, usize>,
+    ) -> Result<usize, insign::Error> {
+        if let Some(&size) = sizes.get(name) {
+            return Ok(size);
+        }
+        if depth > Self::MAX_DEPTH {
+            return Err(refuse("at most 64 regions built on one another", name, 0));
+        }
+        sizes.insert(name, 0);
+        let mut size = self.boxes.get(name).copied().unwrap_or(0);
+        for mention in self.mentions.get(name).into_iter().flatten() {
+            size = size.saturating_add(self.size_of(mention, depth + 1, sizes)?);
+        }
+        sizes.insert(name, size);
+        Ok(size)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +884,89 @@ mod tests {
         assert!(parse(future, CHEST, &world)
             .expect_err("refused")
             .contains("format 2"));
+    }
+
+    #[test]
+    fn defensive_insign_rejects_malformed_json_non_ascii_and_exponential_growth() {
+        // Malformed JSON array/object (would hang raw `insign` 0.1.1).
+        for bad in [
+            "#act.1={\"tick\":0",
+            "#watch=[\"blocks\"",
+            "#tags=[1, 2",
+        ] {
+            let err = spec(bad).expect_err(bad);
+            assert!(err.contains("Insign"), "{bad}: {err}");
+        }
+
+        // Non-ASCII metadata key and non-ASCII region statement.
+        let err = spec("#íd=\"bad\"").expect_err("non-ASCII key");
+        assert!(err.contains("ASCII"), "{err}");
+        let err = with_regions("@plöt=rc([0,0,0],[1,1,1])", "").expect_err("non-ASCII region");
+        assert!(err.contains("ASCII"), "{err}");
+
+        // Coordinate out of bounds (chest and region).
+        let far_region = "@plot=rc([2000000000,0,0],[1,1,1])\n#oracle.format=1\n#id=\"t\"";
+        assert!(parse(far_region, CHEST, &world).is_err());
+        let ok_text = "@plot=rc([0,0,0],[1,1,1])\n#oracle.format=1\n#id=\"t\"";
+        assert!(parse(ok_text, [2_000_000_000, 65, 0], &world).is_err());
+
+        // Exponential region expansion: 2^21 > 1_000_000 boxes.
+        let mut bomb = String::from("@r0=rc([0,0,0],[1,1,1])\n");
+        for i in 1..=22 {
+            bomb.push_str(&format!("@r{i}=r{prev}+r{prev}\n", prev = i - 1));
+        }
+        let err = with_regions(&bomb, "").expect_err("exponential expansion");
+        assert!(err.contains("1000000"), "{err}");
+    }
+
+    #[test]
+    fn watch_fields_default_and_opt_in_channels() {
+        let default = spec("").expect("parses");
+        assert!(default.fields.blocks);
+        assert!(default.fields.signals);
+        assert!(default.fields.inventories);
+        assert!(default.fields.carts);
+        assert!(!default.fields.items);
+        assert!(!default.fields.projectiles);
+        assert!(!default.fields.bodies);
+
+        let all = spec(
+            "#watch=[\"blocks\",\"signals\",\"inventories\",\"carts\",\"items\",\"projectiles\",\"bodies\"]",
+        )
+        .expect("parses");
+        assert!(all.fields.items);
+        assert!(all.fields.projectiles);
+        assert!(all.fields.bodies);
+        assert_eq!(all.fields.names().len(), 7);
+    }
+
+    #[test]
+    fn projectile_actions_parse_and_normalize() {
+        let parsed = spec(
+            "#act.1={\"tick\":1,\"arrow\":{\"at\":[1.5,2.0,1.5],\"motion\":[0.5,0.0,0.0],\"owner\":[1,2,3,4]}}\n\
+             #act.2={\"tick\":2,\"wind_charge\":{\"at\":[2.5,2.0,1.5],\"motion\":[0.0,0.0,0.7]}}\n\
+             #act.3={\"tick\":3,\"wind_charge\":{\"at\":[2.5,2.0,1.5],\"motion\":[0.0,0.0,-0.7],\"kind\":\"breeze_wind_charge\"}}",
+        )
+        .expect("parses");
+        assert_eq!(parsed.case.actions.len(), 3);
+        let arrow = parsed.case.actions[0].arrow.as_ref().expect("arrow");
+        assert_eq!(arrow.at, [1.5, 2.0, 1.5]);
+        assert_eq!(arrow.motion, [0.5, 0.0, 0.0]);
+        assert_eq!(arrow.owner, Some([1, 2, 3, 4]));
+        let wc1 = parsed.case.actions[1]
+            .wind_charge
+            .as_ref()
+            .expect("wind charge");
+        assert_eq!(wc1.kind, "minecraft:wind_charge");
+        let wc2 = parsed.case.actions[2]
+            .wind_charge
+            .as_ref()
+            .expect("breeze wind charge");
+        assert_eq!(wc2.kind, "minecraft:breeze_wind_charge");
+
+        let bad = spec(
+            "#act.1={\"tick\":1,\"wind_charge\":{\"at\":[1.0,1.0,1.0],\"motion\":[0.0,0.0,0.0],\"kind\":\"fireball\"}}",
+        );
+        assert!(bad.is_err());
     }
 }

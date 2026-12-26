@@ -13,6 +13,7 @@ use mc_tick_trace::{Detail, EventKind, TickRecord, TraceEvent, TracePos, FORMAT_
 use serde::{Deserialize, Serialize};
 
 use super::spec::{add, cell_key, for_each_cell, Box3, PlotSpec};
+use super::state::namespaced;
 use crate::eval::DUST;
 use crate::spec::state_matches;
 
@@ -21,8 +22,8 @@ use crate::spec::state_matches;
 type State = BTreeMap<String, String>;
 
 /// The observable state of a plot at one instant. Air, silent comparators and
-/// empty slots are absent. Minecarts are the only entities in it: items and
-/// falling blocks show through the blocks they end up in.
+/// empty slots are absent. Entity channels (`carts`, and opt-in `items`,
+/// `projectiles`, `bodies`) are omitted when empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame {
     /// Block states.
@@ -35,6 +36,15 @@ pub struct Frame {
     /// block, then any cargo.
     #[serde(default, skip_serializing_if = "State::is_empty")]
     pub carts: State,
+    /// Item entities by `item#n`: plot-relative position, then count and item id.
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    pub items: State,
+    /// Arrows and wind charges by `kind#n`: plot-relative position (and `ground=` for arrows).
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    pub projectiles: State,
+    /// Non-cart, non-item, non-projectile entities by `kind#n`: plot-relative position.
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    pub bodies: State,
 }
 
 /// A minecart moving, or its cargo changing.
@@ -44,6 +54,19 @@ pub struct CartChange {
     pub tick: u64,
     /// Which one, as in [`Frame::carts`].
     pub cart: String,
+    /// Before; empty if it was not there.
+    pub from: String,
+    /// After; empty if it is gone.
+    pub to: String,
+}
+
+/// An item, projectile, or body entity moving, changing state, or appearing/disappearing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityChange {
+    /// The tick, as in [`TickRecord`].
+    pub tick: u64,
+    /// Which one, as in [`Frame::items`], [`Frame::projectiles`], or [`Frame::bodies`].
+    pub entity: String,
     /// Before; empty if it was not there.
     pub from: String,
     /// After; empty if it is gone.
@@ -90,6 +113,15 @@ pub struct Capture {
     /// Minecart changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carts: Vec<CartChange>,
+    /// Item entity changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<EntityChange>,
+    /// Projectile changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projectiles: Vec<EntityChange>,
+    /// Non-cart/item/projectile entity body changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<EntityChange>,
     /// What moved in vanilla before anything was touched. The save should be at
     /// rest, so an entry here is a fault in the plot, not in an engine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -117,6 +149,9 @@ impl<'a> Recorder<'a> {
             ticks: Vec::new(),
             signals: Vec::new(),
             carts: Vec::new(),
+            items: Vec::new(),
+            projectiles: Vec::new(),
+            bodies: Vec::new(),
             unrest: Vec::new(),
         };
         Self {
@@ -187,6 +222,93 @@ fn look(spec: &PlotSpec, sim: &Simulation) -> Frame {
             *n += 1;
         }
     }
+    let size = spec.size();
+    let box_min = [-1.5; 3];
+    let box_max = size.map(|n| f64::from(n) + 1.5);
+    let intersects = |min: [f64; 3], max: [f64; 3]| {
+        (0..3).all(|i| min[i] < box_max[i] && max[i] > box_min[i])
+    };
+    if spec.fields.items {
+        let mut items: Vec<_> = sim
+            .item_entities()
+            .iter()
+            .filter(|e| {
+                if e.removed || e.item.1 == 0 {
+                    return false;
+                }
+                let half = 0.125;
+                let min = [e.pos[0] - half, e.pos[1], e.pos[2] - half];
+                let max = [e.pos[0] + half, e.pos[1] + 0.25, e.pos[2] + half];
+                intersects(min, max)
+            })
+            .collect();
+        items.sort_by_key(|item| item.id);
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for item in items {
+            let full_id = namespaced(&item.item.0);
+            let kind = full_id.trim_start_matches("minecraft:").to_string();
+            let n = seen.entry(kind.clone()).or_default();
+            let pos = item.pos.map(thousandths).join(",");
+            frame
+                .items
+                .insert(format!("{kind}#{n}"), format!("{pos} {}x {full_id}", item.item.1));
+            *n += 1;
+        }
+    }
+    if spec.fields.projectiles {
+        let mut proj: Vec<(u32, String, String)> = Vec::new();
+        for arrow in sim.arrows().iter().filter(|a| !a.removed) {
+            let (min, max) = arrow.aabb();
+            if intersects(min, max) {
+                let pos = arrow.pos.map(thousandths).join(",");
+                proj.push((
+                    arrow.id,
+                    "arrow".to_string(),
+                    format!("{pos} ground={}", arrow.in_ground),
+                ));
+            }
+        }
+        for wc in sim.wind_charges().iter().filter(|w| !w.removed) {
+            let half = f64::from(0.3125_f32) * 0.5;
+            let h = f64::from(0.3125_f32);
+            let y0 = wc.pos[1] - f64::from(0.15_f32);
+            let min = [wc.pos[0] - half, y0, wc.pos[2] - half];
+            let max = [wc.pos[0] + half, y0 + h, wc.pos[2] + half];
+            if intersects(min, max) {
+                let kind = wc.kind.trim_start_matches("minecraft:").to_string();
+                let pos = wc.pos.map(thousandths).join(",");
+                proj.push((wc.id, kind, pos));
+            }
+        }
+        proj.sort_by_key(|(id, _, _)| *id);
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, kind, value) in proj {
+            let n = seen.entry(kind.clone()).or_default();
+            frame.projectiles.insert(format!("{kind}#{n}"), value);
+            *n += 1;
+        }
+    }
+    if spec.fields.bodies {
+        let mut bodies: Vec<_> = sim
+            .entity_bodies()
+            .iter()
+            .filter(|b| !b.is_minecart && intersects(b.min, b.max))
+            .collect();
+        bodies.sort_by_key(|body| body.id);
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for body in bodies {
+            let kind = body.kind.trim_start_matches("minecraft:");
+            let n = seen.entry(kind).or_default();
+            let feet = [
+                (body.min[0] + body.max[0]) * 0.5,
+                body.min[1],
+                (body.min[2] + body.max[2]) * 0.5,
+            ];
+            let pos = feet.map(thousandths).join(",");
+            frame.bodies.insert(format!("{kind}#{n}"), pos);
+            *n += 1;
+        }
+    }
     frame
 }
 
@@ -247,6 +369,30 @@ impl Capture {
                 to: to.cloned().unwrap_or_default(),
             });
         }
+        for (entity, from, to) in changes(&before.items, &after.items) {
+            self.items.push(EntityChange {
+                tick,
+                entity: entity.clone(),
+                from: from.cloned().unwrap_or_default(),
+                to: to.cloned().unwrap_or_default(),
+            });
+        }
+        for (entity, from, to) in changes(&before.projectiles, &after.projectiles) {
+            self.projectiles.push(EntityChange {
+                tick,
+                entity: entity.clone(),
+                from: from.cloned().unwrap_or_default(),
+                to: to.cloned().unwrap_or_default(),
+            });
+        }
+        for (entity, from, to) in changes(&before.bodies, &after.bodies) {
+            self.bodies.push(EntityChange {
+                tick,
+                entity: entity.clone(),
+                from: from.cloned().unwrap_or_default(),
+                to: to.cloned().unwrap_or_default(),
+            });
+        }
     }
 
     /// This recording with every dust reduced to a bare `redstone_wire`, for an
@@ -303,6 +449,15 @@ impl Capture {
             }
             for change in self.carts.iter().filter(|c| c.tick == tick) {
                 set(&mut frame.carts, change.cart.clone(), &change.to, "");
+            }
+            for change in self.items.iter().filter(|c| c.tick == tick) {
+                set(&mut frame.items, change.entity.clone(), &change.to, "");
+            }
+            for change in self.projectiles.iter().filter(|c| c.tick == tick) {
+                set(&mut frame.projectiles, change.entity.clone(), &change.to, "");
+            }
+            for change in self.bodies.iter().filter(|c| c.tick == tick) {
+                set(&mut frame.bodies, change.entity.clone(), &change.to, "");
             }
             frames.push(frame.clone());
         }
@@ -446,7 +601,7 @@ impl std::str::FromStr for Span {
 /// One thing two captures disagree about in one frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Mismatch {
-    /// `block`, `signal`, `slot` or `cart`.
+    /// `block`, `signal`, `slot`, `cart`, `item`, `projectile` or `body`.
     pub field: &'static str,
     /// Plot-relative cell, `x,y,z`, with `#slot` for a container.
     pub at: String,
@@ -552,13 +707,16 @@ fn mismatches(origin: [i32; 3], want: &Frame, got: &Frame) -> Vec<Mismatch> {
         ("signal", &want.signals, &got.signals, "0"),
         ("slot", &want.inventories, &got.inventories, "(empty)"),
         ("cart", &want.carts, &got.carts, "(gone)"),
+        ("item", &want.items, &got.items, "(gone)"),
+        ("projectile", &want.projectiles, &got.projectiles, "(gone)"),
+        ("body", &want.bodies, &got.bodies, "(gone)"),
     ];
     let mut out = Vec::new();
     for (field, a, b, absent) in fields {
         for (key, x, y) in changes(a, b) {
-            // A cart is wherever its own text says, not at a cell.
+            // Entities are wherever their own text says, not at a cell.
             let cell = match field {
-                "cart" => TracePos::new(0, 0, 0),
+                "cart" | "item" | "projectile" | "body" => TracePos::new(0, 0, 0),
                 _ => trace_pos(key.split('#').next().expect("split yields one part")),
             };
             let text = |v: Option<&String>| v.map_or(absent, String::as_str).to_string();
@@ -676,6 +834,9 @@ mod tests {
             ticks: Vec::new(),
             signals: Vec::new(),
             carts: Vec::new(),
+            items: Vec::new(),
+            projectiles: Vec::new(),
+            bodies: Vec::new(),
             unrest: Vec::new(),
         };
         capture.initial.blocks.insert("1,1,1".into(), lamp(false));
@@ -755,5 +916,114 @@ mod tests {
             serde_json::from_str::<Capture>(&text).expect("round trips"),
             capture(Some(2))
         );
+    }
+
+    #[test]
+    fn new_entity_channels_and_projectile_actions_record_and_round_trip() {
+        use super::super::generate::{generate, Draft};
+        use super::super::run::{run_plot, Outcome};
+        use super::super::scan::scan_world;
+        use crate::eval::Engine;
+
+        let arrow_and_wc = Draft::new(
+            "smoke_projectiles",
+            "projectiles",
+            "Arrow & wind charge smoke test",
+            [9, 6, 5],
+        )
+        .doc("Smoke test for arrow + wind_charge actions and projectiles channel.")
+        .row([7, 2, 2], "target")
+        .watch_fields(&["blocks", "projectiles"])
+        .arrow(1, [1.5, 2.8, 2.5], [1.2, 0.0, 0.0], None)
+        .wind_charge(2, [1.5, 3.5, 2.5], [0.8, 0.0, 0.0], Some("breeze_wind_charge"))
+        .horizon(12);
+
+        let items_and_bodies = Draft::new(
+            "smoke_items_bodies",
+            "entities",
+            "Items & bodies smoke test",
+            [7, 8, 5],
+        )
+        .doc("Smoke test for items and bodies channels (dropped item, armor stand, falling sand).")
+        .row([4, 4, 2], "stone")
+        .row([4, 5, 2], "sand")
+        .watch_fields(&["blocks", "items", "bodies"])
+        .drop_item(1, [2.5, 3.0, 2.5], "iron_ingot", 3)
+        .act(r#"{"tick":1,"stand":[1,1,2]}"#)
+        .dig(2, [4, 4, 2])
+        .horizon(12);
+
+        let world = generate(&[arrow_and_wc, items_and_bodies]).expect("generates");
+        let scanned = scan_world(&world).expect("scans");
+        assert!(scanned.broken.is_empty(), "{:?}", scanned.broken);
+        assert_eq!(scanned.plots.len(), 2);
+
+        let proj_plot = scanned
+            .plots
+            .iter()
+            .find(|p| p.spec.id == "smoke_projectiles")
+            .expect("proj plot");
+        let Outcome::Pass(proj_cap) = run_plot(proj_plot, Engine::Interpreted, ("26.2", 4903))
+        else {
+            panic!("smoke_projectiles did not pass");
+        };
+        let proj_frames = proj_cap.frames();
+        assert!(
+            proj_frames
+                .iter()
+                .any(|f| f.projectiles.keys().any(|k| k.starts_with("arrow#"))),
+            "expected arrow in projectiles: {:?}",
+            proj_cap.projectiles
+        );
+        assert!(
+            proj_frames.iter().any(|f| f
+                .projectiles
+                .keys()
+                .any(|k| k.starts_with("breeze_wind_charge#"))),
+            "expected breeze_wind_charge in projectiles: {:?}",
+            proj_cap.projectiles
+        );
+        // JSON round-trip preserves new channels cleanly.
+        let json = serde_json::to_string(&proj_cap).expect("serialises");
+        let back: Capture = serde_json::from_str(&json).expect("deserialises");
+        assert_eq!(compare(&proj_cap, &back).first, None);
+
+        let ent_plot = scanned
+            .plots
+            .iter()
+            .find(|p| p.spec.id == "smoke_items_bodies")
+            .expect("entities plot");
+        let Outcome::Pass(ent_cap) = run_plot(ent_plot, Engine::Interpreted, ("26.2", 4903)) else {
+            panic!("smoke_items_bodies did not pass");
+        };
+        let ent_frames = ent_cap.frames();
+        assert!(
+            ent_frames
+                .iter()
+                .any(|f| f.items.get("iron_ingot#0").is_some_and(|v| v.ends_with("3x minecraft:iron_ingot"))),
+            "expected iron_ingot#0 in items: {:?}",
+            ent_cap.items
+        );
+        assert!(
+            ent_frames
+                .iter()
+                .any(|f| f.bodies.contains_key("armor_stand#0")),
+            "expected armor_stand#0 in bodies: {:?}",
+            ent_cap.bodies
+        );
+        assert!(
+            ent_frames
+                .iter()
+                .any(|f| f.bodies.contains_key("falling_block#0")),
+            "expected falling_block#0 in bodies: {:?}",
+            ent_cap.bodies
+        );
+
+        // Comparing against a mutated capture surfaces item/body diffs cleanly.
+        let mut mutated = ent_cap.clone();
+        mutated.items.clear();
+        let diff = compare(&ent_cap, &mutated);
+        let (_, misses) = diff.first.expect("differs");
+        assert!(misses.iter().any(|m| m.field == "item"), "{misses:?}");
     }
 }

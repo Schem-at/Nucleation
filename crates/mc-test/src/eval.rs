@@ -653,13 +653,15 @@ impl Driver {
             action.insert.is_some(),
             action.drop.is_some(),
             action.stand.is_some(),
+            action.arrow.is_some(),
+            action.wind_charge.is_some(),
         ];
         if kinds.iter().filter(|set| **set).count() != 1
             || action.place.is_some() != action.state.is_some()
         {
             return Err(format!(
                 "{label}: tick {tick}: an action is exactly one of \"use\", \"place\"+\"state\", \
-                 \"insert\", \"drop\" and \"stand\""
+                 \"insert\", \"drop\", \"stand\", \"arrow\" and \"wind_charge\""
             ));
         }
         #[cfg(feature = "jit")]
@@ -717,6 +719,21 @@ impl Driver {
             let feet = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
             sim.spawn_frozen_entity("minecraft:armor_stand".to_string(), feet)
                 .map_err(|e| format!("{label}: tick {tick}: {e}"))?;
+        } else if let Some(arrow) = &action.arrow {
+            sim.spawn_arrow(arrow.at, arrow.motion, arrow.owner);
+        } else if let Some(wc) = &action.wind_charge {
+            let kind = match wc.kind.as_str() {
+                "wind_charge" | "minecraft:wind_charge" => "minecraft:wind_charge",
+                "breeze_wind_charge" | "minecraft:breeze_wind_charge" => {
+                    "minecraft:breeze_wind_charge"
+                }
+                other => {
+                    return Err(format!(
+                        "{label}: tick {tick}: unknown wind_charge kind {other:?}"
+                    ));
+                }
+            };
+            sim.spawn_wind_charge(kind, wc.at, wc.motion, None);
         }
         Ok(())
     }
