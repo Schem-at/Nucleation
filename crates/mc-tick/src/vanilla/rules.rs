@@ -2257,6 +2257,14 @@ impl PowerSource for VanillaRules {
     }
 
     #[inline]
+    fn rail_shape(&self, world: &World, pos: Pos) -> Option<(crate::minecart::RailShape, bool)> {
+        self.rail_shapes.get(&world.get(pos)).copied()
+    }
+
+    fn is_detector_rail(&self, world: &World, pos: Pos) -> bool {
+        self.detector_rails.contains(&world.get(pos))
+    }
+
     fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
         // The activator rail in the 6x6 door remains supported while its
         // lower neighbour is itself in motion (tick 12).
@@ -2975,6 +2983,14 @@ impl PowerSource for Arc<VanillaRules> {
     }
 
     #[inline]
+    fn rail_shape(&self, world: &World, pos: Pos) -> Option<(crate::minecart::RailShape, bool)> {
+        self.as_ref().rail_shape(world, pos)
+    }
+
+    fn is_detector_rail(&self, world: &World, pos: Pos) -> bool {
+        self.as_ref().is_detector_rail(world, pos)
+    }
+
     fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::rail_support_at(self.as_ref(), world, pos)
     }

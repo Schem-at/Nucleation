@@ -2916,6 +2916,9 @@ impl Simulation {
                 {
                     return None;
                 }
+                if !self.item_entities.pending_spawns.is_empty() {
+                    self.drain_dispensed_carts();
+                }
                 // Fixed-point sleep fast-path: cart/body physics and
                 // entityInside depend only on blocks in `entity_watch`
                 // (`entity_block_gen`) and entity edits (`entity_edit_gen`),

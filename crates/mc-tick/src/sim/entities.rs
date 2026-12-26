@@ -728,6 +728,21 @@ impl Simulation {
         Ok(id)
     }
 
+    /// Set down the carts dispensed this tick, ahead of the entity pass.
+    pub(super) fn drain_dispensed_carts(&mut self) {
+        let mut carts = Vec::new();
+        self.item_entities.pending_spawns.retain(|spawn| match spawn {
+            crate::entity::PendingSpawn::DispensedMinecart { kind, pos } => {
+                carts.push((*kind, *pos));
+                false
+            }
+            _ => true,
+        });
+        for (kind, pos) in carts {
+            self.spawn_minecart(kind.to_string(), pos, [0.0; 3]);
+        }
+    }
+
     /// Materialise everything `summon` queued this tick.
     pub(super) fn drain_pending_spawns(&mut self) {
         let pending: Vec<crate::entity::PendingSpawn> =
@@ -745,7 +760,8 @@ impl Simulation {
                         removed: false,
                     });
                 }
-                crate::entity::PendingSpawn::Minecart { kind, pos } => {
+                crate::entity::PendingSpawn::Minecart { kind, pos }
+                | crate::entity::PendingSpawn::DispensedMinecart { kind, pos } => {
                     self.spawn_minecart(kind.to_string(), pos, [0.0; 3]);
                 }
                 crate::entity::PendingSpawn::Body { kind, pos } => {
@@ -1298,14 +1314,14 @@ impl Simulation {
     /// at `y + 1`).
     ///
     /// Loose eggs can be collected when there is no container above.
-    /// Other loose items and activator-rail disabling are unmeasured.
+    /// Other loose items are unmeasured.
     /// A double chest above reads as its own half only:
     /// the cart path does not walk segments.
     pub(super) fn tick_hopper_carts(&mut self) {
         for index in 0..self.minecarts.len() {
             let above = {
                 let cart = &self.minecarts[index];
-                if cart.removed || cart.kind != "minecraft:hopper_minecart" {
+                if cart.removed || cart.locked || cart.kind != "minecraft:hopper_minecart" {
                     continue;
                 }
                 // `Hopper.getLevelY` for a cart is `getY() + 0.5`, and
@@ -1487,6 +1503,7 @@ impl Simulation {
             // that means to park a cart on a stale heading cannot say so yet —
             // see `push_neighbours`, which gates on this.
             inventory,
+            locked: false,
             fuse: None,
             yaw: 0.0,
         });

@@ -927,6 +927,7 @@ fn rail_tables_from(
                         .map(|shape| crate::minecart::Rail {
                             shape,
                             powered_rail: d.name == "minecraft:powered_rail",
+                            activator: d.name == "minecraft:activator_rail",
                             powered: d.flag("powered"),
                         }),
                     _ => None,

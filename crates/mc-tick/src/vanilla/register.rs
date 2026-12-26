@@ -627,6 +627,18 @@ pub fn register_all_at(
         }
         if matches!(
             descriptor.name,
+            "minecraft:rail"
+                | "minecraft:powered_rail"
+                | "minecraft:detector_rail"
+                | "minecraft:activator_rail"
+        ) {
+            let shape = descriptor.get("shape").and_then(crate::minecart::RailShape::from_name);
+            if let Some(shape) = shape {
+                rules.rail_shapes.insert(*id, (shape, descriptor.name != "minecraft:rail"));
+            }
+        }
+        if matches!(
+            descriptor.name,
             "minecraft:powered_rail" | "minecraft:activator_rail"
         ) {
             if let Some(shape) = descriptor
@@ -1482,12 +1494,11 @@ pub fn register_all_at(
                 );
             }
             "minecraft:rail" => {
-                // Cart physics reads rails through the rail tables; the only
-                // block behaviour a plain rail has is popping off a vanished
-                // support.
+                let shape = descriptor.get("shape").and_then(crate::minecart::RailShape::from_name);
                 table.register_vanilla(
                     *id,
                     Box::new(crate::components::PlainRail {
+                        shape: shape.unwrap_or(crate::minecart::RailShape::NorthSouth),
                         power: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,

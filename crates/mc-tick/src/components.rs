@@ -263,6 +263,17 @@ pub trait PowerSource: Send + Sync {
         None
     }
 
+    /// The shape of the rail at `pos`, and whether it is a kind that cannot
+    /// curve. `None` for anything else.
+    fn rail_shape(&self, _world: &World, _pos: Pos) -> Option<(crate::minecart::RailShape, bool)> {
+        None
+    }
+
+    /// Whether the block at `pos` is a detector rail.
+    fn is_detector_rail(&self, _world: &World, _pos: Pos) -> bool {
+        false
+    }
+
     /// Dense per-StateId powered/activator rail table `(is_activator, shape, powered)`
     /// for zero-overhead flat-index rail-chain traversal.
     fn powered_rail_table(&self) -> Option<&[Option<(bool, crate::minecart::RailShape, bool)>]> {
@@ -1742,16 +1753,29 @@ impl BlockBehaviour for TripWire {
     }
 }
 
-/// A plain rail: no redstone behaviour, but it still pops off a vanished
-/// support like every `BaseRailBlock`.
+/// A plain rail: a switch where three others meet it, and like every
+/// `BaseRailBlock` it pops off a vanished support.
 pub struct PlainRail<P: PowerSource> {
+    /// The track shape of this state.
+    pub shape: crate::minecart::RailShape,
     /// The world's power rules — solidity, for the support-pop check.
     pub power: P,
 }
 
 impl<P: PowerSource + 'static> BlockBehaviour for PlainRail<P> {
-    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
-        rail_pops_off(&self.power, ctx, pos, "minecraft:rail");
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        if rail_pops_off(&self.power, ctx, pos, "minecraft:rail") {
+            return;
+        }
+        // Vanilla turns a switch only for a change made by a signal source,
+        // which this engine's updates do not name. Another rail never is one,
+        // detector rails aside.
+        let near = pos.offset(from);
+        let by_rail = self.power.rail_shape(ctx.world, near).is_some()
+            && !self.power.is_detector_rail(ctx.world, near);
+        if !by_rail {
+            crate::rail_shape::update_switch(&self.power, ctx, pos, self.shape);
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -1802,6 +1826,42 @@ impl BlockBehaviour for Target {
 
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         ctx.set(pos, self.off);
+    }
+}
+
+impl<P: PowerSource> Dropper<P> {
+    /// The cart `item` becomes in front of the dispenser at `pos`, and where.
+    fn cart_spawn(
+        &self,
+        ctx: &TickCtx<'_>,
+        pos: Pos,
+        item: &str,
+    ) -> Option<(&'static str, [f64; 3])> {
+        let kind = [
+            "minecraft:minecart",
+            "minecraft:chest_minecart",
+            "minecraft:furnace_minecart",
+            "minecraft:tnt_minecart",
+            "minecraft:hopper_minecart",
+        ]
+        .into_iter()
+        .find(|kind| *kind == item)?;
+        let front = pos.offset(self.facing);
+        let lift = if let Some((shape, _)) = self.power.rail_shape(ctx.world, front) {
+            if shape.is_ascending() { 0.6 } else { 0.1 }
+        } else if ctx.world.get(front) == StateId::AIR {
+            let (shape, _) = self.power.rail_shape(ctx.world, front.offset(Dir::Down))?;
+            if self.facing != Dir::Down && shape.is_ascending() { -0.4 } else { -0.9 }
+        } else {
+            return None;
+        };
+        let (dx, dy, dz) = self.facing.delta();
+        let at = [
+            f64::from(pos.x) + 0.5 + f64::from(dx) * 1.125,
+            f64::from(pos.y + dy) + lift,
+            f64::from(pos.z) + 0.5 + f64::from(dz) * 1.125,
+        ];
+        Some((kind, at))
     }
 }
 
@@ -1970,6 +2030,19 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
             }
             // Front obstructed: the placement fails and the item stays put.
             return;
+        }
+        // `MinecartDispenseItemBehavior`: onto the rail in front, or the one
+        // below it, nudged clear of the dispenser. Nowhere else, so the item
+        // is thrown like any other.
+        if self.dispenser {
+            if let Some((kind, at)) = self.cart_spawn(ctx, pos, &id) {
+                ctx.item_entities
+                    .pending_spawns
+                    .push(crate::entity::PendingSpawn::DispensedMinecart { kind, pos: at });
+                let remaining = count - 1;
+                ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id.clone(), remaining)));
+                return;
+            }
         }
         // `ArmorStandItem`'s dispense behaviour: the stand appears at the
         // front cell's floor centre, facing away — a real entity spawn, the

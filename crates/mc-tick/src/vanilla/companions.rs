@@ -584,6 +584,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }}
                 all
             }
+            "minecraft:rail" => [
+                "north_south", "east_west", "ascending_east", "ascending_west", "ascending_north",
+                "ascending_south", "south_east", "south_west", "north_west", "north_east",
+            ]
+            .map(|shape| descriptor.with("shape", shape))
+            .to_vec(),
             "minecraft:scaffolding" => {
                 let mut all: Vec<String> = (0..=8).map(|l| format!("minecraft:water[level={l}]")).collect();
                 for distance in 0..=7 {

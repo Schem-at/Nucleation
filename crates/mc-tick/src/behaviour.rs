@@ -2861,12 +2861,14 @@ impl<'a> TickCtx<'a> {
             .expect("set_cart_slot on a cart with no container");
         inv.stacks.retain(|stack| stack.slot != slot);
         if let Some((id, count)) = &to {
-            inv.stacks.push(crate::inventory::ItemStack {
+            let stack = crate::inventory::ItemStack {
                 slot,
                 id: id.clone(),
                 count: *count,
                 contents: None,
-            });
+            };
+            let at = inv.stacks.iter().position(|s| s.slot > slot).unwrap_or(inv.stacks.len());
+            inv.stacks.insert(at, stack);
         }
         self.world.bump_inv_gen();
         if let Some(log) = self.inv_log.as_deref_mut() {

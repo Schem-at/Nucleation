@@ -145,6 +145,8 @@ pub struct VanillaRules {
     analog_emission: StateTable<u8>,
     /// Detector rails, for the comparator's container-cart read.
     detector_rails: StateSet,
+    /// Every rail's shape, and whether it is a kind that cannot curve.
+    rail_shapes: StateTable<(crate::minecart::RailShape, bool)>,
     /// Double-chest halves: `(is_first, direction of the partner half)`.
     ///
     /// From `ChestBlock`: the partner sits at `getConnectedDirection` (a LEFT

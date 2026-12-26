@@ -697,6 +697,14 @@ pub enum PendingSpawn {
         /// Spawn position.
         pos: [f64; 3],
     },
+    /// A cart a dispenser set down. It moves in the entity phase of the very
+    /// tick it appears.
+    DispensedMinecart {
+        /// Registry name.
+        kind: &'static str,
+        /// Spawn position.
+        pos: [f64; 3],
+    },
     /// A living body with ballistic physics — what an explosion can throw.
     Body {
         /// Registry name, e.g. `minecraft:witch`.

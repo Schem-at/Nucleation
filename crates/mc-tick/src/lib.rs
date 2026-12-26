@@ -52,6 +52,7 @@ pub mod phase;
 pub mod piston;
 pub mod pos;
 pub mod projectiles;
+mod rail_shape;
 pub mod redstone;
 pub mod rng;
 pub mod schedule;

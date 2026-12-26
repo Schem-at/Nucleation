@@ -92,6 +92,22 @@ impl RailShape {
         })
     }
 
+    /// The block-state property value.
+    pub fn name(self) -> &'static str {
+        match self {
+            RailShape::NorthSouth => "north_south",
+            RailShape::EastWest => "east_west",
+            RailShape::AscendingEast => "ascending_east",
+            RailShape::AscendingWest => "ascending_west",
+            RailShape::AscendingNorth => "ascending_north",
+            RailShape::AscendingSouth => "ascending_south",
+            RailShape::SouthEast => "south_east",
+            RailShape::SouthWest => "south_west",
+            RailShape::NorthWest => "north_west",
+            RailShape::NorthEast => "north_east",
+        }
+    }
+
     /// `AbstractMinecart.EXITS`, pair order preserved from the bytecode:
     /// west/east/north/south are unit offsets, "below" variants carry y = −1.
     pub fn exits(self) -> ([i32; 3], [i32; 3]) {
@@ -136,7 +152,9 @@ pub struct Rail {
     pub shape: RailShape,
     /// Whether this is a powered (golden) rail.
     pub powered_rail: bool,
-    /// The `powered` property, meaningful on powered rails.
+    /// Whether this is an activator rail.
+    pub activator: bool,
+    /// The `powered` property, meaningful on powered and activator rails.
     pub powered: bool,
 }
 
@@ -165,6 +183,8 @@ pub struct MinecartState {
     /// The cart's container — `AbstractMinecartContainer`'s inventory, for
     /// chest and hopper carts. `None` for cart kinds that carry no items.
     pub inventory: Option<crate::inventory::Inventory>,
+    /// A hopper cart a live activator rail switched off (`MinecartHopper`).
+    pub locked: bool,
     /// A TNT cart's lit fuse — `MinecartTNT.fuse`, `None` unprimed.
     pub fuse: Option<i32>,
     /// `yRot`, degrees, as the *polar angle in the XZ plane* — the sense
@@ -403,6 +423,9 @@ pub fn tick_minecart_blocked(
         Some(rail) => {
             cart.on_rails = true;
             move_along_track(cart, world, rail_pos, rail, obstacles);
+            if rail.activator {
+                cart.locked = rail.powered;
+            }
         }
         None => {
             cart.on_rails = false;
@@ -568,6 +591,19 @@ pub(crate) fn tick_experimental_off_rail(
     }
 }
 
+/// How much of its speed a cart keeps each tick on a rail: 0.96 riderless
+/// (0.997 ridden), and 0.98 to 0.995 for one that carries items, the emptier
+/// the faster (`AbstractMinecartContainer.applyNaturalSlowdown`).
+fn rail_drag(cart: &MinecartState) -> f64 {
+    match &cart.inventory {
+        Some(items) => {
+            let emptiness = 15 - items.analog_signal();
+            f64::from(0.98_f32 + f32::from(emptiness) * 0.001_f32)
+        }
+        None => 0.96,
+    }
+}
+
 /// `OldMinecartBehavior.moveAlongTrack`, transcribed.
 fn move_along_track(
     cart: &mut MinecartState,
@@ -672,10 +708,11 @@ fn move_along_track(
         cart.pos[1] += f64::from(second[1]);
     }
 
-    // applyNaturalSlowdown: empty-cart 0.96 (0.997 ridden), vy zeroed on rail.
-    cart.vel[0] *= 0.96;
+    // applyNaturalSlowdown, vy zeroed on rail.
+    let keep = rail_drag(cart);
+    cart.vel[0] *= keep;
     cart.vel[1] = 0.0;
-    cart.vel[2] *= 0.96;
+    cart.vel[2] *= keep;
 
     // Height correction against the snapped rail line.
     let after = rail_snap(world, cart.pos[0], cart.pos[1], cart.pos[2]);
@@ -1085,6 +1122,7 @@ mod tests {
             (pos.y == 0).then_some(Rail {
                 shape: RailShape::EastWest,
                 powered_rail: false,
+                activator: false,
                 powered: false,
             })
         }
@@ -1116,6 +1154,7 @@ mod tests {
             removed: false,
             inventory: None,
             fuse: None,
+            locked: false,
             yaw: 0.0,
         };
         // The first tick seats the cart on the rail chord — vanilla writes that
@@ -1155,6 +1194,7 @@ mod tests {
             removed: false,
             inventory: None,
             fuse: None,
+            locked: false,
             yaw: 0.0,
         };
         tick_minecart(&mut cart, &RailOnly);
@@ -1188,6 +1228,7 @@ mod tests {
             removed: false,
             inventory: None,
             fuse: None,
+            locked: false,
             yaw,
         }
     }

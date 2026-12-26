@@ -515,3 +515,75 @@ fn scaffolding_out_of_reach_falls_and_stands_again() {
     plot.to(30).is([3, 1, 0], "scaffolding[bottom=false,distance=0]");
 }
 
+#[test]
+fn a_cart_with_a_container_rolls_further_the_emptier_it_is() {
+    let rolled = |kind: &str, items: &str| {
+        let rails = (0..40).map(|x| format!("{x} 1 0 rail[shape=east_west]\n")).collect::<String>();
+        let cart = format!(
+            "{{pos:[0.5,1.0625,0.5],blockPos:[0,1,0],nbt:{{id:\"minecraft:{kind}\",\
+             Motion:[0.3,0.0,0.0],Items:[{items}]}}}}"
+        );
+        let mut plot = Plot::with(&rails, &cart, &[]);
+        plot.to(2);
+        let speed = |plot: &Plot| plot.sim.minecarts()[0].vel[0];
+        let before = speed(&plot);
+        plot.to(3);
+        speed(&plot) / before
+    };
+    let full = (0..27)
+        .map(|slot| format!("{{Slot:{slot}b,id:\"minecraft:stone\",count:64}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (kind, items, keep) in [
+        ("minecart", "", 0.96),
+        ("chest_minecart", "", 0.995),
+        ("chest_minecart", "{Slot:0b,id:\"minecraft:stone\",count:1}", 0.994),
+        ("chest_minecart", &full, 0.98),
+    ] {
+        let kept = rolled(kind, items);
+        assert!((kept - keep).abs() < 1e-6, "{kind} kept {kept}, not {keep}");
+    }
+}
+
+#[test]
+fn a_live_activator_rail_locks_a_hopper_cart() {
+    let mut plot = Plot::with(
+        "0 1 0 activator_rail[powered=true,shape=north_south]
+         1 1 0 lever[face=floor,facing=north,powered=true]
+         0 2 0 barrel[facing=up,open=false] {Items:[{Slot:0b,id:\"minecraft:stone\",count:9}]}",
+        "{pos:[0.5,1.0625,0.5],blockPos:[0,1,0],nbt:{id:\"minecraft:hopper_minecart\"}}",
+        &[],
+    );
+    let left = |plot: &Plot| plot.items([0, 2, 0])[0].2;
+    plot.to(6);
+    assert_eq!(left(&plot), 9);
+    plot.click([1, 1, 0]).to(9);
+    assert_eq!(left(&plot), 6);
+    plot.click([1, 1, 0]).to(14);
+    assert_eq!(left(&plot), 6);
+}
+
+#[test]
+fn a_rail_switch_turns_with_its_power() {
+    let mut plot = Plot::new(
+        "2 1 0 lever\n1 1 1 rail[shape=east_west]\n2 1 1 rail[shape=south_east]\n\
+         3 1 1 rail[shape=east_west]\n2 1 2 rail[shape=north_south]\n2 1 3 rail[shape=north_south]",
+    );
+    plot.to(4).is([2, 1, 1], "rail[shape=south_east]");
+    plot.click([2, 1, 0]).is([2, 1, 1], "rail[shape=south_west]");
+    plot.to(8).click([2, 1, 0]).is([2, 1, 1], "rail[shape=south_east]");
+}
+
+#[test]
+fn a_dispenser_sets_a_cart_on_the_rail_in_front() {
+    let mut plot = Plot::new(
+        "0 1 0 lever\n\
+         1 1 0 dispenser[facing=east,triggered=false] {Items:[{Slot:4b,id:\"minecraft:minecart\",count:1}]}\n\
+         2 1 0 detector_rail[powered=false,shape=east_west]",
+    );
+    plot.to(4).click([0, 1, 0]).to(7);
+    assert!(plot.sim.minecarts().is_empty());
+    plot.to(8).is([2, 1, 0], "detector_rail[powered=true]");
+    assert_eq!(plot.sim.minecarts()[0].pos, [2.625, 1.0625, 0.5]);
+    assert_eq!(plot.items([1, 1, 0]), []);
+}
