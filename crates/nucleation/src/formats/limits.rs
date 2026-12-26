@@ -2,7 +2,8 @@
 
 use crate::formats::error::{FormatError, Result};
 use crate::nbt::io::{
-    read_nbt_header_with_limits, read_nbt_skip_large_byte_arrays, read_nbt_with_limits,
+    read_nbt_header_with_limits, read_nbt_skip_large_byte_arrays, read_nbt_streaming_list,
+    read_nbt_with_limits, ListStream,
     seek_nbt_byte_array_by_path, NbtReadLimits,
 };
 use crate::nbt::{Endian, NbtMap, NbtValue};
@@ -10,7 +11,7 @@ use crate::UniversalSchematic;
 use flate2::read::GzDecoder;
 use quartz_nbt::NbtCompound;
 use serde::{Deserialize, Serialize};
-use std::io::{BufReader, Cursor, Error, ErrorKind, Read};
+use std::io::{BufReader, Error, ErrorKind, Read};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodeLimits {
@@ -218,19 +219,6 @@ pub(crate) fn parse_gzip_nbt_map(data: &[u8], limits: &DecodeLimits) -> Result<N
     }
 }
 
-pub(super) fn parse_raw_nbt_map(
-    data: &[u8],
-    endian: Endian,
-    limits: &DecodeLimits,
-) -> Result<NbtMap> {
-    limits.check_input(data)?;
-    let root = read_nbt_with_limits(&mut Cursor::new(data), endian, limits.nbt())?;
-    match root {
-        NbtValue::Compound(value) => Ok(value),
-        _ => Err(FormatError::Parse("root NBT is not a compound".into())),
-    }
-}
-
 /// Streams a gzipped NBT file like [`parse_gzip_nbt_map`], skipping any
 /// `ByteArray` larger than `max_inline_bytes` so huge block arrays can be
 /// streamed directly into chunked storage without buffering `Vec<i8>`.
@@ -264,6 +252,25 @@ pub(crate) fn open_gzip_nbt_byte_array<'a>(
     Ok((reader, len))
 }
 
+/// The root compound of big-endian NBT, gzipped or not, with the list at `path`
+/// going to `take` instead: see [`read_nbt_streaming_list`].
+pub(crate) fn parse_nbt_streaming_list(
+    data: &[u8],
+    limits: &DecodeLimits,
+    path: &[&str],
+    take: impl FnMut(ListStream<'_, BufReader<BoundedReader<Box<dyn Read + '_>>>>) -> std::io::Result<()>,
+) -> Result<NbtMap> {
+    limits.check_input(data)?;
+    let raw: Box<dyn Read + '_> = if data.starts_with(&[0x1f, 0x8b]) {
+        Box::new(GzDecoder::new(data))
+    } else {
+        Box::new(data)
+    };
+    let bounded = BoundedReader::new(raw, limits.max_decompressed_bytes);
+    let mut reader = BufReader::with_capacity(64 * 1024, bounded);
+    Ok(read_nbt_streaming_list(&mut reader, Endian::Big, limits.nbt(), path, take)?)
+}
+
 /// Streams a gzipped NBT file keeping only compound keys and scalar headers
 /// up to `max_compound_depth`, skipping large array/list payloads in O(1) RAM.
 pub(crate) fn parse_gzip_nbt_header(
@@ -272,7 +279,21 @@ pub(crate) fn parse_gzip_nbt_header(
     max_compound_depth: usize,
 ) -> Result<NbtMap> {
     limits.check_input(data)?;
-    let bounded = BoundedReader::new(GzDecoder::new(data), limits.max_decompressed_bytes);
+    read_header(GzDecoder::new(data), limits, max_compound_depth)
+}
+
+/// [`parse_gzip_nbt_header`] for uncompressed NBT.
+pub(crate) fn parse_raw_nbt_header(
+    data: &[u8],
+    limits: &DecodeLimits,
+    max_compound_depth: usize,
+) -> Result<NbtMap> {
+    limits.check_input(data)?;
+    read_header(data, limits, max_compound_depth)
+}
+
+fn read_header(raw: impl Read, limits: &DecodeLimits, max_compound_depth: usize) -> Result<NbtMap> {
+    let bounded = BoundedReader::new(raw, limits.max_decompressed_bytes);
     let mut reader = BufReader::with_capacity(64 * 1024, bounded);
     let root =
         read_nbt_header_with_limits(&mut reader, Endian::Big, limits.nbt(), max_compound_depth)?;

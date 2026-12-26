@@ -11,7 +11,7 @@ use super::field::{normalize_f64, Field, FieldError};
 use super::noise::hash01_3;
 use crate::blockpedia::ExtendedColorData;
 use crate::building::{
-    BlockPalette, Brush, BrushEnum, GradientStop, InterpolationSpace,
+    sample_stops, BlockPalette, Brush, BrushEnum, GradientStop, InterpolationSpace,
 };
 use crate::BlockState;
 use serde::{Deserialize, Serialize};
@@ -808,7 +808,7 @@ pub(crate) fn eval_material(
         Material::Solid(b) => Some(b.clone()),
         Material::Skip => None,
         Material::Color { color, palette } => {
-            palette.snap(color, ctx.x, ctx.y, ctx.z).map(BlockState::new)
+            palette.snap_state(color.oklab, ctx.x, ctx.y, ctx.z)
         }
         Material::ChannelGradient {
             channel,
@@ -821,9 +821,7 @@ pub(crate) fn eval_material(
             let v = eval_channel(channel, ctx, reg);
             let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
             let color = sample_stops(stops, t, *space);
-            palette
-                .snap(&color, ctx.x, ctx.y, ctx.z)
-                .map(BlockState::new)
+            palette.snap_state(color, ctx.x, ctx.y, ctx.z)
         }
         Material::ChannelRamp {
             channel,
@@ -871,14 +869,12 @@ pub(crate) fn eval_material(
                 + ctx.normal[1] * light_dir[1]
                 + ctx.normal[2] * light_dir[2];
             let intensity = ((dot + 1.0) * 0.5 * (1.0 - ambient) + ambient).clamp(0.0, 1.0);
-            let color = ExtendedColorData::from_rgb(
+            let color = ExtendedColorData::oklab_from_rgb(
                 (base_rgb[0] as f32 * intensity) as u8,
                 (base_rgb[1] as f32 * intensity) as u8,
                 (base_rgb[2] as f32 * intensity) as u8,
             );
-            palette
-                .snap(&color, ctx.x, ctx.y, ctx.z)
-                .map(BlockState::new)
+            palette.snap_state(color, ctx.x, ctx.y, ctx.z)
         }
         Material::Spotlight {
             pos,
@@ -910,14 +906,12 @@ pub(crate) fn eval_material(
                 t * t * (3.0 - 2.0 * t)
             };
             let intensity = (lambert * cone).max(*ambient);
-            let color = ExtendedColorData::from_rgb(
+            let color = ExtendedColorData::oklab_from_rgb(
                 (base_rgb[0] as f32 * intensity) as u8,
                 (base_rgb[1] as f32 * intensity) as u8,
                 (base_rgb[2] as f32 * intensity) as u8,
             );
-            palette
-                .snap(&color, ctx.x, ctx.y, ctx.z)
-                .map(BlockState::new)
+            palette.snap_state(color, ctx.x, ctx.y, ctx.z)
         }
         Material::Brush(brush) => brush.get_block(
             ctx.x,
@@ -977,48 +971,6 @@ fn bayer4(x: i32, y: i32, z: i32) -> f32 {
     let bx = (x.wrapping_add(y) & 3) as usize;
     let bz = (z.wrapping_add(y >> 2) & 3) as usize;
     (BAYER[bx][bz] + 0.5) / 16.0
-}
-
-fn sample_stops(stops: &[GradientStop], t: f64, space: InterpolationSpace) -> ExtendedColorData {
-    if stops.is_empty() {
-        return ExtendedColorData::from_rgb(0, 0, 0);
-    }
-    let t = t.clamp(0.0, 1.0);
-    if t <= stops[0].position {
-        return stops[0].color;
-    }
-    let last = &stops[stops.len() - 1];
-    if t >= last.position {
-        return last.color;
-    }
-    let (mut a, mut b) = (&stops[0], last);
-    for i in 0..stops.len() - 1 {
-        if t >= stops[i].position && t <= stops[i + 1].position {
-            a = &stops[i];
-            b = &stops[i + 1];
-            break;
-        }
-    }
-    let lt = if b.position > a.position {
-        ((t - a.position) / (b.position - a.position)) as f32
-    } else {
-        0.0
-    };
-    match space {
-        InterpolationSpace::Rgb => {
-            let mix = |i: usize| {
-                (a.color.rgb[i] as f32 * (1.0 - lt) + b.color.rgb[i] as f32 * lt) as u8
-            };
-            ExtendedColorData::from_rgb(mix(0), mix(1), mix(2))
-        }
-        InterpolationSpace::Oklab => {
-            let mut c = a.color;
-            for i in 0..3 {
-                c.oklab[i] = a.color.oklab[i] * (1.0 - lt) + b.color.oklab[i] * lt;
-            }
-            c
-        }
-    }
 }
 
 // ── Precompiled Zero-Allocation Material & Lazy Context ──────────────────────
@@ -1433,13 +1385,13 @@ impl CompiledMaterial {
                         let v = y as f32 + 0.5;
                         let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
                         let color = sample_stops(stops, t, *space);
-                        palette.find_dither_pair(&color)
+                        palette.dither_pair(color)
                     })
                 } else {
                     let v = y as f32 + 0.5;
                     let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
                     let color = sample_stops(stops, t, *space);
-                    palette.find_dither_pair(&color)
+                    palette.dither_pair(color)
                 };
                 match pair {
                     None => Some(YSliceFill::Uniform(NO_BLOCK)),
@@ -1817,7 +1769,7 @@ pub(crate) fn eval_compiled_material(
                     let v = y as f32 + 0.5;
                     let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
                     let color = sample_stops(stops, t, *space);
-                    palette.find_dither_pair(&color)
+                    palette.dither_pair(color)
                 });
                 return match pair {
                     Some(p) => palette_ids[BlockPalette::pick_dither_pair(p, ctx.x, ctx.y, ctx.z)],
@@ -1827,7 +1779,7 @@ pub(crate) fn eval_compiled_material(
             let v = eval_compiled_channel(*channel, ctx);
             let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
             let color = sample_stops(stops, t, *space);
-            match palette.snap_index(&color, ctx.x, ctx.y, ctx.z) {
+            match palette.snap_oklab(color, ctx.x, ctx.y, ctx.z) {
                 Some(idx) => palette_ids[idx],
                 None => NO_BLOCK,
             }
@@ -1878,12 +1830,12 @@ pub(crate) fn eval_compiled_material(
             let n = ctx.normal();
             let dot = n[0] * light_dir[0] + n[1] * light_dir[1] + n[2] * light_dir[2];
             let intensity = ((dot + 1.0) * 0.5 * (1.0 - ambient) + ambient).clamp(0.0, 1.0);
-            let color = ExtendedColorData::from_rgb(
+            let color = ExtendedColorData::oklab_from_rgb(
                 (base_rgb[0] as f32 * intensity) as u8,
                 (base_rgb[1] as f32 * intensity) as u8,
                 (base_rgb[2] as f32 * intensity) as u8,
             );
-            match palette.snap_index(&color, ctx.x, ctx.y, ctx.z) {
+            match palette.snap_oklab(color, ctx.x, ctx.y, ctx.z) {
                 Some(idx) => palette_ids[idx],
                 None => NO_BLOCK,
             }
@@ -1920,12 +1872,12 @@ pub(crate) fn eval_compiled_material(
                 t * t * (3.0 - 2.0 * t)
             };
             let intensity = (lambert * cone).max(*ambient);
-            let color = ExtendedColorData::from_rgb(
+            let color = ExtendedColorData::oklab_from_rgb(
                 (base_rgb[0] as f32 * intensity) as u8,
                 (base_rgb[1] as f32 * intensity) as u8,
                 (base_rgb[2] as f32 * intensity) as u8,
             );
-            match palette.snap_index(&color, ctx.x, ctx.y, ctx.z) {
+            match palette.snap_oklab(color, ctx.x, ctx.y, ctx.z) {
                 Some(idx) => palette_ids[idx],
                 None => NO_BLOCK,
             }

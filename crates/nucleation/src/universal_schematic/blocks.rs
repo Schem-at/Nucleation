@@ -527,7 +527,8 @@ impl UniversalSchematic {
     }
 
 
-    /// Every cell inside each region's content bounds, default region first.
+    /// Every cell inside each region's content bounds, default region first,
+    /// then named regions by name.
     ///
     /// Cells outside a region's tight bounds are allocation padding and
     /// always air, so they are not visited; air inside the bounds is still
@@ -535,7 +536,7 @@ impl UniversalSchematic {
     /// no per-cell coordinate division.
     pub fn iter_blocks(&self) -> impl Iterator<Item = (BlockPosition, &BlockState)> {
         std::iter::once(&self.default_region)
-            .chain(self.other_regions.values())
+            .chain(Self::sorted_named_regions(self))
             .flat_map(|region| {
                 region
                     .content_cells()
@@ -550,7 +551,7 @@ impl UniversalSchematic {
         // Palette indices directly, skipping index 0 (air) to reduce data
         // transfer.
         std::iter::once(&self.default_region)
-            .chain(self.other_regions.values())
+            .chain(Self::sorted_named_regions(self))
             .flat_map(|region| region.content_cells())
             .filter(|&(_, palette_index)| palette_index != 0)
             .map(|((x, y, z), palette_index)| (BlockPosition { x, y, z }, palette_index as usize))

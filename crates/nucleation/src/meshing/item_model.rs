@@ -1867,7 +1867,7 @@ impl UniversalSchematic {
 
         // Collect all unique block states across all regions (keyed by full state string)
         let mut unique_states: HashMap<String, InputBlock> = HashMap::new();
-        for region in std::iter::once(&self.default_region).chain(self.other_regions.values()) {
+        for region in self.regions_by_name() {
             for state in &region.palette {
                 if state.name != "minecraft:air" {
                     let key = state.to_string();
@@ -1893,7 +1893,7 @@ impl UniversalSchematic {
         let region_planes = build_face_planes(&self.default_region, min, max, &block_cache);
         merge_planes(&mut all_planes, region_planes);
 
-        for region in self.other_regions.values() {
+        for region in self.regions_by_name().skip(1) {
             let region_planes = build_face_planes(region, min, max, &block_cache);
             merge_planes(&mut all_planes, region_planes);
         }
@@ -2037,7 +2037,7 @@ impl UniversalSchematic {
         );
         all_individual.extend(indiv);
 
-        for region in self.other_regions.values() {
+        for region in self.regions_by_name().skip(1) {
             let indiv = build_individual_elements(
                 region,
                 min,
@@ -2086,7 +2086,7 @@ impl UniversalSchematic {
         let mut max = (i32::MIN, i32::MIN, i32::MIN);
         let mut found_block = false;
 
-        for region in std::iter::once(&self.default_region).chain(self.other_regions.values()) {
+        for region in self.regions_by_name() {
             for index in 0..region.volume() {
                 let (x, y, z) = region.bounds_cell(index);
                 if let Some(block) = region.get_block(x, y, z) {

@@ -1,6 +1,6 @@
 //! Cluster change cells into connected regions (face-connectivity).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::FxHashMap;
 
 use crate::diff::{Diff, IVec3};
 
@@ -21,8 +21,10 @@ pub struct Region {
     pub count: u32,
 }
 
+/// Connected groups of changed cells, ordered by their first cell (x, then y,
+/// then z).
 pub fn regions(diff: &Diff) -> Vec<Region> {
-    let mut kind_of: HashMap<IVec3, RegionKind> = HashMap::new();
+    let mut kind_of: FxHashMap<IVec3, RegionKind> = FxHashMap::default();
     for (p, _) in &diff.added {
         kind_of.insert(*p, RegionKind::Added);
     }
@@ -36,8 +38,8 @@ pub fn regions(diff: &Diff) -> Vec<Region> {
         kind_of.insert(*p, RegionKind::Swapped);
     }
 
-    let all: HashSet<IVec3> = kind_of.keys().copied().collect();
-    let mut seen: HashSet<IVec3> = HashSet::new();
+    let mut starts: Vec<IVec3> = kind_of.keys().copied().collect();
+    starts.sort_unstable();
     let mut out = Vec::new();
     let neighbours = |(x, y, z): IVec3| {
         [
@@ -49,32 +51,28 @@ pub fn regions(diff: &Diff) -> Vec<Region> {
             (x, y, z - 1),
         ]
     };
-    for &start in &all {
-        if seen.contains(&start) {
+    let mut pending = Vec::new();
+    for start in starts {
+        // Cells leave the map as a region claims them.
+        let Some(mut kind) = kind_of.remove(&start) else {
             continue;
-        }
-        let mut q = VecDeque::from([start]);
-        seen.insert(start);
+        };
+        pending.push(start);
         let (mut mn, mut mx) = (start, start);
         let mut count = 0u32;
-        let mut kinds: HashSet<RegionKind> = HashSet::new();
-        while let Some(p) = q.pop_front() {
+        while let Some(p) = pending.pop() {
             count += 1;
-            kinds.insert(kind_of[&p]);
             mn = (mn.0.min(p.0), mn.1.min(p.1), mn.2.min(p.2));
             mx = (mx.0.max(p.0), mx.1.max(p.1), mx.2.max(p.2));
             for n in neighbours(p) {
-                if all.contains(&n) && !seen.contains(&n) {
-                    seen.insert(n);
-                    q.push_back(n);
+                if let Some(other) = kind_of.remove(&n) {
+                    if other != kind {
+                        kind = RegionKind::Mixed;
+                    }
+                    pending.push(n);
                 }
             }
         }
-        let kind = if kinds.len() == 1 {
-            *kinds.iter().next().unwrap()
-        } else {
-            RegionKind::Mixed
-        };
         out.push(Region {
             min: mn,
             max: mx,
@@ -92,6 +90,21 @@ mod tests {
     use crate::diff::{diff, DiffSpec};
     use crate::fingerprint::testgen::filled_box;
     use crate::fingerprint::FingerprintSpec;
+
+    #[test]
+    fn regions_come_in_position_order() {
+        let mut a = crate::UniversalSchematic::new("a".into());
+        a.set_block(0, 0, 0, &BlockState::new("minecraft:stone"));
+        let mut b = a.clone();
+        for x in 1..20 {
+            b.set_block(x * 3, 0, 0, &BlockState::new("minecraft:stone"));
+        }
+        let mut spec = DiffSpec::from_preset(FingerprintSpec::exact());
+        spec.fingerprint.symmetry = crate::fingerprint::symmetry::Symmetry::None;
+        let regs = regions(&crate::diff::diff_identity(&a, &b, &spec));
+        assert_eq!(regs.len(), 19);
+        assert!(regs.windows(2).all(|w| w[0].min < w[1].min));
+    }
 
     #[test]
     fn swapped_cells_form_a_swapped_region() {

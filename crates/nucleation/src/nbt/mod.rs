@@ -406,6 +406,15 @@ pub mod io {
             Ok(())
         }
 
+        /// [`Self::node`] for `count` childless siblings.
+        fn leaves(&mut self, count: usize, depth: usize) -> IoResult<()> {
+            if count > 0 {
+                self.nodes = self.nodes.saturating_add(count - 1);
+                self.node(depth)?;
+            }
+            Ok(())
+        }
+
         fn collection_len(&self, value: i32) -> IoResult<usize> {
             let value = usize::try_from(value).map_err(|_| {
                 Error::new(ErrorKind::InvalidData, "negative NBT collection length")
@@ -942,6 +951,220 @@ pub mod io {
         read_payload(r, 10, endian, 0, &mut budget)
     }
 
+    /// A list whose elements have not been read yet, for callers that take huge
+    /// lists straight into their own storage. See [`read_nbt_streaming_list`].
+    pub(crate) struct ListStream<'a, R> {
+        reader: &'a mut R,
+        endian: Endian,
+        budget: &'a mut ReadBudget,
+        /// Depth of the elements.
+        depth: usize,
+        /// Tag id of the elements.
+        tag: u8,
+        len: usize,
+    }
+
+    /// One field of a compound, see [`ListStream::compounds`].
+    pub(crate) struct FieldStream<'a, R> {
+        reader: &'a mut R,
+        endian: Endian,
+        budget: &'a mut ReadBudget,
+        depth: usize,
+        tag: u8,
+    }
+
+    impl<R: Read> ListStream<'_, R> {
+        fn ints(&mut self) -> IoResult<Vec<i32>> {
+            self.budget.leaves(self.len, self.depth)?;
+            let raw = read_array_bytes(self.reader, self.len, 4)?;
+            let decode = match self.endian {
+                Endian::Big => i32::from_be_bytes,
+                Endian::Little => i32::from_le_bytes,
+            };
+            Ok(raw.as_chunks::<4>().0.iter().map(|&c| decode(c)).collect())
+        }
+
+        /// The int lists among the elements. Lists of anything else come out
+        /// empty; elements that are not lists are left out.
+        pub fn int_lists(mut self) -> IoResult<Vec<Vec<i32>>> {
+            let mut lists = Vec::new();
+            for _ in 0..self.len {
+                if self.tag != 9 {
+                    skip_payload(self.reader, self.tag, self.endian, self.depth, self.budget)?;
+                    continue;
+                }
+                let mut inner = open_list(&mut self.reader, self.endian, self.depth, self.budget)?;
+                lists.push(if inner.tag == 3 {
+                    inner.ints()?
+                } else {
+                    inner.skip()?;
+                    Vec::new()
+                });
+            }
+            Ok(lists)
+        }
+
+        fn skip(self) -> IoResult<()> {
+            for _ in 0..self.len {
+                skip_payload(self.reader, self.tag, self.endian, self.depth, self.budget)?;
+            }
+            Ok(())
+        }
+
+        /// Read each element as a compound: `field(item, key, stream)` is
+        /// called for its fields and must consume each, `end(item)` after its
+        /// last. Fails if the elements are not compounds.
+        pub fn compounds<T: Default>(
+            self,
+            mut field: impl FnMut(&mut T, &[u8], FieldStream<'_, R>) -> IoResult<()>,
+            mut end: impl FnMut(T) -> IoResult<()>,
+        ) -> IoResult<()> {
+            if self.len > 0 && self.tag != 10 {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "list elements must be compounds",
+                ));
+            }
+            let mut key = Vec::new();
+            for _ in 0..self.len {
+                self.budget.node(self.depth)?;
+                let mut item = T::default();
+                loop {
+                    let tag = read_u8(self.reader)?;
+                    if tag == 0 {
+                        break;
+                    }
+                    let len = read_i16(self.reader, self.endian)? as u16 as usize;
+                    if len > self.budget.limits.max_string_bytes {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "NBT string limit exceeded",
+                        ));
+                    }
+                    key.resize(len, 0);
+                    self.reader.read_exact(&mut key)?;
+                    let stream = FieldStream {
+                        reader: &mut *self.reader,
+                        endian: self.endian,
+                        budget: &mut *self.budget,
+                        depth: self.depth + 1,
+                        tag,
+                    };
+                    field(&mut item, &key, stream)?;
+                }
+                end(item)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl<R: Read> FieldStream<'_, R> {
+        pub fn skip(self) -> IoResult<()> {
+            skip_payload(self.reader, self.tag, self.endian, self.depth, self.budget)
+        }
+
+        pub fn value(self) -> IoResult<NbtValue> {
+            read_payload(self.reader, self.tag, self.endian, self.depth, self.budget)
+        }
+
+        /// An int; None (and skipped) if the field is something else.
+        pub fn int(self) -> IoResult<Option<i32>> {
+            if self.tag != 3 {
+                return self.skip().map(|()| None);
+            }
+            self.budget.node(self.depth)?;
+            read_i32(self.reader, self.endian).map(Some)
+        }
+
+        /// A list of three ints; None (and skipped) if the field is not one.
+        pub fn int3(self) -> IoResult<Option<[i32; 3]>> {
+            if self.tag != 9 {
+                return self.skip().map(|()| None);
+            }
+            let list = open_list(self.reader, self.endian, self.depth, self.budget)?;
+            if (list.tag, list.len) != (3, 3) {
+                return list.skip().map(|()| None);
+            }
+            list.budget.leaves(3, list.depth)?;
+            let mut out = [0; 3];
+            for v in &mut out {
+                *v = read_i32(list.reader, list.endian)?;
+            }
+            Ok(Some(out))
+        }
+    }
+
+    /// Read a list's header; `depth` is the list's own.
+    fn open_list<'a, R: Read>(
+        reader: &'a mut R,
+        endian: Endian,
+        depth: usize,
+        budget: &'a mut ReadBudget,
+    ) -> IoResult<ListStream<'a, R>> {
+        budget.node(depth)?;
+        let tag = read_u8(reader)?;
+        let len = budget.collection_len(read_i32(reader, endian)?)?;
+        Ok(ListStream {
+            reader,
+            endian,
+            budget,
+            depth: depth + 1,
+            tag,
+            len,
+        })
+    }
+
+    /// Reads an NBT tree like [`read_nbt_with_limits`], except that the list at
+    /// `path` (keys from the root) goes to `take`, which must consume it, and is
+    /// left out of the tree.
+    pub(crate) fn read_nbt_streaming_list<R: Read>(
+        r: &mut R,
+        endian: Endian,
+        limits: NbtReadLimits,
+        path: &[&str],
+        mut take: impl FnMut(ListStream<'_, R>) -> IoResult<()>,
+    ) -> IoResult<NbtMap> {
+        fn compound<R: Read>(
+            r: &mut R,
+            endian: Endian,
+            depth: usize,
+            path: &[&str],
+            budget: &mut ReadBudget,
+            take: &mut dyn FnMut(ListStream<'_, R>) -> IoResult<()>,
+        ) -> IoResult<NbtMap> {
+            budget.node(depth)?;
+            let mut map = NbtMap::new();
+            loop {
+                let tag = read_u8(r)?;
+                if tag == 0 {
+                    return Ok(map);
+                }
+                let name = read_string(r, endian, budget)?;
+                let value = match path {
+                    [last] if tag == 9 && name == *last => {
+                        take(open_list(r, endian, depth + 1, budget)?)?;
+                        continue;
+                    }
+                    [first, rest @ ..] if !rest.is_empty() && tag == 10 && name == *first => {
+                        NbtValue::Compound(compound(r, endian, depth + 1, rest, budget, take)?)
+                    }
+                    _ => read_payload(r, tag, endian, depth + 1, budget)?,
+                };
+                map.insert(name, value);
+            }
+        }
+
+        if read_u8(r)? != 10 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Root tag must be compound",
+            ));
+        }
+        let mut budget = ReadBudget { limits, nodes: 0 };
+        let _name = read_string(r, endian, &budget)?;
+        compound(r, endian, 0, path, &mut budget, &mut take)
+    }
+
     fn write_u8<W: Write>(w: &mut W, v: u8) -> IoResult<()> {
         w.write_all(&[v])
     }
@@ -1028,15 +1251,7 @@ pub mod io {
                 }
                 Ok(())
             }
-            NbtValue::Compound(v) => {
-                for (name, tag) in v.sorted_entries() {
-                    write_u8(w, get_tag_id(tag))?;
-                    write_string(w, name, endian)?;
-                    write_payload(w, tag, endian)?;
-                }
-                write_u8(w, 0)?; // End tag
-                Ok(())
-            }
+            NbtValue::Compound(v) => write_compound(w, v, endian),
             NbtValue::IntArray(v) => {
                 write_i32(w, v.len() as i32, endian)?;
                 for &i in v {
@@ -1054,6 +1269,49 @@ pub mod io {
         }
     }
 
+    fn write_compound<W: Write>(w: &mut W, map: &NbtMap, endian: Endian) -> IoResult<()> {
+        write_compound_streaming_list(w, map, endian, &[], &mut |_| Ok(()))
+    }
+
+    /// Writes `map`, with the empty list at `path` replaced by what `write_list`
+    /// writes: element tag id, length and elements.
+    fn write_compound_streaming_list<W: Write>(
+        w: &mut W,
+        map: &NbtMap,
+        endian: Endian,
+        path: &[&str],
+        write_list: &mut dyn FnMut(&mut W) -> IoResult<()>,
+    ) -> IoResult<()> {
+        for (name, tag) in map.sorted_entries() {
+            write_u8(w, get_tag_id(tag))?;
+            write_string(w, name, endian)?;
+            match (tag, path) {
+                (NbtValue::List(_), [last]) if name == last => write_list(w)?,
+                (NbtValue::Compound(inner), [first, rest @ ..]) if name == first => {
+                    write_compound_streaming_list(w, inner, endian, rest, write_list)?
+                }
+                _ => write_payload(w, tag, endian)?,
+            }
+        }
+        write_u8(w, 0) // End tag
+    }
+
+    /// [`write_nbt`] for a tree with one huge list, at `path` (keys from the
+    /// root): the tree holds an empty list there and `write_list` writes the
+    /// real one's element tag id, length and elements.
+    pub(crate) fn write_nbt_streaming_list<W: Write>(
+        w: &mut W,
+        root: &NbtMap,
+        root_name: &str,
+        endian: Endian,
+        path: &[&str],
+        mut write_list: impl FnMut(&mut W) -> IoResult<()>,
+    ) -> IoResult<()> {
+        write_u8(w, 10)?; // Root Compound
+        write_string(w, root_name, endian)?;
+        write_compound_streaming_list(w, root, endian, path, &mut write_list)
+    }
+
     pub fn write_nbt<W: Write>(
         w: &mut W,
         root: &NbtMap,
@@ -1062,7 +1320,7 @@ pub mod io {
     ) -> IoResult<()> {
         write_u8(w, 10)?; // Root Compound
         write_string(w, root_name, endian)?;
-        write_payload(w, &NbtValue::Compound(root.clone()), endian)
+        write_compound(w, root, endian)
     }
 }
 
@@ -1317,5 +1575,103 @@ mod deterministic_write_tests {
         } else {
             panic!("array type changed");
         }
+    }
+
+    /// `{before, wrap: {list, sibling}, tail}` and the same without the list.
+    fn tree_with_list(list: NbtValue) -> (NbtMap, NbtMap) {
+        let tree = |list: Option<NbtValue>| {
+            let mut wrap = NbtMap::new();
+            wrap.insert("sibling".into(), NbtValue::Short(7));
+            if let Some(list) = list {
+                wrap.insert("list".into(), list);
+            }
+            let mut root = fixture(false);
+            root.insert("list".into(), NbtValue::List(vec![NbtValue::Int(9)]));
+            root.insert("wrap".into(), NbtValue::Compound(wrap));
+            root
+        };
+        (tree(Some(list)), tree(None))
+    }
+
+    #[test]
+    fn streamed_int_lists_match_the_tree() {
+        let ints = |v: &[i32]| NbtValue::List(v.iter().map(|&i| NbtValue::Int(i)).collect());
+        let layers = [vec![1, -1, i32::MIN], vec![], vec![5]];
+        let (full, rest) =
+            tree_with_list(NbtValue::List(layers.iter().map(|l| ints(l)).collect()));
+        for endian in [Endian::Big, Endian::Little] {
+            let mut bytes = Vec::new();
+            io::write_nbt(&mut bytes, &full, "root", endian).unwrap();
+            let read = |max_nodes| {
+                let limits = io::NbtReadLimits {
+                    max_nodes,
+                    ..Default::default()
+                };
+                let mut lists = Vec::new();
+                let map = io::read_nbt_streaming_list(
+                    &mut bytes.as_slice(),
+                    endian,
+                    limits,
+                    &["wrap", "list"],
+                    |list| {
+                        lists = list.int_lists()?;
+                        Ok(())
+                    },
+                )?;
+                let whole = io::read_nbt_with_limits(&mut bytes.as_slice(), endian, limits);
+                Ok::<_, std::io::Error>((map, lists, whole))
+            };
+            let (map, lists, _) = read(usize::MAX).unwrap();
+            assert_eq!(map, rest);
+            assert_eq!(lists, layers);
+            // The node limit counts streamed elements like any others.
+            for max_nodes in 1..40 {
+                let tree = io::read_nbt_with_limits(
+                    &mut bytes.as_slice(),
+                    endian,
+                    io::NbtReadLimits {
+                        max_nodes,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(read(max_nodes).is_ok(), tree.is_ok(), "{max_nodes} nodes");
+            }
+            for cut in 0..bytes.len() {
+                let result = io::read_nbt_streaming_list(
+                    &mut &bytes[..cut],
+                    endian,
+                    Default::default(),
+                    &["wrap", "list"],
+                    |list| list.int_lists().map(drop),
+                );
+                assert!(result.is_err(), "cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_list_writes_the_bytes_of_the_tree() {
+        let (full, _) =
+            tree_with_list(NbtValue::List(vec![NbtValue::Int(3), NbtValue::Int(-4)]));
+        let (placeholder, _) = tree_with_list(NbtValue::List(Vec::new()));
+        let mut expected = Vec::new();
+        io::write_nbt(&mut expected, &full, "root", Endian::Little).unwrap();
+        let mut actual = Vec::new();
+        io::write_nbt_streaming_list(
+            &mut actual,
+            &placeholder,
+            "root",
+            Endian::Little,
+            &["wrap", "list"],
+            |w| {
+                w.push(3);
+                for v in [2i32, 3, -4] {
+                    w.extend_from_slice(&v.to_le_bytes());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
     }
 }

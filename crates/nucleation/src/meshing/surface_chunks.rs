@@ -16,7 +16,9 @@
 //! - Optional `lod_step > 1` produces a coarse downsampled shell so huge or
 //!   high-entropy noisy builds degrade gracefully within a strict memory budget.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 use schematic_mesher::{
     mesher::entity::detect_block_entity,
@@ -32,8 +34,8 @@ use crate::region_storage::ChunkRef;
 use crate::{BlockState, Region, UniversalSchematic};
 
 use super::{
-    block_state_to_input_block, entity_to_input_block, player_heads, MeshConfig, MeshError,
-    ResourcePackSource, Result,
+    block_state_to_input_block, entity_to_input_block, player_heads, MeshBlock, MeshConfig,
+    MeshError, ResourcePackSource, Result,
 };
 
 /// 20-byte interleaved GPU vertex for hardware WebGL2 / streaming viewers.
@@ -389,7 +391,7 @@ fn build_shared_atlas_fast(
     let mut texture_refs: HashSet<String> = HashSet::new();
     let mut seen_states: HashSet<&BlockState> = HashSet::new();
 
-    for region in std::iter::once(&schematic.default_region).chain(schematic.other_regions.values()) {
+    for region in schematic.regions_by_name() {
         if !region.entities.is_empty() || !region.block_entities.is_empty() {
             needs_mesher_discovery = true;
         }
@@ -1126,7 +1128,9 @@ struct RegionJob<'a> {
 /// Streaming iterator yielding one [`CompactChunkMesh`] per non-empty 32³
 /// macro-chunk (or `(32 * lod_step)³` in coarse LOD mode).
 ///
-/// Holds only ONE chunk's scratch apron (~157 KiB) in RAM while streaming.
+/// Holds one scratch apron (~157 KiB) per worker in RAM while streaming. On
+/// native, chunks are meshed a small window ahead on the rayon pool and yielded
+/// in the same order a sequential walk would; wasm32 meshes one at a time.
 pub struct CompactChunkStream<'a> {
     pack: &'a ResourcePackSource,
     mesher_config: MesherConfig,
@@ -1137,17 +1141,35 @@ pub struct CompactChunkStream<'a> {
     /// Shared greedy tile rects `[u_min, v_min, u_size, v_size]` indexed by `tile_id - 1`.
     tile_rects: Vec<[f32; 4]>,
     /// Lazily instantiated `Mesher` — NEVER created for pure full-cube builds!
-    complex_mesher: Option<Mesher>,
+    complex_mesher: OnceLock<Mesher>,
     lod_step: u32,
     regions: Vec<RegionJob<'a>>,
     region_idx: usize,
     macro_cursor: usize,
-    /// Reused 18³ local palette-index apron for 16³ sub-chunk fast meshing.
+    /// Meshed chunks not yet yielded, in order.
+    ready: VecDeque<Result<CompactChunkMesh>>,
+    /// One reused scratch per concurrently meshed chunk.
+    scratch: Vec<Scratch>,
+}
+
+/// Buffers reused from one macro-chunk to the next.
+struct Scratch {
+    /// 18³ local palette-index apron for 16³ sub-chunk fast meshing.
     apron18: Vec<u32>,
-    /// Reused 34³ local palette-index apron for coarse LOD macro-chunk meshing.
+    /// 34³ local palette-index apron for coarse LOD macro-chunk meshing.
     apron34: Vec<u32>,
-    /// Reused 32×32 greedy slice mask.
+    /// 32×32 greedy slice mask.
     mask: Vec<Option<FaceKey>>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            apron18: vec![u32::MAX; 18 * 18 * 18],
+            apron34: vec![u32::MAX; 34 * 34 * 34],
+            mask: vec![None; 32 * 32],
+        }
+    }
 }
 
 impl<'a> CompactChunkStream<'a> {
@@ -1166,12 +1188,60 @@ impl<'a> CompactChunkStream<'a> {
         self.lod_step
     }
 
-    fn ensure_complex_mesher(&mut self) -> &Mesher {
-        self.complex_mesher.get_or_insert_with(|| {
+    fn complex_mesher(&self) -> &Mesher {
+        self.complex_mesher.get_or_init(|| {
             let mut cfg = self.mesher_config.clone();
             cfg.pre_built_atlas = Some(self.atlas_stub.clone());
             Mesher::with_config(self.pack.pack.clone(), cfg)
         })
+    }
+
+    /// The next macro-chunk to mesh: `(region index, chunk index)`.
+    fn next_job(&mut self) -> Option<(usize, usize)> {
+        while let Some(region) = self.regions.get(self.region_idx) {
+            let (nx, ny, nz) = region.macro_dims;
+            if self.macro_cursor < nx * ny * nz {
+                self.macro_cursor += 1;
+                return Some((self.region_idx, self.macro_cursor - 1));
+            }
+            self.region_idx += 1;
+            self.macro_cursor = 0;
+        }
+        None
+    }
+
+    /// Mesh the next window of macro-chunks into `ready`. False once there are
+    /// none left.
+    fn refill(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let window = rayon::current_num_threads().max(1);
+        #[cfg(target_arch = "wasm32")]
+        let window = 1;
+        let jobs: Vec<(usize, usize)> = std::iter::from_fn(|| self.next_job()).take(window).collect();
+        if jobs.is_empty() {
+            return false;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.resize_with(jobs.len().max(scratch.len()), Scratch::new);
+        let this = &*self;
+        #[cfg(not(target_arch = "wasm32"))]
+        let meshed: Vec<Result<Option<CompactChunkMesh>>> = {
+            use rayon::prelude::*;
+            jobs.par_iter()
+                .zip(&mut scratch)
+                .with_max_len(1)
+                .map(|(&(region, chunk), scratch)| this.mesh_macro_chunk(region, chunk, scratch))
+                .collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let meshed: Vec<Result<Option<CompactChunkMesh>>> = jobs
+            .iter()
+            .zip(&mut scratch)
+            .map(|(&(region, chunk), scratch)| this.mesh_macro_chunk(region, chunk, scratch))
+            .collect();
+        self.scratch = scratch;
+        self.ready.extend(meshed.into_iter().filter_map(Result::transpose));
+        true
     }
 }
 
@@ -1829,205 +1899,179 @@ fn mesh_macro_chunk_lod(
     }))
 }
 
-impl<'a> Iterator for CompactChunkStream<'a> {
-    type Item = Result<CompactChunkMesh>;
+impl CompactChunkStream<'_> {
+    /// Mesh one macro-chunk; None if it has no visible geometry.
+    fn mesh_macro_chunk(
+        &self,
+        region: usize,
+        chunk: usize,
+        scratch: &mut Scratch,
+    ) -> Result<Option<CompactChunkMesh>> {
+        let job = &self.regions[region];
+        let (nx, _, nz) = job.macro_dims;
+        let (mx, my, mz) = (chunk % nx, chunk / (nx * nz), (chunk / nx) % nz);
+        if self.lod_step > 1 {
+            return mesh_macro_chunk_lod(
+                job,
+                mx,
+                my,
+                mz,
+                self.lod_step,
+                &mut scratch.apron34,
+                &mut scratch.mask,
+                self.mesher_config.ambient_occlusion,
+                self.mesher_config.ao_intensity,
+            );
+        }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.region_idx >= self.regions.len() {
-                return None;
-            }
-            let (nx, ny, nz) = self.regions[self.region_idx].macro_dims;
-            let total = nx * ny * nz;
-            if self.macro_cursor >= total {
-                self.region_idx += 1;
-                self.macro_cursor = 0;
-                continue;
-            }
+        // Full 1:1 detail: one 32³ macro-chunk composed of 2×2×2 16³ sub-chunks.
+        let rmin = job.region_min;
+        let base_x = rmin.0 + (mx as i32) * 32;
+        let base_y = rmin.1 + (my as i32) * 32;
+        let base_z = rmin.2 + (mz as i32) * 32;
+        let chunk_origin = [
+            base_x as f32 - 0.5,
+            base_y as f32 - 0.5,
+            base_z as f32 - 0.5,
+        ];
+        let pos_scale = 1.0 / 512.0;
+        let inv_scale = 512.0;
 
-            let idx = self.macro_cursor;
-            self.macro_cursor += 1;
-            let mx = idx % nx;
-            let mz = (idx / nx) % nz;
-            let my = idx / (nx * nz);
+        let mut opaque = LayerBuilder::new();
+        let mut cutout = LayerBuilder::new();
+        let mut transparent = LayerBuilder::new();
 
-            if self.lod_step > 1 {
-                let res = mesh_macro_chunk_lod(
-                    &self.regions[self.region_idx],
-                    mx,
-                    my,
-                    mz,
-                    self.lod_step,
-                    &mut self.apron34,
-                    &mut self.mask,
-                    self.mesher_config.ambient_occlusion,
-                    self.mesher_config.ao_intensity,
-                );
-                match res {
-                    Ok(Some(chunk)) => return Some(Ok(chunk)),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
+        for sy in 0..2 {
+            for sz in 0..2 {
+                for sx in 0..2 {
+                    let bx = base_x + sx * 16;
+                    let by = base_y + sy * 16;
+                    let bz = base_z + sz * 16;
+                    let rmax = job.region_max;
+                    if bx > rmax.0 || by > rmax.1 || bz > rmax.2 {
+                        continue;
+                    }
+                    if can_skip_subchunk_16(job, bx, by, bz) {
+                        continue;
+                    }
 
-            // Full 1:1 detail: one 32³ macro-chunk composed of 2×2×2 16³ sub-chunks.
-            let rmin = self.regions[self.region_idx].region_min;
-            let base_x = rmin.0 + (mx as i32) * 32;
-            let base_y = rmin.1 + (my as i32) * 32;
-            let base_z = rmin.2 + (mz as i32) * 32;
-            let chunk_origin = [
-                base_x as f32 - 0.5,
-                base_y as f32 - 0.5,
-                base_z as f32 - 0.5,
-            ];
-            let pos_scale = 1.0 / 512.0;
-            let inv_scale = 512.0;
+                    fill_apron_18(
+                        job.region,
+                        bx,
+                        by,
+                        bz,
+                        &mut scratch.apron18,
+                    );
 
-            let mut opaque = LayerBuilder::new();
-            let mut cutout = LayerBuilder::new();
-            let mut transparent = LayerBuilder::new();
+                    // Decide whether this 16³ sub-chunk needs `schematic-mesher`
+                    // (contains any exposed Complex block, block entity, or entity).
+                    let mut has_complex = !job.special_subchunks.is_empty()
+                        && job.special_subchunks.contains(&(bx.div_euclid(16), by.div_euclid(16), bz.div_euclid(16)));
+                    let mut has_any = has_complex;
 
-            for sy in 0..2 {
-                for sz in 0..2 {
-                    for sx in 0..2 {
-                        let bx = base_x + sx * 16;
-                        let by = base_y + sy * 16;
-                        let bz = base_z + sz * 16;
-                        let rmax = self.regions[self.region_idx].region_max;
-                        if bx > rmax.0 || by > rmax.1 || bz > rmax.2 {
-                            continue;
-                        }
-                        if can_skip_subchunk_16(&self.regions[self.region_idx], bx, by, bz) {
-                            continue;
-                        }
-
-                        fill_apron_18(
-                            self.regions[self.region_idx].region,
-                            bx,
-                            by,
-                            bz,
-                            &mut self.apron18,
-                        );
-
-                        // Decide whether this 16³ sub-chunk needs `schematic-mesher`
-                        // (contains any exposed Complex block, block entity, or entity).
-                        let mut has_complex = !self.regions[self.region_idx]
-                            .special_subchunks
-                            .is_empty()
-                            && self.regions[self.region_idx]
-                                .special_subchunks
-                                .contains(&(bx.div_euclid(16), by.div_euclid(16), bz.div_euclid(16)));
-                        let mut has_any = has_complex;
-
-                        if !has_complex {
-                            let pal = &self.regions[self.region_idx].palette;
-                            'scan: for ly in 1..=16usize {
-                                for lz in 1..=16usize {
-                                    let row = (ly * 18 + lz) * 18;
-                                    for lx in 1..=16usize {
-                                        let id = self.apron18[row + lx];
-                                        if id == u32::MAX {
-                                            continue;
-                                        }
-                                        match pal[id as usize].kind {
-                                            MeshKind::Air => {}
-                                            MeshKind::FastOpaqueCube(_) => has_any = true,
-                                            MeshKind::Complex => {
-                                                // Only trigger complex path if this block is exposed!
-                                                if !is_buried_in_apron(pal, &self.apron18, lx, ly, lz) {
-                                                    has_complex = true;
-                                                    has_any = true;
-                                                    break 'scan;
-                                                }
+                    if !has_complex {
+                        let pal = &job.palette;
+                        'scan: for ly in 1..=16usize {
+                            for lz in 1..=16usize {
+                                let row = (ly * 18 + lz) * 18;
+                                for lx in 1..=16usize {
+                                    let id = scratch.apron18[row + lx];
+                                    if id == u32::MAX {
+                                        continue;
+                                    }
+                                    match pal[id as usize].kind {
+                                        MeshKind::Air => {}
+                                        MeshKind::FastOpaqueCube(_) => has_any = true,
+                                        MeshKind::Complex => {
+                                            // Only trigger complex path if this block is exposed!
+                                            if !is_buried_in_apron(pal, &scratch.apron18, lx, ly, lz) {
+                                                has_complex = true;
+                                                has_any = true;
+                                                break 'scan;
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
 
-                        if !has_any {
-                            continue;
-                        }
+                    if !has_any {
+                        continue;
+                    }
 
-                        if has_complex {
-                            // Ensure the lazy complex mesher exists before borrowing `regions`.
-                            let _ = self.ensure_complex_mesher();
-                            let mesher = self.complex_mesher.as_ref().unwrap();
-                            let job = &self.regions[self.region_idx];
-                            if let Err(e) = mesh_subchunk_16_complex(
-                                job,
-                                &self.apron18,
-                                bx,
-                                by,
-                                bz,
-                                chunk_origin,
-                                inv_scale,
-                                mesher,
-                                &mut opaque,
-                                &mut cutout,
-                                &mut transparent,
-                            ) {
-                                return Some(Err(e));
-                            }
-                        } else {
-                            let job = &self.regions[self.region_idx];
-                            if let Err(e) = mesh_subchunk_16_fast(
-                                &job.palette,
-                                &self.apron18,
-                                [sx * 16, sy * 16, sz * 16],
-                                chunk_origin,
-                                inv_scale,
-                                self.mesher_config.ambient_occlusion,
-                                self.mesher_config.ao_intensity,
-                                &mut self.mask,
-                                &mut opaque,
-                            ) {
-                                return Some(Err(e));
-                            }
-                        }
+                    if has_complex {
+                        mesh_subchunk_16_complex(
+                            job,
+                            &scratch.apron18,
+                            bx,
+                            by,
+                            bz,
+                            chunk_origin,
+                            inv_scale,
+                            self.complex_mesher(),
+                            &mut opaque,
+                            &mut cutout,
+                            &mut transparent,
+                        )?;
+                    } else {
+                        mesh_subchunk_16_fast(
+                            &job.palette,
+                            &scratch.apron18,
+                            [sx * 16, sy * 16, sz * 16],
+                            chunk_origin,
+                            inv_scale,
+                            self.mesher_config.ambient_occlusion,
+                            self.mesher_config.ao_intensity,
+                            &mut scratch.mask,
+                            &mut opaque,
+                        )?;
                     }
                 }
             }
-
-            let (op_b, op_min, op_max) = match opaque.finish() {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let (cu_b, cu_min, cu_max) = match cutout.finish() {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let (tr_b, tr_min, tr_max) = match transparent.finish() {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-
-            if op_b.is_empty() && cu_b.is_empty() && tr_b.is_empty() {
-                continue;
-            }
-
-            let mut bmin = [f32::MAX; 3];
-            let mut bmax = [f32::MIN; 3];
-            for (mn, mx) in [(op_min, op_max), (cu_min, cu_max), (tr_min, tr_max)] {
-                if mn[0] <= mx[0] {
-                    for i in 0..3 {
-                        bmin[i] = bmin[i].min(mn[i]);
-                        bmax[i] = bmax[i].max(mx[i]);
-                    }
-                }
-            }
-
-            return Some(Ok(CompactChunkMesh {
-                origin: chunk_origin,
-                pos_scale,
-                bounds_min: bmin,
-                bounds_max: bmax,
-                opaque: op_b,
-                cutout: cu_b,
-                transparent: tr_b,
-            }));
         }
+
+        let (op_b, op_min, op_max) = opaque.finish()?;
+        let (cu_b, cu_min, cu_max) = cutout.finish()?;
+        let (tr_b, tr_min, tr_max) = transparent.finish()?;
+
+        if op_b.is_empty() && cu_b.is_empty() && tr_b.is_empty() {
+            return Ok(None);
+        }
+
+        let mut bmin = [f32::MAX; 3];
+        let mut bmax = [f32::MIN; 3];
+        for (mn, mx) in [(op_min, op_max), (cu_min, cu_max), (tr_min, tr_max)] {
+            if mn[0] <= mx[0] {
+                for i in 0..3 {
+                    bmin[i] = bmin[i].min(mn[i]);
+                    bmax[i] = bmax[i].max(mx[i]);
+                }
+            }
+        }
+
+        Ok(Some(CompactChunkMesh {
+            origin: chunk_origin,
+            pos_scale,
+            bounds_min: bmin,
+            bounds_max: bmax,
+            opaque: op_b,
+            cutout: cu_b,
+            transparent: tr_b,
+        }))
+    }
+}
+
+impl Iterator for CompactChunkStream<'_> {
+    type Item = Result<CompactChunkMesh>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.ready.is_empty() {
+            if !self.refill() {
+                return None;
+            }
+        }
+        self.ready.pop_front()
     }
 }
 
@@ -2055,7 +2099,7 @@ pub fn stream_compact_chunks<'a>(
     let mut tiles = TileTable::new();
     let mut regions = Vec::new();
 
-    for region in std::iter::once(&schematic.default_region).chain(schematic.other_regions.values()) {
+    for region in schematic.regions_by_name() {
         if region.is_empty() && region.entities.is_empty() {
             continue;
         }
@@ -2118,222 +2162,263 @@ pub fn stream_compact_chunks<'a>(
         atlas: Some(atlas),
         atlas_stub,
         tile_rects: tiles.rects,
-        complex_mesher: None,
+        complex_mesher: OnceLock::new(),
         lod_step,
         regions,
         region_idx: 0,
         macro_cursor: 0,
-        apron18: vec![u32::MAX; 18 * 18 * 18],
-        apron34: vec![u32::MAX; 34 * 34 * 34],
-        mask: vec![None; 32 * 32],
+        ready: VecDeque::new(),
+        scratch: Vec::new(),
     })
 }
 
-/// Fast exposed-only block collector for legacy `mesh_chunks` / `mesh_chunks_parallel`:
-/// skips uniform air and uniform buried interior 16³ chunks in O(1), and skips
-/// buried interior blocks inside surface chunks using direct storage neighbor lookups.
-pub(super) fn collect_exposed_blocks_by_chunk(
-    region: &Region,
-    pack: &ResourcePack,
-    chunks: &mut HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>>,
+/// Exposed-only block collector for `mesh_chunks` / `mesh_chunks_parallel` /
+/// `mesh_by_chunk`: skips uniform air and uniform buried interior 16³ chunks in
+/// O(1), and skips buried interior blocks inside surface chunks using direct
+/// storage neighbor lookups. Blocks are palette indices, grouped by output chunk.
+pub(super) struct ExposedBlocks {
     chunk_size: i32,
-    cull_occluded: bool,
-) {
-    if region.is_empty() && region.entities.is_empty() {
-        return;
-    }
-    let state_resolver = StateResolver::new(pack);
-    let model_resolver = ModelResolver::new(pack);
+    palette: Vec<InputBlock>,
+    chunks: Vec<(ChunkCoord, Vec<MeshBlock>)>,
+    chunk_ids: FxHashMap<ChunkCoord, usize>,
+    /// Entities, added at the end where no block took their cell.
+    entities: Vec<MeshBlock>,
+}
 
-    let mut cull_table = Vec::with_capacity(region.palette.len());
-    let mut is_air_table = Vec::with_capacity(region.palette.len());
-    let mut input_palette = Vec::with_capacity(region.palette.len());
-    for state in &region.palette {
-        let input = block_state_to_input_block(state);
-        if is_air_name(&state.name) {
-            is_air_table.push(true);
-            cull_table.push(CULL_EMPTY);
-            input_palette.push(input);
-            continue;
+type ChunkCoord = (i32, i32, i32);
+
+impl ExposedBlocks {
+    pub fn new(chunk_size: i32) -> Self {
+        Self {
+            chunk_size: chunk_size.max(1),
+            palette: Vec::new(),
+            chunks: Vec::new(),
+            chunk_ids: FxHashMap::default(),
+            entities: Vec::new(),
         }
-        is_air_table.push(false);
-        let tg = transparent_group_id(&state.name);
-        let cull = if tg != 0 {
-            tg
-        } else if FluidState::from_block(&input).is_some() {
-            CULL_EMPTY
-        } else if let Ok(variants) = state_resolver.resolve(&input) {
-            if !variants.is_empty()
-                && variants.iter().all(|v| {
-                    model_resolver
-                        .resolve(&v.model_location())
-                        .is_ok_and(|m| is_full_cube_model(&m))
-                })
-            {
-                CULL_OPAQUE
+    }
+
+    /// Index into `chunks` of the output chunk holding `pos`.
+    fn chunk_of(&mut self, pos: MesherBlockPosition) -> usize {
+        let coord = (
+            pos.x.div_euclid(self.chunk_size),
+            pos.y.div_euclid(self.chunk_size),
+            pos.z.div_euclid(self.chunk_size),
+        );
+        *self.chunk_ids.entry(coord).or_insert_with(|| {
+            self.chunks.push((coord, Vec::new()));
+            self.chunks.len() - 1
+        })
+    }
+
+    /// The palette and the non-empty chunks sorted by coordinate, each with its
+    /// blocks sorted by position.
+    pub fn finish(mut self) -> (Vec<InputBlock>, Vec<(ChunkCoord, Vec<MeshBlock>)>) {
+        for (_, blocks) in &mut self.chunks {
+            super::sort_blocks(blocks);
+        }
+        for (pos, index) in std::mem::take(&mut self.entities) {
+            let chunk = self.chunk_of(pos);
+            let blocks = &mut self.chunks[chunk].1;
+            let key = |p: &MesherBlockPosition| (p.x, p.y, p.z);
+            if let Err(at) = blocks.binary_search_by_key(&key(&pos), |(p, _)| key(p)) {
+                blocks.insert(at, (pos, index));
+            }
+        }
+        self.chunks.sort_unstable_by_key(|(coord, _)| *coord);
+        (self.palette, self.chunks)
+    }
+
+    pub fn add_region(&mut self, region: &Region, pack: &ResourcePack, cull_occluded: bool) {
+        if region.is_empty() && region.entities.is_empty() {
+            return;
+        }
+        let state_resolver = StateResolver::new(pack);
+        let model_resolver = ModelResolver::new(pack);
+
+        let mut cull_table = Vec::with_capacity(region.palette.len());
+        let mut is_air_table = Vec::with_capacity(region.palette.len());
+        let palette_base = self.palette.len() as u32;
+        for state in &region.palette {
+            let input = block_state_to_input_block(state);
+            if is_air_name(&state.name) {
+                is_air_table.push(true);
+                cull_table.push(CULL_EMPTY);
+                self.palette.push(input);
+                continue;
+            }
+            is_air_table.push(false);
+            let tg = transparent_group_id(&state.name);
+            let cull = if tg != 0 {
+                tg
+            } else if FluidState::from_block(&input).is_some() {
+                CULL_EMPTY
+            } else if let Ok(variants) = state_resolver.resolve(&input) {
+                if !variants.is_empty()
+                    && variants.iter().all(|v| {
+                        model_resolver
+                            .resolve(&v.model_location())
+                            .is_ok_and(|m| is_full_cube_model(&m))
+                    })
+                {
+                    CULL_OPAQUE
+                } else {
+                    CULL_EMPTY
+                }
             } else {
                 CULL_EMPTY
-            }
+            };
+            cull_table.push(cull);
+            self.palette.push(input);
+        }
+
+        let bbox = region.get_bounding_box();
+        let storage = region.storage();
+        let mut apron = vec![u32::MAX; 18 * 18 * 18];
+
+        let (origin, dims) = if let Some((o, d)) = storage.chunked_grid_info() {
+            (o, d)
         } else {
-            CULL_EMPTY
-        };
-        cull_table.push(cull);
-        input_palette.push(input);
-    }
-
-    let bbox = region.get_bounding_box();
-    let storage = region.storage();
-    let mut apron = vec![u32::MAX; 18 * 18 * 18];
-
-    let (origin, dims) = if let Some((o, d)) = storage.chunked_grid_info() {
-        (o, d)
-    } else {
-        let (w, h, l) = bbox.get_dimensions();
-        (
-            bbox.min,
+            let (w, h, l) = bbox.get_dimensions();
             (
-                ((w as usize) + 15) / 16,
-                ((h as usize) + 15) / 16,
-                ((l as usize) + 15) / 16,
-            ),
-        )
-    };
+                bbox.min,
+                (
+                    ((w as usize) + 15) / 16,
+                    ((h as usize) + 15) / 16,
+                    ((l as usize) + 15) / 16,
+                ),
+            )
+        };
 
-    let chunk_cull = |cx: isize, cy: isize, cz: isize| -> Option<u8> {
-        if cx < 0
-            || cy < 0
-            || cz < 0
-            || cx as usize >= dims.0
-            || cy as usize >= dims.1
-            || cz as usize >= dims.2
-        {
-            return Some(CULL_EMPTY);
-        }
-        let bx = origin.0 + (cx as i32) * 16;
-        let by = origin.1 + (cy as i32) * 16;
-        let bz = origin.2 + (cz as i32) * 16;
-        match storage.chunk_ref(cx as usize, cy as usize, cz as usize)? {
-            ChunkRef::Uniform(u) => {
-                let c = cull_table.get(u as usize).copied().unwrap_or(CULL_EMPTY);
-                if c == CULL_EMPTY {
-                    Some(CULL_EMPTY)
-                } else if bx >= bbox.min.0
-                    && bx + 15 <= bbox.max.0
-                    && by >= bbox.min.1
-                    && by + 15 <= bbox.max.1
-                    && bz >= bbox.min.2
-                    && bz + 15 <= bbox.max.2
-                {
-                    Some(c)
-                } else {
-                    None
-                }
+        let chunk_cull = |cx: isize, cy: isize, cz: isize| -> Option<u8> {
+            if cx < 0
+                || cy < 0
+                || cz < 0
+                || cx as usize >= dims.0
+                || cy as usize >= dims.1
+                || cz as usize >= dims.2
+            {
+                return Some(CULL_EMPTY);
             }
-            ChunkRef::NonUniform => None,
-        }
-    };
-
-    for cy in 0..dims.1 {
-        for cz in 0..dims.2 {
-            for cx in 0..dims.0 {
-                if let Some(mc) = chunk_cull(cx as isize, cy as isize, cz as isize) {
-                    if mc == CULL_EMPTY {
-                        continue;
+            let bx = origin.0 + (cx as i32) * 16;
+            let by = origin.1 + (cy as i32) * 16;
+            let bz = origin.2 + (cz as i32) * 16;
+            match storage.chunk_ref(cx as usize, cy as usize, cz as usize)? {
+                ChunkRef::Uniform(u) => {
+                    let c = cull_table.get(u as usize).copied().unwrap_or(CULL_EMPTY);
+                    if c == CULL_EMPTY {
+                        Some(CULL_EMPTY)
+                    } else if bx >= bbox.min.0
+                        && bx + 15 <= bbox.max.0
+                        && by >= bbox.min.1
+                        && by + 15 <= bbox.max.1
+                        && bz >= bbox.min.2
+                        && bz + 15 <= bbox.max.2
+                    {
+                        Some(c)
+                    } else {
+                        None
                     }
-                    // Only skip uniform opaque chunks deep inside solid opaque volumes;
-                    // uniform transparent chunks may border exposed transparent blocks
-                    // that need their neighbor present to cull inner faces.
-                    if cull_occluded && mc == CULL_OPAQUE {
-                        let (ix, iy, iz) = (cx as isize, cy as isize, cz as isize);
-                        if chunk_cull(ix + 1, iy, iz) == Some(CULL_OPAQUE)
-                            && chunk_cull(ix - 1, iy, iz) == Some(CULL_OPAQUE)
-                            && chunk_cull(ix, iy + 1, iz) == Some(CULL_OPAQUE)
-                            && chunk_cull(ix, iy - 1, iz) == Some(CULL_OPAQUE)
-                            && chunk_cull(ix, iy, iz + 1) == Some(CULL_OPAQUE)
-                            && chunk_cull(ix, iy, iz - 1) == Some(CULL_OPAQUE)
-                        {
+                }
+                ChunkRef::NonUniform => None,
+            }
+        };
+
+        for cy in 0..dims.1 {
+            for cz in 0..dims.2 {
+                for cx in 0..dims.0 {
+                    if let Some(mc) = chunk_cull(cx as isize, cy as isize, cz as isize) {
+                        if mc == CULL_EMPTY {
                             continue;
                         }
-                    }
-                }
-                let bx = origin.0 + (cx as i32) * 16;
-                let by = origin.1 + (cy as i32) * 16;
-                let bz = origin.2 + (cz as i32) * 16;
-                fill_apron_18(region, bx, by, bz, &mut apron);
-                for ly in 1..=16usize {
-                    let wy = by - 1 + ly as i32;
-                    for lz in 1..=16usize {
-                        let wz = bz - 1 + lz as i32;
-                        let row = (ly * 18 + lz) * 18;
-                        for lx in 1..=16usize {
-                            let id = apron[row + lx];
-                            if id == u32::MAX || is_air_table[id as usize] {
+                        // Only skip uniform opaque chunks deep inside solid opaque volumes;
+                        // uniform transparent chunks may border exposed transparent blocks
+                        // that need their neighbor present to cull inner faces.
+                        if cull_occluded && mc == CULL_OPAQUE {
+                            let (ix, iy, iz) = (cx as isize, cy as isize, cz as isize);
+                            if chunk_cull(ix + 1, iy, iz) == Some(CULL_OPAQUE)
+                                && chunk_cull(ix - 1, iy, iz) == Some(CULL_OPAQUE)
+                                && chunk_cull(ix, iy + 1, iz) == Some(CULL_OPAQUE)
+                                && chunk_cull(ix, iy - 1, iz) == Some(CULL_OPAQUE)
+                                && chunk_cull(ix, iy, iz + 1) == Some(CULL_OPAQUE)
+                                && chunk_cull(ix, iy, iz - 1) == Some(CULL_OPAQUE)
+                            {
                                 continue;
                             }
-                            let c = cull_table[id as usize];
-                            // Only drop fully opaque interior blocks surrounded by 6 opaque
-                            // blocks; keep transparent blocks so neighbors cull inner faces.
-                            if cull_occluded && c == CULL_OPAQUE {
-                                let nc = |v: u32| {
-                                    if v == u32::MAX {
-                                        CULL_EMPTY
-                                    } else {
-                                        cull_table[v as usize]
-                                    }
-                                };
-                                if nc(apron[row + lx + 1]) == CULL_OPAQUE
-                                    && nc(apron[row + lx - 1]) == CULL_OPAQUE
-                                    && nc(apron[row + 18 + lx]) == CULL_OPAQUE
-                                    && nc(apron[row - 18 + lx]) == CULL_OPAQUE
-                                    && nc(apron[row + 18 * 18 + lx]) == CULL_OPAQUE
-                                    && nc(apron[row - 18 * 18 + lx]) == CULL_OPAQUE
-                                {
+                        }
+                    }
+                    let bx = origin.0 + (cx as i32) * 16;
+                    let by = origin.1 + (cy as i32) * 16;
+                    let bz = origin.2 + (cz as i32) * 16;
+                    fill_apron_18(region, bx, by, bz, &mut apron);
+                    for ly in 1..=16usize {
+                        let wy = by - 1 + ly as i32;
+                        for lz in 1..=16usize {
+                            let wz = bz - 1 + lz as i32;
+                            let row = (ly * 18 + lz) * 18;
+                            let mut current: Option<(i32, usize)> = None;
+                            for lx in 1..=16usize {
+                                let id = apron[row + lx];
+                                if id == u32::MAX || is_air_table[id as usize] {
                                     continue;
                                 }
+                                let c = cull_table[id as usize];
+                                // Only drop fully opaque interior blocks surrounded by 6 opaque
+                                // blocks; keep transparent blocks so neighbors cull inner faces.
+                                if cull_occluded && c == CULL_OPAQUE {
+                                    let nc = |v: u32| {
+                                        if v == u32::MAX {
+                                            CULL_EMPTY
+                                        } else {
+                                            cull_table[v as usize]
+                                        }
+                                    };
+                                    if nc(apron[row + lx + 1]) == CULL_OPAQUE
+                                        && nc(apron[row + lx - 1]) == CULL_OPAQUE
+                                        && nc(apron[row + 18 + lx]) == CULL_OPAQUE
+                                        && nc(apron[row - 18 + lx]) == CULL_OPAQUE
+                                        && nc(apron[row + 18 * 18 + lx]) == CULL_OPAQUE
+                                        && nc(apron[row - 18 * 18 + lx]) == CULL_OPAQUE
+                                    {
+                                        continue;
+                                    }
+                                }
+                                let wx = bx - 1 + lx as i32;
+                                // Runs along X stay in one output chunk for
+                                // `chunk_size` cells: look the chunk up once per run.
+                                let run = wx.div_euclid(self.chunk_size);
+                                let chunk = match current {
+                                    Some((r, chunk)) if r == run => chunk,
+                                    _ => {
+                                        let pos = MesherBlockPosition::new(wx, wy, wz);
+                                        let chunk = self.chunk_of(pos);
+                                        current = Some((run, chunk));
+                                        chunk
+                                    }
+                                };
+                                self.chunks[chunk]
+                                    .1
+                                    .push((MesherBlockPosition::new(wx, wy, wz), palette_base + id));
                             }
-                            let wx = bx - 1 + lx as i32;
-                            let cc = (
-                                wx.div_euclid(chunk_size),
-                                wy.div_euclid(chunk_size),
-                                wz.div_euclid(chunk_size),
-                            );
-                            chunks
-                                .entry(cc)
-                                .or_default()
-                                .insert(MesherBlockPosition::new(wx, wy, wz), input_palette[id as usize].clone());
                         }
                     }
                 }
             }
         }
-    }
 
-    // Player heads with a profile replace their plain block-state input.
-    for ((x, y, z), input) in player_heads::player_head_inputs(region) {
-        let chunk = (
-            x.div_euclid(chunk_size),
-            y.div_euclid(chunk_size),
-            z.div_euclid(chunk_size),
-        );
-        chunks
-            .entry(chunk)
-            .or_default()
-            .insert(MesherBlockPosition::new(x, y, z), input);
-    }
+        // Player heads with a profile replace their plain block-state input.
+        for ((x, y, z), input) in player_heads::player_head_inputs(region) {
+            let pos = MesherBlockPosition::new(x, y, z);
+            let chunk = self.chunk_of(pos);
+            self.chunks[chunk].1.push((pos, self.palette.len() as u32));
+            self.palette.push(input);
+        }
 
-    // Entities
-    for entity in &region.entities {
-        let input_block = entity_to_input_block(entity);
-        let x = entity.position.0.floor() as i32;
-        let y = entity.position.1.floor() as i32;
-        let z = entity.position.2.floor() as i32;
-        let pos = MesherBlockPosition::new(x, y, z);
-        let chunk = (
-            x.div_euclid(chunk_size),
-            y.div_euclid(chunk_size),
-            z.div_euclid(chunk_size),
-        );
-        chunks.entry(chunk).or_default().entry(pos).or_insert(input_block);
+        for entity in &region.entities {
+            self.entities
+                .push((super::entity_block_position(entity), self.palette.len() as u32));
+            self.palette.push(entity_to_input_block(entity));
+        }
     }
 }
 

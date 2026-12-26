@@ -23,8 +23,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use super::{bbox_of, best_phase, build_grid, grid_origin, lattice_slabs, proj, region_set};
-use super::{Grid, Structure, Vec3};
+use super::{bbox_of, proj, region_set};
+use super::{Grid, Lattice, Structure, Vec3};
 use crate::simulation::graph::{RedstoneGraph, RedstoneNode, RedstoneNodeKind};
 use crate::simulation::MchprsWorld;
 use crate::UniversalSchematic;
@@ -239,42 +239,24 @@ fn node_origin(nodes: &[&RedstoneNode]) -> Vec3 {
 
 /// Bounding box of one representative unit cell for `v` (the first cell of the
 /// longest identical run), in world coordinates.
-fn cell_bbox(grid: &Grid, v: Vec3) -> (Vec3, Vec3) {
-    let o = grid_origin(grid);
-    let (phase, ks, run_start, _) = best_phase(grid, v, o);
-    let byk = lattice_slabs(grid, v, o, phase);
-    if let Some(cell) = byk.get(&ks[run_start]) {
-        let k = ks[run_start] as i32;
-        let mut mn = [i32::MAX; 3];
-        let mut mx = [i32::MIN; 3];
-        for loc in cell.keys() {
-            let p = [loc[0] + k * v[0], loc[1] + k * v[1], loc[2] + k * v[2]];
-            for i in 0..3 {
-                mn[i] = mn[i].min(p[i]);
-                mx[i] = mx[i].max(p[i]);
-            }
-        }
-        if mn[0] != i32::MAX {
-            return (mn, mx);
-        }
-    }
-    (o, o)
+fn cell_bbox(grid: &Grid, v: Vec3) -> Option<(Vec3, Vec3)> {
+    let lattice = Lattice::best(grid, v)?;
+    Some(bbox_of(grid, |i| {
+        lattice.slab_of(grid.positions[i]) == lattice.run_start
+    }))
 }
 
 /// Build a [`Structure`] for a graph-detected period vector, using the voxel
 /// grid for coverage/region.
 fn structure_for(s: &UniversalSchematic, period: Vec3) -> Option<Structure> {
-    let grid = build_grid(s);
-    if grid.is_empty() {
-        return None;
-    }
+    let grid = Grid::new(s);
     let region = region_set(&grid, period);
-    if region.is_empty() {
+    if region.len == 0 {
         return None;
     }
-    let coverage = region.len() as f32 / grid.len().max(1) as f32;
-    let (rmn, rmx) = bbox_of(&region);
-    let (cmn, cmx) = cell_bbox(&grid, period);
+    let coverage = region.len as f32 / grid.len() as f32;
+    let (rmn, rmx) = bbox_of(&grid, |i| region.member[i]);
+    let (cmn, cmx) = cell_bbox(&grid, period)?;
     let diagonal = period.iter().filter(|&&c| c != 0).count() > 1;
     let dir = if diagonal {
         format!("diagonal {:?}", (period[0], period[1], period[2]))

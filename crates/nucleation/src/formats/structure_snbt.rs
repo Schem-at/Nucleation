@@ -416,18 +416,17 @@ fn import_block_entry(
     schematic.set_block(pos.0, pos.1, pos.2, &state);
 
     if let Ok(nbt) = entry.get::<_, &NbtCompound>("nbt") {
-        import_block_entity(schematic, nbt, pos, &state);
+        import_block_entity(schematic, NbtMap::from_quartz_nbt(nbt), pos, &state);
     }
     Ok(())
 }
 
 pub(super) fn import_block_entity(
     schematic: &mut UniversalSchematic,
-    nbt: &NbtCompound,
+    nbt: NbtMap,
     pos: (i32, i32, i32),
     state: &BlockState,
 ) {
-    let nbt = NbtMap::from_quartz_nbt(nbt);
     let id = nbt
         .get("id")
         .or_else(|| nbt.get("Id"))

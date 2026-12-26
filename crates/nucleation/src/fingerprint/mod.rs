@@ -6,6 +6,7 @@
 //! Submodules are declared as they are implemented (each keeps the crate
 //! compiling on its own commit).
 
+mod canonical;
 pub mod classifier;
 pub mod footprint;
 pub mod rulesets;
@@ -311,7 +312,7 @@ impl FingerprintSpec {
     }
 }
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::universal_schematic::UniversalSchematic;
 
@@ -324,26 +325,30 @@ pub struct Signature {
 }
 
 pub fn signature(schem: &UniversalSchematic, spec: &FingerprintSpec) -> Signature {
+    let cells = schem.state_cells();
+    let usage = cells.usage();
+    let tokens: Vec<Option<Token>> = cells
+        .states
+        .iter()
+        .zip(&usage)
+        .map(|(state, usage)| usage.as_ref().and_then(|_| spec.blocks.tokenize(state)))
+        .collect();
+
     let mut histogram: BTreeMap<Token, u32> = BTreeMap::new();
     let mut count = 0u32;
-    let mut mn = (i32::MAX, i32::MAX, i32::MAX);
-    let mut mx = (i32::MIN, i32::MIN, i32::MIN);
-    for (pos, block) in schem.iter_blocks() {
-        if let Some(tok) = spec.blocks.tokenize(block) {
-            *histogram.entry(tok).or_default() += 1;
-            count += 1;
-            mn = (mn.0.min(pos.x), mn.1.min(pos.y), mn.2.min(pos.z));
-            mx = (mx.0.max(pos.x), mx.1.max(pos.y), mx.2.max(pos.z));
+    for (token, usage) in tokens.iter().zip(&usage) {
+        if let (Some(token), Some(usage)) = (token, usage) {
+            *histogram.entry(token.clone()).or_default() += usage.count as u32;
+            count += usage.count as u32;
         }
     }
-    let mut dims = if count == 0 {
-        [0, 0, 0]
-    } else {
-        [
+    let mut dims = match canonical::merge_bounds(&usage, |state| tokens[state].is_some()) {
+        None => [0, 0, 0],
+        Some((mn, mx)) => [
             (mx.0 - mn.0 + 1) as u32,
             (mx.1 - mn.1 + 1) as u32,
             (mx.2 - mn.2 + 1) as u32,
-        ]
+        ],
     };
     dims.sort_unstable();
     Signature {
@@ -406,251 +411,10 @@ impl Signature {
     }
 }
 
+/// The exact canonical fingerprint of `schem` under `spec`: equal for builds
+/// that differ only by translation and the spec's symmetries.
 pub fn fingerprint(schem: &UniversalSchematic, spec: &FingerprintSpec) -> Fingerprint {
-    let elements = spec.symmetry.elements();
-    // The exact preset (and any single-orbit spec) is the memory-critical path:
-    // dense fills materialize one cell per block. Take a lean route that never
-    // clones a per-cell token string, never builds an intermediate `cell_list`,
-    // and streams the canonical bytes straight into the hasher instead of
-    // collecting a multi-hundred-MB `Vec<u8>`. Byte-for-byte identical to the
-    // general path below when there is only one group element (see the
-    // exact-fingerprint golden tests).
-    if elements.len() == 1 {
-        return fingerprint_single_orbit(schem, spec, &elements[0]);
-    }
-
-    // Resolve the palette once — builds repeat blockstates heavily, so each
-    // orbit element only tokenizes the distinct entries, not every cell.
-    let mut palette: Vec<&BlockState> = Vec::new();
-    let mut index: HashMap<&BlockState, usize> = HashMap::new();
-    let mut cell_list: Vec<((i32, i32, i32), usize)> = Vec::new();
-    for (pos, block) in schem.iter_blocks() {
-        let id = *index.entry(block).or_insert_with(|| {
-            palette.push(block);
-            palette.len() - 1
-        });
-        cell_list.push(((pos.x, pos.y, pos.z), id));
-    }
-
-    // Block-entity NBT tokens per occupied cell, computed once (they are
-    // rotation-invariant). Serializations are memoized by NBT identity so
-    // entities sharing one NBT payload hash once.
-    let mut nbt_memo: HashMap<*const NbtMap, Option<Token>> = HashMap::new();
-    let mut nbt_by_pos: HashMap<(i32, i32, i32), Token> = HashMap::new();
-    // Rotation-tolerant specs must not hash facing/rotation fields (see
-    // `is_directional_key`).
-    let ignore_directional = spec.symmetry != Symmetry::None;
-    if spec.block_entities {
-        for (pos, _) in &cell_list {
-            if let Some(be) = schem.get_block_entity(crate::block_position::BlockPosition {
-                x: pos.0,
-                y: pos.1,
-                z: pos.2,
-            }) {
-                let key = std::sync::Arc::as_ptr(&be.nbt);
-                let tok = nbt_memo
-                    .entry(key)
-                    .or_insert_with(|| stable_nbt_token(&be.nbt, ignore_directional))
-                    .clone();
-                if let Some(t) = tok {
-                    nbt_by_pos.insert(*pos, t);
-                }
-            }
-        }
-    }
-
-    let mut best: Option<Vec<u8>> = None;
-    for g in spec.symmetry.elements() {
-        let toks: Vec<Option<Token>> = palette
-            .iter()
-            .map(|b| spec.blocks.tokenize(&g.apply_block(b)))
-            .collect();
-        let mut cells: Vec<((i32, i32, i32), Token)> = Vec::with_capacity(cell_list.len());
-        for (pos, id) in &cell_list {
-            if let Some(tok) = &toks[*id] {
-                let tok = match nbt_by_pos.get(pos) {
-                    Some(nbt) => token_with_nbt(tok, nbt),
-                    None => tok.clone(),
-                };
-                cells.push((g.apply_pos(*pos), tok));
-            }
-        }
-        if cells.is_empty() {
-            continue;
-        }
-        let mn = cells
-            .iter()
-            .fold((i32::MAX, i32::MAX, i32::MAX), |m, (p, _)| {
-                (m.0.min(p.0), m.1.min(p.1), m.2.min(p.2))
-            });
-        for (p, _) in cells.iter_mut() {
-            *p = (p.0 - mn.0, p.1 - mn.1, p.2 - mn.2);
-        }
-        cells.sort();
-        let ser = serialize_cells(&cells);
-        best = Some(match best {
-            Some(cur) if cur <= ser => cur,
-            _ => ser,
-        });
-    }
-    let bytes = best.unwrap_or_default();
-    let hash = blake3::hash(&bytes);
-    let mut buf = [0u8; 16];
-    buf.copy_from_slice(&hash.as_bytes()[..16]);
-    Fingerprint(u128::from_le_bytes(buf))
-}
-
-fn serialize_cells(cells: &[((i32, i32, i32), Token)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(cells.len() * 16);
-    out.extend_from_slice(&(cells.len() as u32).to_le_bytes());
-    for ((x, y, z), tok) in cells {
-        out.extend_from_slice(&x.to_le_bytes());
-        out.extend_from_slice(&y.to_le_bytes());
-        out.extend_from_slice(&z.to_le_bytes());
-        out.extend_from_slice(&(tok.len() as u32).to_le_bytes());
-        out.extend_from_slice(tok.as_bytes());
-    }
-    out
-}
-
-/// Memory-lean fingerprint for a spec with a single group element (the `exact`
-/// preset and any `Symmetry::None` spec).
-///
-/// The general [`fingerprint`] path stores one `((i32,i32,i32), Token)` per
-/// occupied cell — the owned token string per cell dominates peak RAM on dense
-/// fills — and then materializes the whole canonical byte stream into a `Vec`.
-/// With one orbit element there is nothing to minimize across, so we can:
-///   * keep only a compact `(x,y,z, palette_id, nbt_id)` record per cell (no
-///     per-cell token string, no `cell_list`), and
-///   * stream the canonical bytes straight into the hasher.
-///
-/// The emitted bytes are identical to `serialize_cells` over the equivalent
-/// `((i32,i32,i32), Token)` vector, so the resulting fingerprint is
-/// byte-for-byte identical to the general path (asserted by the exact goldens).
-fn fingerprint_single_orbit(
-    schem: &UniversalSchematic,
-    spec: &FingerprintSpec,
-    g: &crate::fingerprint::symmetry::RigidOp,
-) -> Fingerprint {
-    // Compact cell: (x, y, z, palette id, nbt-token id). `NO_NBT` marks a cell
-    // with no block-entity token, matching the general path's `tok.clone()`.
-    const NO_NBT: u32 = u32::MAX;
-
-    let ignore_directional = spec.symmetry != Symmetry::None;
-
-    let mut index: HashMap<&BlockState, u32> = HashMap::new();
-    // Token per palette entry under `g` (`None` = air / ignored, cell dropped).
-    let mut toks: Vec<Option<Token>> = Vec::new();
-
-    // Block-entity NBT tokens are rotation-invariant; serializations are
-    // memoized by NBT identity so entities sharing one NBT payload hash once.
-    let mut nbt_memo: HashMap<*const NbtMap, Option<Token>> = HashMap::new();
-    let mut nbt_tokens: Vec<Token> = Vec::new();
-
-    let mut cells: Vec<(i32, i32, i32, u32, u32)> = Vec::new();
-    for (pos, block) in schem.iter_blocks() {
-        let id = *index.entry(block).or_insert_with(|| {
-            toks.push(spec.blocks.tokenize(&g.apply_block(block)));
-            (toks.len() - 1) as u32
-        });
-        if toks[id as usize].is_none() {
-            continue;
-        }
-        let nbt_id = if spec.block_entities {
-            match schem.get_block_entity(crate::block_position::BlockPosition {
-                x: pos.x,
-                y: pos.y,
-                z: pos.z,
-            }) {
-                Some(be) => {
-                    let key = std::sync::Arc::as_ptr(&be.nbt);
-                    let tok = nbt_memo
-                        .entry(key)
-                        .or_insert_with(|| stable_nbt_token(&be.nbt, ignore_directional))
-                        .clone();
-                    match tok {
-                        Some(t) => {
-                            nbt_tokens.push(t);
-                            (nbt_tokens.len() - 1) as u32
-                        }
-                        None => NO_NBT,
-                    }
-                }
-                None => NO_NBT,
-            }
-        } else {
-            NO_NBT
-        };
-        let (x, y, z) = g.apply_pos((pos.x, pos.y, pos.z));
-        cells.push((x, y, z, id, nbt_id));
-    }
-
-    // Empty build: matches the general path's `best.unwrap_or_default()` (an
-    // empty byte string) hashed by blake3.
-    let hash = if cells.is_empty() {
-        blake3::hash(&[])
-    } else {
-        let mn = cells.iter().fold((i32::MAX, i32::MAX, i32::MAX), |m, c| {
-            (m.0.min(c.0), m.1.min(c.1), m.2.min(c.2))
-        });
-        for c in cells.iter_mut() {
-            c.0 -= mn.0;
-            c.1 -= mn.1;
-            c.2 -= mn.2;
-        }
-
-        // Same canonical order as the general path, which sorts
-        // `((x,y,z), Token)`. Positions are unique for a single region, so the
-        // token tie-break only matters when regions overlap; reconstruct the
-        // full token (base + NBT) on ties so the ordering is identical.
-        let reconstruct = |pid: u32, nbt_id: u32| -> Token {
-            let base = toks[pid as usize].as_ref().unwrap();
-            if nbt_id == NO_NBT {
-                base.clone()
-            } else {
-                token_with_nbt(base, &nbt_tokens[nbt_id as usize])
-            }
-        };
-        cells.sort_by(|a, b| {
-            (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| {
-                reconstruct(a.3, a.4)
-                    .as_str()
-                    .cmp(reconstruct(b.3, b.4).as_str())
-            })
-        });
-
-        // Stream the same bytes `serialize_cells` would produce, flushing a
-        // bounded buffer into the hasher instead of holding the whole stream.
-        let mut hasher = blake3::Hasher::new();
-        let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
-        buf.extend_from_slice(&(cells.len() as u32).to_le_bytes());
-        for &(x, y, z, pid, nbt_id) in &cells {
-            buf.extend_from_slice(&x.to_le_bytes());
-            buf.extend_from_slice(&y.to_le_bytes());
-            buf.extend_from_slice(&z.to_le_bytes());
-            let base = toks[pid as usize].as_ref().unwrap();
-            if nbt_id == NO_NBT {
-                buf.extend_from_slice(&(base.len() as u32).to_le_bytes());
-                buf.extend_from_slice(base.as_bytes());
-            } else {
-                let full = token_with_nbt(base, &nbt_tokens[nbt_id as usize]);
-                buf.extend_from_slice(&(full.len() as u32).to_le_bytes());
-                buf.extend_from_slice(full.as_bytes());
-            }
-            if buf.len() >= 1 << 16 {
-                hasher.update(&buf);
-                buf.clear();
-            }
-        }
-        if !buf.is_empty() {
-            hasher.update(&buf);
-        }
-        hasher.finalize()
-    };
-
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&hash.as_bytes()[..16]);
-    Fingerprint(u128::from_le_bytes(out))
+    canonical::fingerprint(schem, spec)
 }
 
 #[cfg(test)]

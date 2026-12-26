@@ -64,6 +64,13 @@ impl ExtendedColorData {
         }
     }
 
+    /// Just the `oklab` of [`Self::from_rgb`], skipping the other (costly)
+    /// color spaces. For per-voxel palette matching.
+    #[inline]
+    pub(crate) fn oklab_from_rgb(r: u8, g: u8, b: u8) -> [f32; 3] {
+        rgb_to_oklab_simple([r, g, b])
+    }
+
     /// Get hex string representation
     pub fn hex_string(&self) -> String {
         format!("#{:06X}", self.hex)

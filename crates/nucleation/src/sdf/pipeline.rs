@@ -333,6 +333,10 @@ impl CompiledPipeline {
             }
 
             for cy in cy0..=cy1 {
+                let slab_y0 = grid_origin.1 + cy * CHUNK_SIZE;
+                let slab_graph =
+                    self.specialized_to([x0, slab_y0, z0], [x1, slab_y0 + CHUNK_SIZE - 1, z1]);
+                let graph = slab_graph.as_ref().unwrap_or(&self.graph);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if xz_coords.len() >= PARALLEL_CHUNK_THRESHOLD {
@@ -340,6 +344,7 @@ impl CompiledPipeline {
                             .par_iter()
                             .map(|&(cx, cz)| {
                                 self.eval_chunk_16(
+                                    graph,
                                     grid_origin,
                                     cx,
                                     cy,
@@ -371,7 +376,7 @@ impl CompiledPipeline {
                     } else {
                         for &(cx, cz) in &xz_coords {
                             let chunk_out =
-                                self.eval_chunk_16(grid_origin, cx, cy, cz, bounds, None);
+                                self.eval_chunk_16(graph, grid_origin, cx, cy, cz, bounds, None);
                             self.flush_chunk_output(
                                 region,
                                 chunked_info.is_some(),
@@ -394,7 +399,7 @@ impl CompiledPipeline {
                 #[cfg(target_arch = "wasm32")]
                 {
                     for &(cx, cz) in &xz_coords {
-                        let chunk_out = self.eval_chunk_16(grid_origin, cx, cy, cz, bounds, None);
+                        let chunk_out = self.eval_chunk_16(graph, grid_origin, cx, cy, cz, bounds, None);
                         self.flush_chunk_output(
                             region,
                             chunked_info.is_some(),
@@ -527,8 +532,10 @@ impl CompiledPipeline {
         let chunks: Vec<(i32, ChunkOutput)> = if self.registry.needs_depth {
             self.eval_depth_column_16(grid_origin, 0, 0, cy0, cy1, bounds)
         } else {
+            let column_graph = self.specialized_to(bounds.min, bounds.max);
+            let graph = column_graph.as_ref().unwrap_or(&self.graph);
             (cy0..=cy1)
-                .map(|cy| (cy, self.eval_chunk_16(grid_origin, 0, cy, 0, bounds, None)))
+                .map(|cy| (cy, self.eval_chunk_16(graph, grid_origin, 0, cy, 0, bounds, None)))
                 .collect()
         };
 
@@ -817,8 +824,12 @@ impl CompiledPipeline {
 
     /// Evaluate a single `16×16×16` chunk (when `needs_depth == false`),
     /// or one `16×16×16` vertical slice of a depth column when `col_depth` is `Some`.
+    /// `graph` is [`Self::graph`] or a version of it specialized to a box around
+    /// the chunk.
+    #[allow(clippy::too_many_arguments)]
     fn eval_chunk_16(
         &self,
+        graph: &CompiledGraph,
         grid_origin: (i32, i32, i32),
         cx: i32,
         cy: i32,
@@ -840,12 +851,12 @@ impl CompiledPipeline {
             [bx0 as f32 + 0.5, by0 as f32 + 0.5, bz0 as f32 + 0.5],
             [bx1 as f32 + 0.5, by1 as f32 + 0.5, bz1 as f32 + 0.5],
         );
-        let geom_iv = self.graph.eval_interval(0, box3);
+        let geom_iv = graph.eval_interval(0, box3);
 
         let mut any_fluid = false;
         if !self.fluid_root_indices.is_empty() && !geom_iv.non_positive() {
             for &fluid_root in &self.fluid_root_indices {
-                if !self.graph.eval_interval(fluid_root, box3).strictly_positive() {
+                if !graph.eval_interval(fluid_root, box3).strictly_positive() {
                     any_fluid = true;
                     break;
                 }
@@ -899,6 +910,9 @@ impl CompiledPipeline {
         }
 
         // Case 3: Mixed (surface) chunk or interior chunk needing distance/tags/aux.
+        // Only the parts of the field that reach this chunk are evaluated.
+        let chunk_graph = graph.specialized(box3);
+        let graph = chunk_graph.as_ref().unwrap_or(graph);
         // Subdivide into up to 8×8×8 sub-bricks!
         // When tracking column depth, process the top 8-layer (sy_off = 8) BEFORE the bottom 8-layer (sy_off = 0).
         let mut cells: Option<Box<[u32; 4096]>> = None;
@@ -945,12 +959,11 @@ impl CompiledPipeline {
                             sub_z1 as f32 + 0.5,
                         ],
                     );
-                    let sub_geom_iv = self.graph.eval_interval(0, sub_box);
+                    let sub_geom_iv = graph.eval_interval(0, sub_box);
                     let mut sub_has_fluid = false;
                     if any_fluid && !sub_geom_iv.non_positive() {
                         for &fluid_root in &self.fluid_root_indices {
-                            if !self
-                                .graph
+                            if !graph
                                 .eval_interval(fluid_root, sub_box)
                                 .strictly_positive()
                             {
@@ -1046,6 +1059,8 @@ impl CompiledPipeline {
                     }
 
                     // Mixed 8³ sub-brick: evaluate along full 8-wide contiguous X rows!
+                    let brick_graph = graph.specialized(sub_box);
+                    let graph = brick_graph.as_ref().unwrap_or(graph);
                     let row_len = (sub_x1 - sub_x0 + 1) as usize;
                     let sign_only_root0 = !self.registry.needs_distance;
                     let static_len = self.block_table.blocks.len() as u32;
@@ -1067,7 +1082,7 @@ impl CompiledPipeline {
                             let row_base = (ly << 8) | (lz << 4);
 
                             if self.registry.needs_tags {
-                                self.graph.eval_row_x_tagged(
+                                graph.eval_row_x_tagged(
                                     sub_x0,
                                     row_len,
                                     fy,
@@ -1076,7 +1091,7 @@ impl CompiledPipeline {
                                     &mut row_aux,
                                 );
                             } else {
-                                self.graph.eval_row_x_f32(
+                                graph.eval_row_x_f32(
                                     sub_x0,
                                     row_len,
                                     fy,
@@ -1496,6 +1511,13 @@ impl CompiledPipeline {
         }
     }
 
+    /// The graph reduced to what matters for voxels `min..=max`, if that is less.
+    fn specialized_to(&self, min: [i32; 3], max: [i32; 3]) -> Option<CompiledGraph> {
+        let center = |v: i32| v as f32 + 0.5;
+        self.graph
+            .specialized(Interval3::from_box(min.map(center), max.map(center)))
+    }
+
     /// Evaluate an entire vertical `16×16` column of chunks from top (`cy1`) to
     /// bottom (`cy0`) in a single pass, maintaining exact `depth_below_surface`.
     fn eval_depth_column_16(
@@ -1507,11 +1529,17 @@ impl CompiledPipeline {
         cy1: i32,
         bounds: SampleBounds,
     ) -> Vec<(i32, ChunkOutput)> {
+        let (x0, z0) = (grid_origin.0 + cx * CHUNK_SIZE, grid_origin.2 + cz * CHUNK_SIZE);
+        let column_graph = self.specialized_to(
+            [x0, bounds.min[1], z0],
+            [x0 + CHUNK_SIZE - 1, bounds.max[1], z0 + CHUNK_SIZE - 1],
+        );
+        let graph = column_graph.as_ref().unwrap_or(&self.graph);
         let mut depths = [0i32; 256];
         let mut out = Vec::new();
         for cy in (cy0..=cy1).rev() {
             let chunk_out =
-                self.eval_chunk_16(grid_origin, cx, cy, cz, bounds, Some(&mut depths));
+                self.eval_chunk_16(graph, grid_origin, cx, cy, cz, bounds, Some(&mut depths));
             if !matches!(chunk_out, ChunkOutput::Empty) {
                 out.push((cy, chunk_out));
             }

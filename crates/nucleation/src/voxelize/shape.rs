@@ -21,8 +21,11 @@ thread_local! {
 struct TriGrid {
     min: [f32; 3],
     dims: [i32; 3],
-    /// `dims.x * dims.y * dims.z` buckets of triangle indices.
-    cells: Vec<Vec<u32>>,
+    /// Triangle indices, bucket after bucket, ascending within each.
+    entries: Vec<u32>,
+    /// Bucket `i` of `dims.x * dims.y * dims.z` is
+    /// `entries[starts[i]..starts[i + 1]]`.
+    starts: Vec<usize>,
     /// Inclusive 3D prefix sums of the bucket sizes, one entry per cell
     /// corner. Built on the first ring search, never for a plain solid fill.
     /// It answers "is this whole box of cells empty" in eight lookups, which
@@ -55,8 +58,10 @@ impl TriGrid {
             (((max[1] - min[1]) / Self::CELL).ceil() as i32).max(1),
             (((max[2] - min[2]) / Self::CELL).ceil() as i32).max(1),
         ];
-        let mut cells = vec![Vec::new(); (dims[0] * dims[1] * dims[2]) as usize];
-        for (idx, tri) in triangles.iter().enumerate() {
+        let [_, dy, dz] = dims.map(|d| d as usize);
+        let buckets = dims.iter().map(|&d| d as usize).product::<usize>();
+        // The buckets a triangle's box touches.
+        let touched = |tri: &MeshTriangle| {
             let mut tmin = [f32::INFINITY; 3];
             let mut tmax = [f32::NEG_INFINITY; 3];
             for p in &tri.positions {
@@ -75,19 +80,33 @@ impl TriGrid {
                 Self::clamp_axis(dims, 1, ((tmax[1] - min[1]) / Self::CELL).floor() as i32),
                 Self::clamp_axis(dims, 2, ((tmax[2] - min[2]) / Self::CELL).floor() as i32),
             ];
-            for cx in lo[0]..=hi[0] {
-                for cy in lo[1]..=hi[1] {
-                    for cz in lo[2]..=hi[2] {
-                        let i = ((cx * dims[1] + cy) * dims[2] + cz) as usize;
-                        cells[i].push(idx as u32);
-                    }
-                }
+            let [xs, ys, zs] = [0, 1, 2].map(|a| lo[a] as usize..hi[a] as usize + 1);
+            xs.flat_map(move |x| ys.clone().map(move |y| (x * dy + y) * dz))
+                .flat_map(move |row| zs.clone().map(move |z| row + z))
+        };
+        // Counting sort: bucket sizes, then where each starts, then entries.
+        let mut starts = vec![0usize; buckets + 1];
+        for tri in triangles {
+            for bucket in touched(tri) {
+                starts[bucket + 1] += 1;
+            }
+        }
+        for i in 0..buckets {
+            starts[i + 1] += starts[i];
+        }
+        let mut entries = vec![0u32; starts[buckets]];
+        let mut next = starts.clone();
+        for (idx, tri) in (0u32..).zip(triangles) {
+            for bucket in touched(tri) {
+                entries[next[bucket]] = idx;
+                next[bucket] += 1;
             }
         }
         Self {
             min,
             dims,
-            cells,
+            entries,
+            starts,
             occupancy: OnceLock::new(),
             occupancy_cap,
         }
@@ -115,7 +134,8 @@ impl TriGrid {
             for x in 1..sx {
                 for y in 1..sy {
                     for z in 1..sz {
-                        let here = self.cells[((x - 1) * dy + (y - 1)) * dz + (z - 1)].len() as i64;
+                        let bucket = ((x - 1) * dy + (y - 1)) * dz + (z - 1);
+                        let here = (self.starts[bucket + 1] - self.starts[bucket]) as i64;
                         let at = |x: usize, y: usize, z: usize| ps[(x * sy + y) * sz + z] as i64;
                         let v = here + at(x - 1, y, z) + at(x, y - 1, z) + at(x, y, z - 1)
                             - at(x - 1, y - 1, z)
@@ -217,8 +237,11 @@ impl TriGrid {
         ]
     }
 
+    #[inline]
     fn bucket(&self, c: [i32; 3]) -> &[u32] {
-        &self.cells[((c[0] * self.dims[1] + c[1]) * self.dims[2] + c[2]) as usize]
+        let (dy, dz) = (self.dims[1] as usize, self.dims[2] as usize);
+        let bucket = (c[0] as usize * dy + c[1] as usize) * dz + c[2] as usize;
+        &self.entries[self.starts[bucket]..self.starts[bucket + 1]]
     }
 }
 
@@ -284,7 +307,7 @@ impl MeshShape {
     /// corners. Only the tests use this: a cap of 0 forces the "table too big,
     /// do not build it" path on a mesh small enough to voxelize in a
     /// millisecond, instead of a 258-block cube whose buckets alone are about
-    /// 400 MB.
+    /// 140 MB.
     pub(crate) fn with_occupancy_cap(model: MeshModel, occupancy_cap: usize) -> Self {
         // The surface field stores a triangle id per voxel as a u32 and keeps
         // `u32::MAX` as its "no triangle" sentinel, so the last index must

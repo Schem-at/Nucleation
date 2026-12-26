@@ -3,7 +3,9 @@ use crate::blockpedia::block_entity::{BlockEntityTranslator, NbtValue as BpNbtVa
 use crate::entity::Entity;
 use crate::formats::error::Result;
 use crate::formats::manager::{SchematicExporter, SchematicImporter};
-use crate::nbt::io::{read_nbt, write_nbt};
+use crate::nbt::io::{
+    read_nbt_header_with_limits, read_nbt_streaming_list, write_nbt_streaming_list,
+};
 use crate::nbt::{Endian, NbtMap, NbtValue};
 use crate::region::Region;
 use crate::universal_schematic::UniversalSchematic;
@@ -21,7 +23,7 @@ impl SchematicImporter for McStructureFormat {
 
     fn detect(&self, data: &[u8]) -> bool {
         let mut cursor = Cursor::new(data);
-        match read_nbt(&mut cursor, Endian::Little) {
+        match read_nbt_header_with_limits(&mut cursor, Endian::Little, Default::default(), 1) {
             Ok(NbtValue::Compound(root)) => {
                 root.get("format_version").is_some()
                     && root.get("size").is_some()
@@ -79,12 +81,18 @@ pub fn from_mcstructure_bounded(
     limits: &crate::formats::limits::DecodeLimits,
 ) -> Result<UniversalSchematic> {
     limits.check_input(data)?;
-    let mut cursor = Cursor::new(data);
-    let root_val = crate::nbt::io::read_nbt_with_limits(&mut cursor, Endian::Little, limits.nbt())?;
-    let root = match root_val {
-        NbtValue::Compound(c) => c,
-        _ => return Err("Root is not a compound".into()),
-    };
+    // One entry per layer. As NBT values these would take 56 bytes per cell.
+    let mut layers: Option<Vec<Vec<i32>>> = None;
+    let root = read_nbt_streaming_list(
+        &mut Cursor::new(data),
+        Endian::Little,
+        limits.nbt(),
+        &["structure", "block_indices"],
+        |list| {
+            layers = Some(list.int_lists()?);
+            Ok(())
+        },
+    )?;
 
     let size_list = match root.get("size") {
         Some(NbtValue::List(l)) => l,
@@ -194,67 +202,44 @@ pub fn from_mcstructure_bounded(
     // Construct Region
     let mut region = Region::new("Main".to_string(), (0, 0, 0), (width, height, length));
 
-    // Parse Block Indices (Multi-layer support)
-    let block_indices_list = match structure.get("block_indices") {
-        Some(NbtValue::List(l)) => l,
-        _ => return Err("Missing block_indices".into()),
-    };
-
-    for layer in block_indices_list {
-        let indices: Vec<i32> = match layer {
-            NbtValue::List(list) => list
-                .iter()
-                .filter_map(|t| {
-                    if let NbtValue::Int(i) = t {
-                        Some(*i)
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-            _ => continue,
-        };
-
-        // Set blocks
+    // Place blocks, layer by layer. The region's palette fills in the order
+    // blocks are first placed.
+    let is_water: Vec<bool> = palette
+        .iter()
+        .map(|b| b.name == "minecraft:water" || b.name == "minecraft:flowing_water")
+        .collect();
+    let mut region_ids: Vec<Option<usize>> = vec![None; palette.len()];
+    for indices in layers.ok_or("Missing block_indices")? {
         // Indices are ZYX order: X outer, Y middle, Z inner
         // index = SZ*SY*X + SZ*Y + Z
-        for (i, &palette_idx) in indices.iter().enumerate() {
-            if palette_idx < 0 {
-                continue;
-            } // -1 is void/air-skip
-
-            let i = i as i32;
-            let sz = length;
-            let sy = height;
-
-            if sz == 0 || sy == 0 {
-                continue;
-            }
-
-            let x = i / sz / sy;
-            let y = (i / sz) % sy;
-            let z = i % sz;
-
-            if palette_idx < palette.len() as i32 {
-                let block = palette[palette_idx as usize].clone();
+        for (line, cells) in (0i32..).zip(indices.chunks(length as usize)) {
+            let (x, y) = (line / height, line % height);
+            for (z, &index) in (0i32..).zip(cells) {
+                // -1 is void/air-skip
+                let Some(block) = usize::try_from(index).ok().and_then(|i| palette.get(i)) else {
+                    continue;
+                };
+                let index = index as usize;
 
                 // Simple merge logic:
                 // If the block is water/lava and we already have a block here,
                 // try to set waterlogged=true instead of overwriting.
-                if (block.name == "minecraft:water" || block.name == "minecraft:flowing_water")
-                    && region.get_block(x, y, z).is_some()
-                {
-                    if let Some(existing_block) = region.get_block(x, y, z) {
-                        if existing_block.name != "minecraft:air" {
-                            let mut updated_block = existing_block.clone();
-                            updated_block.set_property("waterlogged", "true");
-                            region.set_block(x, y, z, &updated_block);
-                            continue;
-                        }
+                if is_water[index] {
+                    let existing = region.get_block(x, y, z);
+                    if let Some(existing) = existing.filter(|b| b.name != "minecraft:air") {
+                        let mut updated_block = existing.clone();
+                        updated_block.set_property("waterlogged", "true");
+                        region.set_block(x, y, z, &updated_block);
+                        continue;
                     }
                 }
 
-                region.set_block(x, y, z, &block);
+                if !region.is_in_region(x, y, z) {
+                    region.expand_to_fit(x, y, z);
+                }
+                let id = *region_ids[index]
+                    .get_or_insert_with(|| region.get_or_insert_in_palette(block));
+                region.set_block_at_index_unchecked(id, x, y, z);
             }
         }
     }
@@ -352,8 +337,11 @@ pub fn from_mcstructure_bounded(
 }
 
 pub fn to_mcstructure(schematic: &UniversalSchematic) -> Result<Vec<u8>> {
-    let merged_region = schematic.get_merged_region();
-    let compact_region = merged_region.to_compact();
+    let compact_region = if schematic.other_regions.is_empty() {
+        schematic.default_region.to_compact()
+    } else {
+        schematic.get_merged_region().to_compact()
+    };
     let (width, height, length) = compact_region.get_dimensions();
 
     let mut root = NbtMap::new();
@@ -511,38 +499,8 @@ pub fn to_mcstructure(schematic: &UniversalSchematic) -> Result<Vec<u8>> {
     palette_compound.insert("default".to_string(), NbtValue::Compound(default_palette));
     structure.insert("palette".to_string(), NbtValue::Compound(palette_compound));
 
-    // Block Indices
-    let mut indices_list = Vec::new();
-    let volume = (width * height * length) as usize;
-
-    for x in 0..width {
-        for y in 0..height {
-            for z in 0..length {
-                let abs_x = x + compact_region.position.0;
-                let abs_y = y + compact_region.position.1;
-                let abs_z = z + compact_region.position.2;
-
-                let palette_idx =
-                    if let Some(idx) = compact_region.get_block_index(abs_x, abs_y, abs_z) {
-                        idx as i32
-                    } else {
-                        -1
-                    };
-                indices_list.push(NbtValue::Int(palette_idx));
-            }
-        }
-    }
-
-    let mut block_indices = Vec::new();
-    block_indices.push(NbtValue::List(indices_list));
-
-    let mut secondary_list = Vec::new();
-    for _ in 0..volume {
-        secondary_list.push(NbtValue::Int(-1));
-    }
-    block_indices.push(NbtValue::List(secondary_list));
-
-    structure.insert("block_indices".to_string(), NbtValue::List(block_indices));
+    // Block indices: written cell by cell below
+    structure.insert("block_indices".to_string(), NbtValue::List(Vec::new()));
 
     // Entities
     let mut entities_list = Vec::new();
@@ -555,10 +513,59 @@ pub fn to_mcstructure(schematic: &UniversalSchematic) -> Result<Vec<u8>> {
 
     root.insert("structure".to_string(), NbtValue::Compound(structure));
 
-    let mut cursor = Cursor::new(Vec::new());
-    write_nbt(&mut cursor, &root, "", Endian::Little)?;
+    let volume = width as usize * height as usize * length as usize;
+    let mut out = Vec::with_capacity(8 * volume + 4096);
+    write_nbt_streaming_list(
+        &mut out,
+        &root,
+        "",
+        Endian::Little,
+        &["structure", "block_indices"],
+        |out| {
+            // Two layers, each a list of ints
+            const LIST: u8 = 9;
+            const INT: u8 = 3;
+            let header = |out: &mut Vec<u8>, tag: u8, len: usize| {
+                out.push(tag);
+                out.extend_from_slice(&(len as i32).to_le_bytes());
+            };
+            header(out, LIST, 2);
+            header(out, INT, volume);
+            append_indices(&compact_region, out);
+            // The waterlogging layer is empty: all -1
+            header(out, INT, volume);
+            out.resize(out.len() + 4 * volume, 0xFF);
+            Ok(())
+        },
+    )?;
 
-    Ok(cursor.into_inner())
+    Ok(out)
+}
+
+/// Append the palette index of every cell as little-endian ints, z varying
+/// fastest and x slowest.
+fn append_indices(region: &Region, out: &mut Vec<u8>) {
+    let (width, height, length) = region.get_dimensions();
+    let (width, height, length) = (width as usize, height as usize, length as usize);
+    let start = out.len();
+    out.resize(start + 4 * width * height * length, 0);
+    let out = &mut out[start..];
+    // Region rows run along x, so go through a few x at a time: that many
+    // output streams stay in cache.
+    const STREAMS: usize = 16;
+    let cells = region.dense_blocks();
+    for x0 in (0..width).step_by(STREAMS) {
+        for y in 0..height {
+            for z in 0..length {
+                let row = (y * length + z) * width;
+                let run = &cells[row + x0..row + width.min(x0 + STREAMS)];
+                for (x, index) in (x0..).zip(run) {
+                    let at = 4 * ((x * height + y) * length + z);
+                    out[at..at + 4].copy_from_slice(&index.to_le_bytes());
+                }
+            }
+        }
+    }
 }
 
 fn to_bp_nbt(val: &NbtValue) -> BpNbtValue {

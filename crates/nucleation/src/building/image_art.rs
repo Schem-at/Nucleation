@@ -73,12 +73,13 @@ pub fn quantize_rgba_to_schematic(
     let region = &mut schem.default_region;
 
     // Pre-insert all palette block ids into the schematic region palette once
-    // and collect their measured RGB/Oklab colors for fast direct indexing.
-    let entries: Vec<(ExtendedColorData, usize)> = palette
+    // and collect their measured RGB colors for fast direct indexing.
+    let entries: Vec<([u8; 3], usize)> = palette
         .entries()
         .iter()
-        .map(|(color, id)| (*color, region.get_or_insert_palette_by_name(id)))
+        .map(|(color, id)| (color.rgb, region.get_or_insert_palette_by_name(id)))
         .collect();
+    let closest = |target| entries[palette.nearest_oklab(target).unwrap_or(0)];
 
     let (max_x, max_y, max_z) = match orientation {
         ImageOrientation::WallXy => ((width as i32) - 1, (height as i32) - 1, 0),
@@ -104,8 +105,8 @@ pub fn quantize_rgba_to_schematic(
                     if rgba[off + 3] < alpha_threshold {
                         continue;
                     }
-                    let target = ExtendedColorData::from_rgb(rgba[off], rgba[off + 1], rgba[off + 2]);
-                    let best = closest_entry(&entries, &target);
+                    let target = ExtendedColorData::oklab_from_rgb(rgba[off], rgba[off + 1], rgba[off + 2]);
+                    let best = closest(target);
                     let (x, y, z) = map_coords(px, py);
                     region.set_block_at_index_unchecked(best.1, x, y, z);
                 }
@@ -125,20 +126,23 @@ pub fn quantize_rgba_to_schematic(
                     if rgba[off + 3] < alpha_threshold {
                         continue;
                     }
-                    let target = ExtendedColorData::from_rgb(rgba[off], rgba[off + 1], rgba[off + 2]);
-                    let (first, second) = two_closest_entries(&entries, &target);
-                    let chosen = if let Some((s_idx, s_dist)) = second {
-                        let total = first.1 + s_dist;
-                        if total > 1e-6 {
-                            let weight = first.1 / total;
+                    let target = ExtendedColorData::oklab_from_rgb(rgba[off], rgba[off + 1], rgba[off + 2]);
+                    let (first, second) = palette
+                        .find_closest_two(target)
+                        .unwrap_or(((0, 0.0), None));
+                    let chosen = match second {
+                        Some((second_idx, second_dist)) => {
+                            let total = first.1 + second_dist;
                             let threshold = BAYER4[((py & 3) << 2) | (px & 3)];
-                            if weight > threshold { s_idx } else { first.0 }
-                        } else {
-                            first.0
+                            if total > 1e-6 && first.1 / total > threshold {
+                                second_idx
+                            } else {
+                                first.0
+                            }
                         }
-                    } else {
-                        first.0
+                        None => first.0,
                     };
+                    let chosen = entries[chosen].1;
                     let (x, y, z) = map_coords(px, py);
                     region.set_block_at_index_unchecked(chosen, x, y, z);
                 }
@@ -160,19 +164,19 @@ pub fn quantize_rgba_to_schematic(
                     let g = (rgba[off + 1] as f32 + cur_err[px][1]).clamp(0.0, 255.0);
                     let b = (rgba[off + 2] as f32 + cur_err[px][2]).clamp(0.0, 255.0);
 
-                    let target = ExtendedColorData::from_rgb(
+                    let target = ExtendedColorData::oklab_from_rgb(
                         r.round() as u8,
                         g.round() as u8,
                         b.round() as u8,
                     );
-                    let (chosen_color, chosen_idx) = closest_entry(&entries, &target);
+                    let (chosen_rgb, chosen_idx) = closest(target);
                     let (x, y, z) = map_coords(px, py);
                     region.set_block_at_index_unchecked(chosen_idx, x, y, z);
 
                     // Propagate quantized RGB residual with classic 7/16, 3/16, 5/16, 1/16 weights.
-                    let er = r - chosen_color.rgb[0] as f32;
-                    let eg = g - chosen_color.rgb[1] as f32;
-                    let eb = b - chosen_color.rgb[2] as f32;
+                    let er = r - chosen_rgb[0] as f32;
+                    let eg = g - chosen_rgb[1] as f32;
+                    let eb = b - chosen_rgb[2] as f32;
 
                     if px + 1 < width {
                         cur_err[px + 1][0] += er * (7.0 / 16.0);
@@ -202,41 +206,6 @@ pub fn quantize_rgba_to_schematic(
     }
 
     Ok(schem)
-}
-
-#[inline]
-fn closest_entry(entries: &[(ExtendedColorData, usize)], target: &ExtendedColorData) -> (ExtendedColorData, usize) {
-    let mut best_dist = f32::INFINITY;
-    let mut best = entries[0];
-    for &(color, idx) in entries {
-        let d = color.distance_oklab(target);
-        if d < best_dist {
-            best_dist = d;
-            best = (color, idx);
-        }
-    }
-    best
-}
-
-#[inline]
-fn two_closest_entries(
-    entries: &[(ExtendedColorData, usize)],
-    target: &ExtendedColorData,
-) -> ((usize, f32), Option<(usize, f32)>) {
-    let mut first = (entries[0].1, f32::INFINITY);
-    let mut second: Option<(usize, f32)> = None;
-    for &(color, idx) in entries {
-        let d = color.distance_oklab(target);
-        if d < first.1 {
-            if first.1.is_finite() {
-                second = Some(first);
-            }
-            first = (idx, d);
-        } else if second.is_none_or(|(_, sd)| d < sd) {
-            second = Some((idx, d));
-        }
-    }
-    (first, second)
 }
 
 #[cfg(test)]

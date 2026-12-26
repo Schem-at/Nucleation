@@ -1,6 +1,9 @@
 use crate::block_entity::BlockEntity;
 use crate::entity::Entity;
-use crate::formats::error::Result;
+use crate::formats::error::{FormatError, Result};
+use crate::formats::limits::{BoundedReader, DecodeLimits};
+use crate::nbt::io::read_nbt_with_limits;
+use crate::nbt::{Endian, NbtValue};
 use crate::BlockState;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
@@ -188,12 +191,7 @@ impl McaFile {
 
             let compressed_data = &data[compressed_start..compressed_start + compressed_len];
 
-            // Decompress
-            let decompressed = decompress_chunk(compressed_data, compression)?;
-
-            // Parse NBT
-            let (nbt, _) =
-                quartz_nbt::io::read_nbt(&mut Cursor::new(&decompressed), Flavor::Uncompressed)?;
+            let nbt = decode_chunk(compressed_data, compression, &DecodeLimits::default())?;
 
             // Parse chunk data
             let chunk_x = (region_x * 32) + ((i % 32) as i32);
@@ -266,17 +264,9 @@ impl McaFile {
             }
 
             let compressed_data = &data[compressed_start..compressed_start + compressed_len];
-            let decompressed = match decompress_chunk(compressed_data, compression) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-
-            let (nbt, _) = match quartz_nbt::io::read_nbt(
-                &mut Cursor::new(&decompressed),
-                Flavor::Uncompressed,
-            ) {
-                Ok(r) => r,
-                Err(_) => continue,
+            let Ok(nbt) = decode_chunk(compressed_data, compression, &DecodeLimits::default())
+            else {
+                continue;
             };
 
             // Try to get xPos/zPos from chunk NBT
@@ -298,25 +288,40 @@ impl McaFile {
     }
 }
 
-fn decompress_chunk(data: &[u8], compression: CompressionType) -> Result<Vec<u8>> {
-    let mut decompressed = Vec::new();
-    match compression {
+/// The NBT of one chunk, decompressed and parsed within `limits`: region files
+/// come from users, so neither sizes nor nesting can be trusted.
+fn decode_chunk(
+    data: &[u8],
+    compression: CompressionType,
+    limits: &DecodeLimits,
+) -> Result<NbtCompound> {
+    let inflated;
+    let raw = match compression {
         CompressionType::Zlib => {
-            let mut decoder = ZlibDecoder::new(data);
-            decoder.read_to_end(&mut decompressed)?;
+            inflated = inflate(ZlibDecoder::new(data), limits)?;
+            &inflated[..]
         }
         CompressionType::Gzip => {
-            let mut decoder = GzDecoder::new(data);
-            decoder.read_to_end(&mut decompressed)?;
+            inflated = inflate(GzDecoder::new(data), limits)?;
+            &inflated[..]
         }
-        CompressionType::Uncompressed => {
-            decompressed = data.to_vec();
-        }
-        CompressionType::Lz4 => {
-            return Err("LZ4 compression is not supported".into());
-        }
+        CompressionType::Uncompressed => data,
+        CompressionType::Lz4 => return Err("LZ4 compression is not supported".into()),
+    };
+    let mut nbt_limits = limits.nbt();
+    // Every item takes at least a byte, so a longer collection cannot be real.
+    // Without this, a few bytes could claim an array of several GiB.
+    nbt_limits.max_collection_items = nbt_limits.max_collection_items.min(raw.len());
+    match read_nbt_with_limits(&mut Cursor::new(raw), Endian::Big, nbt_limits)? {
+        NbtValue::Compound(root) => Ok(root.into_quartz_nbt()),
+        _ => Err(FormatError::Parse("root NBT is not a compound".into())),
     }
-    Ok(decompressed)
+}
+
+fn inflate(decoder: impl Read, limits: &DecodeLimits) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    BoundedReader::new(decoder, limits.max_decompressed_bytes).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 // A crop is used as a simulation input. A missing list is normal, but
@@ -628,16 +633,9 @@ pub fn parse_entity_mca(data: &[u8], region_x: i32, region_z: i32) -> Result<Vec
         }
 
         let compressed_data = &data[compressed_start..compressed_start + compressed_len];
-        let decompressed = match decompress_chunk(compressed_data, compression) {
-            Ok(d) => d,
-            Err(_) => continue,
+        let Ok(nbt) = decode_chunk(compressed_data, compression, &DecodeLimits::default()) else {
+            continue;
         };
-
-        let (nbt, _) =
-            match quartz_nbt::io::read_nbt(&mut Cursor::new(&decompressed), Flavor::Uncompressed) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
 
         // Entity chunk NBT: Position is int array [chunkX, chunkZ]
         let (chunk_x, chunk_z) = if let Ok(pos) = nbt.get::<_, &[i32]>("Position") {
@@ -700,66 +698,19 @@ pub fn write_entity_mca(
     _region_z: i32,
     data_version: i32,
 ) -> Result<Vec<u8>> {
-    let mut chunk_data_parts: Vec<(u32, Vec<u8>)> = Vec::new();
-
-    for chunk in chunks {
-        let local_x = floor_mod(chunk.chunk_x, 32) as u32;
-        let local_z = floor_mod(chunk.chunk_z, 32) as u32;
-        let index = local_x + local_z * 32;
-
-        let nbt = build_entity_chunk_nbt(chunk, data_version);
-        let mut nbt_bytes = Vec::new();
-        quartz_nbt::io::write_nbt(&mut nbt_bytes, None, &nbt, Flavor::Uncompressed)?;
-
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&nbt_bytes)?;
-        let compressed = encoder.finish()?;
-
-        chunk_data_parts.push((index, compressed));
-    }
+    let mut parts = chunks
+        .iter()
+        .map(|chunk| {
+            compress_chunk(
+                chunk_slot(chunk.chunk_x, chunk.chunk_z),
+                &build_entity_chunk_nbt(chunk, data_version),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // Sort by index for deterministic output
-    chunk_data_parts.sort_by_key(|(idx, _)| *idx);
-
-    // Build MCA file (same format as block region files)
-    let mut location_table = vec![0u8; 4096];
-    let timestamp_table = vec![0u8; 4096];
-    let mut data_sectors = Vec::new();
-
-    let mut current_sector: u32 = 2;
-
-    for (index, compressed) in &chunk_data_parts {
-        let chunk_payload_len = compressed.len() as u32 + 1;
-        let total_len = 4 + chunk_payload_len;
-        let sector_count = (total_len as usize).div_ceil(4096);
-
-        let loc_offset = *index as usize * 4;
-        location_table[loc_offset] = ((current_sector >> 16) & 0xFF) as u8;
-        location_table[loc_offset + 1] = ((current_sector >> 8) & 0xFF) as u8;
-        location_table[loc_offset + 2] = (current_sector & 0xFF) as u8;
-        location_table[loc_offset + 3] = sector_count as u8;
-
-        let mut chunk_sector = Vec::new();
-        chunk_sector.push(((chunk_payload_len >> 24) & 0xFF) as u8);
-        chunk_sector.push(((chunk_payload_len >> 16) & 0xFF) as u8);
-        chunk_sector.push(((chunk_payload_len >> 8) & 0xFF) as u8);
-        chunk_sector.push((chunk_payload_len & 0xFF) as u8);
-        chunk_sector.push(2); // zlib
-        chunk_sector.extend_from_slice(compressed);
-
-        let padded_len = sector_count * 4096;
-        chunk_sector.resize(padded_len, 0);
-
-        data_sectors.extend_from_slice(&chunk_sector);
-        current_sector += sector_count as u32;
-    }
-
-    let mut result = Vec::new();
-    result.extend_from_slice(&location_table);
-    result.extend_from_slice(&timestamp_table);
-    result.extend_from_slice(&data_sectors);
-
-    Ok(result)
+    parts.sort_by_key(|(idx, _)| *idx);
+    assemble_mca(&parts)
 }
 
 // ─── Write Path ─────────────────────────────────────────────────────────────
@@ -767,72 +718,54 @@ pub fn write_entity_mca(
 impl McaFile {
     /// Write the MCA file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let mut chunk_data_parts: Vec<(u32, Vec<u8>)> = Vec::new(); // (index, compressed_nbt)
-
-        for (i, chunk_opt) in self.chunks.iter().enumerate() {
-            if let Some(chunk) = chunk_opt {
-                let nbt = build_chunk_nbt(chunk);
-                let mut nbt_bytes = Vec::new();
-                quartz_nbt::io::write_nbt(&mut nbt_bytes, None, &nbt, Flavor::Uncompressed)?;
-
-                // Compress with zlib
-                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(&nbt_bytes)?;
-                let compressed = encoder.finish()?;
-
-                chunk_data_parts.push((i as u32, compressed));
-            }
-        }
-
-        // Build the file: 8KiB header + chunk sectors
-        let mut location_table = vec![0u8; 4096];
-        let timestamp_table = vec![0u8; 4096];
-        let mut data_sectors = Vec::new();
-
-        let mut current_sector: u32 = 2; // First two sectors are headers
-
-        for (index, compressed) in &chunk_data_parts {
-            // Chunk header: 4-byte length (including compression byte) + 1-byte compression type
-            let chunk_payload_len = compressed.len() as u32 + 1; // +1 for compression byte
-            let total_len = 4 + chunk_payload_len; // 4-byte length prefix + payload
-
-            let sector_count = (total_len as usize).div_ceil(4096);
-
-            // Write location table entry
-            let loc_offset = *index as usize * 4;
-            location_table[loc_offset] = ((current_sector >> 16) & 0xFF) as u8;
-            location_table[loc_offset + 1] = ((current_sector >> 8) & 0xFF) as u8;
-            location_table[loc_offset + 2] = (current_sector & 0xFF) as u8;
-            location_table[loc_offset + 3] = sector_count as u8;
-
-            // Build chunk sector data
-            let mut chunk_sector = Vec::new();
-            // 4-byte length (big-endian)
-            chunk_sector.push(((chunk_payload_len >> 24) & 0xFF) as u8);
-            chunk_sector.push(((chunk_payload_len >> 16) & 0xFF) as u8);
-            chunk_sector.push(((chunk_payload_len >> 8) & 0xFF) as u8);
-            chunk_sector.push((chunk_payload_len & 0xFF) as u8);
-            // Compression type (2 = zlib)
-            chunk_sector.push(2);
-            // Compressed data
-            chunk_sector.extend_from_slice(compressed);
-
-            // Pad to 4KiB boundary
-            let padded_len = sector_count * 4096;
-            chunk_sector.resize(padded_len, 0);
-
-            data_sectors.extend_from_slice(&chunk_sector);
-            current_sector += sector_count as u32;
-        }
-
-        // Assemble the file
-        let mut result = Vec::new();
-        result.extend_from_slice(&location_table);
-        result.extend_from_slice(&timestamp_table);
-        result.extend_from_slice(&data_sectors);
-
-        Ok(result)
+        let present: Vec<(u32, &ChunkData)> = (0u32..)
+            .zip(&self.chunks)
+            .filter_map(|(i, chunk)| Some((i, chunk.as_ref()?)))
+            .collect();
+        let compress = |&(i, chunk): &(u32, &ChunkData)| compress_chunk(i, &build_chunk_nbt(chunk));
+        #[cfg(not(target_arch = "wasm32"))]
+        let chunks: Result<Vec<_>> = {
+            use rayon::prelude::*;
+            present.par_iter().map(compress).collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let chunks: Result<Vec<_>> = present.iter().map(compress).collect();
+        assemble_mca(&chunks?)
     }
+}
+
+/// A chunk's slot and its zlib-compressed NBT.
+type CompressedChunk = (u32, Vec<u8>);
+
+fn compress_chunk(index: u32, nbt: &NbtCompound) -> Result<CompressedChunk> {
+    let mut nbt_bytes = Vec::new();
+    quartz_nbt::io::write_nbt(&mut nbt_bytes, None, nbt, Flavor::Uncompressed)?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&nbt_bytes)?;
+    Ok((index, encoder.finish()?))
+}
+
+/// Lay chunks out as a region file: 8 KiB of tables, then 4 KiB sectors.
+fn assemble_mca(chunks: &[CompressedChunk]) -> Result<Vec<u8>> {
+    // Location table, then the (zero) timestamp table.
+    let mut file = vec![0u8; 8192];
+    for (index, compressed) in chunks {
+        let first_sector = (file.len() / 4096) as u32;
+        // 4-byte length prefix + compression type + payload
+        let sector_count = (5 + compressed.len()).div_ceil(4096);
+        let sector_count = u8::try_from(sector_count)
+            .map_err(|_| format!("chunk {index} is too large for a region file"))?;
+
+        let entry = *index as usize * 4;
+        file[entry..entry + 3].copy_from_slice(&first_sector.to_be_bytes()[1..]);
+        file[entry + 3] = sector_count;
+
+        file.extend_from_slice(&(compressed.len() as u32 + 1).to_be_bytes());
+        file.push(2); // zlib
+        file.extend_from_slice(compressed);
+        file.resize(file.len().next_multiple_of(4096), 0);
+    }
+    Ok(file)
 }
 
 fn build_chunk_nbt(chunk: &ChunkData) -> NbtCompound {
@@ -1093,10 +1026,7 @@ impl<R: Read + Seek> RegionReader<R> {
         let compression = CompressionType::from_byte(head[4])?;
         let mut compressed = vec![0u8; (chunk_len as usize) - 1];
         self.reader.read_exact(&mut compressed)?;
-        let decompressed = decompress_chunk(&compressed, compression)?;
-        let (nbt, _) =
-            quartz_nbt::io::read_nbt(&mut Cursor::new(&decompressed), Flavor::Uncompressed)?;
-        Ok(Some(nbt))
+        decode_chunk(&compressed, compression, &DecodeLimits::default()).map(Some)
     }
 }
 
@@ -1114,6 +1044,11 @@ pub fn floor_div(a: i32, b: i32) -> i32 {
     }
 }
 
+/// Where a chunk's entry sits in its region file's header tables.
+pub(crate) fn chunk_slot(chunk_x: i32, chunk_z: i32) -> u32 {
+    (floor_mod(chunk_x, 32) + floor_mod(chunk_z, 32) * 32) as u32
+}
+
 /// Floor modulo that handles negative numbers correctly.
 pub fn floor_mod(a: i32, b: i32) -> i32 {
     ((a % b) + b) % b
@@ -1125,6 +1060,88 @@ pub fn floor_mod(a: i32, b: i32) -> i32 {
 mod tests {
     use super::*;
     use smol_str::SmolStr;
+
+    /// A region file whose first chunk holds `chunk`, zlib-compressed.
+    fn region_with_chunk(chunk: &[u8]) -> Vec<u8> {
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zlib.write_all(chunk).unwrap();
+        let payload = zlib.finish().unwrap();
+        let sectors = (payload.len() + 5).div_ceil(4096);
+        let mut mca = vec![0; 8192];
+        mca[..4].copy_from_slice(&[0, 0, 2, u8::try_from(sectors).unwrap()]);
+        mca.extend((payload.len() as u32 + 1).to_be_bytes());
+        mca.push(CompressionType::Zlib as u8);
+        mca.extend(payload);
+        mca.resize(8192 + sectors * 4096, 0);
+        mca
+    }
+
+    /// Every way into a region file must turn `chunk` down without panicking.
+    fn assert_chunk_refused(chunk: &[u8], why: &str) {
+        let mca = region_with_chunk(chunk);
+        assert!(is_mca(&mca));
+        let error = McaFile::from_bytes(&mca, 0, 0).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        let error = McaFile::from_bytes_auto(&mca).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        let mut reader = RegionReader::new(Cursor::new(&mca), 0, 0).unwrap();
+        let error = reader.read_chunk(0, 0).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert!(RegionReader::new_auto(Cursor::new(&mca)).is_err());
+        // Entity files skip the chunks they cannot read.
+        assert!(parse_entity_mca(&mca, 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deeply_nested_chunks_are_refused() {
+        const DEPTH: usize = 200_000;
+        let compounds = [&b"\x0a\0\0"[..], &b"\x0a\0\x01a".repeat(DEPTH)].concat();
+        let lists = [
+            &b"\x0a\0\0\x09\0\x01a"[..],
+            &b"\x09\0\0\0\x01".repeat(DEPTH),
+        ]
+        .concat();
+        for chunk in [compounds, lists] {
+            assert_chunk_refused(&chunk, "NBT depth limit exceeded");
+        }
+    }
+
+    #[test]
+    fn chunk_array_lengths_are_not_trusted() {
+        // Byte array, list of bytes, int array, long array.
+        for kind in [&b"\x07"[..], b"\x09", b"\x0b", b"\x0c"] {
+            for (len, why) in [
+                (-1, "negative NBT collection length"),
+                (i32::MIN, "negative NBT collection length"),
+                // 4 GiB of longs, within the limit for a whole file.
+                (536_870_912, "NBT collection limit exceeded"),
+                (i32::MAX, "NBT collection limit exceeded"),
+            ] {
+                let mut chunk = [&b"\x0a\0\0"[..], kind, b"\0\x01a"].concat();
+                if kind == b"\x09" {
+                    chunk.push(1);
+                }
+                chunk.extend(i32::to_be_bytes(len));
+                chunk.push(0);
+                assert_chunk_refused(&chunk, why);
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_decompression_is_bounded() {
+        let mca = make_single_chunk_mca(0, 0, 0).to_bytes().unwrap();
+        let len = u32::from_be_bytes(mca[8192..8196].try_into().unwrap()) as usize;
+        let packed = &mca[8197..8196 + len];
+        let mut limits = DecodeLimits::default();
+        assert!(decode_chunk(packed, CompressionType::Zlib, &limits).is_ok());
+        limits.max_decompressed_bytes = 100;
+        let error = decode_chunk(packed, CompressionType::Zlib, &limits).unwrap_err();
+        assert!(
+            error.to_string().contains("decompressed byte limit"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn a_crop_must_not_discard_malformed_chunk_entries() {
@@ -1193,20 +1210,15 @@ mod tests {
 
     #[test]
     fn test_chunk_index_formula() {
-        fn index(x: u32, z: u32) -> u32 {
-            (x & 31) + (z & 31) * 32
-        }
         // Spec: headerIndex = (x & 31) + (z & 31) * 32
-        // Chunk (0, 0) in region → index 0
-        assert_eq!(index(0, 0), 0);
-        // Chunk (1, 0) → index 1
-        assert_eq!(index(1, 0), 1);
-        // Chunk (0, 1) → index 32
-        assert_eq!(index(0, 1), 32);
-        // Chunk (31, 31) → index 1023
-        assert_eq!(index(31, 31), 1023);
-        // Chunk (5, 10) → index 325
-        assert_eq!(index(5, 10), 325);
+        assert_eq!(chunk_slot(0, 0), 0);
+        assert_eq!(chunk_slot(1, 0), 1);
+        assert_eq!(chunk_slot(0, 1), 32);
+        assert_eq!(chunk_slot(31, 31), 1023);
+        assert_eq!(chunk_slot(5, 10), 325);
+        // Chunks of other regions, negative ones included
+        assert_eq!(chunk_slot(32 + 5, -32 + 10), 325);
+        assert_eq!(chunk_slot(-1, -1), 1023);
 
         // Verify our read path mapping matches: i % 32 = x, i / 32 = z
         for i in 0..1024u32 {
@@ -1468,13 +1480,8 @@ mod tests {
 
         // Verify the compressed data can be decompressed
         let compressed = &bytes[data_start + 5..data_start + 5 + compressed_len];
-        let decompressed = decompress_chunk(compressed, CompressionType::Zlib).unwrap();
-        assert!(!decompressed.is_empty());
-
-        // Verify it's valid NBT
-        let (nbt, _) =
-            quartz_nbt::io::read_nbt(&mut Cursor::new(&decompressed), Flavor::Uncompressed)
-                .unwrap();
+        let nbt =
+            decode_chunk(compressed, CompressionType::Zlib, &DecodeLimits::default()).unwrap();
         assert!(nbt.get::<_, i32>("DataVersion").is_ok());
     }
 

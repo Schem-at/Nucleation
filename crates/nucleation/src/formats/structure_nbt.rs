@@ -11,6 +11,7 @@ use super::{
     manager::{SchematicExporter, SchematicImporter},
     nbt_stream,
 };
+use crate::nbt::{NbtMap, NbtValue};
 use crate::region::Region;
 use crate::{block_position::BlockPosition, BlockState, UniversalSchematic};
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
@@ -28,10 +29,14 @@ impl SchematicImporter for StructureNbtFormat {
     }
 
     fn detect_bounded(&self, data: &[u8], limits: &DecodeLimits) -> bool {
-        parse(data, limits).is_ok_and(|root| {
-            root.contains_key("size")
-                && root.contains_key("blocks")
-                && (root.contains_key("palette") || root.contains_key("palettes"))
+        let header = if data.starts_with(&[0x1f, 0x8b]) {
+            limits::parse_gzip_nbt_header(data, limits, 1)
+        } else {
+            limits::parse_raw_nbt_header(data, limits, 1)
+        };
+        header.is_ok_and(|root| {
+            let has = |key| root.get(key).is_some();
+            has("size") && has("blocks") && (has("palette") || has("palettes"))
         })
     }
 
@@ -69,14 +74,50 @@ impl SchematicExporter for StructureNbtFormat {
     }
 }
 
-fn parse(data: &[u8], limits: &DecodeLimits) -> Result<NbtCompound> {
-    if data.starts_with(&[0x1f, 0x8b]) {
-        return limits::parse_gzip_nbt(data, limits);
-    }
-    if data.len() > limits.max_decompressed_bytes {
-        return Err("decompressed byte limit exceeded".into());
-    }
-    Ok(limits::parse_raw_nbt_map(data, crate::nbt::Endian::Big, limits)?.into_quartz_nbt())
+/// One entry of the `blocks` list, checked as it is read.
+#[derive(Default)]
+struct BlockEntry {
+    pos: Option<[i32; 3]>,
+    state: Option<i32>,
+    nbt: Option<NbtMap>,
+}
+
+/// The root compound and, apart from it, its `blocks`: as NBT each entry would
+/// cost two maps and half a dozen strings.
+fn parse(data: &[u8], limits: &DecodeLimits) -> Result<(NbtCompound, Vec<BlockEntry>)> {
+    let mut blocks: Option<Vec<BlockEntry>> = None;
+    let root = limits::parse_nbt_streaming_list(data, limits, &["blocks"], |list| {
+        let mut entries = Vec::new();
+        list.compounds(
+            |entry: &mut BlockEntry, key, field| {
+                match key {
+                    b"pos" => entry.pos = field.int3()?,
+                    b"state" => entry.state = field.int()?,
+                    b"nbt" => match field.value()? {
+                        NbtValue::Compound(nbt) => entry.nbt = Some(nbt),
+                        _ => return Err(invalid("Java structure block nbt must be a compound")),
+                    },
+                    _ => field.skip()?,
+                }
+                Ok(())
+            },
+            |entry| {
+                if entry.pos.is_none() || entry.state.is_none() {
+                    return Err(invalid("Java structure block needs a pos and a state"));
+                }
+                entries.push(entry);
+                Ok(())
+            },
+        )?;
+        blocks = Some(entries);
+        Ok(())
+    })?;
+    let blocks = blocks.ok_or("Java structure has no blocks list")?;
+    Ok((root.into_quartz_nbt(), blocks))
+}
+
+fn invalid(message: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
 /// Decode a gzipped or raw big-endian Java structure with default limits.
@@ -90,7 +131,7 @@ pub fn from_structure_nbt_bounded(
     data: &[u8],
     limits: &DecodeLimits,
 ) -> Result<UniversalSchematic> {
-    let root = parse(data, limits)?;
+    let (root, blocks) = parse(data, limits)?;
     let size = int_vec3(root.get::<_, &NbtList>("size")?, "size")?;
     let volume = limits.check_dimensions((size.0.into(), size.1.into(), size.2.into()))?;
     let palette = if root.contains_key("palettes") {
@@ -115,7 +156,6 @@ pub fn from_structure_nbt_bounded(
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let blocks = root.get::<_, &NbtList>("blocks")?;
     if blocks.len() > volume {
         return Err("more block entries than cells in Java structure".into());
     }
@@ -143,30 +183,28 @@ pub fn from_structure_nbt_bounded(
     schematic.default_region =
         Region::try_new(schematic.default_region_name.clone(), (0, 0, 0), size)?;
     let mut block_entities = 0;
-    for (i, entry) in blocks.iter().enumerate() {
-        let NbtTag::Compound(block) = entry else {
-            return Err(format!("Java structure blocks[{i}] must be a compound").into());
+    // The region's palette fills in the order blocks are first placed.
+    let mut region_ids: Vec<Option<usize>> = vec![None; states.len()];
+    for (i, entry) in blocks.into_iter().enumerate() {
+        let (Some([x, y, z]), Some(id)) = (entry.pos, entry.state) else {
+            continue; // `parse` refuses these
         };
-        let pos = int_vec3(block.get::<_, &NbtList>("pos")?, "block pos")?;
-        if !schematic.default_region.is_in_region(pos.0, pos.1, pos.2) {
-            return Err(format!("Java structure block {pos:?} is outside {size:?}").into());
+        let region = &mut schematic.default_region;
+        if !region.is_in_region(x, y, z) {
+            return Err(format!("Java structure block {:?} is outside {size:?}", (x, y, z)).into());
         }
-        let id = block.get::<_, i32>("state")?;
         let state = states.get(id as usize).ok_or_else(|| {
             format!("Java structure blocks[{i}] references missing palette entry {id}")
         })?;
-        schematic.set_block(pos.0, pos.1, pos.2, state);
-        if block.contains_key("nbt") {
+        let index = *region_ids[id as usize]
+            .get_or_insert_with(|| region.get_or_insert_in_palette(state));
+        region.set_block_at_index_unchecked(index, x, y, z);
+        if let Some(nbt) = entry.nbt {
             block_entities += 1;
             if block_entities > limits.max_block_entities {
                 return Err("block-entity limit exceeded".into());
             }
-            import_block_entity(
-                &mut schematic,
-                block.get::<_, &NbtCompound>("nbt")?,
-                pos,
-                state,
-            );
+            import_block_entity(&mut schematic, nbt, (x, y, z), state);
         }
     }
     if let Some(entities) = entities {

@@ -4,6 +4,7 @@ mod chunks;
 mod io;
 mod parsing;
 mod regions;
+pub(crate) mod state_cells;
 mod transforms;
 
 #[cfg(test)]

@@ -321,6 +321,11 @@ required-features = ["voxelize"]
 name = "sdf_bench"
 harness = false
 
+# Whole-crate before/after harness (time, peak heap, allocations, output hash).
+[[bench]]
+name = "core_engines"
+harness = false
+
 [[example]]
 name = "wol_extract"
 required-features = ["world-segment"]

@@ -558,7 +558,7 @@ pub fn from_schematic_bounded(
         return Err("entity limit exceeded".into());
     }
 
-    let block_palette = parse_block_palette(block_container)?;
+    let block_palette = parse_block_palette(block_container, limits.max_palette_entries)?;
 
     let mut region = Region::new("Main".to_string(), (0, 0, 0), (1, 1, 1));
     let background = block_palette
@@ -723,11 +723,15 @@ fn convert_entities_v3(region: &Region) -> NbtList {
     entities
 }
 
-fn parse_block_palette(region_tag: &NbtCompound) -> Result<Vec<BlockState>> {
+fn parse_block_palette(region_tag: &NbtCompound, max_entries: usize) -> Result<Vec<BlockState>> {
     let palette_compound = region_tag.get::<_, &NbtCompound>("Palette")?;
     let palette_max = region_tag
         .get::<_, i32>("PaletteMax") // V2
-        .unwrap_or(palette_compound.len() as i32) as usize; // V3
+        .unwrap_or(palette_compound.len() as i32); // V3
+    let palette_max = usize::try_from(palette_max)
+        .ok()
+        .filter(|&max| max <= max_entries)
+        .ok_or_else(|| format!("PaletteMax {palette_max} is not between 0 and {max_entries}"))?;
     let mut palette = vec![BlockState::new("minecraft:air".to_string()); palette_max + 1];
 
     for (block_state_str, value) in palette_compound.inner() {
@@ -1249,6 +1253,53 @@ mod tests {
             let back = from_schematic(&plain).expect("reads");
             assert_eq!(back.metadata.embedded_test, None, "{version:?}");
         }
+    }
+
+    /// A Sponge v2 file with one block, claiming `palette_max` palette entries.
+    fn schem_with_palette_max(palette_max: i32) -> Vec<u8> {
+        let mut build = UniversalSchematic::new("palette".into());
+        build.set_block(0, 0, 0, &BlockState::new("minecraft:stone".to_string()));
+        let bytes = to_schematic_version(&build, SchematicVersion::V2).unwrap();
+        let (mut root, name) =
+            read_nbt(&mut GzDecoder::new(&bytes[..]), Flavor::Uncompressed).unwrap();
+        let schem = match root.get_mut::<_, &mut NbtCompound>("Schematic") {
+            Ok(schem) => schem,
+            Err(_) => &mut root,
+        };
+        assert!(schem.get::<_, i32>("PaletteMax").is_ok());
+        schem.insert("PaletteMax", palette_max);
+        let mut out = Vec::new();
+        quartz_nbt::io::write_nbt(
+            &mut out,
+            Some(&name),
+            &root,
+            Flavor::GzCompressedWith(Compression::fast()),
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn negative_palette_max_is_refused() {
+        for palette_max in [-1, -2, i32::MIN] {
+            let error = from_schematic(&schem_with_palette_max(palette_max)).unwrap_err();
+            assert!(error.to_string().contains("PaletteMax"), "{error}");
+        }
+    }
+
+    #[test]
+    fn huge_palette_max_is_refused_before_allocating() {
+        let mut limits = crate::formats::limits::DecodeLimits::default();
+        let max = i32::try_from(limits.max_palette_entries).unwrap();
+        for palette_max in [max + 1, i32::MAX] {
+            let error = from_schematic(&schem_with_palette_max(palette_max)).unwrap_err();
+            assert!(error.to_string().contains("PaletteMax"), "{error}");
+        }
+        // The caller's own limit counts, and a claim within it still reads.
+        limits.max_palette_entries = 16;
+        assert!(from_schematic_bounded(&schem_with_palette_max(17), &limits).is_err());
+        let build = from_schematic_bounded(&schem_with_palette_max(8), &limits).unwrap();
+        assert_eq!(build.get_block(0, 0, 0).unwrap().name, "minecraft:stone");
     }
 
     /// Author and Description must survive our own `.schem` round trip.
