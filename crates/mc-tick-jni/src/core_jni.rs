@@ -26,7 +26,7 @@ use nucleation::autostack::{detect_structures, resize_json, Structure};
 use nucleation::blockpedia::color::spaces::ColorSpaceConverter;
 use nucleation::blockpedia::{get_block, ExtendedColorData};
 use nucleation::building::{
-    palette_by_name, BezierCurve, BlockPalette, BrushEnum, BuildingTool, ColorBrush, Cone, Cuboid,
+    check_shape_args, check_shape_bounds, palette_by_name, BezierCurve, BlockPalette, BrushEnum, BuildingTool, ColorBrush, Cone, Cuboid,
     Cylinder, Disk, Ellipsoid, FillMode, Hollow, Line, LinearGradientBrush, Pyramid, ShadedBrush,
     ShapeEnum, SolidBrush, Sphere, Torus,
 };
@@ -51,16 +51,14 @@ use nucleation::voxelize::{MeshModel, VoxelizeOptions};
 use nucleation::{BlockState, BoundingBox, UniversalSchematic};
 use serde_json::{json, Value};
 
+use crate::{catch_panic, throw_runtime};
+
 const NBG1_MAGIC: &[u8; 4] = b"NBG1";
 const NBG1_HEADER_BYTES: usize = 4 + 6 * 4 + 4; // magic + origin(3) + size(3) + paletteLen
 
 // ============================================================================
 // JNI Helpers
 // ============================================================================
-
-fn throw_runtime(env: &mut JNIEnv<'_>, msg: &str) {
-    let _ = env.throw_new("java/lang/RuntimeException", msg);
-}
 
 fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
     if s.is_null() {
@@ -520,15 +518,21 @@ fn resolve_color_spec(spec: &str) -> Result<[u8; 3], String> {
     Ok(color.rgb)
 }
 
+fn json_i32(v: &Value, field: &str, axis: usize) -> Result<i32, String> {
+    v.as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| format!("{field}[{axis}] must be a 32-bit integer"))
+}
+
 fn parse_p3_i32(v: &Value, field: &str) -> Result<(i32, i32, i32), String> {
     let arr = v
         .as_array()
         .filter(|a| a.len() == 3)
         .ok_or_else(|| format!("{field} must be [x,y,z]"))?;
     Ok((
-        arr[0].as_i64().ok_or_else(|| format!("{field}[0] must be int"))? as i32,
-        arr[1].as_i64().ok_or_else(|| format!("{field}[1] must be int"))? as i32,
-        arr[2].as_i64().ok_or_else(|| format!("{field}[2] must be int"))? as i32,
+        json_i32(&arr[0], field, 0)?,
+        json_i32(&arr[1], field, 1)?,
+        json_i32(&arr[2], field, 2)?,
     ))
 }
 
@@ -1156,6 +1160,9 @@ fn parse_shape_spec(args: &Value) -> Result<(String, ShapeEnum), String> {
                 .get("points")
                 .and_then(Value::as_array)
                 .ok_or("bezier requires `points` array of [x,y,z]")?;
+            if pts_arr.is_empty() || pts_arr.len() > 1024 {
+                return Err("bezier `points` needs 1 to 1024 entries".into());
+            }
             let mut pts = Vec::with_capacity(pts_arr.len());
             for (i, p) in pts_arr.iter().enumerate() {
                 pts.push(parse_f3(p, &format!("points[{i}]"))?);
@@ -1167,7 +1174,8 @@ fn parse_shape_spec(args: &Value) -> Result<(String, ShapeEnum), String> {
             let resolution = args
                 .get("resolution")
                 .and_then(Value::as_u64)
-                .unwrap_or(64) as u32;
+                .unwrap_or(64)
+                .min(4096) as u32;
             ShapeEnum::BezierCurve(BezierCurve::new(pts, thickness, resolution))
         }
         other => return Err(format!("unknown shape {other:?}")),
@@ -1276,7 +1284,9 @@ pub fn generate_shape(spec_json: &str) -> Result<Vec<u8>, String> {
     let t0 = Instant::now();
     let args: Value =
         serde_json::from_str(spec_json).map_err(|e| format!("Invalid shape spec JSON: {e}"))?;
+    check_shape_args(&args)?;
     let (kind, shape) = parse_shape_spec(&args)?;
+    check_shape_bounds(&shape)?;
     let brush = parse_brush_spec(&args)?;
     let mut schem = UniversalSchematic::new(format!("shape_{kind}"));
     BuildingTool::new(&mut schem).fill_enum_masked(&shape, &brush, &FillMode::Replace);
@@ -2964,8 +2974,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     _class: JClass<'local>,
     path: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = read_jstring(&mut env, &path).and_then(|p| load_schematic_path(&p));
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = read_jstring(env, &path).and_then(|p| load_schematic_path(&p));
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -2977,12 +2989,14 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     raw_bytes: JByteArray<'local>,
     filename: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let bytes = read_jbytes(&env, &raw_bytes)?;
-        let name = read_jstring(&mut env, &filename)?;
-        load_schematic_bytes(&bytes, &name)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let bytes = read_jbytes(env, &raw_bytes)?;
+            let name = read_jstring(env, &filename)?;
+            load_schematic_bytes(&bytes, &name)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -2995,13 +3009,15 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     path: JString<'local>,
     format: JString<'local>,
 ) -> JString<'local> {
-    let res = (|| {
-        let bytes = read_jbytes(&env, &grid_bytes)?;
-        let p = read_jstring(&mut env, &path)?;
-        let f = read_jstring(&mut env, &format)?;
-        save_schematic_path(&bytes, &p, &f)
-    })();
-    to_jstring(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let bytes = read_jbytes(env, &grid_bytes)?;
+            let p = read_jstring(env, &path)?;
+            let f = read_jstring(env, &format)?;
+            save_schematic_path(&bytes, &p, &f)
+        })();
+        to_jstring(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3013,12 +3029,14 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     grid_bytes: JByteArray<'local>,
     format: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let bytes = read_jbytes(&env, &grid_bytes)?;
-        let f = read_jstring(&mut env, &format)?;
-        export_schematic_bytes(&bytes, &f)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let bytes = read_jbytes(env, &grid_bytes)?;
+            let f = read_jstring(env, &format)?;
+            export_schematic_bytes(&bytes, &f)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3030,12 +3048,14 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     grid_bytes: JByteArray<'local>,
     preset: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let bytes = read_jbytes(&env, &grid_bytes)?;
-        let p = read_jstring(&mut env, &preset)?;
-        normalize_grid(&bytes, &p)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let bytes = read_jbytes(env, &grid_bytes)?;
+            let p = read_jstring(env, &preset)?;
+            normalize_grid(&bytes, &p)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3048,13 +3068,15 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     bounds_min_max: JIntArray<'local>,
     material_json: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let e = read_jstring(&mut env, &expr)?;
-        let b = read_jints(&env, &bounds_min_max)?;
-        let m = read_jstring(&mut env, &material_json)?;
-        generate_sdf(&e, if b.is_empty() { None } else { Some(&b) }, &m)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let e = read_jstring(env, &expr)?;
+            let b = read_jints(env, &bounds_min_max)?;
+            let m = read_jstring(env, &material_json)?;
+            generate_sdf(&e, if b.is_empty() { None } else { Some(&b) }, &m)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3065,8 +3087,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     _class: JClass<'local>,
     spec_json: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = read_jstring(&mut env, &spec_json).and_then(|s| generate_shape(&s));
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = read_jstring(env, &spec_json).and_then(|s| generate_shape(&s));
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3081,13 +3105,15 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     solid_override: JString<'local>,
     shell: jfloat,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let p = read_jstring(&mut env, &path)?;
-        let pal = read_jstring(&mut env, &palette)?;
-        let so = read_jstring(&mut env, &solid_override)?;
-        voxelize_mesh_path(&p, size, &pal, &so, shell)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let p = read_jstring(env, &path)?;
+            let pal = read_jstring(env, &palette)?;
+            let so = read_jstring(env, &solid_override)?;
+            voxelize_mesh_path(&p, size, &pal, &so, shell)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3103,14 +3129,16 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     solid_override: JString<'local>,
     shell: jfloat,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let mb = read_jbytes(&env, &mesh_bytes)?;
-        let e = read_jstring(&mut env, &ext)?;
-        let pal = read_jstring(&mut env, &palette)?;
-        let so = read_jstring(&mut env, &solid_override)?;
-        voxelize_mesh_bytes(&mb, &e, size, &pal, &so, shell)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let mb = read_jbytes(env, &mesh_bytes)?;
+            let e = read_jstring(env, &ext)?;
+            let pal = read_jstring(env, &palette)?;
+            let so = read_jstring(env, &solid_override)?;
+            voxelize_mesh_bytes(&mb, &e, size, &pal, &so, shell)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3123,13 +3151,15 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     format: JString<'local>,
     opts_json: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let bytes = read_jbytes(&env, &grid_bytes)?;
-        let fmt = read_jstring(&mut env, &format)?;
-        let opts = read_jstring(&mut env, &opts_json)?;
-        export_mesh_bytes(&bytes, &fmt, &opts)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let bytes = read_jbytes(env, &grid_bytes)?;
+            let fmt = read_jstring(env, &format)?;
+            let opts = read_jstring(env, &opts_json)?;
+            export_mesh_bytes(&bytes, &fmt, &opts)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3140,8 +3170,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     _class: JClass<'local>,
     block_id: JString<'local>,
 ) -> JString<'local> {
-    let res = read_jstring(&mut env, &block_id).and_then(|id| block_info(&id));
-    to_jstring(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = read_jstring(env, &block_id).and_then(|id| block_info(&id));
+        to_jstring(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3156,16 +3188,18 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     palette_name: JString<'local>,
     distinct_ramp: jboolean,
 ) -> JString<'local> {
-    let res = (|| {
-        let from_s = read_jstring(&mut env, &from_spec)?;
-        let to_s = read_jstring(&mut env, &to_spec)?;
-        let pal = read_jstring(&mut env, &palette_name)?;
-        if steps <= 0 {
-            return Err("steps must be >= 1".into());
-        }
-        palette_gradient(&from_s, &to_s, steps as usize, &pal, distinct_ramp == JNI_TRUE)
-    })();
-    to_jstring(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let from_s = read_jstring(env, &from_spec)?;
+            let to_s = read_jstring(env, &to_spec)?;
+            let pal = read_jstring(env, &palette_name)?;
+            if steps <= 0 {
+                return Err("steps must be >= 1".into());
+            }
+            palette_gradient(&from_s, &to_s, steps as usize, &pal, distinct_ramp == JNI_TRUE)
+        })();
+        to_jstring(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3178,13 +3212,15 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     target_palette: JString<'local>,
     mode: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let bytes = read_jbytes(&env, &grid_bytes)?;
-        let pal = read_jstring(&mut env, &target_palette)?;
-        let m = read_jstring(&mut env, &mode)?;
-        recolor_grid(&bytes, &pal, &m)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let bytes = read_jbytes(env, &grid_bytes)?;
+            let pal = read_jstring(env, &target_palette)?;
+            let m = read_jstring(env, &mode)?;
+            recolor_grid(&bytes, &pal, &m)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3195,8 +3231,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     _class: JClass<'local>,
     grid_bytes: JByteArray<'local>,
 ) -> JString<'local> {
-    let res = read_jbytes(&env, &grid_bytes).and_then(|b| detect_autostack(&b));
-    to_jstring(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = read_jbytes(env, &grid_bytes).and_then(|b| detect_autostack(&b));
+        to_jstring(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3209,13 +3247,15 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     structure_json: JString<'local>,
     units: JIntArray<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let bytes = read_jbytes(&env, &grid_bytes)?;
-        let st = read_jstring(&mut env, &structure_json)?;
-        let u = read_jints(&env, &units)?;
-        resize_autostack(&bytes, &st, &u)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let bytes = read_jbytes(env, &grid_bytes)?;
+            let st = read_jstring(env, &structure_json)?;
+            let u = read_jints(env, &units)?;
+            resize_autostack(&bytes, &st, &u)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3229,13 +3269,15 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     preset: JString<'local>,
     identity: jboolean,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let a = read_jbytes(&env, &grid_a_bytes)?;
-        let b = read_jbytes(&env, &grid_b_bytes)?;
-        let p = read_jstring(&mut env, &preset)?;
-        diff_grids(&a, &b, &p, identity == JNI_TRUE)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let a = read_jbytes(env, &grid_a_bytes)?;
+            let b = read_jbytes(env, &grid_b_bytes)?;
+            let p = read_jstring(env, &preset)?;
+            diff_grids(&a, &b, &p, identity == JNI_TRUE)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3246,8 +3288,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     _class: JClass<'local>,
     grid_bytes: JByteArray<'local>,
 ) -> JString<'local> {
-    let res = read_jbytes(&env, &grid_bytes).and_then(|b| inspect_grid(&b));
-    to_jstring(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = read_jbytes(env, &grid_bytes).and_then(|b| inspect_grid(&b));
+        to_jstring(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3262,15 +3306,17 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     label: JString<'local>,
     opts_json: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let obs = read_jbytes(&env, &obstacles_grid)?;
-        let s = read_jints(&env, &src)?;
-        let d = read_jints(&env, &dst)?;
-        let lbl = read_jstring(&mut env, &label)?;
-        let opts = read_jstring(&mut env, &opts_json)?;
-        route_net(&obs, &s, &d, &lbl, &opts)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let obs = read_jbytes(env, &obstacles_grid)?;
+            let s = read_jints(env, &src)?;
+            let d = read_jints(env, &dst)?;
+            let lbl = read_jstring(env, &label)?;
+            let opts = read_jstring(env, &opts_json)?;
+            route_net(&obs, &s, &d, &lbl, &opts)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3284,14 +3330,16 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     dst_pins: JIntArray<'local>,
     opts_json: JString<'local>,
 ) -> JByteArray<'local> {
-    let res = (|| {
-        let obs = read_jbytes(&env, &obstacles_grid)?;
-        let sp = read_jints(&env, &src_pins)?;
-        let dp = read_jints(&env, &dst_pins)?;
-        let opts = read_jstring(&mut env, &opts_json)?;
-        route_bus(&obs, &sp, &dp, &opts)
-    })();
-    to_jbytes(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = (|| {
+            let obs = read_jbytes(env, &obstacles_grid)?;
+            let sp = read_jints(env, &src_pins)?;
+            let dp = read_jints(env, &dst_pins)?;
+            let opts = read_jstring(env, &opts_json)?;
+            route_bus(&obs, &sp, &dp, &opts)
+        })();
+        to_jbytes(env, res)
+    })
 }
 
 #[no_mangle]
@@ -3300,8 +3348,10 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NucleationCoreBridge_nati
     _class: JClass<'local>,
     grid_bytes: JByteArray<'local>,
 ) -> JString<'local> {
-    let res = read_jbytes(&env, &grid_bytes).and_then(|b| run_drc(&b));
-    to_jstring(&mut env, res)
+    catch_panic(&mut env, |env| {
+        let res = read_jbytes(env, &grid_bytes).and_then(|b| run_drc(&b));
+        to_jstring(env, res)
+    })
 }
 
 // ============================================================================
