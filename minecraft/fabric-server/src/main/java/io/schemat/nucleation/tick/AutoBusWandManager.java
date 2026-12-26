@@ -80,13 +80,16 @@ public final class AutoBusWandManager {
     private static final int SRC_COLOR_RGB = 0x26EBFF;
     private static final int DST_COLOR_RGB = 0xFFB829;
     private static final int WP_COLOR_RGB = 0xE066FF;
+    private static final int FAIL_COLOR_RGB = 0xFF4B4B;
     private static final int SRC_BG_ARGB = 0xCC0A2833;
     private static final int DST_BG_ARGB = 0xCC332408;
     private static final int WP_BG_ARGB = 0xCC240B33;
+    private static final int FAIL_BG_ARGB = 0xE63D0A0A;
 
-    private static final int PIN_CID_SRC = 0; // cyan
-    private static final int PIN_CID_DST = 3; // gold
-    private static final int PIN_CID_WP = 6;  // violet/magenta
+    private static final int PIN_CID_SRC = 0;  // cyan
+    private static final int PIN_CID_DST = 3;  // gold
+    private static final int PIN_CID_WP = 6;   // violet/magenta
+    private static final int PIN_CID_FAIL = 4; // crimson/coral alert
     private static final int PIN_SIGNAL_GLOW = 12;
 
     private static final Identifier PIN_MODEL_ID =
@@ -97,6 +100,7 @@ public final class AutoBusWandManager {
     private static final Vector3f MARKER_SCALE = new Vector3f(1.0f, 1.0f, 1.0f);
     private static final Vector3f BEZEL_SCALE = new Vector3f(1.045f, 1.045f, 1.045f);
     private static final Vector3f WP_BEZEL_SCALE = new Vector3f(1.065f, 1.065f, 1.065f);
+    private static final Vector3f FAIL_BEZEL_SCALE = new Vector3f(1.105f, 1.105f, 1.105f);
 
     private static final List<String> CARD_BLOCK_PRESETS = List.of(
             "smooth_stone", "white_concrete", "wool", "concrete", "terracotta"
@@ -134,8 +138,10 @@ public final class AutoBusWandManager {
         final List<BlockPos> srcPins = new ArrayList<>();
         final List<BlockPos> dstPins = new ArrayList<>();
         final List<BlockPos> waypoints = new ArrayList<>();
+        final List<NucleationCoreUi.FailedPin> failedPins = new ArrayList<>();
         final Deque<UndoOp> history = new ArrayDeque<>();
         final List<Integer> markerIds = new ArrayList<>();
+        long lastPinEditSeq = 0L;
         long lastLeftClickMs = 0L;
         long lastRightClickMs = 0L;
     }
@@ -217,7 +223,9 @@ public final class AutoBusWandManager {
         }
         BlockPos immutable = pos.immutable();
         st.waypoints.add(immutable);
+        st.failedPins.clear();
         st.history.push(new UndoOp(PinKind.WP, 1));
+        st.lastPinEditSeq = AutoBusUndoDecision.nextActionSeq();
         redrawMarkers(player, level, st);
         int idx = st.waypoints.size() - 1;
         float pitch = 1.05f + Math.min(idx, 10) * 0.055f;
@@ -425,6 +433,39 @@ public final class AutoBusWandManager {
         }
         player.sendSystemMessage(refStairRow);
 
+        // Row 3b: Floor Painting & Anti-Twist
+        MutableComponent smartRow = Component.literal("  Floor: ").withStyle(ChatFormatting.GRAY)
+                .append(NucleationUi.pill("AUTO", "/nuc bus set paintfloor auto", "Paint floor for wool/concrete/terracotta",
+                        cfg.paintFloor == null ? ChatFormatting.AQUA : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("ON", "/nuc bus set paintfloor on", "Always paint solid floor under routed lanes",
+                        Boolean.TRUE.equals(cfg.paintFloor) ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set paintfloor off", "Air-only bridging (keep existing floor blocks)",
+                        Boolean.FALSE.equals(cfg.paintFloor) ? ChatFormatting.RED : ChatFormatting.DARK_GRAY))
+                .append(Component.literal("  |  Anti-Twist: ").withStyle(ChatFormatting.GRAY))
+                .append(NucleationUi.pill("ON", "/nuc bus set antitwist on", "Auto-untwist crossed bus endpoints",
+                        cfg.antiTwist ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set antitwist off", "Preserve exact S→D pairing (3D crossovers)",
+                        !cfg.antiTwist ? ChatFormatting.RED : ChatFormatting.DARK_GRAY));
+        player.sendSystemMessage(smartRow);
+
+        // Row 3c: Analog Signal-Strength & 3D Bridges
+        MutableComponent modeRow = Component.literal("  Analog: ").withStyle(ChatFormatting.GRAY)
+                .append(NucleationUi.pill("ON", "/nuc bus set analog on", "Comparator zero-loss signal-strength (0..15) mode",
+                        cfg.analog ? ChatFormatting.LIGHT_PURPLE : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set analog off", "Digital repeater mode (boosts to 15)",
+                        !cfg.analog ? ChatFormatting.AQUA : ChatFormatting.DARK_GRAY))
+                .append(Component.literal("  |  3D Bridges: ").withStyle(ChatFormatting.GRAY))
+                .append(NucleationUi.pill("ON", "/nuc bus set bridge on", "Allow 3D over/under bridges & 0-tick glass towers",
+                        cfg.bridge ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set bridge off", "Keep routing flat/planar when possible",
+                        !cfg.bridge ? ChatFormatting.RED : ChatFormatting.DARK_GRAY));
+        player.sendSystemMessage(modeRow);
+
         // Row 4: Waypoints + actions
         MutableComponent wpRow = Component.literal("  Waypoints: ").withStyle(ChatFormatting.GRAY)
                 .append(formatWaypointChain(wps));
@@ -540,13 +581,34 @@ public final class AutoBusWandManager {
 
         BlockPos immutable = pos.immutable();
         target.add(immutable);
+        st.failedPins.clear();
         st.history.push(new UndoOp(isSource ? PinKind.SRC : PinKind.DST, 1));
+        st.lastPinEditSeq = AutoBusUndoDecision.nextActionSeq();
         redrawMarkers(player, level, st);
 
         int idx = target.size() - 1;
         float pitch = 0.9f + Math.min(idx, 12) * 0.06f;
         level.playSound(null, pos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, pitch);
         NucleationHudManager.refreshWandToolbar(player);
+
+        // Immediate support hint when pinning above a non-sturdy or transparent block.
+        BlockState atState = level.getBlockState(pos);
+        if (atState.isAir()) {
+            BlockPos belowPos = pos.below();
+            BlockState belowState = level.getBlockState(belowPos);
+            if (!belowState.isAir()) {
+                boolean sturdyTop = belowState.isFaceSturdy(level, belowPos, Direction.UP);
+                if (!sturdyTop) {
+                    String blkName = BuiltInRegistries.BLOCK.getKey(belowState.getBlock()).getPath();
+                    showMiniToast(player, HudKit.AMBER, NucleationHudAssets.ICON_WARN,
+                            prefix + idx + " on " + blkName + " (not sturdy for dust)");
+                } else if (!belowState.isRedstoneConductor(level, belowPos)) {
+                    String blkName = BuiltInRegistries.BLOCK.getKey(belowState.getBlock()).getPath();
+                    showMiniToast(player, isSource ? SRC_COLOR_RGB : DST_COLOR_RGB, NucleationHudAssets.ICON_BOLT,
+                            prefix + idx + " on " + blkName + " (uphill diode)");
+                }
+            }
+        }
     }
 
     private static void autoScanAndAdd(
@@ -582,7 +644,9 @@ public final class AutoBusWandManager {
             }
         }
         if (added > 0) {
+            st.failedPins.clear();
             st.history.push(new UndoOp(isSource ? PinKind.SRC : PinKind.DST, added));
+            st.lastPinEditSeq = AutoBusUndoDecision.nextActionSeq();
         }
         redrawMarkers(player, level, st);
 
@@ -700,6 +764,28 @@ public final class AutoBusWandManager {
         return st == null ? null : st.dimension;
     }
 
+    public static void setFailedPins(ServerPlayer player, ServerLevel level, List<NucleationCoreUi.FailedPin> failed) {
+        if (player == null || level == null) return;
+        PinState st = stateFor(player, level);
+        st.failedPins.clear();
+        if (failed != null && !failed.isEmpty()) {
+            st.failedPins.addAll(failed);
+        }
+        redrawMarkers(player, level, st);
+    }
+
+    public static void clearFailedPins(ServerPlayer player) {
+        if (player == null) return;
+        PinState st = STATES.get(player.getUUID());
+        if (st == null || st.failedPins.isEmpty()) return;
+        st.failedPins.clear();
+        redrawMarkers(player, player.level(), st);
+    }
+
+    public static BusSettings getOrCreateSettings(UUID uuid) {
+        return STATES.computeIfAbsent(uuid, k -> new PinState()).settings;
+    }
+
     public static void clear(ServerPlayer player, boolean notify) {
         PinState st = STATES.get(player.getUUID());
         if (st != null) {
@@ -707,6 +793,7 @@ public final class AutoBusWandManager {
             st.srcPins.clear();
             st.dstPins.clear();
             st.waypoints.clear();
+            st.failedPins.clear();
             st.history.clear();
         }
         NucleationHudManager.refreshWandToolbar(player);
@@ -719,35 +806,95 @@ public final class AutoBusWandManager {
     }
 
     public static void undoLast(CommandSourceStack src, ServerPlayer player) {
-        PinState st = STATES.get(player.getUUID());
-        if (st == null || st.history.isEmpty()) {
-            NucleationUi.fail(src, "No Auto-Bus pins or waypoints to undo.");
-            return;
+        UUID pid = player.getUUID();
+        PinState st = STATES.get(pid);
+        AutoBusUndoDecision.UndoAction action = resolveUndoAction(pid);
+        switch (action) {
+            case CANCEL_BUS_GHOST -> {
+                PlacementGhostManager.cancelGhost(player, true);
+                clearFailedPins(player);
+                player.level().playSound(null, player.blockPosition(),
+                        SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.45f, 0.8f);
+                NucleationUi.ok(src, "Cancelled active Auto-Bus preview.");
+            }
+            case UNDO_BUS_PASTE -> {
+                int res = PlacementGhostManager.undoLastPaste(player);
+                clearFailedPins(player);
+                if (res == 0) {
+                    NucleationUi.fail(src, "Nothing to undo.");
+                }
+            }
+            case UNDO_PIN -> {
+                if (st == null || st.history.isEmpty()) {
+                    NucleationUi.fail(src, "No Auto-Bus preview, pasted bus, pins, or waypoints to undo.");
+                    return;
+                }
+                UndoOp op = st.history.pop();
+                List<BlockPos> list = switch (op.kind) {
+                    case SRC -> st.srcPins;
+                    case DST -> st.dstPins;
+                    case WP -> st.waypoints;
+                };
+                int removed = 0;
+                for (int i = 0; i < op.addedCount && !list.isEmpty(); i++) {
+                    list.remove(list.size() - 1);
+                    removed++;
+                }
+                st.failedPins.clear();
+                redrawMarkers(player, player.level(), st);
+                NucleationHudManager.refreshWandToolbar(player);
+                player.level().playSound(null, player.blockPosition(),
+                        SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.45f, 0.9f);
+                String label = switch (op.kind) {
+                    case SRC -> "source pin";
+                    case DST -> "dest pin";
+                    case WP -> "waypoint";
+                };
+                NucleationUi.ok(src, String.format(
+                        Locale.ROOT, "Removed %d %s%s (%dS / %dW / %dD remaining).",
+                        removed, label, removed == 1 ? "" : "s",
+                        st.srcPins.size(), st.waypoints.size(), st.dstPins.size()));
+            }
+            case NONE -> NucleationUi.fail(src, "No Auto-Bus preview, pasted bus, pins, or waypoints to undo.");
         }
-        UndoOp op = st.history.pop();
-        List<BlockPos> list = switch (op.kind) {
-            case SRC -> st.srcPins;
-            case DST -> st.dstPins;
-            case WP -> st.waypoints;
-        };
-        int removed = 0;
-        for (int i = 0; i < op.addedCount && !list.isEmpty(); i++) {
-            list.remove(list.size() - 1);
-            removed++;
+    }
+
+    static AutoBusUndoDecision.UndoAction resolveUndoAction(UUID playerUuid) {
+        PinState st = STATES.get(playerUuid);
+        boolean hasBusGhost = PlacementGhostManager.hasActiveBusGhost(playerUuid);
+        long topBusPasteSeq = PlacementGhostManager.topBusUndoSeq(playerUuid);
+        boolean hasPinHistory = st != null && !st.history.isEmpty();
+        long lastPinSeq = st != null ? st.lastPinEditSeq : 0L;
+        return AutoBusUndoDecision.resolveBusUndo(
+                hasBusGhost,
+                topBusPasteSeq >= 0L,
+                topBusPasteSeq,
+                hasPinHistory,
+                lastPinSeq
+        );
+    }
+
+    static void addPinForTest(UUID playerUuid, boolean isSource, BlockPos pos) {
+        PinState st = STATES.computeIfAbsent(playerUuid, k -> new PinState());
+        (isSource ? st.srcPins : st.dstPins).add(pos.immutable());
+        st.failedPins.clear();
+        st.history.push(new UndoOp(isSource ? PinKind.SRC : PinKind.DST, 1));
+        st.lastPinEditSeq = AutoBusUndoDecision.nextActionSeq();
+    }
+
+    static void clearPinsForTest(UUID playerUuid) {
+        PinState st = STATES.get(playerUuid);
+        if (st != null) {
+            st.srcPins.clear();
+            st.dstPins.clear();
+            st.waypoints.clear();
+            st.failedPins.clear();
+            st.history.clear();
         }
-        redrawMarkers(player, player.level(), st);
-        NucleationHudManager.refreshWandToolbar(player);
-        player.level().playSound(null, player.blockPosition(),
-                SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.45f, 0.9f);
-        String label = switch (op.kind) {
-            case SRC -> "source pin";
-            case DST -> "dest pin";
-            case WP -> "waypoint";
-        };
-        NucleationUi.ok(src, String.format(
-                Locale.ROOT, "Removed %d %s%s (%dS / %dW / %dD remaining).",
-                removed, label, removed == 1 ? "" : "s",
-                st.srcPins.size(), st.waypoints.size(), st.dstPins.size()));
+    }
+
+    static void resetAllForTest() {
+        STATES.clear();
     }
 
     public static void swapDest(CommandSourceStack src, ServerPlayer player) {
@@ -757,6 +904,8 @@ public final class AutoBusWandManager {
             return;
         }
         Collections.reverse(st.dstPins);
+        st.failedPins.clear();
+        st.lastPinEditSeq = AutoBusUndoDecision.nextActionSeq();
         redrawMarkers(player, player.level(), st);
         player.level().playSound(null, player.blockPosition(),
                 SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.45f, 1.25f);
@@ -915,26 +1064,35 @@ public final class AutoBusWandManager {
                 PIN_CID_DST, PIN_SIGNAL_GLOW, NucleationShaderSource.PIN_STATE_PROBE);
         int wpEncoded = NucleationShaderSource.encodeProbePin(
                 PIN_CID_WP, PIN_SIGNAL_GLOW, NucleationShaderSource.PIN_STATE_BREAKPOINT_ARMED);
+        int failEncoded = NucleationShaderSource.encodeProbePin(
+                PIN_CID_FAIL, 15, NucleationShaderSource.PIN_STATE_BREAKPOINT_HIT);
 
         for (int i = 0; i < st.srcPins.size(); i++) {
             BlockPos pos = st.srcPins.get(i);
-            spawnTextBadge(player, level, st, pos, "S" + i, SRC_COLOR_RGB, SRC_BG_ARGB);
+            spawnTextBadge(player, level, st, pos, "S" + i, SRC_COLOR_RGB, SRC_BG_ARGB, 1.35);
             if (hasShader) {
                 spawnShaderBezel(player, level, st, pos, srcEncoded, BEZEL_SCALE);
             }
         }
         for (int i = 0; i < st.dstPins.size(); i++) {
             BlockPos pos = st.dstPins.get(i);
-            spawnTextBadge(player, level, st, pos, "D" + i, DST_COLOR_RGB, DST_BG_ARGB);
+            spawnTextBadge(player, level, st, pos, "D" + i, DST_COLOR_RGB, DST_BG_ARGB, 1.35);
             if (hasShader) {
                 spawnShaderBezel(player, level, st, pos, dstEncoded, BEZEL_SCALE);
             }
         }
         for (int i = 0; i < st.waypoints.size(); i++) {
             BlockPos pos = st.waypoints.get(i);
-            spawnTextBadge(player, level, st, pos, "W" + i, WP_COLOR_RGB, WP_BG_ARGB);
+            spawnTextBadge(player, level, st, pos, "W" + i, WP_COLOR_RGB, WP_BG_ARGB, 1.35);
             if (hasShader) {
                 spawnShaderBezel(player, level, st, pos, wpEncoded, WP_BEZEL_SCALE);
+            }
+        }
+        for (NucleationCoreUi.FailedPin fp : st.failedPins) {
+            BlockPos pos = new BlockPos(fp.x(), fp.y(), fp.z());
+            spawnTextBadge(player, level, st, pos, fp.shortBadgeText(), FAIL_COLOR_RGB, FAIL_BG_ARGB, 1.92);
+            if (hasShader) {
+                spawnShaderBezel(player, level, st, pos, failEncoded, FAIL_BEZEL_SCALE);
             }
         }
     }
@@ -946,10 +1104,11 @@ public final class AutoBusWandManager {
             BlockPos pos,
             String label,
             int rgb,
-            int bgArgb
+            int bgArgb,
+            double yOffset
     ) {
         Display.TextDisplay td = new Display.TextDisplay(EntityTypes.TEXT_DISPLAY, level);
-        td.setPos(pos.getX() + 0.5, pos.getY() + 1.35, pos.getZ() + 0.5);
+        td.setPos(pos.getX() + 0.5, pos.getY() + yOffset, pos.getZ() + 0.5);
         td.setBillboardConstraints(Display.BillboardConstraints.CENTER);
         td.setBrightnessOverride(MARKER_BRIGHTNESS);
         td.setTransformation(new Transformation(
@@ -958,7 +1117,7 @@ public final class AutoBusWandManager {
                 MARKER_SCALE,
                 IDENTITY_ROT
         ));
-        td.setLineWidth(120);
+        td.setLineWidth(220);
         td.setBackgroundColor(bgArgb);
         td.setViewRange(8.0f);
         td.setWidth(0.0f);

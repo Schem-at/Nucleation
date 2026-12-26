@@ -226,6 +226,53 @@ public final class NucleationCoreUi {
 
     public record AutoBusLane(int bit, boolean routed, int delayRt, int length, String error) {}
 
+    /** Structured failed-pin/waypoint diagnostic reported by {@code route_net}/{@code route_bus}. */
+    public record FailedPin(int x, int y, int z, String label, int bit, String role, String reason) {
+        public String shortBadgeText() {
+            String tag = (label != null && !label.isBlank()) ? label : (role != null ? role.toUpperCase(Locale.ROOT) : "PIN");
+            String msg = (reason != null && !reason.isBlank()) ? reason : "route failed";
+            return "✖ " + tag + ": " + truncate(msg, 46);
+        }
+    }
+
+    /** Parses the structured {@code failedPins} array from route metadata JSON. */
+    public static List<FailedPin> parseFailedPins(String metaJson) {
+        if (metaJson == null || metaJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            Object root = parseJson(metaJson);
+            if (!(root instanceof Map<?, ?> m)) {
+                return List.of();
+            }
+            Object raw = m.get("failedPins");
+            if (!(raw instanceof List<?> list) || list.isEmpty()) {
+                return List.of();
+            }
+            List<FailedPin> out = new ArrayList<>(list.size());
+            for (Object item : list) {
+                if (!(item instanceof Map<?, ?> fm)) continue;
+                Object posObj = fm.get("pos");
+                if (!(posObj instanceof List<?> pList) || pList.size() < 3) continue;
+                int x = toInt(pList.get(0), 0);
+                int y = toInt(pList.get(1), 0);
+                int z = toInt(pList.get(2), 0);
+                String label = getString(fm, "", "label");
+                int bit = getInt(fm, -1, "bit");
+                String role = getString(fm, "pin", "role");
+                String reason = getString(fm, "blocked", "reason");
+                out.add(new FailedPin(x, y, z, label, bit, role, reason));
+            }
+            return List.copyOf(out);
+        } catch (IllegalArgumentException ignored) {
+            return List.of();
+        }
+    }
+
+    private static int toInt(Object o, int def) {
+        return o instanceof Number n ? n.intValue() : def;
+    }
+
     public record AutoBusReport(
             int bits,
             int routedBits,

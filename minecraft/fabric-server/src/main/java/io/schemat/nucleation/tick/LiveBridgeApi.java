@@ -1189,6 +1189,64 @@ final class LiveBridgeApi {
             return;
         }
 
+        if ("POST".equals(method) && "bus/config".equals(coreSub)) {
+            JsonObject req = parseJsonBody(exchange);
+            String playerName = optStr(req, "player", "");
+            boolean routeNow = optBool(req, "routeNow", false);
+            JsonObject result = runOnServer(mcServer, () -> {
+                ServerPlayer sp = playerName.isEmpty()
+                        ? mcServer.getPlayerList().getPlayers().stream().findFirst().orElse(null)
+                        : mcServer.getPlayerList().getPlayerByName(playerName.trim());
+                if (sp == null) {
+                    return errorObj(playerName.isEmpty()
+                            ? "no online player found — join the server or specify `player`"
+                            : "player not online: " + playerName);
+                }
+                NucleationWandState.BusSettings cfg = AutoBusWandManager.getOrCreateSettings(sp.getUUID());
+                if (req.has("supportBlock")) cfg.setOption("block", optStr(req, "supportBlock", cfg.supportBlock));
+                if (req.has("equalize")) cfg.setOption("equalize", String.valueOf(optBool(req, "equalize", cfg.equalize)));
+                if (req.has("paintFloor")) {
+                    String pf = req.get("paintFloor").isJsonNull() ? "auto" : req.get("paintFloor").getAsString();
+                    cfg.setOption("paintfloor", pf);
+                }
+                if (req.has("antiTwist")) cfg.setOption("antitwist", String.valueOf(optBool(req, "antiTwist", cfg.antiTwist)));
+                if (req.has("analog")) cfg.setOption("analog", String.valueOf(optBool(req, "analog", cfg.analog)));
+                if (req.has("bridge")) cfg.setOption("bridge", String.valueOf(optBool(req, "bridge", cfg.bridge)));
+                if (req.has("margin")) cfg.setOption("margin", String.valueOf(optInt(req, "margin", cfg.margin)));
+                if (req.has("refresh")) cfg.setOption("refresh", String.valueOf(optInt(req, "refresh", cfg.refresh)));
+                if (req.has("stairCap")) cfg.setOption("staircap", String.valueOf(optInt(req, "stairCap", cfg.stairCap)));
+                NucleationHudManager.refreshWandToolbar(sp);
+                boolean routed = false;
+                if (routeNow) {
+                    routed = NucleationCoreCommands.triggerRouteFromWand(sp) > 0;
+                }
+                JsonObject out = new JsonObject();
+                out.addProperty("ok", true);
+                out.addProperty("player", sp.getName().getString());
+                out.addProperty("routeTriggered", routed);
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("supportBlock", cfg.supportBlock);
+                sObj.addProperty("equalize", cfg.equalize);
+                sObj.addProperty("paintFloor", cfg.paintFloor == null ? "auto" : String.valueOf(cfg.paintFloor));
+                sObj.addProperty("antiTwist", cfg.antiTwist);
+                sObj.addProperty("analog", cfg.analog);
+                sObj.addProperty("bridge", cfg.bridge);
+                sObj.addProperty("margin", cfg.margin);
+                sObj.addProperty("refresh", cfg.refresh);
+                sObj.addProperty("stairCap", cfg.stairCap);
+                out.add("settings", sObj);
+                JsonObject pObj = new JsonObject();
+                pObj.addProperty("src", AutoBusWandManager.getSrcPins(sp.getUUID()).size());
+                pObj.addProperty("wp", AutoBusWandManager.getWaypoints(sp.getUUID()).size());
+                pObj.addProperty("dst", AutoBusWandManager.getDstPins(sp.getUUID()).size());
+                out.add("pins", pObj);
+                return out;
+            });
+            int status = result.has("ok") && result.get("ok").getAsBoolean() ? 200 : 404;
+            sendJson(exchange, status, result);
+            return;
+        }
+
         if ("POST".equals(method) && "drc".equals(coreSub)) {
             JsonObject req = parseJsonBody(exchange);
             String regionName = optStr(req, "region", "");

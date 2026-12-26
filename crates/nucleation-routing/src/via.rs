@@ -1,48 +1,70 @@
 //! Vertical via templates.
 //!
-//! New vertical primitives (droppers, observers, ...) should be a template
-//! registration, not a router fork. The registry is seeded with the one
-//! verified template: the 1x1 torch ladder (`probe_vert.py`): 2 blocks per
-//! torch, inverts per torch (so an even count is non-inverting), the cap
-//! block is strongly powered and exits a fresh 15, and two ladders 2 apart
-//! do not crosstalk.
+//! New vertical primitives (droppers, observers, glass towers, ...) are
+//! registered templates rather than router forks. The default registry is
+//! seeded with the verified 1x1 torch ladder (`probe_vert.py`); callers that
+//! want 0-tick upward climbs can also register [`ViaTemplate::glass_tower`]
+//! (or use [`ViaRegistry::with_glass_tower`]).
+
+/// Mechanism implemented by a [`ViaTemplate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViaKind {
+    /// 1x1 alternating solid block + standing redstone torch column.
+    /// Non-inverting when `torches` is even; cap exits at fresh strength 15.
+    TorchLadder,
+    /// 2x1 alternating glass upward staircase: 0 redstone ticks delay,
+    /// non-inverting, uphill-only diode (decays 1 signal strength per block).
+    GlassTower {
+        /// Vertical rise in blocks (>= 2).
+        rise: i32,
+    },
+}
 
 /// A registered vertical via.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViaTemplate {
     /// Template name.
     pub name: String,
-    /// Torch count. Rise is `2 * torches + 1` (exit dust sits on the cap).
+    /// Vertical transport mechanism.
+    pub kind: ViaKind,
+    /// Torch count (for `TorchLadder`; 0 for `GlassTower`).
     pub torches: u32,
     /// Horizontal reach: the exit lands this many cells ahead of the
-    /// current path cell (the entry dust takes the first of them).
+    /// current path cell along `(dx, dz)`.
     pub reach: i32,
     /// Search cost of taking this via.
     pub cost: u32,
     /// Whether the signal is inverted end to end (odd torch count).
     pub inverting: bool,
-    /// Entry contract: the base needs STRAIGHT dead-end dust pointing in.
-    /// The climb lays its OWN entry cell one step ahead: a fresh dead-end
-    /// dust with a single neighbour behind it is always a straight line
-    /// into the base. Using the current path cell does NOT work — its
-    /// shape may run perpendicular, and dust only powers blocks it points
-    /// into (the dead-ladder-climbs bug).
+    /// Entry contract: torch ladder base needs STRAIGHT dead-end dust
+    /// pointing in. The climb lays its own entry cell one step ahead.
     pub needs_dead_end_entry: bool,
-    /// Signal strength at the exit (the ladder cap is strongly powered:
-    /// a fresh 15, which is what makes ladder climbs decay-safe).
+    /// Signal strength at the exit (15 for torch ladder cap; 0 means
+    /// non-refreshing dust decay of `rise()`).
     pub output_strength: u8,
 }
 
 impl ViaTemplate {
     /// Total rise in y from the path cell to the exit dust.
     pub fn rise(&self) -> i32 {
-        2 * self.torches as i32 + 1
+        match self.kind {
+            ViaKind::TorchLadder => 2 * self.torches as i32 + 1,
+            ViaKind::GlassTower { rise } => rise,
+        }
     }
 
     /// Height of the column (base block through cap) that must be free
-    /// before emission: y .. y + `column_top()` inclusive.
+    /// before emission: `y ..= y + column_top()`.
     pub fn column_top(&self) -> i32 {
-        2 * self.torches as i32
+        match self.kind {
+            ViaKind::TorchLadder => 2 * self.torches as i32,
+            ViaKind::GlassTower { rise } => rise,
+        }
+    }
+
+    /// Whether this template is a 0-tick glass upward staircase.
+    pub fn is_glass_tower(&self) -> bool {
+        matches!(self.kind, ViaKind::GlassTower { .. })
     }
 
     /// The verified 1x1 torch ladder: 2 torches, +5 rise, cost 9,
@@ -50,12 +72,35 @@ impl ViaTemplate {
     pub fn torch_ladder() -> Self {
         ViaTemplate {
             name: "torch_ladder".to_string(),
+            kind: ViaKind::TorchLadder,
             torches: 2,
             reach: 2,
             cost: 9,
             inverting: false,
             needs_dead_end_entry: true,
             output_strength: 15,
+        }
+    }
+
+    /// Vanilla 2x1 alternating glass upward staircase: 0 redstone ticks delay,
+    /// non-inverting, uphill-only diode (decays 1 strength per step).
+    ///
+    /// Odd `rise` (e.g., 3 or 5) exits on the forward column (`reach = 1`) so
+    /// the route can continue straight ahead without colliding with its own
+    /// tower column; even `rise` (e.g., 4) lands directly above the entry cell
+    /// (`reach = 0`).
+    pub fn glass_tower(rise: i32) -> Self {
+        let clamped = rise.clamp(2, 6);
+        let reach = if clamped % 2 == 0 { 0 } else { 1 };
+        ViaTemplate {
+            name: format!("glass_tower_{clamped}"),
+            kind: ViaKind::GlassTower { rise: clamped },
+            torches: 0,
+            reach,
+            cost: (clamped + reach) as u32,
+            inverting: false,
+            needs_dead_end_entry: false,
+            output_strength: 0,
         }
     }
 }
@@ -79,6 +124,15 @@ impl ViaRegistry {
     pub fn empty() -> Self {
         ViaRegistry {
             templates: Vec::new(),
+        }
+    }
+
+    /// Registry with both the 0-tick 2x1 glass upward tower (+5 Y, preferred
+    /// when a 2x1 footprint is available) and the 1x1 torch ladder (+5 Y,
+    /// fresh-15 cap, fits 1x1 chimneys).
+    pub fn with_glass_tower() -> Self {
+        ViaRegistry {
+            templates: vec![ViaTemplate::glass_tower(5), ViaTemplate::torch_ladder()],
         }
     }
 
@@ -117,5 +171,19 @@ mod tests {
         let reg = ViaRegistry::default();
         assert_eq!(reg.templates().len(), 1);
         assert_eq!(reg.get(0).name, "torch_ladder");
+    }
+
+    #[test]
+    fn glass_tower_template_geometry() {
+        let t4 = ViaTemplate::glass_tower(4);
+        assert_eq!(t4.rise(), 4);
+        assert_eq!(t4.reach, 0);
+        assert!(t4.is_glass_tower());
+        assert!(!t4.inverting);
+        let t3 = ViaTemplate::glass_tower(3);
+        assert_eq!(t3.rise(), 3);
+        assert_eq!(t3.reach, 1);
+        let reg = ViaRegistry::with_glass_tower();
+        assert_eq!(reg.templates().len(), 2);
     }
 }

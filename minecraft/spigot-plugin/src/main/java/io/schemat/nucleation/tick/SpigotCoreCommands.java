@@ -1063,7 +1063,7 @@ final class SpigotCoreCommands {
             case "config", "settings" -> SpigotAutoBusWand.sendSettingsCard(p);
             case "set" -> {
                 if (args.length < 4) {
-                    p.sendMessage(ChatColor.RED + "Usage: /nuc bus set <block|equalize|margin|refresh|staircap> <value>");
+                    p.sendMessage(ChatColor.RED + "Usage: /nuc bus set <block|equalize|margin|refresh|staircap|paintfloor|antitwist|analog|bridge> <value>");
                     return true;
                 }
                 SpigotAutoBusWand.cmdSet(p, args[2], args[3]);

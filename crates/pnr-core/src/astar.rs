@@ -5,6 +5,65 @@ use crate::fabric::{Fabric, RouteCtx, State};
 use crate::grid::Pos;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast deterministic non-cryptographic hasher (FxHash) for internal lookup
+/// tables (never iterated for output ordering, preserving determinism).
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.hash;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut v = 0u64;
+            for &b in rem {
+                v = (v << 8) | b as u64;
+            }
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        self.hash = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.hash = (self.hash.rotate_left(5) ^ i as u64).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// A routing request: source cell, target cell set, weighting and budget.
 #[derive(Clone, Debug)]
@@ -82,7 +141,7 @@ pub fn route<F: Fabric>(
     ctx: &RouteCtx,
     extra_cost: &dyn Fn(Pos) -> u32,
 ) -> Option<Vec<PathStep<F::Tag>>> {
-    route_with_footprint(fabric, req, ctx, extra_cost).map(|(path, _)| path)
+    route_with_dust_cost(fabric, req, ctx, extra_cost, &|_| 0)
 }
 
 /// [`route`], also returning every cell the path occupies: the source, then
@@ -97,25 +156,42 @@ pub(crate) fn route_with_footprint<F: Fabric>(
     if req.dsts.is_empty() {
         return None;
     }
-    let h = |p: Pos| -> u64 {
-        req.dsts
-            .iter()
-            .map(|q| p.manhattan(*q) as u64)
-            .min()
-            .unwrap_or(0)
+    let single_dst = (req.dsts.len() == 1).then(|| *req.dsts.iter().next().unwrap());
+    let dst_vec: Vec<Pos> = if single_dst.is_none() {
+        req.dsts.iter().copied().collect()
+    } else {
+        Vec::new()
     };
-    // Integer weighted A*: order by eps_den*g + eps_num*h, which is
-    // order-equivalent to g + (eps_num/eps_den)*h. A monotone sequence
-    // number breaks ties deterministically (FIFO among equals).
-    let f = |g: u64, hp: u64| -> u64 { req.eps_den as u64 * g + req.eps_num as u64 * hp };
+    let h = |p: Pos| -> u64 {
+        if let Some(d) = single_dst {
+            p.manhattan(d) as u64
+        } else {
+            let mut best = u32::MAX;
+            for &q in &dst_vec {
+                let d = p.manhattan(q);
+                if d < best {
+                    best = d;
+                }
+            }
+            best as u64
+        }
+    };
+    let is_goal = |p: Pos| -> bool {
+        if let Some(d) = single_dst {
+            p == d
+        } else {
+            req.dsts.contains(&p)
+        }
+    };
+    let eps_den = req.eps_den as u64;
+    let eps_num = req.eps_num as u64;
+    let f = |g: u64, hp: u64| -> u64 { eps_den.saturating_mul(g).saturating_add(eps_num.saturating_mul(hp)) };
 
     let start = State {
         pos: req.src,
         mem: fabric.start_memory(),
     };
-    // Trivial completion: the source is already on the target net. Callers
-    // joining a net must exclude the source side (see RouteRequest docs).
-    if req.dsts.contains(&req.src) {
+    if is_goal(req.src) {
         let path = vec![PathStep {
             pos: req.src,
             tag: None,
@@ -124,14 +200,12 @@ pub(crate) fn route_with_footprint<F: Fabric>(
     }
 
     let mut seq: u64 = 0;
-    let mut open: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
-    // Heap entries carry an id into `states`; states/came/gbest are parallel.
+    let mut open: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::with_capacity(256);
     let mut states: Vec<State<F::Memory>> = vec![start.clone()];
     let mut tags: Vec<Option<F::Tag>> = vec![None];
-    // Parent state, and which of its moves led here.
     let mut parent: Vec<Option<(usize, usize)>> = vec![None];
-    let mut gbest: HashMap<State<F::Memory>, (u64, usize)> = HashMap::new();
-    gbest.insert(start.clone(), (0, 0));
+    let mut gbest: FastHashMap<State<F::Memory>, (u64, usize)> = FastHashMap::default();
+    gbest.insert(start, (0, 0));
     open.push(Reverse((f(0, h(req.src)), seq, 0)));
 
     let mut it = 0usize;
@@ -143,10 +217,9 @@ pub(crate) fn route_with_footprint<F: Fabric>(
         let s = states[id].clone();
         let (g, best_id) = *gbest.get(&s).expect("popped state was inserted");
         if best_id != id {
-            continue; // stale heap entry
+            continue;
         }
-        if req.dsts.contains(&s.pos) {
-            // Reconstruct.
+        if is_goal(s.pos) {
             let mut path = Vec::new();
             let mut cells = vec![req.src];
             let mut cur = id;
@@ -158,8 +231,6 @@ pub(crate) fn route_with_footprint<F: Fabric>(
                 let Some((from, k)) = parent[cur] else {
                     break;
                 };
-                // Enumeration is stable, so replaying it here saves holding
-                // a footprint for every state the search ever opened.
                 cells.extend(fabric.moves(&states[from], ctx).swap_remove(k).footprint);
                 cur = from;
             }
@@ -176,7 +247,7 @@ pub(crate) fn route_with_footprint<F: Fabric>(
                     .iter()
                     .map(|p| extra_cost(*p) as u64)
                     .sum::<u64>();
-            let ng = g + step;
+            let ng = g.saturating_add(step);
             let better = match gbest.get(&cand.to) {
                 Some((old, _)) => ng < *old,
                 None => true,
@@ -184,13 +255,137 @@ pub(crate) fn route_with_footprint<F: Fabric>(
             if better {
                 seq += 1;
                 let nid = states.len();
+                let to_pos = cand.to.pos;
                 states.push(cand.to.clone());
-                tags.push(Some(cand.tag.clone()));
+                tags.push(Some(cand.tag));
                 parent.push(Some((id, k)));
-                gbest.insert(cand.to.clone(), (ng, nid));
-                open.push(Reverse((f(ng, h(cand.to.pos)), seq, nid)));
+                gbest.insert(cand.to, (ng, nid));
+                open.push(Reverse((f(ng, h(to_pos)), seq, nid)));
             }
         }
+    }
+    None
+}
+
+/// Weighted A* with separate footprint (`extra_cost`) and dust-clearance
+/// (`dust_extra_cost`) penalty callbacks.
+pub fn route_with_dust_cost<F: Fabric>(
+    fabric: &F,
+    req: &RouteRequest,
+    ctx: &RouteCtx,
+    extra_cost: &dyn Fn(Pos) -> u32,
+    dust_extra_cost: &dyn Fn(Pos) -> u32,
+) -> Option<Vec<PathStep<F::Tag>>> {
+    if req.dsts.is_empty() {
+        return None;
+    }
+    let single_dst = (req.dsts.len() == 1).then(|| *req.dsts.iter().next().unwrap());
+    let dst_vec: Vec<Pos> = if single_dst.is_none() {
+        req.dsts.iter().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let h = |p: Pos| -> u64 {
+        if let Some(d) = single_dst {
+            p.manhattan(d) as u64
+        } else {
+            let mut best = u32::MAX;
+            for &q in &dst_vec {
+                let d = p.manhattan(q);
+                if d < best {
+                    best = d;
+                }
+            }
+            best as u64
+        }
+    };
+    let is_goal = |p: Pos| -> bool {
+        if let Some(d) = single_dst {
+            p == d
+        } else {
+            req.dsts.contains(&p)
+        }
+    };
+    // Integer weighted A*: order by eps_den*g + eps_num*h, which is
+    // order-equivalent to g + (eps_num/eps_den)*h. A monotone sequence
+    // number breaks ties deterministically (FIFO among equals).
+    let eps_den = req.eps_den as u64;
+    let eps_num = req.eps_num as u64;
+    let f = |g: u64, hp: u64| -> u64 { eps_den.saturating_mul(g).saturating_add(eps_num.saturating_mul(hp)) };
+
+    let start = State {
+        pos: req.src,
+        mem: fabric.start_memory(),
+    };
+    // Trivial completion: the source is already on the target net. Callers
+    // joining a net must exclude the source side (see RouteRequest docs).
+    if is_goal(req.src) {
+        return Some(vec![PathStep {
+            pos: req.src,
+            tag: None,
+        }]);
+    }
+
+    let mut seq: u64 = 0;
+    let mut open: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::with_capacity(256);
+    // Heap entries carry an id into `states`; states/came/gbest are parallel.
+    let mut states: Vec<State<F::Memory>> = Vec::with_capacity(256);
+    let mut tags: Vec<Option<F::Tag>> = Vec::with_capacity(256);
+    let mut parent: Vec<Option<usize>> = Vec::with_capacity(256);
+    states.push(start.clone());
+    tags.push(None);
+    parent.push(None);
+
+    let mut gbest: FastHashMap<State<F::Memory>, (u64, usize)> = FastHashMap::default();
+    gbest.insert(start, (0, 0));
+    open.push(Reverse((f(0, h(req.src)), seq, 0)));
+
+    let mut it = 0usize;
+    let ctx_val = *ctx;
+    while let Some(Reverse((_, _, id))) = open.pop() {
+        it += 1;
+        if it > req.max_iter {
+            break;
+        }
+        let s = states[id].clone();
+        let (g, best_id) = *gbest.get(&s).expect("popped state was inserted");
+        if best_id != id {
+            continue; // stale heap entry
+        }
+        if is_goal(s.pos) {
+            // Reconstruct.
+            let mut path = Vec::new();
+            let mut cur = id;
+            loop {
+                path.push(PathStep {
+                    pos: states[cur].pos,
+                    tag: tags[cur].clone(),
+                });
+                match parent[cur] {
+                    Some(from) => cur = from,
+                    None => break,
+                }
+            }
+            path.reverse();
+            return Some(path);
+        }
+        fabric.visit_legal_moves(&s, &ctx_val, extra_cost, dust_extra_cost, &mut |to, tag, step| {
+            let ng = g.saturating_add(step);
+            let better = match gbest.get(&to) {
+                Some((old, _)) => ng < *old,
+                None => true,
+            };
+            if better {
+                seq += 1;
+                let nid = states.len();
+                let to_pos = to.pos;
+                states.push(to.clone());
+                tags.push(Some(tag));
+                parent.push(Some(id));
+                gbest.insert(to, (ng, nid));
+                open.push(Reverse((f(ng, h(to_pos)), seq, nid)));
+            }
+        });
     }
     None
 }

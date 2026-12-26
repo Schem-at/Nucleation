@@ -103,6 +103,36 @@ pub trait Fabric {
         cand.base_cost
     }
 
+    /// Fast-path move visitor used by A* to avoid allocating intermediate
+    /// candidate vectors and footprint slices on hot fabrics.
+    ///
+    /// Calls `emit(next_state, tag, total_step_cost)` for every legal move out
+    /// of `from`, where `total_step_cost` includes `self.cost` plus
+    /// `extra_cost(pos)` summed over the move's footprint (and optional dust
+    /// clearance penalty via `dust_extra_cost(next_pos)`).
+    fn visit_legal_moves(
+        &self,
+        from: &State<Self::Memory>,
+        ctx: &RouteCtx,
+        extra_cost: &dyn Fn(Pos) -> u32,
+        dust_extra_cost: &dyn Fn(Pos) -> u32,
+        emit: &mut dyn FnMut(State<Self::Memory>, Self::Tag, u64),
+    ) {
+        for cand in self.moves(from, ctx) {
+            if !self.legal(from, &cand, ctx) {
+                continue;
+            }
+            let step: u64 = self.cost(&cand, ctx) as u64
+                + dust_extra_cost(cand.to.pos) as u64
+                + cand
+                    .footprint
+                    .iter()
+                    .map(|p| extra_cost(*p) as u64)
+                    .sum::<u64>();
+            emit(cand.to, cand.tag, step);
+        }
+    }
+
     /// The signal budget this fabric routes under.
     fn budget(&self) -> Budget;
 }

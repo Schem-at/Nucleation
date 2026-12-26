@@ -131,6 +131,8 @@ public final class PlacementGhostManager {
     private record PasteUndoEntry(
             ResourceKey<Level> dimension,
             String regionName,
+            boolean boundRegion,
+            long actionSeq,
             BoundingBox box,
             BlockState[] previousStates,
             List<SavedBlockEntity> previousBlockEntities,
@@ -143,6 +145,36 @@ public final class PlacementGhostManager {
 
     public static boolean hasActiveGhost(UUID playerUuid) {
         return playerUuid != null && ACTIVE_GHOSTS.containsKey(playerUuid);
+    }
+
+    public static boolean hasActiveBusGhost(UUID playerUuid) {
+        if (playerUuid == null) {
+            return false;
+        }
+        ActiveGhost g = ACTIVE_GHOSTS.get(playerUuid);
+        return g != null && AutoBusUndoDecision.isAutoBusLabel(g.regionName);
+    }
+
+    public static long topBusUndoSeq(UUID playerUuid) {
+        if (playerUuid == null) {
+            return -1L;
+        }
+        Deque<PasteUndoEntry> stack = UNDO_STACKS.get(playerUuid);
+        if (stack == null || stack.isEmpty()) {
+            return -1L;
+        }
+        PasteUndoEntry top = stack.peek();
+        return (top != null && AutoBusUndoDecision.isAutoBusLabel(top.regionName()))
+                ? top.actionSeq()
+                : -1L;
+    }
+
+    public static int undoDepth(UUID playerUuid) {
+        if (playerUuid == null) {
+            return 0;
+        }
+        Deque<PasteUndoEntry> stack = UNDO_STACKS.get(playerUuid);
+        return stack == null ? 0 : stack.size();
     }
 
     public static void startGhost(
@@ -281,6 +313,9 @@ public final class PlacementGhostManager {
             return false;
         }
         destroyGhostEntities(player, ghost);
+        if (AutoBusUndoDecision.isAutoBusLabel(ghost.regionName)) {
+            AutoBusWandManager.clearFailedPins(player);
+        }
         if (notify) {
             player.sendOverlayMessage(Component.literal("✕ Placement preview cancelled.")
                     .withStyle(ChatFormatting.YELLOW));
@@ -394,9 +429,9 @@ public final class PlacementGhostManager {
 
         // 1. Capture pre-paste terrain snapshot for instant /nuc undo (skip for console or >8M mega-builds).
         long volume = (long) box.getXSpan() * (long) box.getYSpan() * (long) box.getZSpan();
-        String undoLabel = bindRegion ? regionName : null;
+        String undoLabel = (regionName != null && !regionName.isBlank()) ? regionName : null;
         PasteUndoEntry undoSnapshot = (initiator != null && volume <= 8_000_000L)
-                ? captureTerrainSnapshot(level, undoLabel, box)
+                ? captureTerrainSnapshot(level, undoLabel, bindRegion, box)
                 : null;
 
         // 2. Unbind any existing region with the same name cleanly when binding.
@@ -425,6 +460,8 @@ public final class PlacementGhostManager {
                 PasteUndoEntry finalEntry = new PasteUndoEntry(
                         undoSnapshot.dimension(),
                         undoLabel,
+                        bindRegion,
+                        AutoBusUndoDecision.nextActionSeq(),
                         undoSnapshot.box(),
                         undoSnapshot.previousStates(),
                         undoSnapshot.previousBlockEntities(),
@@ -464,8 +501,8 @@ public final class PlacementGhostManager {
             return 0;
         }
 
-        // 1. Unbind the pasted region if still bound.
-        if (entry.regionName() != null) {
+        // 1. Unbind the pasted region if it was bound by this paste.
+        if (entry.boundRegion() && entry.regionName() != null) {
             RegionEngine active = NucleationRegionManager.get(entry.regionName());
             if (active != null && active.getDimension().equals(entry.dimension())) {
                 NucleationRegionManager.unbind(entry.regionName(), level.getServer());
@@ -532,13 +569,20 @@ public final class PlacementGhostManager {
         level.playSound(null, player.blockPosition(),
                 SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.5f, 0.85f);
         final int restoredCount = restored;
-        String msg = entry.regionName() != null
-                ? String.format(Locale.ROOT,
-                        "↩ Undid paste of '%s' (unbound region & restored %,d non-air/changed block%s).",
-                        entry.regionName(), restoredCount, restoredCount == 1 ? "" : "s")
-                : String.format(Locale.ROOT,
-                        "↩ Undid overlay paste (restored %,d non-air/changed block%s).",
-                        restoredCount, restoredCount == 1 ? "" : "s");
+        String msg;
+        if (entry.boundRegion() && entry.regionName() != null) {
+            msg = String.format(Locale.ROOT,
+                    "↩ Undid paste of '%s' (unbound region & restored %,d non-air/changed block%s).",
+                    entry.regionName(), restoredCount, restoredCount == 1 ? "" : "s");
+        } else if (entry.regionName() != null) {
+            msg = String.format(Locale.ROOT,
+                    "↩ Undid paste of '%s' (restored %,d changed block%s).",
+                    entry.regionName(), restoredCount, restoredCount == 1 ? "" : "s");
+        } else {
+            msg = String.format(Locale.ROOT,
+                    "↩ Undid overlay paste (restored %,d non-air/changed block%s).",
+                    restoredCount, restoredCount == 1 ? "" : "s");
+        }
         player.sendSystemMessage(Component.literal(msg).withStyle(ChatFormatting.GREEN));
         return 1;
     }
@@ -546,6 +590,7 @@ public final class PlacementGhostManager {
     private static PasteUndoEntry captureTerrainSnapshot(
             ServerLevel level,
             String regionName,
+            boolean boundRegion,
             BoundingBox box
     ) {
         int sx = box.getXSpan();
@@ -575,7 +620,86 @@ public final class PlacementGhostManager {
                 }
             }
         }
-        return new PasteUndoEntry(level.dimension(), regionName, box, prev, prevBes, List.of());
+        return new PasteUndoEntry(level.dimension(), regionName, boundRegion, 0L, box, prev, prevBes, List.of());
+    }
+
+    /**
+     * Pure-grid bounding-box snapshot/restore index math shared with unit tests
+     * to verify exact lossless floor &amp; wire restoration (including {@code paintFloor}).
+     */
+    static <T> T[] captureBoxValues(
+            BoundingBox box,
+            java.util.function.IntFunction<T[]> arrayFactory,
+            java.util.function.Function<BlockPos, T> reader
+    ) {
+        int sx = box.getXSpan();
+        int sy = box.getYSpan();
+        int sz = box.getZSpan();
+        T[] prev = arrayFactory.apply(sx * sy * sz);
+        for (int y = 0; y < sy; y++) {
+            int wy = box.minY() + y;
+            for (int z = 0; z < sz; z++) {
+                int wz = box.minZ() + z;
+                for (int x = 0; x < sx; x++) {
+                    int wx = box.minX() + x;
+                    prev[(y * sz + z) * sx + x] = reader.apply(new BlockPos(wx, wy, wz));
+                }
+            }
+        }
+        return prev;
+    }
+
+    static <T> int restoreBoxValues(
+            BoundingBox box,
+            T[] prev,
+            java.util.function.Function<BlockPos, T> reader,
+            java.util.function.BiConsumer<BlockPos, T> writer
+    ) {
+        int sx = box.getXSpan();
+        int sy = box.getYSpan();
+        int sz = box.getZSpan();
+        int restored = 0;
+        for (int y = 0; y < sy; y++) {
+            int wy = box.minY() + y;
+            for (int z = 0; z < sz; z++) {
+                int wz = box.minZ() + z;
+                for (int x = 0; x < sx; x++) {
+                    int wx = box.minX() + x;
+                    BlockPos wp = new BlockPos(wx, wy, wz);
+                    T want = prev[(y * sz + z) * sx + x];
+                    T cur = reader.apply(wp);
+                    if (!java.util.Objects.equals(cur, want)) {
+                        writer.accept(wp, want);
+                        restored++;
+                    }
+                }
+            }
+        }
+        return restored;
+    }
+
+    /** Package-private test hook for verifying undo stack / ghost lifecycle without booting a world. */
+    static void pushUndoEntryForTest(UUID playerUuid, String label, boolean boundRegion, long seq) {
+        Deque<PasteUndoEntry> stack = UNDO_STACKS.computeIfAbsent(playerUuid, k -> new ArrayDeque<>());
+        stack.push(new PasteUndoEntry(
+                Level.OVERWORLD, label, boundRegion, seq,
+                new BoundingBox(0, 0, 0, 0, 0, 0),
+                new BlockState[1], List.of(), List.of()));
+        while (stack.size() > MAX_UNDO_HISTORY) {
+            stack.removeLast();
+        }
+    }
+
+    static void popUndoEntryForTest(UUID playerUuid) {
+        Deque<PasteUndoEntry> stack = UNDO_STACKS.get(playerUuid);
+        if (stack != null && !stack.isEmpty()) {
+            stack.pop();
+        }
+    }
+
+    static void resetAllForTest() {
+        ACTIVE_GHOSTS.clear();
+        UNDO_STACKS.clear();
     }
 
     private static void placeSchematicSilently(
@@ -838,7 +962,9 @@ public final class PlacementGhostManager {
             ids[idx++] = bd.getId();
         }
         ghost.blockEntities.clear();
-        player.connection.send(new ClientboundRemoveEntitiesPacket(ids));
+        if (player != null && player.connection != null) {
+            player.connection.send(new ClientboundRemoveEntitiesPacket(ids));
+        }
     }
 
     private static ItemStack buildGhostBoxStack(boolean locked) {

@@ -156,7 +156,7 @@ mod tests {
 
         let reps = net_repeaters(&ws);
         assert_eq!(reps.get("a").map(Vec::len), Some(1));
-        assert!(reps.get("x#3").is_none());
+        assert!(!reps.contains_key("x#3"));
 
         // a --(gate 2rt)--> y --(gate 2rt)--> z ; b joins at z.
         let gates = vec![

@@ -7,10 +7,10 @@
 //! first" whack-a-mole); negotiation is the scalable replacement and the
 //! default entry point here.
 
-use crate::astar::{path_cells, route_with_footprint, PathStep, RouteRequest};
+use crate::astar::{path_cells, route_with_dust_cost, route_with_footprint, FastHashMap, PathStep, RouteRequest};
 use crate::fabric::{Fabric, RouteCtx};
 use crate::grid::Pos;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One net to route.
 #[derive(Clone, Debug)]
@@ -63,7 +63,9 @@ struct Usage {
     positions: BTreeMap<usize, Vec<Pos>>,
     /// Positions plus everything the moves between them occupy.
     footprints: BTreeMap<usize, Vec<Pos>>,
-    present: HashMap<Pos, u32>,
+    present: FastHashMap<Pos, u32>,
+    dusts: BTreeMap<usize, Vec<Pos>>,
+    dust_present: FastHashMap<Pos, u32>,
 }
 
 impl Usage {
@@ -78,6 +80,16 @@ impl Usage {
                 }
             }
         }
+        if let Some(dcells) = self.dusts.remove(&net) {
+            for p in dcells {
+                if let Some(count) = self.dust_present.get_mut(&p) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.dust_present.remove(&p);
+                    }
+                }
+            }
+        }
     }
 
     fn add(&mut self, net: usize, positions: Vec<Pos>, footprint: Vec<Pos>) {
@@ -88,11 +100,72 @@ impl Usage {
         self.positions.insert(net, positions);
         self.footprints.insert(net, footprint);
     }
+
+    fn add_with_dust(&mut self, net: usize, cells: Vec<Pos>, dust: Vec<Pos>) {
+        debug_assert!(!self.positions.contains_key(&net));
+        for &p in &cells {
+            *self.present.entry(p).or_default() += 1;
+        }
+        self.footprints.insert(net, cells.clone());
+        self.positions.insert(net, cells);
+        if !dust.is_empty() {
+            for &p in &dust {
+                *self.dust_present.entry(p).or_default() += 1;
+            }
+            self.dusts.insert(net, dust);
+        }
+    }
+
+    #[inline]
+    fn dust_halo_count(&self, p: Pos) -> u32 {
+        if self.dust_present.is_empty() {
+            return 0;
+        }
+        let mut count = 0u32;
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in -1..=1 {
+                if let Some(&c) = self.dust_present.get(&p.offset(dx, dy, dz)) {
+                    count = count.saturating_add(c);
+                }
+            }
+        }
+        count
+    }
+
+    fn shared(&self) -> BTreeSet<Pos> {
+        // Resolve ownership only where multiple visits could be a short.
+        // Repeated visits by a single net are legal.
+        let mut first: FastHashMap<Pos, usize> = FastHashMap::default();
+        let mut shared = BTreeSet::new();
+        for (&net, cells) in &self.footprints {
+            for &p in cells {
+                if self.present.get(&p).copied().unwrap_or(0) > 1
+                    && *first.entry(p).or_insert(net) != net
+                {
+                    shared.insert(p);
+                }
+            }
+        }
+        shared
+    }
+
+    fn nets_touching(&self, contested: &BTreeSet<Pos>) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        if contested.is_empty() {
+            return out;
+        }
+        for (&net, cells) in &self.footprints {
+            if cells.iter().any(|p| contested.contains(p)) {
+                out.insert(net);
+            }
+        }
+        out
+    }
 }
 
 /// Cells claimed by two or more nets. Repeated visits by one net are legal.
 fn shared(claims: &BTreeMap<usize, Vec<Pos>>) -> BTreeSet<Pos> {
-    let mut first = HashMap::new();
+    let mut first: FastHashMap<Pos, usize> = FastHashMap::default();
     let mut shared = BTreeSet::new();
     for (&net, cells) in claims {
         for &p in cells {
@@ -119,7 +192,7 @@ pub fn route_all<F: Fabric>(
     opts: &CongestionOpts,
     extra_conflicts: &dyn Fn(&BTreeMap<usize, Vec<Pos>>) -> Vec<Pos>,
 ) -> Result<BTreeMap<usize, Vec<PathStep<F::Tag>>>, RouteAllError> {
-    let mut history: BTreeMap<Pos, u32> = BTreeMap::new();
+    let mut history: FastHashMap<Pos, u32> = FastHashMap::default();
     let mut paths: BTreeMap<usize, Vec<PathStep<F::Tag>>> = BTreeMap::new();
     let mut usage = Usage::default();
     let mut contested = BTreeSet::new();
@@ -127,7 +200,6 @@ pub fn route_all<F: Fabric>(
     for _round in 0..opts.max_rounds {
         let mut unrouted = Vec::new();
         for nr in nets {
-            // Rip up this net's previous path before rerouting it.
             usage.rip(nr.net);
             paths.remove(&nr.net);
 
@@ -162,7 +234,6 @@ pub fn route_all<F: Fabric>(
             return Ok(paths);
         }
         if contested.is_empty() && !unrouted.is_empty() {
-            // No congestion left to negotiate away: genuinely unroutable.
             return Err(RouteAllError {
                 unrouted,
                 contested: Vec::new(),
@@ -174,7 +245,165 @@ pub fn route_all<F: Fabric>(
         }
     }
 
-    // Round budget exhausted: report the residual state.
+    let routed: BTreeSet<usize> = paths.keys().copied().collect();
+    let unrouted: Vec<usize> = nets
+        .iter()
+        .map(|n| n.net)
+        .filter(|n| !routed.contains(n))
+        .collect();
+    Err(RouteAllError {
+        unrouted,
+        contested: contested.into_iter().collect(),
+    })
+}
+
+/// Negotiated-congestion `route_all` with full footprint tracking, soft
+/// electrical-clearance halos, escalating PathFinder penalties, and adaptive
+/// rip-up ordering.
+///
+/// - `path_footprint`: all physical cells claimed by a path (e.g. dust,
+///   supports, via columns) for cell-collision sharing & history costs.
+/// - `path_dust`: dust positions claimed by a path; their 1-step electrical
+///   neighbours are queried directly against `dust_present` via
+///   `dust_extra_cost` so parallel lanes separate on round 0 with zero halo
+///   allocation overhead.
+/// - `extra_conflicts`: caller-declared conflicts over all tentative paths.
+pub fn route_all_with_hooks<F: Fabric>(
+    fabric: &F,
+    nets: &[NetReq],
+    opts: &CongestionOpts,
+    path_footprint: &dyn Fn(&[PathStep<F::Tag>]) -> Vec<Pos>,
+    path_dust: &dyn Fn(&[PathStep<F::Tag>]) -> Vec<Pos>,
+    extra_conflicts: &dyn Fn(&BTreeMap<usize, Vec<PathStep<F::Tag>>>) -> Vec<Pos>,
+) -> Result<BTreeMap<usize, Vec<PathStep<F::Tag>>>, RouteAllError> {
+    let mut history: FastHashMap<Pos, u32> = FastHashMap::default();
+    let mut paths: BTreeMap<usize, Vec<PathStep<F::Tag>>> = BTreeMap::new();
+    let mut usage = Usage::default();
+    let mut prev_contested: BTreeSet<Pos> = BTreeSet::new();
+    let mut prev_unrouted: BTreeSet<usize> = BTreeSet::new();
+
+    // Seed every net's fixed endpoints (src + single dst) into `usage` before
+    // round 0 so early nets immediately steer clear of later nets' pins!
+    for nr in nets {
+        let mut pin_fp = vec![nr.req.src, nr.req.src.offset(0, -1, 0)];
+        let mut pin_dust = vec![nr.req.src];
+        if nr.req.dsts.len() == 1 {
+            let d = *nr.req.dsts.iter().next().unwrap();
+            pin_fp.push(d);
+            pin_fp.push(d.offset(0, -1, 0));
+            pin_dust.push(d);
+        }
+        usage.add_with_dust(nr.net, pin_fp, pin_dust);
+    }
+
+    for round in 0..opts.max_rounds {
+        // Escalate present & halo sharing penalties (classic PathFinder):
+        // high enough from round 0 that crossing nets prefer clean 3D bridges
+        // over plowing flat through another net's lane.
+        let base_present = opts.present_penalty.max(12);
+        let present_scale = 1u32 + (round as u32) / 2;
+        let present_pen = base_present.saturating_mul(present_scale);
+        let halo_pen = ((base_present * 3) / 4)
+            .max(8)
+            .saturating_mul(present_scale);
+
+        let reroute_subset: Option<BTreeSet<usize>> = if round == 0 || round % 3 == 0 {
+            None
+        } else {
+            let mut s = usage.nets_touching(&prev_contested);
+            s.extend(prev_unrouted.iter().copied());
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+
+        let n = nets.len();
+        let order: Vec<usize> = if round == 0 {
+            (0..n).collect()
+        } else if round % 2 == 1 {
+            (0..n).rev().collect()
+        } else if n > 0 {
+            let shift = (round / 2) % n;
+            (0..n).map(|i| (i + shift) % n).collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut unrouted = Vec::new();
+        for idx in order {
+            let nr = &nets[idx];
+            if let Some(ref sub) = reroute_subset {
+                if !sub.contains(&nr.net) {
+                    continue;
+                }
+            }
+
+            // Rip up this net's previous path before rerouting it.
+            usage.rip(nr.net);
+            paths.remove(&nr.net);
+
+            let extra = |p: Pos| -> u32 {
+                let present = usage.present.get(&p).copied().unwrap_or(0);
+                history
+                    .get(&p)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(present.saturating_mul(present_pen))
+            };
+            let dust_extra = |p: Pos| -> u32 {
+                usage.dust_halo_count(p).saturating_mul(halo_pen)
+            };
+            let ctx = RouteCtx { net: nr.net };
+            let mut round_req = nr.req.clone();
+            if round > 0 {
+                let bumped = (round_req.eps_num.saturating_mul(12) / 10).max(16);
+                if round_req.eps_den == 10 && bumped > round_req.eps_num {
+                    round_req.eps_num = bumped.min(20);
+                }
+                let cap = if round < 12 { 40_000 } else { 120_000 };
+                round_req.max_iter = round_req.max_iter.min(cap);
+            }
+            match route_with_dust_cost(fabric, &round_req, &ctx, &extra, &dust_extra) {
+                Some(path) => {
+                    let cells = path_footprint(&path);
+                    let dust = path_dust(&path);
+                    usage.add_with_dust(nr.net, cells, dust);
+                    paths.insert(nr.net, path);
+                }
+                None => unrouted.push(nr.net),
+            }
+        }
+        for nr in nets {
+            if !paths.contains_key(&nr.net) && !unrouted.contains(&nr.net) {
+                unrouted.push(nr.net);
+            }
+        }
+
+        let mut contested = usage.shared();
+        contested.extend(extra_conflicts(&paths));
+
+        if contested.is_empty() && unrouted.is_empty() {
+            return Ok(paths);
+        }
+        if contested.is_empty() && !unrouted.is_empty() {
+            return Err(RouteAllError {
+                unrouted,
+                contested: Vec::new(),
+            });
+        }
+        let hist_inc = opts.history_increment.saturating_mul(1 + (round as u32) / 8);
+        for p in &contested {
+            let h = history.entry(*p).or_insert(0);
+            *h = h.saturating_add(hist_inc);
+        }
+        prev_contested = contested;
+        prev_unrouted = unrouted.into_iter().collect();
+    }
+
+    let mut contested = usage.shared();
+    contested.extend(extra_conflicts(&paths));
     let routed: BTreeSet<usize> = paths.keys().copied().collect();
     let unrouted: Vec<usize> = nets
         .iter()
@@ -249,7 +478,7 @@ mod tests {
                 usage.add(net, cells.clone(), cells.clone());
                 expected.insert(net, cells);
             }
-            let mut recount = HashMap::new();
+            let mut recount: FastHashMap<Pos, u32> = FastHashMap::default();
             let mut owners = BTreeMap::new();
             for (&id, cells) in &expected {
                 for &p in cells {

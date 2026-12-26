@@ -79,9 +79,12 @@ final class SpigotPlacementManager {
     /** {@code contents} is null for blocks that hold no items. */
     private record SavedBlock(int x, int y, int z, BlockData oldData, ItemStack[] contents) {}
 
-    private record UndoEntry(String worldName, String label, List<SavedBlock> blocks) {}
+    private record UndoEntry(String worldName, World worldRef, String label, long actionSeq, List<SavedBlock> blocks) {}
 
     private record BlockWrite(int x, int y, int z, BlockData data, ItemStack[] contents) {}
+
+    /** Hookable in headless unit tests where {@link Bukkit#createBlockData} is not booted. */
+    static java.util.function.Function<String, BlockData> blockDataParser = SpigotPlacementManager::parseBlockDataSafe;
 
     private static final class ActiveGhost {
         final UUID playerId;
@@ -194,6 +197,33 @@ final class SpigotPlacementManager {
 
     static boolean hasGhost(UUID playerId) {
         return ACTIVE_GHOSTS.containsKey(playerId);
+    }
+
+    static boolean hasActiveBusGhost(UUID playerId) {
+        if (playerId == null) return false;
+        ActiveGhost g = ACTIVE_GHOSTS.get(playerId);
+        return g != null && AutoBusUndoDecision.isAutoBusLabel(g.label);
+    }
+
+    static long topBusUndoSeq(UUID playerId) {
+        if (playerId == null) return -1L;
+        Deque<UndoEntry> stack = UNDO_STACKS.get(playerId);
+        if (stack == null || stack.isEmpty()) return -1L;
+        UndoEntry top = stack.peek();
+        return (top != null && AutoBusUndoDecision.isAutoBusLabel(top.label()))
+                ? top.actionSeq()
+                : -1L;
+    }
+
+    static int undoDepth(UUID playerId) {
+        if (playerId == null) return 0;
+        Deque<UndoEntry> stack = UNDO_STACKS.get(playerId);
+        return stack == null ? 0 : stack.size();
+    }
+
+    static int activeGhostEntityCount(UUID playerId) {
+        ActiveGhost g = ACTIVE_GHOSTS.get(playerId);
+        return g == null ? 0 : (g.displays.size() + g.corners.size());
     }
 
     /** Submits heavy Rust core work onto the shared non-blocking daemon pool. */
@@ -451,9 +481,9 @@ final class SpigotPlacementManager {
         });
     }
 
-    private static void spawnGhostInternal(Player player, String label, NucleationBlockGrid grid,
-                                           World world, int originX, int originY, int originZ,
-                                           boolean locked, boolean overlayOnly) {
+    static void spawnGhostInternal(Player player, String label, NucleationBlockGrid grid,
+                                   World world, int originX, int originY, int originZ,
+                                   boolean locked, boolean overlayOnly) {
         ActiveGhost old = ACTIVE_GHOSTS.remove(player.getUniqueId());
         if (old != null) {
             old.destroy();
@@ -484,7 +514,7 @@ final class SpigotPlacementManager {
         int palSize = grid.paletteSize();
         BlockData[] palData = new BlockData[palSize];
         for (int i = 0; i < palSize; i++) {
-            BlockData parsed = parseBlockDataSafe(grid.paletteEntry(i));
+            BlockData parsed = blockDataParser.apply(grid.paletteEntry(i));
             if (parsed != null && ghost.rotationSteps != 0) {
                 parsed = rotateBlockData(parsed, ghost.rotationSteps);
             }
@@ -535,7 +565,9 @@ final class SpigotPlacementManager {
                     e.setGlowColorOverride(OVERLAY_GLOW_COLOR);
                 }
             });
-            player.showEntity(plugin, ent);
+            if (plugin != null) {
+                player.showEntity(plugin, ent);
+            }
             ghost.displays.add(ent);
             ghost.displayOffsets.add(new int[]{rx, dy, rz});
         }
@@ -547,8 +579,8 @@ final class SpigotPlacementManager {
         int rsx = Math.max(1, ghost.rotatedSizeX());
         int rsy = Math.max(1, grid.sizeY());
         int rsz = Math.max(1, ghost.rotatedSizeZ());
-        BlockData markerData = Bukkit.createBlockData(
-                ghost.overlayOnly ? Material.ORANGE_CONCRETE : Material.LIGHT_BLUE_CONCRETE);
+        BlockData markerData = blockDataParser.apply(
+                ghost.overlayOnly ? "minecraft:orange_concrete" : "minecraft:light_blue_concrete");
         Color glowCol = ghost.overlayOnly ? OVERLAY_GLOW_COLOR : CORNER_GLOW_COLOR;
         int[][] corners = {
                 {0, 0, 0}, {rsx, 0, 0}, {0, 0, rsz}, {rsx, 0, rsz},
@@ -557,7 +589,9 @@ final class SpigotPlacementManager {
         for (int[] c : corners) {
             Location loc = new Location(world, ghost.originX + c[0], ghost.originY + c[1], ghost.originZ + c[2]);
             BlockDisplay ent = world.spawn(loc, BlockDisplay.class, e -> {
-                e.setBlock(markerData);
+                if (markerData != null) {
+                    e.setBlock(markerData);
+                }
                 e.setPersistent(false);
                 e.setInvulnerable(true);
                 e.setGravity(false);
@@ -570,7 +604,9 @@ final class SpigotPlacementManager {
                 e.setTeleportDuration(2);
                 e.setViewRange(2.0f);
             });
-            player.showEntity(plugin, ent);
+            if (plugin != null) {
+                player.showEntity(plugin, ent);
+            }
             ghost.corners.add(ent);
         }
     }
@@ -717,6 +753,9 @@ final class SpigotPlacementManager {
             return;
         }
         g.destroy();
+        if (AutoBusUndoDecision.isAutoBusLabel(g.label)) {
+            SpigotAutoBusWand.clearFailedMarkers(player.getUniqueId());
+        }
         playSound(player, Sound.UI_BUTTON_CLICK, 0.5f, 0.7f);
         sendActionBar(player, ChatColor.GRAY + "✕ Cancelled preview '" + g.label + "'");
     }
@@ -752,7 +791,7 @@ final class SpigotPlacementManager {
         int palSize = grid.paletteSize();
         BlockData[] palData = new BlockData[palSize];
         for (int i = 0; i < palSize; i++) {
-            BlockData bd = parseBlockDataSafe(grid.paletteEntry(i));
+            BlockData bd = blockDataParser.apply(grid.paletteEntry(i));
             if (bd != null && g.rotationSteps != 0) {
                 bd = rotateBlockData(bd, g.rotationSteps);
             }
@@ -801,7 +840,8 @@ final class SpigotPlacementManager {
         final int skippedFinal = skipped;
         final UUID pid = player.getUniqueId();
         final String label = g.label;
-        pushUndo(pid, new UndoEntry(world.getName(), label, undoBlocks));
+        pushUndo(pid, new UndoEntry(
+                world.getName(), world, label, AutoBusUndoDecision.nextActionSeq(), undoBlocks));
 
         applyWritesBatched(player, world, writes, label, () -> {
             playSound(player, Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.2f);
@@ -847,7 +887,7 @@ final class SpigotPlacementManager {
             return;
         }
         UndoEntry entry = stack.peek();
-        World world = Bukkit.getWorld(entry.worldName());
+        World world = entry.worldRef() != null ? entry.worldRef() : Bukkit.getWorld(entry.worldName());
         if (world == null) {
             player.sendMessage(ChatColor.RED + "[Nucleation] Undo failed — world '" + entry.worldName() + "' is unloaded.");
             return;

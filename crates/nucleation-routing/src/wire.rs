@@ -250,11 +250,6 @@ mod tests {
             cells.push(((x, 1, 0), STONE));
             cells.push(((x, 2, 0), DUST));
         }
-        // fix the support rows
-        let cells: Vec<_> = cells
-            .into_iter()
-            .map(|((x, y, z), b)| ((x, y, z), b))
-            .collect();
         let m = run(&cells);
         let mid = &m[&(2, 2, 0)];
         assert!(mid.contains("east=side"), "{mid}");

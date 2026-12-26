@@ -108,7 +108,7 @@ final class NucleationCoreCommands {
 
     private static final SuggestionProvider<CommandSourceStack> BUS_OPTION_SUGGESTIONS =
             (ctx, builder) -> SharedSuggestionProvider.suggest(
-                    List.of("block", "equalize", "margin", "refresh", "staircap"), builder);
+                    List.of("block", "equalize", "margin", "refresh", "staircap", "paintfloor", "antitwist", "analog", "bridge"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> BUS_VALUE_SUGGESTIONS =
             (ctx, builder) -> {
@@ -124,7 +124,11 @@ final class NucleationCoreCommands {
                         list.add("rainbow");
                         yield list;
                     }
-                    case "equalize", "eq" -> List.of("true", "false", "on", "off");
+                    case "equalize", "eq", "antitwist", "anti_twist", "anti-twist", "twist",
+                         "analog", "hex", "comparator", "ss", "bridge", "bridges", "3d" ->
+                            List.of("true", "false", "on", "off");
+                    case "paintfloor", "paint_floor", "paint-floor", "floor" ->
+                            List.of("auto", "on", "off", "true", "false");
                     case "margin" -> List.of("4", "8", "12", "16");
                     case "refresh" -> List.of("11", "13", "14");
                     case "staircap", "stair_cap", "stair-cap", "stairs" -> List.of("2", "4", "6");
@@ -1646,17 +1650,32 @@ final class NucleationCoreCommands {
 
                 NucleationBlockGrid deltaGrid = NucleationBlockGrid.decode(deltaBytes);
                 NucleationCoreUi.AutoBusReport report = parseAutoBusReportAccurate(deltaGrid.metaJson(), bits);
+                List<NucleationCoreUi.FailedPin> failedPins = NucleationCoreUi.parseFailedPins(deltaGrid.metaJson());
+                Map<String, Object> rawMeta = asMap(NucleationCoreUi.parseJson(deltaGrid.metaJson()));
+                boolean twisted = getBool(rawMeta, false, "twisted");
+                boolean untwisted = getBool(rawMeta, false, "untwisted");
                 SchematicLoader.LoadedSchematic schem = deltaGrid.blockCount() > 0
                         ? SchematicLoader.fromCoreGrid(level, "autobus", deltaGrid)
                         : null;
                 BlockPos pinnedOrigin = new BlockPos(deltaGrid.originX(), deltaGrid.originY(), deltaGrid.originZ());
 
                 server.execute(() -> {
+                    if (!failedPins.isEmpty()) {
+                        AutoBusWandManager.setFailedPins(player, level, failedPins);
+                    } else {
+                        AutoBusWandManager.clearFailedPins(player);
+                    }
                     if (report.failedBits() == bits || schem == null) {
                         playError(player);
                         sendActionBar(player, report.actionBar(), ChatFormatting.RED);
                         for (String line : report.chatLines()) {
                             sendToCaller(src, Component.literal("  " + line).withStyle(ChatFormatting.RED));
+                        }
+                        for (NucleationCoreUi.FailedPin fp : failedPins) {
+                            sendToCaller(src, Component.literal("  " + fp.shortBadgeText() + " ")
+                                    .withStyle(ChatFormatting.RED)
+                                    .append(NucleationUi.pill("TP", "/tp @s " + fp.x() + " " + (fp.y() + 1) + " " + fp.z(),
+                                            "Teleport to failed pin (" + fp.x() + "," + fp.y() + "," + fp.z() + ")", ChatFormatting.YELLOW)));
                         }
                         sendToCaller(src, Component.literal("  ")
                                 .append(NucleationUi.pill("⇄ Swap D", "/nuc bus swap", "Try untwisting pin order", ChatFormatting.YELLOW))
@@ -1673,6 +1692,16 @@ final class NucleationCoreCommands {
                         sendToCaller(src, NucleationUi.brand()
                                 .append(Component.literal(line).withStyle(ChatFormatting.GRAY)));
                     }
+                    if (twisted && !untwisted) {
+                        sendToCaller(src, Component.literal("  ⚠ Bus pins appear crossed — ")
+                                .withStyle(ChatFormatting.YELLOW)
+                                .append(NucleationUi.pill("⇄ Swap D", "/nuc bus swap", "Reverse destination order to untwist", ChatFormatting.GOLD))
+                                .append(NucleationUi.sp())
+                                .append(NucleationUi.pill("Anti-Twist ON", "/nuc bus set antitwist on", "Auto-align crossed bus lanes", ChatFormatting.AQUA)));
+                    } else if (untwisted) {
+                        sendToCaller(src, Component.literal("  ✓ Auto-untwisted crossed destination pins for flat routing.")
+                                .withStyle(ChatFormatting.AQUA));
+                    }
                     PlacementGhostManager.startGhostAt(player, schem, "autobus_" + bits + "b", pinnedOrigin, true, false);
                     sendToCaller(src, Component.literal("  ")
                             .append(NucleationUi.primaryPill("✓ Confirm", "/nuc confirm",
@@ -1680,6 +1709,9 @@ final class NucleationCoreCommands {
                             .append(NucleationUi.sp())
                             .append(NucleationUi.pill("✕ Cancel", "/nuc cancel",
                                     "Dismiss preview", ChatFormatting.RED))
+                            .append(NucleationUi.sp())
+                            .append(NucleationUi.pill("↩ Undo", "/nuc undo",
+                                    "Revert last committed paste cleanly", ChatFormatting.YELLOW))
                             .append(NucleationUi.sp())
                             .append(NucleationUi.pill("⚙ Config", "/nuc bus config",
                                     "Auto-Bus settings & waypoints", ChatFormatting.GOLD))
@@ -2077,8 +2109,8 @@ final class NucleationCoreCommands {
             }
         }
         return new BoundingBox(
-                minX - margin, minY - 2, minZ - margin,
-                maxX + margin, maxY + 4, maxZ + margin);
+                minX - margin, minY - Math.max(4, margin / 2), minZ - margin,
+                maxX + margin, maxY + Math.max(8, margin), maxZ + margin);
     }
 
     private static boolean ensureCoreAvailable(CommandSourceStack src) {
