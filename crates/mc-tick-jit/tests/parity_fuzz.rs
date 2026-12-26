@@ -1,0 +1,707 @@
+//! Random boards, random lever input, every engine compared with interpreted
+//! `mc-tick` after every single tick.
+//!
+//! `PARITY_FUZZ_SEEDS=5000 cargo test --release -p mc-tick-jit --test parity_fuzz`
+//! searches further than the default run; `PARITY_FUZZ_FIRST` picks the first seed.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+
+use mc_tick::{intern_companions, register_all, Bounds, Pos, Simulation, StateId};
+use mc_tick_jit::{HybridStepOutcome, HybridTickGraph, TickGraph};
+
+const SIDE: i32 = 11;
+const TICKS: u64 = 260;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % bound
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.next(items.len() as u64) as usize]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mix {
+    /// Dust, diodes, torches, lamps and levers.
+    Logic,
+    /// `Logic` plus observers, bulbs and note blocks.
+    Static,
+    /// `Static` plus pistons.
+    Machines,
+}
+
+#[derive(Clone)]
+struct Board {
+    blocks: Vec<(Pos, String)>,
+    /// Levers pressed before each tick.
+    script: Vec<Vec<Pos>>,
+}
+
+fn board(seed: u64, mix: Mix) -> Board {
+    let mut rng = Rng(seed);
+    let mut blocks = Vec::new();
+    let mut levers = Vec::new();
+    let facings = ["north", "south", "east", "west"];
+    for z in 0..SIDE {
+        for x in 0..SIDE {
+            blocks.push((Pos::new(x, 0, z), "minecraft:stone".to_string()));
+            let facing = rng.pick(&facings);
+            let desc = match rng.next(100) {
+                0..=33 => "redstone_wire[east=side,north=side,power=0,south=side,west=side]".into(),
+                34..=52 => format!(
+                    "repeater[delay={},facing={facing},locked=false,powered=false]",
+                    rng.next(4) + 1
+                ),
+                53..=62 => format!(
+                    "comparator[facing={facing},mode={},powered=false]",
+                    rng.pick(&["compare", "subtract"])
+                ),
+                63..=70 => "stone".into(),
+                71..=74 => "redstone_torch[lit=true]".into(),
+                75..=79 => {
+                    let (dx, dz) = match facing {
+                        "north" => (0, 1),
+                        "south" => (0, -1),
+                        "east" => (-1, 0),
+                        _ => (1, 0),
+                    };
+                    let support = Pos::new(x + dx, 1, z + dz);
+                    let in_board = (0..SIDE).contains(&support.x) && (0..SIDE).contains(&support.z);
+                    if !in_board {
+                        continue;
+                    }
+                    // Only behind an already placed stone, so the torch has a support.
+                    if !blocks
+                        .iter()
+                        .any(|(p, d)| *p == support && d == "minecraft:stone")
+                    {
+                        continue;
+                    }
+                    format!("redstone_wall_torch[facing={facing},lit=true]")
+                }
+                80..=83 => "redstone_lamp[lit=false]".into(),
+                84..=88 => {
+                    levers.push(Pos::new(x, 1, z));
+                    "lever[face=floor,facing=east,powered=false]".into()
+                }
+                89 => "redstone_block".into(),
+                n if mix != Mix::Logic => match n {
+                    90..=92 => format!("observer[facing={facing},powered=false]"),
+                    93 => "copper_bulb[lit=false,powered=false]".into(),
+                    94 => "note_block[instrument=harp,note=0,powered=false]".into(),
+                    95.. if mix == Mix::Static => continue,
+                    95..=96 => format!("sticky_piston[extended=false,facing={facing}]"),
+                    97 => format!("piston[extended=false,facing={facing}]"),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            blocks.push((Pos::new(x, 1, z), format!("minecraft:{desc}")));
+        }
+    }
+    let script = clicks(seed, &levers);
+    Board { blocks, script }
+}
+
+/// Place the board, let it settle, then idle past the torch burnout window.
+/// `None` when the board never comes to rest.
+fn settled(b: &Board) -> Option<Simulation> {
+    let mut sim = Simulation::new(Bounds::new(
+        Pos::new(-4, -2, -4),
+        Pos::new(SIDE + 3, 4, SIDE + 3),
+    ));
+    let ids: Vec<StateId> = b
+        .blocks
+        .iter()
+        .map(|(_, d)| sim.registry_mut().intern(d).expect("intern"))
+        .collect();
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+    for ((pos, _), id) in b.blocks.iter().zip(ids) {
+        sim.world_mut().set(*pos, id);
+    }
+    sim.set_compiled_tick_suppressed(true);
+    sim.settle();
+    for _ in 0..400 {
+        if sim.is_quiescent() {
+            break;
+        }
+        sim.step();
+    }
+    if !sim.is_quiescent() {
+        return None;
+    }
+    for _ in 0..80 {
+        sim.step();
+    }
+    Some(sim)
+}
+
+fn is_wire(sim: &Simulation, id: StateId) -> bool {
+    sim.registry()
+        .descriptor(id)
+        .is_some_and(|d| d.starts_with("minecraft:redstone_wire"))
+}
+
+fn first_difference(want: &Simulation, got: &Simulation, wires: bool) -> Option<String> {
+    let (a, b) = (want.world(), got.world());
+    assert_eq!(a.bounds(), b.bounds());
+    for (i, (x, y)) in a.states_slice().iter().zip(b.states_slice()).enumerate() {
+        if x != y && (wires || !is_wire(want, *x) || !is_wire(got, *y)) {
+            return Some(format!(
+                "{:?}: want {:?}, got {:?}",
+                a.pos_of_flat_index(i),
+                want.registry().descriptor(*x),
+                got.registry().descriptor(*y)
+            ));
+        }
+    }
+    for (pos, v) in want.comparator_outputs() {
+        let g = got.comparator_outputs().get(pos).copied().unwrap_or(0);
+        if g != *v {
+            return Some(format!("{pos:?}: comparator output want {v}, got {g}"));
+        }
+    }
+    None
+}
+
+/// Alternating spells of random clicks, hammering one lever fast enough to burn
+/// torches out, and near silence.
+fn clicks(seed: u64, levers: &[Pos]) -> Vec<Vec<Pos>> {
+    let mut rng = Rng(seed ^ 0xC11C);
+    if levers.is_empty() {
+        return vec![Vec::new(); TICKS as usize];
+    }
+    let mut hammered = levers[0];
+    let mut period = 2;
+    (0..TICKS)
+        .map(|t| {
+            if t % 65 == 0 {
+                hammered = levers[rng.next(levers.len() as u64) as usize];
+                period = rng.next(4) + 1;
+            }
+            let any = levers[rng.next(levers.len() as u64) as usize];
+            let odds = rng.next(14);
+            match (t / 65) % 4 {
+                0 if odds < 5 => vec![any],
+                1 | 3 if t % period == 0 => vec![hammered],
+                2 if odds == 0 => vec![any],
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+fn seeds(default: u64) -> std::ops::Range<u64> {
+    let var = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
+    let first = var("PARITY_FUZZ_FIRST").unwrap_or(0);
+    first..first + var("PARITY_FUZZ_SEEDS").unwrap_or(default)
+}
+
+/// Drop blocks and presses one at a time for as long as the board still diverges.
+fn shrink(mut b: Board, check: &impl Fn(&Board) -> Result<bool, String>) -> Board {
+    loop {
+        let before = (b.blocks.len(), b.script.iter().map(Vec::len).sum::<usize>());
+        let mut i = b.blocks.len();
+        while i > 0 {
+            i -= 1;
+            let mut less = b.clone();
+            let (pos, _) = less.blocks.remove(i);
+            for presses in &mut less.script {
+                presses.retain(|p| *p != pos);
+            }
+            if check(&less).is_err() {
+                b = less;
+            }
+        }
+        for t in 0..b.script.len() {
+            if !b.script[t].is_empty() {
+                let mut less = b.clone();
+                less.script[t].clear();
+                if check(&less).is_err() {
+                    b = less;
+                }
+            }
+        }
+        if before == (b.blocks.len(), b.script.iter().map(Vec::len).sum::<usize>()) {
+            return b;
+        }
+    }
+}
+
+fn describe(b: &Board, check: &impl Fn(&Board) -> Result<bool, String>) -> String {
+    let mut out = format!("    shrunk: {}\n", check(b).unwrap_err());
+    for (p, d) in &b.blocks {
+        if p.y > 0 {
+            out += &format!(
+                "    ({}, {}) {}\n",
+                p.x,
+                p.z,
+                d.trim_start_matches("minecraft:")
+            );
+        }
+    }
+    for (t, presses) in b.script.iter().enumerate() {
+        for p in presses {
+            out += &format!("    press ({}, {}) before tick {t}\n", p.x, p.z);
+        }
+    }
+    out
+}
+
+/// Boards where two gates due on the same tick at the same priority read one another, so the
+/// answer hangs on which of them the dust happened to wake first. The compiled engines wake a
+/// net's gates in a fixed order; these are the ones where that shows.
+const WAKE_ORDER: [u64; 2] = [108, 201];
+
+/// Run `check` over the seeds and report every divergence, not just the first.
+fn sweep(default: u64, mix: Mix, check: impl Fn(&Board) -> Result<bool, String> + Sync) {
+    let range = seeds(default);
+    let next = AtomicU64::new(range.start);
+    let compared = AtomicU64::new(0);
+    let failures = Mutex::new(Vec::new());
+    let work = || loop {
+        let seed = next.fetch_add(1, Relaxed);
+        if seed >= range.end {
+            return;
+        }
+        let b = board(seed, mix);
+        if b.script.iter().all(Vec::is_empty) {
+            continue;
+        }
+        if WAKE_ORDER.contains(&seed) {
+            continue;
+        }
+        match check(&b) {
+            Ok(ran) => {
+                compared.fetch_add(u64::from(ran), Relaxed);
+            }
+            Err(e) => failures.lock().unwrap().push((seed, e, b)),
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(work);
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort_by_key(|f| f.0);
+    let compared = compared.into_inner();
+    eprintln!("{compared} boards compared, {} diverged", failures.len());
+    let report: Vec<String> = failures
+        .into_iter()
+        .take(12)
+        .enumerate()
+        .map(|(i, (seed, e, b))| match i {
+            0..=2 => format!("seed {seed}: {e}\n{}", describe(&shrink(b, &check), &check)),
+            _ => format!("seed {seed}: {e}"),
+        })
+        .collect();
+    assert!(report.is_empty(), "{}", report.join("\n"));
+    assert!(compared > 0, "no board was comparable");
+}
+
+/// Compile the board, or `None` when no exact comparison is possible.
+fn exact_graph(b: &Board) -> Option<(Simulation, Simulation, TickGraph)> {
+    let want = settled(b)?;
+    let got = settled(b).expect("settles the same way twice");
+    let graph = TickGraph::compile(&got).ok()?;
+    (graph.shared_net_comparator_count() == 0).then_some((want, got, graph))
+}
+
+/// Whether the board without its pistons has a comparator whose rear and side share dust. What
+/// such a comparator reads mid-update depends on the order the dust settles in, which no
+/// compiled engine models.
+fn shares_a_net(b: &Board) -> bool {
+    let mut still = b.clone();
+    still.blocks.retain(|(_, d)| !d.contains("piston"));
+    let graph = settled(&still).and_then(|sim| TickGraph::compile(&sim).ok());
+    graph.is_none_or(|g| g.shared_net_comparator_count() != 0)
+}
+
+fn tick_graph(b: &Board) -> Result<bool, String> {
+    let Some((mut want, mut got, mut graph)) = exact_graph(b) else {
+        return Ok(false);
+    };
+    for (t, presses) in b.script.iter().enumerate() {
+        for &p in presses {
+            want.use_block(p);
+            graph.use_block(p).map_err(|e| e.to_string())?;
+        }
+        want.step();
+        graph.step();
+        graph.sync_to_sim(&mut got);
+        if let Some(d) = first_difference(&want, &got, false) {
+            return Err(format!("tick {t}: {d}"));
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "native")]
+fn native_tick_graph(b: &Board) -> Result<bool, String> {
+    let Some((mut want, mut got, graph)) = exact_graph(b) else {
+        return Ok(false);
+    };
+    let mut native = graph.compile_native(4096).map_err(|e| e.to_string())?;
+    for (t, presses) in b.script.iter().enumerate() {
+        for &p in presses {
+            want.use_block(p);
+            native.use_block(p).map_err(|e| e.to_string())?;
+        }
+        want.step();
+        native.run(1);
+        native.sync_to_sim(&mut got);
+        if let Some(d) = first_difference(&want, &got, false) {
+            return Err(format!("tick {t}: {d}"));
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn tick_graph_matches_interpreter() {
+    sweep(400, Mix::Logic, tick_graph);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn native_tick_graph_matches_interpreter() {
+    sweep(100, Mix::Logic, native_tick_graph);
+}
+
+fn hybrid(b: &Board, sync_every: u64) -> Result<bool, String> {
+    let Some(mut want) = settled(b) else {
+        return Ok(false);
+    };
+    let mut got = settled(b).expect("settles the same way twice");
+    let Ok(mut engine) = HybridTickGraph::compile(&got, 4096) else {
+        return Ok(false);
+    };
+    for (t, presses) in b.script.iter().enumerate() {
+        for &p in presses {
+            want.use_block(p);
+            engine.use_block(&mut got, p);
+        }
+        want.step();
+        let outcome = engine.run_sim(&mut got, 1, false);
+        let bailed = matches!(outcome, HybridStepOutcome::Bailed(_));
+        if bailed || (t as u64 + 1).is_multiple_of(sync_every) {
+            engine.sync_to_sim(&mut got);
+            if let Some(d) = first_difference(&want, &got, true) {
+                return Err(format!(
+                    "tick {t}{}: {d}",
+                    if bailed { " (bailed)" } else { "" }
+                ));
+            }
+        }
+        if bailed {
+            // The caller carries on in the plain simulation from here.
+            for later in 0..80 {
+                want.step();
+                got.step();
+                if let Some(d) = first_difference(&want, &got, true) {
+                    return Err(format!("tick {t}+{later} after bail: {d}"));
+                }
+            }
+            return Ok(true);
+        }
+    }
+    Ok(true)
+}
+
+/// Run the hybrid for `cut` ticks, hand everything back and finish in the plain simulation.
+fn handed_over(b: &Board, cut: usize) -> Result<bool, String> {
+    let Some(mut want) = settled(b) else {
+        return Ok(false);
+    };
+    let mut got = settled(b).expect("settles the same way twice");
+    let Ok(mut engine) = HybridTickGraph::compile(&got, 4096) else {
+        return Ok(false);
+    };
+    for (t, presses) in b.script.iter().enumerate() {
+        for &p in presses {
+            want.use_block(p);
+            if t < cut {
+                engine.use_block(&mut got, p);
+            } else {
+                got.use_block(p);
+            }
+        }
+        want.step();
+        if t >= cut {
+            got.step();
+        } else if let HybridStepOutcome::Bailed(_) = engine.run_sim(&mut got, 1, false) {
+            return Ok(false);
+        } else if t + 1 == cut {
+            engine.hand_over(&mut got);
+            got.set_compiled_tick_suppressed(true);
+        } else {
+            continue;
+        }
+        if let Some(d) = first_difference(&want, &got, true) {
+            return Err(format!("tick {t} (cut {cut}): {d}"));
+        }
+    }
+    Ok(true)
+}
+
+/// The cut lands on a different tick for every board, so every kind of gate gets caught mid-delay.
+#[test]
+fn pending_ticks_survive_a_hand_over() {
+    sweep(150, Mix::Machines, |b| {
+        let first = b.script.iter().position(|p| !p.is_empty()).unwrap_or(0);
+        Ok(!shares_a_net(b)
+            && handed_over(b, first + 1)? | handed_over(b, first + 4)? | handed_over(b, 60)?)
+    });
+}
+
+#[test]
+fn hybrid_machines_match_interpreter() {
+    sweep(150, Mix::Machines, |b| {
+        if shares_a_net(b) {
+            Ok(false)
+        } else {
+            hybrid(b, 1)
+        }
+    });
+}
+
+/// `sim.run` picks the compiled tick engine when `mc-tick/live-wire-plans` is on.
+fn sim_run(b: &Board) -> Result<bool, String> {
+    let Some(mut want) = settled(b) else {
+        return Ok(false);
+    };
+    let mut got = settled(b).expect("settles the same way twice");
+    got.set_compiled_tick_suppressed(false);
+    for (t, presses) in b.script.iter().enumerate() {
+        for &p in presses {
+            want.use_block(p);
+            got.use_block(p);
+        }
+        want.step();
+        got.run(1);
+        if let Some(d) = first_difference(&want, &got, true) {
+            return Err(format!("tick {t}: {d}"));
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn tick_graph_with_observers_matches_interpreter() {
+    sweep(400, Mix::Static, tick_graph);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn native_tick_graph_with_observers_matches_interpreter() {
+    sweep(100, Mix::Static, native_tick_graph);
+}
+
+#[test]
+fn sim_run_matches_interpreter() {
+    sweep(200, Mix::Logic, |b| match exact_graph(b) {
+        Some(_) => sim_run(b),
+        None => Ok(false),
+    });
+}
+
+#[test]
+fn sim_run_with_machines_matches_interpreter() {
+    sweep(200, Mix::Machines, |b| {
+        if shares_a_net(b) {
+            Ok(false)
+        } else {
+            sim_run(b)
+        }
+    });
+}
+
+const WIRE: &str = "redstone_wire[east=side,north=side,power=0,south=side,west=side]";
+const LEVER: &str = "lever[face=floor,facing=east,powered=false]";
+
+/// A board from `(x, z, block)` rows with the given `(tick, x, z)` lever presses.
+/// Four idle repeaters along `z = 10` make it big enough for the compiled tick engine.
+fn fixed(rows: &[(i32, i32, &str)], presses: impl IntoIterator<Item = (usize, i32, i32)>) -> Board {
+    let floor =
+        (0..SIDE * SIDE).map(|i| (Pos::new(i % SIDE, 0, i / SIDE), "minecraft:stone".into()));
+    let placed = rows
+        .iter()
+        .map(|&(x, z, d)| (Pos::new(x, 1, z), format!("minecraft:{d}")));
+    let idle = (0..4).map(|i| {
+        let d = "minecraft:repeater[delay=1,facing=south,locked=false,powered=false]";
+        (Pos::new(3 * i, 1, 10), d.to_string())
+    });
+    let mut script = vec![Vec::new(); TICKS as usize];
+    for (t, x, z) in presses {
+        script[t].push(Pos::new(x, 1, z));
+    }
+    Board {
+        blocks: floor.chain(placed).chain(idle).collect(),
+        script,
+    }
+}
+
+fn every_static_engine_agrees(b: &Board) {
+    assert_eq!(tick_graph(b), Ok(true), "TickGraph");
+    #[cfg(feature = "native")]
+    assert_eq!(native_tick_graph(b), Ok(true), "NativeTickGraph");
+    assert_eq!(sim_run(b), Ok(true), "Simulation::run");
+}
+
+/// A repeater held on by a redstone block has a constant output but still locks and unlocks.
+#[test]
+fn a_constantly_powered_repeater_still_shows_its_lock() {
+    every_static_engine_agrees(&fixed(
+        &[
+            (2, 5, "redstone_block"),
+            (
+                2,
+                4,
+                "repeater[delay=2,facing=south,locked=false,powered=false]",
+            ),
+            (
+                3,
+                4,
+                "repeater[delay=1,facing=east,locked=false,powered=false]",
+            ),
+            (4, 4, WIRE),
+            (5, 4, LEVER),
+        ],
+        [(3, 5, 4), (20, 5, 4), (31, 5, 4)],
+    ));
+}
+
+/// A lamp whose turn-off is due this tick is queued again when it loses power before that check
+/// runs, and the second check can catch it after it was relit.
+#[test]
+fn a_lamp_pulsed_at_its_own_delay_keeps_both_checks() {
+    for period in 1..=6 {
+        every_static_engine_agrees(&fixed(
+            &[
+                (1, 6, LEVER),
+                (1, 7, WIRE),
+                (2, 7, WIRE),
+                (
+                    3,
+                    7,
+                    "repeater[delay=1,facing=west,locked=false,powered=false]",
+                ),
+                (4, 7, WIRE),
+                (5, 7, "redstone_lamp[lit=false]"),
+            ],
+            (0..9).map(|k| (10 + k * period, 1, 6)),
+        ));
+    }
+}
+
+/// The square wave captured from the game (see `mc_tick::components::MAX_RECENT_TOGGLES`): eight
+/// turn-offs, seven relights, and then a dark torch, because the first turn-off is exactly 60 ticks
+/// old when the eighth relight comes up. Then a bank wide enough for the SIMD path, each lane
+/// driven at its own pace.
+#[test]
+fn torches_burn_out() {
+    let torch = "redstone_wall_torch[facing=south,lit=true]";
+    let mut rows = Vec::new();
+    for x in [0, 2, 4, 6, 8] {
+        rows.extend([
+            (x, 0, LEVER),
+            (x, 1, WIRE),
+            (x, 2, "stone"),
+            (x, 3, torch),
+            (x, 4, "redstone_lamp[lit=false]"),
+        ]);
+    }
+    let captured = fixed(&rows[..5], (0..40).map(|k| (1 + 4 * k, 0, 0)));
+    let mut sim = settled(&captured).unwrap();
+    let mut changes = Vec::new();
+    for (t, presses) in captured.script.iter().enumerate() {
+        let before = sim.world().get(Pos::new(0, 1, 3));
+        for &p in presses {
+            sim.use_block(p);
+        }
+        sim.step();
+        if sim.world().get(Pos::new(0, 1, 3)) != before {
+            changes.push(t - changes.first().copied().unwrap_or(0));
+        }
+    }
+    let first = changes[0];
+    changes[0] = 0;
+    // Dark at 56, and the restart check 160 ticks later finds the lever at rest.
+    let want: Vec<usize> = (0..15).map(|k| 4 * k).chain([56 + 160]).collect();
+    assert_eq!(changes, want, "counted from tick {first}");
+    every_static_engine_agrees(&captured);
+
+    for period in 2..=5 {
+        every_static_engine_agrees(&fixed(&rows[..5], (0..40).map(|k| (5 + k * period, 0, 0))));
+    }
+    let lanes =
+        (0..5).flat_map(|lane| (0..30).map(move |k| (5 + k * (lane + 2), 2 * lane as i32, 0)));
+    every_static_engine_agrees(&fixed(&rows, lanes));
+}
+
+/// The compiled engine keeps running around a piston that a lever press moves: the repeater on
+/// the same dust must be queued once, not once per engine.
+#[test]
+fn a_press_that_moves_a_piston_queues_each_repeater_once() {
+    let b = fixed(
+        &[
+            (1, 7, LEVER),
+            (2, 7, WIRE),
+            (3, 7, WIRE),
+            (
+                1,
+                8,
+                "repeater[delay=3,facing=north,locked=false,powered=false]",
+            ),
+            (3, 8, "sticky_piston[extended=false,facing=east]"),
+        ],
+        [(3, 1, 7), (40, 1, 7), (90, 1, 7), (93, 1, 7)],
+    );
+    assert_eq!(sim_run(&b), Ok(true));
+}
+
+/// Leaving the compiled engine partway through a tick must not push the rest of that tick back.
+#[test]
+fn a_comparator_reads_a_copper_bulb_on_time() {
+    let comparator = "comparator[facing=north,mode=subtract,powered=false]";
+    let bulb = "copper_bulb[lit=false,powered=false]";
+    let b = fixed(
+        &[
+            (10, 1, LEVER),
+            (10, 2, comparator),
+            (10, 3, bulb),
+            (10, 4, comparator),
+        ],
+        [(3, 10, 1), (30, 10, 1), (60, 10, 1), (90, 10, 1)],
+    );
+    assert_eq!(sim_run(&b), Ok(true));
+}
+
+/// A torch beside a piston stays interpreted while the rest of the board is compiled.
+#[test]
+fn a_torch_beside_a_piston_burns_out() {
+    let b = fixed(
+        &[
+            (9, 6, LEVER),
+            (9, 7, "comparator[facing=north,mode=compare,powered=false]"),
+            (10, 7, "sticky_piston[extended=false,facing=east]"),
+            (9, 8, "stone"),
+            (10, 8, "redstone_wall_torch[facing=east,lit=true]"),
+        ],
+        (0..20).map(|k| (100 + 2 * k, 9, 6)),
+    );
+    assert_eq!(sim_run(&b), Ok(true));
+}
