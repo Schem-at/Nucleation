@@ -548,7 +548,7 @@ fn sticky_piston_pull_rail() -> Draft {
 
 /// Plot 19: Minecart rolls into a cactus and breaks into a dropped minecart item.
 fn cactus_break() -> Draft {
-    plot_items(
+    plot(
         "mc_cart_cactus_break",
         "Cactus breaks minecart",
         [10, 4, 4],

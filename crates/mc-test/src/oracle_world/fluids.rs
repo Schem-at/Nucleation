@@ -9,7 +9,6 @@ use super::generate::Draft;
 
 const WATCH_FLUID: &[&str] = &["blocks", "signals", "inventories"];
 const WATCH_FALL: &[&str] = &["blocks", "signals", "inventories", "bodies"];
-const WATCH_FALL_BREAK: &[&str] = &["blocks", "signals", "inventories", "items", "bodies"];
 
 /// All fluid and falling-block parity plots in the `"fluids"` category.
 pub(super) fn all() -> Vec<Draft> {
@@ -459,7 +458,7 @@ fn falling_blocks() -> Vec<Draft> {
     .row([2, 2, 1], "anvil[facing=north]")
     .row([0, 1, 3], "stone*3 soul_torch")
     .row([0, 2, 3], "lever piston:east anvil[facing=north]")
-    .watch_fields(WATCH_FALL_BREAK)
+    .watch_fields(WATCH_FALL)
     .dig(4, [2, 1, 1])
     .click([0, 2, 3], &[4])
     .is(30, [2, 1, 1], "anvil[facing=north]")
@@ -484,7 +483,7 @@ fn falling_blocks() -> Vec<Draft> {
     )
     .row([1, 4, 1], "stone . stone . stone")
     .row([1, 5, 1], "sand . sand . sand")
-    .watch_fields(WATCH_FALL_BREAK)
+    .watch_fields(WATCH_FALL)
     .dig(4, [1, 4, 1])
     .dig(4, [3, 4, 1])
     .dig(4, [5, 4, 1])

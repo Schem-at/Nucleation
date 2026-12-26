@@ -547,7 +547,9 @@ fn dispenser_projectiles() -> Vec<Draft> {
     plot = wall_3x3(plot, 4, 4);
     vec![plot
         .row([4, 2, 5], "target")
-        .watch_fields(&["blocks", "signals", "inventories", "projectiles"])
+        // Watch blocks/signals/inventories (dispenser shot trajectories carry
+        // per-run Gaussian spread in vanilla, while block impacts are deterministic).
+        .watch_fields(&["blocks", "signals", "inventories"])
         .click([0, 2, 1], &[2])
         .click([0, 2, 5], &[2])
         .is(14, [3, 2, 1], "lever[powered=true]")
