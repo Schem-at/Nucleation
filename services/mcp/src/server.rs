@@ -61,6 +61,14 @@ impl Default for ServerConfig {
     }
 }
 
+/// Read a required list of strings, refusing anything else in it.
+fn string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().map(|v| v.as_str().map(ToOwned::to_owned)).collect())
+        .ok_or_else(|| format!("`{key}` must be an array of strings"))
+}
+
 /// Shared Nucleation MCP server core (transport-agnostic: drives stdio, Streamable HTTP, and tests).
 #[derive(Clone)]
 pub struct McpServer {
@@ -287,13 +295,16 @@ impl McpServer {
                             "type": "string",
                             "enum": ["summary", "pins", "drc", "timing", "palette", "slice", "box", "sim_state", "wave", "machine_graph", "chunks", "lineage", "notes", "history", "stats"]
                         },
-                        "y": { "type": "integer" },
+                        "y": { "type": "integer", "description": "Layer for kind='slice'" },
+                        "top_n": { "type": "integer", "description": "Entries for kind='palette' and kind='timing'" },
+                        "include_internal": { "type": "boolean", "default": false, "description": "Also report crosstalk inside placed tiles, for kind='drc'" },
                         "min": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
                         "max": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
                         "agent_id": { "type": "string", "description": "Optional agent filter for kind='history'" },
                         "topic": { "type": "string", "description": "Optional topic filter for kind='notes'" },
                         "live": { "type": "boolean", "default": false, "description": "Use live mc-tick sim cells for kind='chunks'" },
-                        "limit": { "type": "integer", "default": 100 }, "cursor":{"type":"string"}
+                        "limit": { "type": "integer", "description": "Most entries to return; the default depends on `kind`" },
+                        "cursor": { "type": "string", "description": "`next_cursor` of the previous page, for kind='box'" }
                     }
                 }),
                 annotations: Some(json!({ "readOnlyHint": true, "openWorldHint": false })),
@@ -329,7 +340,7 @@ impl McpServer {
                         "async_task": { "type": "boolean", "default": false }
                     }
                 }),
-                annotations: Some(json!({ "readOnlyHint": true, "openWorldHint": false })),
+                annotations: Some(json!({ "readOnlyHint": false, "openWorldHint": false })),
             },
         ]
     }
@@ -360,7 +371,25 @@ impl McpServer {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| (ERR_INVALID_PARAMS, "tools/call missing `name`".into()))?;
-        let args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let args = match p.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(args @ Value::Object(_)) => args.clone(),
+            Some(_) => return Err((ERR_INVALID_PARAMS, "`arguments` must be an object".into())),
+        };
+        let core = self.core_tools().into_iter().find(|t| t.name == name);
+        if core.is_none() && self.registry.resolve_flat_name(name).is_none() {
+            return Err((ERR_INVALID_PARAMS, format!("unknown tool {name:?}")));
+        }
+        // Operations check their own arguments. The workspace is ours to check: a wrong type
+        // would otherwise select the default one.
+        let schema = core.map_or_else(
+            || json!({ "properties": { "workspace": { "type": "string" } } }),
+            |t| t.input_schema,
+        );
+        if let Err(e) = domains::check_arg_types(&schema, &args) {
+            let refused = ToolCallResult::err(format!("{name}: {e}"), None);
+            return serde_json::to_value(refused).map_err(|e| (ERR_INTERNAL, e.to_string()));
+        }
 
         // Allow per-call agent attribution via `_meta.agentId` or `arguments.agent_id`
         // (especially useful over stdio or multi-agent multiplexed clients).
@@ -481,6 +510,9 @@ impl McpServer {
                     Some(c) => c,
                     None => return ToolCallResult::err("exec requires string `code`", None),
                 };
+                if let Some(lang) = args.get("lang").and_then(Value::as_str).filter(|l| *l != "js") {
+                    return ToolCallResult::err(format!("exec runs \"js\", not {lang:?}"), None);
+                }
                 let atomic = args.get("atomic").and_then(Value::as_bool).unwrap_or(true);
                 let timeout_ms = args
                     .get("timeout_ms")
@@ -543,7 +575,11 @@ impl McpServer {
                     "mesh" | "glb" | "usdz" => "export.mesh",
                     other => return ToolCallResult::err(format!("unknown export kind {other:?}"), None),
                 };
-                let op_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                let mut op_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                // The kind names the format; without this, "usdz" wrote a GLB.
+                if let (true, Some(fields)) = (matches!(kind, "glb" | "usdz"), op_args.as_object_mut()) {
+                    fields.entry("format").or_insert_with(|| json!(kind));
+                }
                 self.registry
                     .invoke(&self.sessions, ws, op, &op_args, false)
                     .map(|v| (format!("{op} ok on {ws:?}"), v))
@@ -759,6 +795,7 @@ impl McpServer {
                 let path = args
                     .get("path")
                     .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty())
                     .ok_or("save_session requires directory `path`")?;
                 let v = self.sessions.with_ws(id, |ws| ws.save_session(Path::new(path)))?;
                 Ok((format!("saved session {id:?} -> {path}"), v))
@@ -767,8 +804,9 @@ impl McpServer {
                 let path = args
                     .get("path")
                     .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty())
                     .ok_or("load_session requires directory `path`")?;
-                let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
+                let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
                 let id_override = args.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
                 let ws = Workspace::load_session(id_override, Path::new(path))?;
                 let loaded_id = ws.id.clone();
@@ -815,6 +853,17 @@ impl McpServer {
         }
     }
 
+    fn check_domains<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        for name in names {
+            if !self.registry.has_domain(name) {
+                return Err(format!(
+                    "unknown domain {name:?}; `catalog({{ action: \"domains\" }})` lists them"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn tool_catalog(&self, args: &Value) -> Result<(String, Value), String> {
         let action = args
             .get("action")
@@ -828,23 +877,19 @@ impl McpServer {
             "search" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let dom = args.get("domain").and_then(Value::as_str);
+                self.check_domains(dom)?;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 let v = self.registry.search(query, dom, limit);
                 Ok((format!("catalog search for {query:?}"), v))
             }
             "describe" => {
-                let ops: Vec<String> = args
-                    .get("ops")
-                    .and_then(Value::as_array)
-                    .ok_or("describe requires `ops` string array")?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect();
+                let ops = string_list(args, "ops")?;
                 let v = self.registry.describe(&ops);
                 Ok((format!("described {} op(s)", ops.len()), v))
             }
             "sdk" => {
                 let dom = args.get("domain").and_then(Value::as_str);
+                self.check_domains(dom)?;
                 let dts = self.registry.generate_dts(dom);
                 Ok((
                     dts.clone(),
@@ -852,13 +897,8 @@ impl McpServer {
                 ))
             }
             "enable_toolset" => {
-                let doms: Vec<String> = args
-                    .get("domains")
-                    .and_then(Value::as_array)
-                    .ok_or("enable_toolset requires `domains` array")?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect();
+                let doms = string_list(args, "domains")?;
+                self.check_domains(doms.iter().map(String::as_str))?;
                 {
                     let mut g = self.enabled_toolsets.lock();
                     for d in &doms {
@@ -874,13 +914,8 @@ impl McpServer {
                 ))
             }
             "disable_toolset" => {
-                let doms: Vec<String> = args
-                    .get("domains")
-                    .and_then(Value::as_array)
-                    .ok_or("disable_toolset requires `domains` array")?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect();
+                let doms = string_list(args, "domains")?;
+                self.check_domains(doms.iter().map(String::as_str))?;
                 {
                     let mut g = self.enabled_toolsets.lock();
                     for d in &doms {
@@ -912,7 +947,11 @@ impl McpServer {
             "palette" => self.registry.invoke(&self.sessions, ws, "schematic.palette", args, false)?,
             "slice" => self.registry.invoke(&self.sessions, ws, "schematic.slice", args, false)?,
             "box" => self.registry.invoke(&self.sessions, ws, "schematic.query_box", args, false)?,
-            "wave" => self.registry.invoke(&self.sessions, ws, "sim.wave", args, false)?,
+            "wave" => {
+                // `clear` is for `sim`: inspecting never changes anything.
+                let args = json!({ "limit": args.get("limit") });
+                self.registry.invoke(&self.sessions, ws, "sim.wave", &args, false)?
+            }
             "machine_graph" => self.registry.invoke(&self.sessions, ws, "sim.machine_graph", args, false)?,
             "sim_state" => self.sessions.with_ws(ws, |w| {
                 let s = w
@@ -1078,6 +1117,7 @@ impl McpServer {
             .strip_prefix("sdk/")
             .and_then(|s| s.strip_suffix(".d.ts"))
         {
+            self.check_domains([dom]).map_err(|e| (ERR_INVALID_PARAMS, e))?;
             ("text/plain", self.registry.generate_dts(Some(dom)))
         } else if rest == "workspaces" {
             (
@@ -1121,7 +1161,11 @@ impl McpServer {
                     .sessions
                     .lineage_json(id)
                     .map_err(|e| (ERR_INVALID_PARAMS, e))?,
-                "notes.json" => self.sessions.list_notes(Some(id), None, 100),
+                "notes.json" => self
+                    .sessions
+                    .with_ws(id, |_| Ok(()))
+                    .map(|()| self.sessions.list_notes(Some(id), None, 100))
+                    .map_err(|e| (ERR_INVALID_PARAMS, e))?,
                 "drc.json" => self
                     .registry
                     .invoke(&self.sessions, id, "hdl.drc", &json!({}), false)

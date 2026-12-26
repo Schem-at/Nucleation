@@ -103,7 +103,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::domains::{export, hdl, voxelize};
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ERR_PARSE};
+use crate::protocol::{parse_request, JsonRpcResponse, ERR_PARSE};
 use crate::server::{CallContext, McpServer};
 use crate::transport::next_event;
 use crate::session::{
@@ -666,7 +666,7 @@ async fn route_http(
                     ));
                 }
             };
-            match serde_json::from_slice::<JsonRpcRequest>(&collected) {
+            match parse_request(&collected) {
                 Ok(rpc) => match server.handle_request_with_context(rpc, ctx).await {
                     Some(resp) => Ok(json_response(
                         StatusCode::OK,
@@ -680,19 +680,11 @@ async fn route_http(
                         .body(HttpBody::Full(Full::new(Bytes::new())))
                         .unwrap()),
                 },
-                Err(e) => {
-                    let err = JsonRpcResponse::err(
-                        serde_json::Value::Null,
-                        ERR_PARSE,
-                        format!("JSON-RPC parse error: {e}"),
-                        None,
-                    );
-                    Ok(json_response(
-                        StatusCode::BAD_REQUEST,
-                        serde_json::to_string(&err).unwrap(),
-                        Some(&sid),
-                    ))
-                }
+                Err(err) => Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_string(&err).unwrap(),
+                    Some(&sid),
+                )),
             }
         }
         (Method::GET, "/mcp") => {

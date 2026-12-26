@@ -4,7 +4,7 @@
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ERR_PARSE};
+use crate::protocol::parse_request;
 use crate::server::McpServer;
 use crate::transport::next_event;
 
@@ -44,14 +44,9 @@ pub async fn run_stdio(server: McpServer) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_slice::<JsonRpcRequest>(trimmed) {
+        let resp = match parse_request(trimmed) {
             Ok(req) => server.handle_request(req).await,
-            Err(e) => Some(JsonRpcResponse::err(
-                serde_json::Value::Null,
-                ERR_PARSE,
-                format!("parse error: {e}"),
-                None,
-            )),
+            Err(e) => Some(*e),
         };
         if let Some(resp) = resp {
             let encoded = serde_json::to_string(&resp).map_err(|e| e.to_string())?;

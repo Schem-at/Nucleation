@@ -8,6 +8,10 @@ use serde_json::{json, Value};
 /// Latest MCP protocol revision advertised by `nucleation-mcp`.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 
+/// Every revision whose messages this server can hold a session in.
+const SUPPORTED_VERSIONS: [&str; 5] =
+    ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", PROTOCOL_VERSION];
+
 /// Extension identifier for Skills over MCP (SEP-2640).
 pub const EXT_SKILLS: &str = "io.modelcontextprotocol/skills";
 
@@ -47,6 +51,27 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: Option<Value>,
+}
+
+/// Read one request, or the error response it must be answered with.
+pub fn parse_request(bytes: &[u8]) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+    let fail = |id, code, message| Err(Box::new(JsonRpcResponse::err(id, code, message, None)));
+    let message: Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(e) => return fail(Value::Null, ERR_PARSE, format!("parse error: {e}")),
+    };
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    if !matches!(id, Value::Null | Value::String(_) | Value::Number(_)) {
+        return fail(Value::Null, ERR_INVALID_REQUEST, "`id` must be a string or a number".into());
+    }
+    if message.is_array() {
+        return fail(Value::Null, ERR_INVALID_REQUEST, "batches are not supported".into());
+    }
+    match serde_json::from_value::<JsonRpcRequest>(message) {
+        Ok(req) if req.jsonrpc == "2.0" => Ok(req),
+        Ok(_) => fail(id, ERR_INVALID_REQUEST, "`jsonrpc` must be \"2.0\"".into()),
+        Err(e) => fail(id, ERR_INVALID_REQUEST, format!("invalid request: {e}")),
+    }
 }
 
 /// Outgoing JSON-RPC 2.0 response.
@@ -203,7 +228,7 @@ impl ToolCallResult {
 /// Build the `initialize` response payload advertising MCP 2026-07-28 + Skills + Tasks.
 pub fn initialize_result(client_protocol: Option<&str>, exposure: ExposureMode) -> Value {
     let negotiated = match client_protocol {
-        Some(v) if !v.is_empty() => v,
+        Some(v) if SUPPORTED_VERSIONS.contains(&v) => v,
         _ => PROTOCOL_VERSION,
     };
     let mode_str = match exposure {

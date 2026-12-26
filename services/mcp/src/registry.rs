@@ -39,6 +39,21 @@ pub struct OpSpec {
     pub handler: OpHandler,
 }
 
+impl OpSpec {
+    /// Whether a client may call this without asking. `mutates` only covers the workspace's
+    /// blocks: other operations write files, step the simulation or change server state.
+    pub fn read_only(&self) -> bool {
+        !self.mutates
+            && match self.name {
+                "sim.read" | "sim.read_bus" | "sim.trace_net" | "sim.machine_graph"
+                | "sim.eval_settled" | "sim.test_cycles" => true,
+                "ui.simulate" | "render.screenshot" | "collab.post_note"
+                | "hdl.register_generator" | "hdl.remove_generator" => false,
+                _ => !matches!(self.domain, "sim" | "export"),
+            }
+    }
+}
+
 /// Central registry of all Nucleation operations across every domain.
 #[derive(Clone, Default)]
 pub struct OpRegistry {
@@ -253,12 +268,16 @@ impl OpRegistry {
                 description: format!("[{}] {}", op.name, op.summary),
                 input_schema: schema,
                 annotations: Some(json!({
-                    "readOnlyHint": !op.mutates && op.name != "ui.simulate",
+                    "readOnlyHint": op.read_only(),
                     "openWorldHint": false
                 })),
             });
         }
         out
+    }
+
+    pub fn has_domain(&self, domain: &str) -> bool {
+        self.ops.values().any(|op| op.domain == domain)
     }
 
     /// Resolve a flat tool name (`hdl_place_tile`) back to its canonical dot name (`hdl.place_tile`).
@@ -510,7 +529,7 @@ impl OpRegistry {
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("batch step {idx} ({step_id}) missing string `op`"))?;
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-            let resolved_args = resolve_refs(&raw_args, &step_outputs, &prev_out)
+            let resolved_args = resolve_refs(&raw_args, &step_outputs, &prev_out, &mut MAX_RESOLVED_VALUES.clone())
                 .map_err(|e| format!("batch step {idx} ({step_id}, {op_name}): {e}"))?;
 
             match self.invoke(sessions, workspace, op_name, &resolved_args, !atomic) {
@@ -554,12 +573,14 @@ fn resolve_refs(
     val: &Value,
     steps: &BTreeMap<String, Value>,
     prev: &Value,
+    budget: &mut usize,
 ) -> Result<Value, String> {
     match val {
-        Value::String(s) if s == "$prev" => Ok(prev.clone()),
+        Value::String(s) if s == "$prev" => copy_ref(prev, budget),
         Value::String(s) if s.starts_with("$prev.") => {
             let path = &s["$prev.".len()..];
-            lookup_path(prev, path).ok_or_else(|| format!("unresolved ref {s:?}"))
+            let found = lookup_path(prev, path).ok_or_else(|| format!("unresolved ref {s:?}"))?;
+            copy_ref(found, budget)
         }
         Value::String(s) if s.starts_with("$steps.") => {
             let rest = &s["$steps.".len()..];
@@ -568,22 +589,23 @@ fn resolve_refs(
                 .get(id)
                 .ok_or_else(|| format!("unknown batch step ref {id:?} in {s:?}"))?;
             if sub.is_empty() {
-                Ok(base.clone())
+                copy_ref(base, budget)
             } else {
-                lookup_path(base, sub).ok_or_else(|| format!("unresolved ref {s:?}"))
+                let found = lookup_path(base, sub).ok_or_else(|| format!("unresolved ref {s:?}"))?;
+                copy_ref(found, budget)
             }
         }
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                out.push(resolve_refs(item, steps, prev)?);
+                out.push(resolve_refs(item, steps, prev, budget)?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                out.insert(k.clone(), resolve_refs(v, steps, prev)?);
+                out.insert(k.clone(), resolve_refs(v, steps, prev, budget)?);
             }
             Ok(Value::Object(out))
         }
@@ -591,16 +613,32 @@ fn resolve_refs(
     }
 }
 
-fn lookup_path(root: &Value, path: &str) -> Option<Value> {
+fn lookup_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
     for seg in path.split('.') {
-        if let Ok(idx) = seg.parse::<usize>() {
-            cur = cur.get(idx)?;
-        } else {
-            cur = cur.get(seg)?;
+        cur = match cur {
+            Value::Array(items) => items.get(seg.parse::<usize>().ok()?)?,
+            other => other.get(seg)?,
+        };
+    }
+    Some(cur)
+}
+
+/// The most values one step's references may expand to. Steps can hold their predecessor's
+/// output more than once, which would otherwise double with every step.
+const MAX_RESOLVED_VALUES: usize = 500_000;
+
+fn copy_ref(v: &Value, budget: &mut usize) -> Result<Value, String> {
+    fn charge(v: &Value, budget: &mut usize) -> Option<()> {
+        *budget = budget.checked_sub(1)?;
+        match v {
+            Value::Array(items) => items.iter().try_for_each(|v| charge(v, budget)),
+            Value::Object(fields) => fields.values().try_for_each(|v| charge(v, budget)),
+            _ => Some(()),
         }
     }
-    Some(cur.clone())
+    charge(v, budget).ok_or("the referenced step outputs are too large")?;
+    Ok(v.clone())
 }
 
 #[cfg(test)]

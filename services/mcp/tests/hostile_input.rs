@@ -189,3 +189,97 @@ async fn survives(workspaces: &[&str], attack: fn(&str) -> bool) {
     let listed = request(&server, "tools/list", json!({})).await;
     assert!(listed.error.is_none());
 }
+
+/// Valid calls of the tools themselves, which read their arguments before any operation does.
+fn tool_calls(tmp: &TempDir) -> Vec<(&'static str, Value)> {
+    vec![
+        ("workspace", json!({"action":"create","id":"t","kind":"schematic","overwrite":true,"owner_agent":"a","description":"d"})),
+        ("workspace", json!({"action":"snapshot","id":"w","label":"one"})),
+        ("workspace", json!({"action":"restore","id":"w","label":"one"})),
+        ("workspace", json!({"action":"undo","id":"w"})),
+        ("workspace", json!({"action":"redo","id":"w"})),
+        ("workspace", json!({"action":"save_session","id":"w","path":tmp.file("session")})),
+        ("workspace", json!({"action":"load_session","id":"w","path":tmp.file("session"),"overwrite":true})),
+        ("workspace", json!({"action":"open","id":"o","path":tmp.file("tetra.obj")})),
+        ("workspace", json!({"action":"post_note","id":"w","body":"b","topic":"t","author":"a","status":"s","snapshot":"one","meta":{"a":[1]}})),
+        ("workspace", json!({"action":"list_notes","id":"w","topic":"t","limit":5})),
+        ("workspace", json!({"action":"lineage","id":"w"})),
+        ("catalog", json!({"action":"search","query":"fill","domain":"schematic","limit":3})),
+        ("catalog", json!({"action":"describe","ops":["schematic.fill"]})),
+        ("catalog", json!({"action":"enable_toolset","domains":["schematic"]})),
+        ("exec", json!({"workspace":"w","lang":"js","code":"return nuc.schematic.palette({top_n:1});","atomic":true,"timeout_ms":500})),
+        ("batch", json!({"workspace":"w","atomic":true,"steps":[{"id":"a","op":"schematic.palette","args":{"top_n":1}},{"op":"collab.post_note","args":{"body":"b","meta":{"x":"$steps.a.top"}}}]})),
+        ("inspect", json!({"workspace":"w","kind":"box","min":[0,0,0],"max":[3,3,3],"limit":2,"cursor":"0"})),
+        ("inspect", json!({"workspace":"w","kind":"palette","top_n":2})),
+        ("inspect", json!({"workspace":"w","kind":"slice","y":0,"limit":2})),
+        ("inspect", json!({"workspace":"w","kind":"history","agent_id":"a","limit":2})),
+        ("sim", json!({"workspace":"w","action":"read","args":{"pos":[0,0,0]}})),
+        ("export", json!({"workspace":"w","kind":"schematic","args":{"path":tmp.file("w.schem"),"format":"schem","live_sim":false}})),
+        ("schematic_fill", json!({"workspace":"w","min":[0,0,0],"max":[1,1,1],"state":"stone"})),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tools_survive_broken_arguments() {
+    let tmp = TempDir::new("tools");
+    let server = McpServer::new(ServerConfig::default());
+    tool(&server, "workspace", json!({"action":"create","id":"w","kind":"schematic"})).await.unwrap();
+    let mut failures = Vec::new();
+    for (name, args) in tool_calls(&tmp) {
+        for (path, broken) in mutants(&args) {
+            let call = json!({"name":name,"arguments":broken});
+            let resp = tokio::time::timeout(TOO_SLOW, request(&server, "tools/call", call)).await;
+            let text = resp.map_or("HANG".into(), |r| serde_json::to_string(&r).unwrap());
+            if text == "HANG" || text.contains("-32603") || text.contains("internal error") {
+                failures.push(format!("{name} with {path} broken: {} -> {}", short(&broken), short(&json!(text))));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Requests with bytes changed, cut and repeated. The parser sees most of them as malformed;
+/// those that still parse reach the dispatcher.
+#[tokio::test(flavor = "multi_thread")]
+async fn corrupted_messages_are_answered() {
+    let tmp = TempDir::new("corrupted");
+    let server = McpServer::new(ServerConfig::default());
+    tool(&server, "workspace", json!({"action":"create","id":"w","kind":"schematic"})).await.unwrap();
+    // Repeatable: a failure names the message that caused it.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let mut parsed = 0;
+    for (name, args) in tool_calls(&tmp) {
+        // These would write to whatever path the corruption spells.
+        if name == "export" || args["path"].is_string() {
+            continue;
+        }
+        let whole = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string();
+        for _ in 0..400 {
+            let mut bytes = whole.clone().into_bytes();
+            for _ in 0..=next(3) {
+                let at = next(bytes.len().max(1));
+                match next(4) {
+                    0 => bytes[at] = b"0123456789-.\"{}[],:eE\\nu\xff\x00"[next(26)],
+                    1 if bytes.len() > 1 => drop(bytes.remove(at)),
+                    2 => bytes.insert(at, bytes[at]),
+                    _ => bytes.truncate(at.max(1)),
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let Ok(req) = nucleation_mcp::protocol::parse_request(&bytes) else { continue };
+            parsed += 1;
+            let has_id = req.id.is_some();
+            let resp = tokio::time::timeout(TOO_SLOW, server.handle_request(req)).await.expect(&text);
+            assert_eq!(resp.is_some(), has_id, "{text}");
+            let reply = serde_json::to_string(&resp).unwrap();
+            assert!(!reply.contains("-32603") && !reply.contains("internal error"), "{text} -> {reply}");
+        }
+    }
+    assert!(parsed > 500, "only {parsed} messages got past the parser");
+}
