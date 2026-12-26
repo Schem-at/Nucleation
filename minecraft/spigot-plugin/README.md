@@ -16,7 +16,7 @@
 - **Optional:** WorldEdit / FastAsyncWorldEdit, **PlotSquared v7**, **LuckPerms** (all `softdepend`, zero hard dependencies)
 
 ### Install
-1. Download `nucleation-tick-spigot-v*.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
+1. Download `nucleation-tick-spigot-<version>.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
 2. Drop it into `<server>/plugins/`.
 3. Restart the server. On startup you should see `NucleationTick` load the bundled native `mc-tick` + Cranelift JIT library and start the optional built-in shader/HUD resource pack server.
 
@@ -111,6 +111,8 @@ All commands use **`/nuc`** (alias `/nucleation`). Run `/nuc` with no arguments 
 
 When `[region]` is omitted, commands automatically target the region you are inside or nearest to.
 
+> The **Omni-Wand**, its **Glass Dock**, the Core library commands (`/nuc sdf`, `shape`, `voxelize`, `export`, `palette`, `recolor`, `autostack`, `diff`, `drc`) and the HTTP API work the same on Fabric and Spigot. They are described in [`minecraft/README.md`](../README.md#omni-wand--glass-dock).
+
 ### Regions & Time Control
 | Command | Description |
 |---|---|
@@ -179,8 +181,8 @@ limits:
 
 api:
   enabled: true
-  token: ""
-  allow-remote: false
+  token: ""                    # needed behind a reverse proxy or from another machine
+  allow-remote: false          # true lets anyone who can reach the port in when no token is set
 ```
 
 ---

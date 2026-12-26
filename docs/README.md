@@ -3,7 +3,7 @@
 The [documentation home](index.md) contains installation commands, a measured
 specimen, and the shortest route into each subsystem.
 
-Rust owns the implementation. Since v0.3.0, `src/bridge/` has defined the API
+Rust owns the implementation. Since v0.3.0, `crates/nucleation/src/bridge/` has defined the API
 for Python, JavaScript, Kotlin, PHP, C, and C++. Generated bindings keep the same
 types and methods while following local naming conventions. Rust and Python use
 `set_block`; JavaScript and Kotlin use `setBlock`. Binding errors share the

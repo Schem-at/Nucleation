@@ -225,7 +225,7 @@ the voxel detector and dedups by vector (the browser resizer does exactly this).
 
 The voxel core (region-coverage detection + 1D/diagonal/2D resize) is validated
 byte-for-byte against the reference prototype (`experiments/voxel-map/`) on real
-builds: see `tests/autostack_test.rs` and the `autostack::tests` /
+builds: see `crates/nucleation/tests/autostack_test.rs` and the `autostack::tests` /
 `autostack::graph_detect::tests` unit tests.
 
 Still prototype-only (not yet in the core): near-periodic / signal-booster

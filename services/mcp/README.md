@@ -19,9 +19,9 @@ Everything is stored in one fixed Nucleation workfolder (`~/.nucleation` by defa
 **macOS & Linux:**
 ```sh
 # From this repo (builds release binaries + Studio UI, updates PATH, saves config.json):
-./scripts/install.sh --start --tray
+./deploy/install/install.sh --start --tray
 # Or install as a native OS background service (launchd + menu bar icon on macOS, systemd --user on Linux):
-./scripts/install.sh --service
+./deploy/install/install.sh --service
 # Uninstall (preserves workspaces/exports/library by default; pass --purge to wipe everything):
 ~/.nucleation/uninstall.sh
 ```
@@ -29,9 +29,9 @@ Everything is stored in one fixed Nucleation workfolder (`~/.nucleation` by defa
 **Windows (PowerShell):**
 ```powershell
 # From this repo (updates User PATH & NUCLEATION_HOME without Administrator):
-.\scripts\install.ps1 -Start -Tray
+.\deploy\install\install.ps1 -Start -Tray
 # Or register user-logon Scheduled Tasks (daemon + system tray icon):
-.\scripts\install.ps1 -Service
+.\deploy\install\install.ps1 -Service
 # Uninstall (preserves user data by default; pass -Purge to wipe everything):
 & "$env:USERPROFILE\.nucleation\uninstall.ps1"
 ```
@@ -53,6 +53,8 @@ nucleation-mcp daemon stop           # graceful flush & shutdown
 The native macOS menu bar (`NSStatusItem`, monochrome Retina template icon, no Dock icon) and Windows system tray companion shows live daemon state, installed version, uptime, open windows submenu, one-click Studio/Settings/Workfolder/Logs access, copy MCP endpoint, GitHub Release update check & install, and start/stop/restart controls.
 
 ## Quickstart
+
+The server refuses requests whose `Host` or `Origin` is not this machine. To reach it under another name, or from a page on another site, list the trusted host names in `NUCLEATION_MCP_ALLOWED_HOSTS` (comma-separated).
 
 ### 1. Streamable HTTP + Progressive Live Studio UI (Port `2565`)
 ```sh
@@ -87,7 +89,7 @@ Studio fetches a single compressed Litematic for the selected workspace, preserv
 
 The viewport queues SSE edits during loading and merges repeated writes to the same cell. When a patch is too large for inline SSE delivery, Studio fetches up to 64 affected sections in batches of four, nearest the camera first. Each completed batch is shown immediately. Large scenes use distance-based level of detail for display. The model and exports keep the original blocks. Larger changes, snapshot restores and reconnects refresh the packed world. Switching projects or simulation modes cancels the previous download and decoder.
 
-Run `npm run typecheck` and `npm run build` in `crates/nucleation-mcp/ui` to update the served assets. To check the loading path, open a large project with the browser network panel visible. Expect one `export?format=litematic` request for the initial terrain and no per-section requests until edits arrive.
+Run `npm run typecheck` and `npm run build` in `services/mcp/ui` to update the served assets. To check the loading path, open a large project with the browser network panel visible. Expect one `export?format=litematic` request for the initial terrain and no per-section requests until edits arrive.
 
 ## Client Setup One-Liners
 
@@ -127,11 +129,11 @@ http_headers = { "X-Agent-Id" = "codex" }
 
 ## Rebuilding the Studio UI
 ```sh
-cd crates/nucleation-mcp/ui
+cd services/mcp/ui
 npm install
 npm run build
 ```
-The Rust HTTP server auto-detects `crates/nucleation-mcp/ui/dist` (or pass `--ui-dir <PATH>`).
+The Rust HTTP server auto-detects `services/mcp/ui/dist` (or pass `--ui-dir <PATH>`).
 
 ## Smooth building tools
 

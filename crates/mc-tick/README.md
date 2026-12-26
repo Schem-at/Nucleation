@@ -44,11 +44,11 @@ quietly wrong simulation is the one failure mode this tool does not permit.
 
 Behaviour is derived from the unobfuscated Minecraft server jar and validated
 against traces captured from the real game running headless
-(`tools/gametest/`). `cargo test -p mc-tick` replays those captures and diffs
+(`minecraft/gametest/`). `cargo test -p mc-tick` replays those captures and diffs
 the engine tick by tick; when the engine and a capture disagree, the capture
 wins. Builds can also carry their own tests — a `.litematic` with an embedded
-scenario descriptor is picked up by `cargo test --test litematic_cases` with no
-Rust naming it (see [`tests/scenarios/`](../../tests/scenarios/README.md)).
+scenario descriptor is picked up by `cargo test -p nucleation --test embedded_cases` with no
+Rust naming it (see [`crates/nucleation/tests/scenarios/`](../nucleation/tests/scenarios/README.md)).
 
 The flagship conformance target is the world-record 55-block 3x3 piston door —
 a machine made of NaN minecarts, frozen fireballs and a blaze used as an entity
@@ -67,8 +67,8 @@ with the renderer.
 workspace, but constructing a fully-wired `Simulation` takes several steps
 (state interning, behaviour registration, physics/fluid/rail tables, entity
 spawning, settle mode). The canonical setup is
-[`tests/support/scenario.rs`](tests/support/scenario.rs)'s `build_sim`, and the
-bridge (`src/bridge/mc_tick.rs` in the workspace root) shows the same wiring
+[`crates/mc-test/src/eval.rs`](../mc-test/src/eval.rs)'s `build_sim`, and the
+bridge (`crates/nucleation/src/bridge/mc_tick.rs` in the workspace root) shows the same wiring
 behind the `TickSimulation` API. Small self-contained tools live in
 [`examples/`](examples/):
 

@@ -39,7 +39,7 @@ are always relative to the configured root and traversal is rejected.
 
 For large extraction jobs, the compiled `segment_world` example does the hot
 Anvil/segmentation work and writes schematics plus per-build provenance through
-`Store`. `examples/distributed_world_extract.py` is the optional Python control
+`Store`. `crates/nucleation/examples/distributed_world_extract.py` is the optional Python control
 plane: it creates deterministic, resumable shards and invokes that Rust worker.
 Every shard receives the same global partition definition, so build IDs do not
 depend on the number of machines or shard size.

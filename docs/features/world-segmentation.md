@@ -150,7 +150,7 @@ for index in range(pieces.len()):
 ```
 
 `WsRunResult` holds a bounded/local run's outputs for convenient inspection.
-For a whole remote world, use `examples/distributed_world_extract.py`: Python
+For a whole remote world, use `crates/nucleation/examples/distributed_world_extract.py`: Python
 schedules resumable centre-out shards while the compiled `segment_world` worker
 reads only intersecting MCA files from the input `Store` and streams outputs to
 the output `Store`. Neither layer copies or loads the complete map.
@@ -367,7 +367,7 @@ from world bounds plus the exact piece fingerprint rather than component
 ordering. The uniform-grid and arbitrary-partition Python schedulers both
 default to `nearby`, 16 blocks, and a three-block direct attachment gap.
 
-For orchestration, `examples/distributed_world_extract.py` divides a global
+For orchestration, `crates/nucleation/examples/distributed_world_extract.py` divides a global
 grid into deterministic rectangular shards, runs one or more compiled workers,
 logs each shard, and records local completion markers for restart. Its optional
 `--work-bounds` assigns a subset to one machine while `--grid-bounds` stays
@@ -379,7 +379,7 @@ silently reuse stale completion markers. Python is the control plane; Rust
 remains the hot Anvil parsing and segmentation path.
 
 For non-uniform claims or merged plots, use
-`examples/distributed_rect_extract.py`. Each compute host receives the same
+`crates/nucleation/examples/distributed_rect_extract.py`. Each compute host receives the same
 partition catalogue plus its own list of pairwise-disjoint work rectangles.
 The state manifest pins the binary, catalogue, and rectangle-list SHA-256s.
 Choose work boundaries that do not cross a logical partition; the compute host
@@ -393,7 +393,7 @@ the default `nearby` policy is usually the better definition of a logical build.
 
 ### Analysing an extracted corpus
 
-`examples/analyze_schematic_corpus.rs` profiles an existing collection without
+`crates/nucleation/examples/analyze_schematic_corpus.rs` profiles an existing collection without
 copying it to the compute machine or loading it all into memory. Feed it an
 uncompressed tar stream (local or over SSH); it parses one schematic at a time
 and writes JSONL with compressed size, tight dimensions, non-air block count,

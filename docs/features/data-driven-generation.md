@@ -29,7 +29,7 @@ the function with the current constants.
     ```
 
     ```python
-    --8<-- "examples/readme/data-driven-generation/data_driven.py:example"
+    --8<-- "crates/nucleation/examples/readme/data-driven-generation/data_driven.py:example"
     ```
 
 === "JavaScript"
@@ -39,7 +39,7 @@ the function with the current constants.
     ```
 
     ```javascript
-    --8<-- "examples/readme/data-driven-generation/data_driven.mjs:example"
+    --8<-- "crates/nucleation/examples/readme/data-driven-generation/data_driven.mjs:example"
     ```
 
 === "Rust"
@@ -49,7 +49,7 @@ the function with the current constants.
     ```
 
     ```rust
-    --8<-- "examples/readme/data-driven-generation/rust/src/main.rs:example"
+    --8<-- "crates/nucleation/examples/readme/data-driven-generation/rust/src/main.rs:example"
     ```
 
 The three programs read the same PNG and save cell-exact equivalent Sponge
@@ -97,16 +97,11 @@ coordinates sharing one descriptor; `prepare_block` and `place` skip NBT
 parsing. For a large image, group positions by signal and call `set_blocks`
 once per strength: sixteen calls instead of one per barrel, same output.
 
-## Verified output
+## Run it
 
-```bash
-./tools/verify-data-driven-docs.sh
-```
-
-The verifier runs the three programs above in separate directories, diffs the
-three schematics with the exact preset, reads back all 480 barrels' signal
-NBT, meshes a barrel through the browser build's resource pack, and
-regenerates the render and the 57-frame animation.
+The three programs above live in
+[`crates/nucleation/examples/readme/data-driven-generation/`](https://github.com/Schem-at/Nucleation/tree/master/crates/nucleation/examples/readme/data-driven-generation).
+`generate.py` in the same directory rebuilds the render and the animation.
 
 See [Fast schematic generation](fast-generation.md) when the input is large
 enough to batch, and [Palettes and color](palettes-and-color.md) when RGB

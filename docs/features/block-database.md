@@ -90,7 +90,7 @@ estimate crafting ingredients or the minimum number of reusable buckets.
 
 ## Refreshing for a new Minecraft version
 
-Normal builds compile the compressed snapshots in `data/blockpedia/` into
+Normal builds compile the compressed snapshots in `crates/nucleation/data/blockpedia/` into
 static lookup tables offline. Only refreshing the data needs a JDK on
 `PATH` that can run the target server and compile the source probe.
 For Java Edition 26.3 use JDK 25 or newer.
@@ -127,13 +127,13 @@ classes get `nucleation:unknown` for review. Model textures can supply missing
 base links. The color cache uses those links for missing colors.
 
 The PrismarineJS `blocks.json` schema is kept as the on-disk format (PrismarineJS itself has
-no 26.x data). `tests/blockpedia_data_refresh.rs` guards data currency.
+no 26.x data). `crates/nucleation/tests/blockpedia_data_refresh.rs` guards data currency.
 
 ## Automated refreshes
 
 The refresh is also automated: `.github/workflows/data-refresh.yml` runs weekly (and on
 manual dispatch, optionally with an explicit version), compares the version manifest's
-`latest.release` against `data/blockpedia/DATA_VERSION` (a plain-text marker
+`latest.release` against `crates/nucleation/data/blockpedia/DATA_VERSION` (a plain-text marker
 `refresh-block-data` rewrites on every run). When Mojang ships a new release, it
 regenerates the snapshots and opens or updates a PR on
 `data-refresh/<version>`. The PR body

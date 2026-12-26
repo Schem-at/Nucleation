@@ -19,7 +19,7 @@ However, when you slow down a single region (e.g. `/nuc tps 2`) while G4mespeed 
 - **Required:** Fabric Loader `>= 0.18.0`, Fabric API
 - **Suggested:** G4mespeed `>= 1.6.1`
 
-1. Download `nucleation-client-fabric-v*.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
+1. Download `nucleation-client-<version>.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
 2. Drop it into your Minecraft client's `mods/` folder (e.g. Prism Launcher instance `mods/`).
 3. Join any server running `nucleation-tick` — the server automatically detects the companion mod and enables per-region client tick clocks.
 

@@ -20,19 +20,19 @@ vertices and 1,160 triangles with the guide's resource pack.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/meshing-and-rendering/mesh_render.py:build"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/mesh_render.py:build"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/meshing-and-rendering/mesh_render.mjs:build"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/mesh_render.mjs:build"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/meshing-and-rendering/rust/src/main.rs:build"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/rust/src/main.rs:build"
     ```
 
 <figure markdown="span">
@@ -53,19 +53,19 @@ three render layers.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/meshing-and-rendering/mesh_render.py:mesh"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/mesh_render.py:mesh"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/meshing-and-rendering/mesh_render.mjs:mesh"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/mesh_render.mjs:mesh"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/meshing-and-rendering/rust/src/main.rs:mesh"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/rust/src/main.rs:mesh"
     ```
 
 `MeshResult` exposes vertex and triangle counts, transparency, bounds, and
@@ -187,13 +187,13 @@ grid.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/meshing-and-rendering/mesh_render.py:render"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/mesh_render.py:render"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/meshing-and-rendering/rust/src/main.rs:render"
+    --8<-- "crates/nucleation/examples/readme/meshing-and-rendering/rust/src/main.rs:render"
     ```
 
 JavaScript/WASM ships the mesher, not the wgpu renderer. Generate GLB in the
@@ -248,7 +248,7 @@ validates every GLB header, renders native Python and Rust PNGs, and regenerates
 the downloadable GLB, still, and 48-frame turntable.
 
 ```bash
-./tools/verify-meshing-rendering-docs.sh
+./tools/docs/verify-meshing-rendering-docs.sh
 ```
 
 Continue with [Animation](animation.md) for construction groups, effects,

@@ -12,10 +12,10 @@ Run individual 3D regions of a live Minecraft server at **0.2 TPS slow-motion** 
 
 | Module | Artifact | Platform | Purpose |
 |---|---|---|---|
-| [`fabric-server/`](fabric-server/README.md) | `nucleation-tick-fabric-v*.jar` | Fabric **26.3** (Java 25) | Full server-side tick engine, `/nuc` suite, HUD, shaders, probes, ghosts, G4mespeed bridge, remote worker client |
-| [`fabric-client/`](fabric-client/README.md) | `nucleation-client-fabric-v*.jar` | Fabric **26.3** (Client, optional) | Per-region local client tick clocks so slow-mo / warped regions animate smoothly without affecting vanilla areas outside the box |
-| [`spigot-plugin/`](spigot-plugin/README.md) | `nucleation-tick-spigot-v*.jar` | Paper / Spigot **1.21+** (Java 21+) | Paper/Spigot port with `:common`, PlotSquared v7 & LuckPerms integration, composable HUD, hardware debugger, shaders, probes, map sync, and fuzzing/evolve |
-| [`common/`](common/) | *(bundled automatically)* | Java 21 | Shared `RegionBackend`, pipelined TCP `RemoteWorkerBackend`, and pure-Java 2× HiDPI `HudSpriteAssets` |
+| [`fabric-server/`](fabric-server/README.md) | `nucleation-tick-<version>.jar` | Fabric **26.3** (Java 25) | Full server-side tick engine, `/nuc` suite, HUD, shaders, probes, ghosts, G4mespeed bridge, Omni-Wand, Core library commands, remote worker client |
+| [`fabric-client/`](fabric-client/README.md) | `nucleation-client-<version>.jar` | Fabric **26.3** (Client, optional) | Per-region local client tick clocks so slow-mo / warped regions animate smoothly without affecting vanilla areas outside the box |
+| [`spigot-plugin/`](spigot-plugin/README.md) | `nucleation-tick-spigot-<version>.jar` | Paper / Spigot **1.21+** (Java 21+) | Paper/Spigot port with `:common`, PlotSquared v7 & LuckPerms integration, composable HUD, hardware debugger, shaders, probes, map sync, and fuzzing/evolve |
+| [`common/`](common/) | *(bundled automatically)* | Java 21 | Shared `RegionBackend`, pipelined TCP `RemoteWorkerBackend`, Core JNI bridge, Omni-Wand modes, API access rules, Web Workbench page, and pure-Java 2× HiDPI `HudSpriteAssets` |
 | [`gametest/`](gametest/README.md) | *(dev harness)* | Fabric GameTest | Automated vanilla-vs-`mc-tick` parity capture & verification suite |
 
 ---
@@ -26,18 +26,18 @@ Download the latest JARs from **[GitHub Releases](https://github.com/Schem-at/Nu
 
 ### Fabric 26.3 Server
 1. Install **Fabric Loader** + **Fabric API** (and optionally **WorldEdit** for `//pos1` / `//pos2` selections and **G4mespeed** for hotkey speed control).
-2. Drop `nucleation-tick-fabric-v*.jar` into `<server>/mods/`.
+2. Drop `nucleation-tick-<version>.jar` into `<server>/mods/`.
 3. Start the server. On startup you should see:
    ```text
    [nucleation-tick] Loaded native mc-tick + Cranelift JIT backend from jar:/natives/...
    ```
 
 ### Optional Client Mod (Recommended for Slow-Mo & G4mespeed)
-- Drop `nucleation-client-fabric-v*.jar` into your Minecraft client's `mods/` folder.
+- Drop `nucleation-client-<version>.jar` into your Minecraft client's `mods/` folder.
 - **Not required** — vanilla clients still get full shaders, 2× HiDPI glass HUD, probes, and placement ghosts via the server's built-in resource pack. Installing `nucleation-client` adds per-region isolated client tick clocks so G4mespeed slow-motion inside a region never slows down items or entities outside it.
 
 ### Paper / Spigot Server
-1. Drop `nucleation-tick-spigot-v*.jar` into `<server>/plugins/`.
+1. Drop `nucleation-tick-spigot-<version>.jar` into `<server>/plugins/`.
 2. Restart the server (**WorldEdit / FAWE**, **PlotSquared v7**, and **LuckPerms** are automatically detected if installed — zero hard dependencies).
 
 ---
@@ -128,6 +128,41 @@ Most subcommands automatically target the region you are standing in (or looking
 | `/nuc shader <field\|frame\|grid\|corners\|wavefront\|heatmap\|off> [name]` | Switch custom GLSL region shader style |
 | `/nuc visual <all\|nodust\|display\|map> [name]` | Filter visual block updates for massive builds (simulation stays 100% exact) |
 
+### Omni-Wand & Glass Dock
+`/nuc wand [bus|path|probe|stack|inspect]` gives you one tool with five modes. While you hold it, press **F** for the next mode and **Shift+F** for the previous one. (`wp` is an alias for `path`.)
+
+| Mode | Left-click | Right-click | Extra |
+|---|---|---|---|
+| **Bus** | Add a source pin | Add a destination pin | Shift+click scans a whole row of up to 32 pins; right-click air routes the bus |
+| **Waypoints** | Add a waypoint the bus must pass through (up to 16) | Remove the last waypoint | Shift+right-click picks the clicked block as the bus support block |
+| **Probe** | Toggle a probe | Toggle a probe | Shift+click sets a breakpoint that fires on a rising signal |
+| **Auto-Stack** | First corner | Second corner | Right-click air detects the repeating pattern in the selection |
+| **Inspect** | Block info | Inspect the region and run design-rule checks | |
+
+A second row of glass slots, the **Glass Dock**, appears above your hotbar while you hold the wand. It highlights the active mode. In Bus and Waypoints modes it also shows the support block, whether lane delays are equalized, and the number of pins placed. Players without the resource pack see the same information as plain text.
+
+| Command | What it does |
+|---|---|
+| `/nuc bus go` · `/nuc bus undo` · `/nuc bus clear` | Route between the pins, undo the last route, or drop all pins |
+| `/nuc bus list` · `/nuc bus swap` · `/nuc bus pin <src\|dst> <x y z>` | List pins, reverse the destination order, or place a pin by coordinates |
+| `/nuc bus wp <add [x y z]\|pop\|clear\|list>` | Edit waypoints |
+| `/nuc bus config` · `/nuc bus set <block\|equalize\|margin\|refresh\|staircap> <value>` | Show or change routing options (`margin` 2–32, `refresh` 4–14, `staircap` 1–12) |
+
+### Core Library Tools
+These commands call the Nucleation Rust core through the bundled native library. Results that contain blocks appear as a placement ghost: `/nuc confirm` places it, `/nuc undo` reverts it.
+
+| Command | What it does |
+|---|---|
+| `/nuc sdf <list\|preset\|expression> [radius] [material]` | Generate a shape from a signed distance field. Presets include `gyroid`, `torus_knot`, `terrain`, `island` and `mandelbulb` |
+| `/nuc shape <type> <radius> [height] [hollow] [material]` | `sphere`, `ellipsoid`, `cylinder`, `cone`, `torus`, `pyramid`, `disk`, `box`, `line` or `bezier` |
+| `/nuc voxelize <file.glb\|file.obj> [size] [palette] [shell]` | Turn a 3D model into blocks |
+| `/nuc export <filename> [format] [region]` | Write `schem`, `litematic`, `nbt`, `snbt`, `mcstructure`, `glb` or `usdz` |
+| `/nuc palette <from> <to> [steps] [palette] [distinct]` | Build a block gradient between two colors or blocks |
+| `/nuc recolor <palette\|blocks> [structures\|all\|tint:#hex]` | Recolor a selection |
+| `/nuc autostack [detect]` · `/nuc autostack resize [index] <units>` | Find the repeating unit of a build and resize it, for example to `16` or `8x4` |
+| `/nuc diff <a> [b] [canonical\|exact\|palette]` | Compare two regions or files |
+| `/nuc blockinfo [block]` · `/nuc inspect [region]` · `/nuc drc [region]` | Block facts, build statistics, and redstone design-rule checks |
+
 ### Reliability Fuzzing & Genetic Optimization
 | Command | What it does |
 |---|---|
@@ -142,6 +177,34 @@ Most subcommands automatically target the region you are standing in (or looking
 | `/nuc worker migrate <name> <remote\|local>` | Live-migrate a region between local JNI and the remote worker |
 | `/nuc worker status` | Inspect remote CPU cores, RTT, active regions, and total sim ticks served |
 | `/nuc worker local` / `/nuc worker disconnect` | Switch default binds back to local JNI or migrate all regions home and disconnect |
+
+---
+
+## Core JNI and HTTP API
+
+The native library exposes the Rust `nucleation` core as well as the tick engine. In Java, [`NucleationCoreBridge`](common/src/main/java/io/schemat/nucleation/tick/NucleationCoreBridge.java) is the entry point on both platforms. Call `isAvailable()` first: it returns `false` when the native library is not loaded. Blocks cross the boundary as a byte array that `NucleationBlockGrid` encodes and decodes, and structured results come back as JSON. A failure inside Rust is thrown as a Java exception.
+
+| Group | Methods (each prefixed `native`) |
+|---|---|
+| Schematic files | `LoadSchematic`, `LoadSchematicBytes`, `SaveSchematic`, `ExportSchematicBytes`, `NormalizeGrid` |
+| Procedural shapes | `GenerateSdf`, `GenerateShape` |
+| 3D meshes | `VoxelizeMesh`, `VoxelizeMeshBytes`, `ExportMeshBytes` |
+| Blocks and color | `BlockInfo`, `PaletteGradient`, `RecolorGrid` |
+| Structure analysis | `DetectAutoStack`, `ResizeAutoStack`, `DiffGrids`, `InspectGrid` |
+| Redstone routing | `RouteNet`, `RouteBus`, `RunDrc` |
+
+The plugin's built-in web server offers the same features under `/api/v1/core/`:
+
+| Request | Input |
+|---|---|
+| `GET capabilities` | None. Lists the presets, shapes, palettes and formats |
+| `POST sdf` | JSON: `preset` or `expr`, plus `radius`, `material`, `player`, `ghost` |
+| `POST shape` | JSON: `shape`, `radius`, `height`, `hollow`, `material`, `player`, `ghost` |
+| `POST voxelize?ext=glb&size=32&palette=solid&shell=0&player=…` | The model file as the request body, up to 20 MB |
+| `GET export?region=…&format=…` | None. Returns the file |
+| `POST palette`, `POST autostack/detect`, `POST autostack/resize`, `POST drc` | JSON |
+
+**Access.** Without a token, the API answers only programs on the same machine. Requests forwarded by a reverse proxy, or sent by a web page from another site, are refused. To use the API or Web Workbench through a proxy or from another machine, set a token (`apiToken` in the Fabric config, `api.token` on Spigot) and send it as `Authorization: Bearer <token>`.
 
 ---
 

@@ -22,7 +22,7 @@
   - **[`nucleation-client`](../fabric-client/README.md)** — optional client mod for per-region isolated smooth slow-motion animations
 
 ### Install
-1. Download `nucleation-tick-fabric-v*.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
+1. Download `nucleation-tick-<version>.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
 2. Drop it into `<server>/mods/`.
 3. Start the server and check for:
    ```text
@@ -58,6 +58,8 @@ All commands use **`/nuc`** (alias `/nucleation`, OP level 2). Run `/nuc` with n
 ## Command Reference
 
 When `[name]` is omitted, commands target the region you are inside, looking at, or closest to.
+
+> The **Omni-Wand**, its **Glass Dock**, the Core library commands (`/nuc sdf`, `shape`, `voxelize`, `export`, `palette`, `recolor`, `autostack`, `diff`, `drc`) and the HTTP API work the same on Fabric and Spigot. They are described in [`minecraft/README.md`](../README.md#omni-wand--glass-dock).
 
 ### Regions, Placement Ghosts & Flying Machines
 | Command | Description |

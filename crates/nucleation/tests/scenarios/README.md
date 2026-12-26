@@ -1,17 +1,17 @@
 # Self-testing builds
 
 Every `.litematic` here carries its own test. Drop a file in, and
-`cargo test --test litematic_cases` runs it — nothing recompiles, and there is no
+`cargo test -p nucleation --test embedded_cases` runs it — nothing recompiles, and there is no
 Rust anywhere that names the build.
 
 The descriptor lives inside the schematic, in a root-level `NucleationTest`
 compound beside `Metadata`. Format and assertion vocabulary:
-[`crates/mc-tick/tests/cases/README.md`](../../crates/mc-tick/tests/cases/README.md).
-Runner: [`tests/litematic_cases.rs`](../litematic_cases.rs).
+[`crates/mc-tick/tests/cases/README.md`](../../../mc-tick/tests/cases/README.md).
+Runner: [`tests/embedded_cases.rs`](../embedded_cases.rs).
 
 ```text
-cargo test --test litematic_cases                             # all of them
-MC_TICK_CASE=55_3x3 cargo test --test litematic_cases         # one
+cargo test -p nucleation --test embedded_cases                             # all of them
+MC_TICK_CASE=55_3x3 cargo test -p nucleation --test embedded_cases         # one
 ```
 
 ## Adding one
@@ -43,7 +43,7 @@ measured *only* there.
   **9 of 9 is measured, not aspirational.** The close was captured from real
   Minecraft 26.2 — the save's blocks ticked in place with all 24 entities
   respawned exactly, NaN velocities and rider seats included
-  (`tools/gametest/captures/door55_replica.entities.log`) — and the engine's
+  (`minecraft/gametest/captures/door55_replica.entities.log`) — and the engine's
   block timeline is tick-for-tick identical to that capture across the whole
   cycle.
 

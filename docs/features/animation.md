@@ -55,19 +55,19 @@ later target.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/animation/engine.py:record"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.py:record"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/animation/engine.mjs:record"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.mjs:record"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "tests/animation_docs_examples.rs:record"
+    --8<-- "crates/nucleation/tests/animation_docs_examples.rs:record"
     ```
 
 The Rust tab is the body of a test that returns `Result<(), String>`. All three
@@ -87,19 +87,19 @@ result.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/animation/engine.py:sample"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.py:sample"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/animation/engine.mjs:sample"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.mjs:sample"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "tests/animation_docs_examples.rs:sample"
+    --8<-- "crates/nucleation/tests/animation_docs_examples.rs:sample"
     ```
 
 `frame_json` and `frameJson` expose the WASM-safe form. Rust returns a `Frame`
@@ -132,11 +132,11 @@ sequence.
 ## How the docs animations are generated
 
 Every rendered example has a checked-in generator under
-`examples/readme/<section>/`. The workshop generator uses the public Python API.
+`crates/nucleation/examples/readme/<section>/`. The workshop generator uses the public Python API.
 It records the build first:
 
 ```python
---8<-- "examples/readme/animation/workshop.py:record"
+--8<-- "crates/nucleation/examples/readme/animation/workshop.py:record"
 ```
 
 The camera and render configuration are ordinary data. `sphere_fit` keeps the
@@ -144,21 +144,21 @@ framing stable while groups arrive, and the fitted grid follows the build's
 actual X/Z bounds.
 
 ```python
---8<-- "examples/readme/animation/workshop.py:camera"
+--8<-- "crates/nucleation/examples/readme/animation/workshop.py:camera"
 ```
 
 The final section reads a resource pack, chooses output paths, renders the GIF,
 and saves the schematic offered beside it.
 
 ```python
---8<-- "examples/readme/animation/workshop.py:output"
+--8<-- "crates/nucleation/examples/readme/animation/workshop.py:output"
 ```
 
 Run it from the repository root after placing a vanilla resource pack at
 `render_work/pack.zip`:
 
 ```bash
-.venv/bin/python examples/readme/animation/workshop.py
+.venv/bin/python crates/nucleation/examples/readme/animation/workshop.py
 ```
 
 Set `NUCLEATION_PACK`, `NUCLEATION_OUT`, or `NUCLEATION_SCHEM_OUT` to use other
@@ -177,7 +177,7 @@ also regenerates the workshop in a temporary directory, checks the 73-frame
 result and canvas size, and compares the generated schematic with the download:
 
 ```bash
-./tools/verify-animation-docs.sh
+./tools/docs/verify-animation-docs.sh
 ```
 
 ## Binding support
@@ -384,13 +384,13 @@ line that lands with the block — is the renderer's decision.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/animation/engine.py:anchors"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.py:anchors"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/animation/engine.mjs:anchors"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.mjs:anchors"
     ```
 
 `anchorsJson()` lists the declarations (`name`, `group`, `local`). Names are
@@ -417,13 +417,13 @@ viewers that do not know it:
 === "Python"
 
     ```python
-    --8<-- "examples/readme/animation/engine.py:animated-glb"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.py:animated-glb"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/animation/engine.mjs:animated-glb"
+    --8<-- "crates/nucleation/examples/readme/animation/engine.mjs:animated-glb"
     ```
 
 
@@ -528,7 +528,7 @@ The GPU renderer, atlas, and geometry buffers are built once and reused for
 every frame. Only the pose uniforms change, which avoids reconstructing the
 renderer for a sequence of independent stills.
 
-`examples/render_animation.rs` is the runnable version of the above.
+`crates/nucleation/examples/render_animation.rs` is the runnable version of the above.
 
 ### What rendering costs
 
@@ -580,7 +580,7 @@ if let Some((px, py)) = project_point(&view_projs[i], [2.5, 2.5, 2.5], rc.width,
 }
 ```
 
-`examples/readme/animation/assemble.rs` writes these anchors to `anchors.json`; a
+`crates/nucleation/examples/readme/animation/assemble.rs` writes these anchors to `anchors.json`; a
 compositor then draws a leader line and caption that track the block frame by
 frame. A 2D screen-space grid is the same idea: evenly spaced lines drawn by
 the compositor.

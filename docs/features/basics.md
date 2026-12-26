@@ -27,19 +27,19 @@ tight dimensions of `3 × 2 × 3`.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/basics/basics.py:beacon"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.py:beacon"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/basics/basics.mjs:beacon"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.mjs:beacon"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/basics/rust/src/main.rs:beacon"
+    --8<-- "crates/nucleation/examples/readme/basics/rust/src/main.rs:beacon"
     ```
 
 The JavaScript package is WASM, so it returns encoded bytes instead of writing
@@ -62,19 +62,19 @@ attached in two directions.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/basics/basics.py:crafting-nook"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.py:crafting-nook"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/basics/basics.mjs:crafting-nook"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.mjs:crafting-nook"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/basics/rust/src/main.rs:crafting-nook"
+    --8<-- "crates/nucleation/examples/readme/basics/rust/src/main.rs:crafting-nook"
     ```
 
 <figure markdown="span">
@@ -93,19 +93,19 @@ including negative coordinates.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/basics/basics.py:coordinates"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.py:coordinates"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/basics/basics.mjs:coordinates"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.mjs:coordinates"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/basics/rust/src/main.rs:coordinates"
+    --8<-- "crates/nucleation/examples/readme/basics/rust/src/main.rs:coordinates"
     ```
 
 The minimum and maximum are inclusive, which is why X spans 33 blocks from
@@ -136,19 +136,19 @@ round trips. Setting a coordinate again replaces its previous state. Setting
 === "Python"
 
     ```python
-    --8<-- "examples/readme/basics/basics.py:block-states"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.py:block-states"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/basics/basics.mjs:block-states"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.mjs:block-states"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/basics/rust/src/main.rs:block-states"
+    --8<-- "crates/nucleation/examples/readme/basics/rust/src/main.rs:block-states"
     ```
 
 Python and JavaScript raise `NotFound` when a lookup is outside every region.
@@ -163,19 +163,19 @@ required NBT as the block is placed.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/basics/basics.py:contents"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.py:contents"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/basics/basics.mjs:contents"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.mjs:contents"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/basics/rust/src/main.rs:contents"
+    --8<-- "crates/nucleation/examples/readme/basics/rust/src/main.rs:contents"
     ```
 
 `signal=0..15` fills a container for the requested comparator strength. Add
@@ -194,19 +194,19 @@ of keeping a generic default state.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/basics/basics.py:simulation"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.py:simulation"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/basics/basics.mjs:simulation"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.mjs:simulation"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/basics/rust/src/main.rs:simulation"
+    --8<-- "crates/nucleation/examples/readme/basics/rust/src/main.rs:simulation"
     ```
 
 The tag must be the only item inside the braces. Published Python and
@@ -223,19 +223,19 @@ modules and byte encoders directly.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/basics/basics.py:io"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.py:io"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/basics/basics.mjs:io"
+    --8<-- "crates/nucleation/examples/readme/basics/basics.mjs:io"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/basics/rust/src/main.rs:io"
+    --8<-- "crates/nucleation/examples/readme/basics/rust/src/main.rs:io"
     ```
 
 The JavaScript example uses the `readFileSync`, `writeFileSync`, and
@@ -254,14 +254,14 @@ rendering modules.
 
 Start with [Animating a build](animation.md) for effects, grouping, camera
 tracks, GIF output, and video assembly. The page generators live beside the
-executable examples in `examples/readme/basics/`.
+executable examples in `crates/nucleation/examples/readme/basics/`.
 
 ## Verified examples
 
 Run every source embedded above with one command from the repository root:
 
 ```bash
-./tools/verify-basics-docs.sh
+./tools/docs/verify-basics-docs.sh
 ```
 
 The verifier runs each language in a clean temporary directory. It checks exact

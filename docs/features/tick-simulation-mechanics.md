@@ -7,14 +7,14 @@ to know whether the engine or the file is wrong, or when you are about to rely
 on an edge the manual only names.
 
 Everything here is capture-backed: derived from the unobfuscated Minecraft
-server jar and validated against traces of the real game (`tools/gametest/`).
+server jar and validated against traces of the real game (`minecraft/gametest/`).
 The full investigation that produced the entity model is preserved in
 [`crates/mc-tick/docs/history/entity-abuse-in-record-doors.md`](https://github.com/Schem-at/Nucleation/blob/master/crates/mc-tick/docs/history/entity-abuse-in-record-doors.md).
 
 ## Why you can trust it
 
 The engine is checked against a headless Minecraft 26.2 server through the
-gametest harness in `tools/gametest`. Each structure produces a trace, which is
+gametest harness in `minecraft/gametest`. Each structure produces a trace, which is
 compared with the engine tick by tick. `crates/mc-tick/tests/traces/` contains
 103 captures; tests name 88 of them. `cargo test -p mc-tick` runs 332 tests, with
 326 passing and 6 ignored. The conformance binary replays 81 captures.
@@ -77,13 +77,13 @@ blocks before anyone touches it:
 | 4x4 sliding | at rest | 73 changes | 78 changes |
 | 6x6 sliding | at rest | 836 changes | 896 changes |
 | fast 4x4 vault | at rest | 50 changes | 121 changes |
-| record 3x3 (`tests/scenarios/55_3x3.litematic`) | at rest | 68 changes | 83 changes |
+| record 3x3 (`crates/nucleation/tests/scenarios/55_3x3.litematic`) | at rest | 68 changes | 83 changes |
 
 If you are timing a saved build, use `InWorld` and check `changes_count() == 0`
 before you start the clock. A door that is already moving when you actuate it
 gives an open time that is confidently wrong rather than obviously wrong.
-`examples/scenario_inspect.rs` does exactly this check for a path, and the
-`{"expect": "changes", "count": 0}` assertion in a scenario descriptor pins it: see `tests/scenarios/README.md`.
+`crates/nucleation/examples/scenario_inspect.rs` does exactly this check for a path, and the
+`{"expect": "changes", "count": 0}` assertion in a scenario descriptor pins it: see `crates/nucleation/tests/scenarios/README.md`.
 
 ### `extra_states`, and why your redstone block does nothing
 
@@ -141,7 +141,7 @@ Note what each rule does *not* do. The old rule keeps NaN precisely because
 NaN at all. The new rule discards the entire vector when any component is
 invalid. The bisect left a gap between 4556 and 4671 with no released version
 in it; `MotionSemantics::for_data_version` puts the boundary at 4671. Bytecode
-and the bisect are in `tools/gametest/NAN-MOTION-VERSIONS.md`.
+and the bisect are in `minecraft/gametest/NAN-MOTION-VERSIONS.md`.
 
 Which rule a run is using is readable, and worth reading before you trust a
 result:
@@ -156,7 +156,7 @@ components survive:
 
 ```python
 import json, math
-schem = Schematic.load_from_file("tests/scenarios/55_3x3.litematic")
+schem = Schematic.load_from_file("crates/nucleation/tests/scenarios/55_3x3.litematic")
 sim = TickSimulation.from_schematic(schem, TickSettleMode.InWorld, 0, 0, 0, "")
 print(sim.motion_semantics())                                  # clamp_abs_ten
 carts = json.loads(sim.item_entities_json())["minecarts"]
@@ -180,7 +180,7 @@ canonical oracle version (4903) and the parser skipped `DataVersion` entirely, s
 back as zero. The NaN *token* survived the write the whole time: it was the load
 rule that was thrown away. Both halves are pinned by
 `the_snbt_round_trip_keeps_the_record_doors_nan_carts` and its negative control
-in `src/bridge/mc_tick.rs`.
+in `crates/nucleation/src/bridge/mc_tick.rs`.
 
 Two things still to know. A schematic that states no version at all is stamped
 with the canonical one, which selects the modern NaN-dropping rule: a default,
@@ -230,7 +230,7 @@ motion class, and which riders sit where on it.
 
 ### Dimensions are mechanism, not trivia
 
-Read out of the game's own registry (`tools/gametest/src/EntityDims.java` prints
+Read out of the game's own registry (`minecraft/gametest/src/EntityDims.java` prints
 `EntityType.getDimensions()` after `Bootstrap.bootStrap`), so they cannot drift
 the way a remembered number can:
 
@@ -313,7 +313,7 @@ sorted(b["pos"][1] for b in ents["frozen"] if b["kind"] == "minecraft:blaze")
 ```
 
 **Seats depend on the vehicle, rider and save version.** The
-[headless passenger probe](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/PASSENGER-PROBE.md) records
+[headless passenger probe](https://github.com/Schem-at/Nucleation/blob/master/minecraft/gametest/PASSENGER-PROBE.md) records
 the registry dimensions, calls `positionRider` and tests collisions with the
 carrier and an unrelated cart. It includes a reproduction recipe and all
 measured offsets. Here are examples of the vertical offset in blocks on a
@@ -460,7 +460,7 @@ result is not trustworthy.
 
 All of this is pinned by the record 55-block 3x3 door, which runs its full
 close-and-reopen cycle with zero divergent ticks against a capture of real
-Minecraft (`tools/gametest/captures/door55_cycle.entities.log`).
+Minecraft (`minecraft/gametest/captures/door55_cycle.entities.log`).
 
 ## Components that need entities to exist
 
@@ -508,7 +508,7 @@ disc on break remain outside this model.
 
 **Dispenser eggs.** For the measured adjacent-target setup the engine
 launches an egg, resolves the hit, samples hatching and tracks the resulting
-chicks during piston strokes. The [seeded comparisons](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/README.md)
+chicks during piston strokes. The [seeded comparisons](https://github.com/Schem-at/Nucleation/blob/master/minecraft/gametest/README.md)
 cover two cycles each on 1.20.1, 1.20.2 and 24w33a. They control mechanical
 random draws. A seed cannot recover the random state of a running world.
 Seated chicken AI can shift a freshly laid egg by a small fraction of a

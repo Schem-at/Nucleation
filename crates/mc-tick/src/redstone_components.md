@@ -67,7 +67,7 @@ scheduled at a different priority than the diodes around it, so it resolves in a
 different order relative to them than intuition suggests.
 
 Do **not** implement this from the description above. Capture a trace first —
-the `--break` actuation in `tools/gametest` is the tool for it — and encode the
+the `--break` actuation in `minecraft/gametest` is the tool for it — and encode the
 observed ordering. This is precisely the class of behaviour where a plausible
 reading produces something subtly wrong.
 

@@ -39,19 +39,19 @@ an explicit four-block palette.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/palettes-and-color/palettes_color.py:choose"
+    --8<-- "crates/nucleation/examples/readme/palettes-and-color/palettes_color.py:choose"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/palettes-and-color/palettes_color.mjs:choose"
+    --8<-- "crates/nucleation/examples/readme/palettes-and-color/palettes_color.mjs:choose"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/palettes-and-color/rust/src/main.rs:choose"
+    --8<-- "crates/nucleation/examples/readme/palettes-and-color/rust/src/main.rs:choose"
     ```
 
 Then use the palette as a lookup table. All three programs below produce the
@@ -60,19 +60,19 @@ same schematic, including every dither decision.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/palettes-and-color/palettes_color.py:build"
+    --8<-- "crates/nucleation/examples/readme/palettes-and-color/palettes_color.py:build"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/palettes-and-color/palettes_color.mjs:build"
+    --8<-- "crates/nucleation/examples/readme/palettes-and-color/palettes_color.mjs:build"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/palettes-and-color/rust/src/main.rs:build"
+    --8<-- "crates/nucleation/examples/readme/palettes-and-color/rust/src/main.rs:build"
     ```
 
 <figure markdown="span">
@@ -181,7 +181,7 @@ schematics with an exact diff, checks the 448-block count and 32 by 16 by 1
 bounds, regenerates the still and animation, and validates both image sizes.
 
 ```bash
-./tools/verify-palettes-color-docs.sh
+./tools/docs/verify-palettes-color-docs.sh
 ```
 
 Continue with [SDFs and fields](sdf-and-fields.md) to drive block choice from

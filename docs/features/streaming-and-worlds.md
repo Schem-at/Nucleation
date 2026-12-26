@@ -393,7 +393,7 @@ Those adapters return the same bounded `ChunkResult`; traversal, scheduling,
 caching, cancellation, and persistence remain separate concerns.
 
 The complete deterministic SDF + cellular motif example is
-[`infinite_riverfall_world.py`](https://github.com/Schem-at/Nucleation/blob/master/examples/features/streaming-and-worlds/infinite_riverfall_world.py).
+[`infinite_riverfall_world.py`](https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/features/streaming-and-worlds/infinite_riverfall_world.py).
 The OSM Financial District below uses the same projected-vector boundary: 179
 buildings streamed one `16×16` chunk column at a time.
 

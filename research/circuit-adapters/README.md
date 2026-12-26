@@ -30,14 +30,14 @@ exhaustive truth table. Adapter execution alone is not a vanilla parity proof.
 
 ```sh
 cargo build --locked --release --features mc-tick --example run_tick_adapter
-python3 tools/run_tick_adapters.py --archive /path/to/archive \
+python3 tools/tick/run_tick_adapters.py --archive /path/to/archive \
   --binary target/release/examples/run_tick_adapter --output /path/to/results
 # With no other builds, profilers or simulations running:
-python3 tools/run_tick_adapters.py --archive /path/to/archive \
+python3 tools/tick/run_tick_adapters.py --archive /path/to/archive \
   --binary target/release/examples/run_tick_adapter --output /path/to/benchmark \
   --samples 21 --iterations 3
 # Calibrated, randomized 21-round sampling on a permitted Linux CPU:
-python3 tools/benchmark_tick_adapters.py --archive /path/to/archive \
+python3 tools/tick/benchmark_tick_adapters.py --archive /path/to/archive \
   --binary target/release/examples/run_tick_adapter --output /path/to/fresh-run
 ```
 
@@ -66,7 +66,7 @@ without checking that origin.
 - Source identity and evidence explaining the mapping and its limits.
 
 `suite.json` contains inputs and independent expected outputs. Regenerate with
-`python3 tools/generate_tick_adapter_suites.py`; `--check` detects drift. Never
+`python3 tools/tick/generate_tick_adapter_suites.py`; `--check` detects drift. Never
 generate expected values from the simulator under test. For sequential builds,
 preserve operation order and author reset/clock semantics rather than treating
 each input as a combinational call. The latch explicitly settles data before

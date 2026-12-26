@@ -8,11 +8,11 @@ is adding files — nothing recompiles. Run them all with
 ## Two carriers, one vocabulary
 
 The descriptor below has two homes, and the evaluator
-(`crates/mc-tick/tests/support/scenario.rs`) is shared verbatim between them:
+(`crates/mc-test/src/eval.rs`) is shared verbatim between them:
 
 - **`*.test.json` beside an `.snbt`**, here — run by `crates/mc-tick/tests/cases.rs`.
-- **inside a `.litematic`**, in nucleation's `tests/scenarios/` — run by
-  `tests/litematic_cases.rs`. The descriptor is stored in a root-level
+- **inside a `.litematic`**, in nucleation's `crates/nucleation/tests/scenarios/` — run by
+  `crates/nucleation/tests/embedded_cases.rs`. The descriptor is stored in a root-level
   `NucleationTest` compound (`{Format: 1, Spec: "<this JSON>"}`), beside
   `Metadata` rather than inside it: Litematica ignores unknown root tags, and
   our own writer rebuilds `Metadata` from scratch on every save, so a spec
@@ -190,12 +190,12 @@ unreadable), failures in full above it, exit 1 on any red:
 
 ```sh
 cargo run -p nucleation-cli -- \
-    run tests/scenarios crates/mc-tick/tests/cases
+    run crates/nucleation/tests/scenarios crates/mc-tick/tests/cases
 ```
 
 Carriers: any schematic nucleation's `FormatManager` detects (`.litematic`,
 `.schem`, ... — the suite travels in the root `NucleationTest` tag), `.snbt`
 structures with a `<stem>.test.json` sidecar or standalone descriptors, and
 `--specs DIR` for spec trees that mirror a fetched corpus — see
-`tests/corpus/lithium-specs/README.md` for that loop. `--json` emits machine
+`crates/nucleation/tests/corpus/lithium-specs/README.md` for that loop. `--json` emits machine
 output; `--filter S` narrows by substring.

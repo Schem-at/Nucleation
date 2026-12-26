@@ -9,7 +9,7 @@ an explicitly launched live Sim Lab session as separate kinds of evidence.
 From the repository root:
 
 ```sh
-python3 tools/serve_tick_archive.py \
+python3 tools/tick/serve_tick_archive.py \
   --archive /Users/harrison/RustroverProjects/Nucleation-schematic-archive \
   --port 8767
 ```
@@ -27,7 +27,7 @@ Copy that binary to the Mac, then assemble the generated JavaScript glue and a
 retained mesher resource pack without compiling Rust locally:
 
 ```sh
-python3 tools/prepare_tick_atlas.py --wasm /path/to/nucleation.wasm \
+python3 tools/tick/prepare_tick_atlas.py --wasm /path/to/nucleation.wasm \
   --pack /path/to/mesher-pack.zip --engine-commit ENGINE_COMMIT --compiler 1.98.0
 ```
 
@@ -117,10 +117,10 @@ for CI. Back up the local archive separately from the code repository.
 To add a supplied file without altering the original:
 
 ```sh
-python3 tools/import_tick_local_schematic.py /path/to/build.litematic \
+python3 tools/tick/import_tick_local_schematic.py /path/to/build.litematic \
   --archive /path/to/Nucleation-schematic-archive \
   --title 'Build title' --authors 'Author names'
-python3 tools/index_tick_archive.py --archive /path/to/Nucleation-schematic-archive
+python3 tools/tick/index_tick_archive.py --archive /path/to/Nucleation-schematic-archive
 ```
 
 Restart the Atlas server afterwards. The import appears under **Your schematics**
@@ -133,7 +133,7 @@ To collect the existing plot extractions using their retained native and vanilla
 evidence:
 
 ```sh
-python3 tools/export_tick_plot_doors.py --archive /path/to/Nucleation-schematic-archive
+python3 tools/tick/export_tick_plot_doors.py --archive /path/to/Nucleation-schematic-archive
 ```
 
 The exporter requires complete retained assessments under
@@ -171,7 +171,7 @@ parity; those claims come from the attached verified adapter/oracle evidence.
 
 `index.html`, `app.js`, `local-live.js` and `style.css` implement the interface. `replay.js`
 provides `mountReplay(container, capture)` and returns a cleanup callback.
-`tools/serve_tick_archive.py` owns the API and routes:
+`tools/tick/serve_tick_archive.py` owns the API and routes:
 
 | Route | Purpose |
 |---|---|
@@ -230,5 +230,5 @@ python3 tools/player_head_skins.py --archive /path/to/archive \
 
 Legacy 64×32 skins are padded to 64×64; this pack step uses Pillow for those
 skins. Render with the resulting pack on harrison-work, then reconcile the
-new PNGs with `tools/render_tick_archive.py`. Keep old PNGs/manifest for rollback.
+new PNGs with `tools/tick/render_tick_archive.py`. Keep old PNGs/manifest for rollback.
 Skins and resource packs are local assets, not Git contents.

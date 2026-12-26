@@ -412,5 +412,5 @@ Every built-in policy must cover:
 - property-style mutation tests and parser fuzzing for untrusted data.
 
 The checked-in `fuzz/` package contains `bounded_decode` and `policy_json`
-`cargo-fuzz` targets. `tests/policy_conformance.rs` supplies deterministic CI
+`cargo-fuzz` targets. `crates/nucleation/tests/policy_conformance.rs` supplies deterministic CI
 coverage for the same panic-safety and non-leak invariants.
