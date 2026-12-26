@@ -3527,37 +3527,40 @@ impl TickGraph {
     }
 
     #[inline]
-    fn fire_delay_chain(&mut self, id: u32, hn: HotNode) -> Option<bool> {
+    fn fire_delay_chain(&mut self, id: u32, hn: HotNode) {
         let idx = id as usize;
         let c_idx = hn.side_ref as usize;
         let ch = unsafe { self.chains.get_unchecked_mut(c_idx) };
-        if ch.head != ch.tail {
-            let item = ch.ring[(ch.head & 15) as usize];
-            ch.head = ch.head.wrapping_add(1);
-            let next_on = (item & 1) != 0;
-            unsafe {
-                *self.state.get_unchecked_mut(idx) = if next_on { 15 } else { 0 };
-            }
-            self.total_updates += 1;
-            if ch.head != ch.tail {
-                let next_item = ch.ring[(ch.head & 15) as usize];
-                let next_due15 = next_item >> 1;
-                let next_bit = (next_item & 1) != 0;
-                let prio = if (hn.meta & META_CHAIN_TAIL_TORCH_BIT) != 0 {
-                    PRIO_NORMAL
-                } else if (hn.meta & META_PRIO_BIT) != 0 {
-                    PRIO_EXTREMELY_HIGH
-                } else if next_bit {
-                    PRIO_HIGH
-                } else {
-                    PRIO_VERY_HIGH
-                };
-                let rem = ((next_due15.wrapping_sub(self.tick as u16)) & 0x7FFF).max(1) as u64;
-                self.schedule_tagged(id, rem, prio);
-            }
-            Some(next_on)
+        if ch.head == ch.tail {
+            return;
+        }
+        let item = ch.ring[(ch.head & 15) as usize];
+        ch.head = ch.head.wrapping_add(1);
+        let next = (ch.head != ch.tail).then(|| ch.ring[(ch.head & 15) as usize]);
+        let on = (item & 1) != 0;
+        unsafe {
+            *self.state.get_unchecked_mut(idx) = if on { 15 } else { 0 };
+        }
+        self.total_updates += 1;
+        if on {
+            self.notify_fanout_const::<true>(id);
         } else {
-            None
+            self.notify_fanout_const::<false>(id);
+        }
+        // Only now: the last repeater would queue its next tick no earlier than this, and a
+        // repeater reading it that is due at the same time has to run first.
+        if let Some(next) = next {
+            let prio = if (hn.meta & META_CHAIN_TAIL_TORCH_BIT) != 0 {
+                PRIO_NORMAL
+            } else if (hn.meta & META_PRIO_BIT) != 0 {
+                PRIO_EXTREMELY_HIGH
+            } else if (next & 1) != 0 {
+                PRIO_HIGH
+            } else {
+                PRIO_VERY_HIGH
+            };
+            let rem = (((next >> 1).wrapping_sub(self.tick as u16)) & 0x7FFF).max(1) as u64;
+            self.schedule_tagged(id, rem, prio);
         }
     }
 
@@ -4596,11 +4599,8 @@ impl TickGraph {
                 }
             }
             KIND_DELAY_CHAIN => {
-                if let Some(next_on) = self.fire_delay_chain(id, hn) {
-                    if next_on { 2 } else { 1 }
-                } else {
-                    0
-                }
+                self.fire_delay_chain(id, hn);
+                0
             }
             KIND_EXT if ((m >> 3) & 7) == EXT_OBSERVER => {
                 let powered = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;

@@ -622,6 +622,16 @@ fn clocks(seed: u64) -> Board {
             rows.push((10, z, "redstone_wall_torch[facing=east,lit=true]".into()));
         }
     }
+    if rows_used == 1 {
+        // Seven repeaters in a line, which the static engines fold into a delay chain.
+        rows.push((5, 1, WIRE.into()));
+        for z in 2..9 {
+            let delay = rng.next(4) + 1;
+            let line = format!("repeater[delay={delay},facing=north,locked=false,powered=false]");
+            rows.push((5, z, line));
+        }
+        rows.push((5, 9, "redstone_lamp[lit=false]".into()));
+    }
     let rows: Vec<_> = rows.iter().map(|(x, z, d)| (*x, *z, d.as_str())).collect();
     fixed(&rows, presses)
 }
@@ -882,5 +892,24 @@ fn a_comparator_subtracting_itself_keeps_going() {
             [0, 15, 15, 2, 2, 15, 15, 2, 2, 15, 15, 2, 2, 15],
             "compiled: {compiled}"
         );
+    }
+}
+
+/// A folded line of repeaters tells its readers about one edge before it queues the next, so a
+/// reader due on the same tick as the next edge still sees the old signal.
+#[test]
+fn a_reader_runs_before_the_next_edge_of_a_folded_line() {
+    let repeater = |d: u8| format!("repeater[delay={d},facing=north,locked=false,powered=false]");
+    for last in 1..=4 {
+        for reader in 1..=4 {
+            let line = [4, 4, 4, last, reader, reader].map(repeater);
+            let mut rows = vec![(2, 0, LEVER)];
+            rows.extend(line.iter().zip(1..).map(|(d, z)| (2, z, d.as_str())));
+            rows.push((2, 7, "redstone_lamp[lit=false]"));
+            for gap in 1..=10 {
+                let presses = (0..6).map(|k| (3 + k * gap, 2, 0));
+                every_static_engine_agrees(&fixed(&rows, presses));
+            }
+        }
     }
 }

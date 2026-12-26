@@ -725,8 +725,10 @@ impl NativeHost {
                         *self.graph.state.get_unchecked_mut(idx) = if next_on { 15 } else { 0 };
                     }
                     ctx.total_updates += 1;
-                    if ch.head != ch.tail {
-                        let next_item = ch.ring[(ch.head & 15) as usize];
+                    let next = (ch.head != ch.tail).then(|| ch.ring[(ch.head & 15) as usize]);
+                    // Re-arm only after telling the readers, see `TickGraph::fire_delay_chain`.
+                    self.notify_fanout_generic(ctx, id, next_on);
+                    if let Some(next_item) = next {
                         let next_due15 = next_item >> 1;
                         let next_bit = (next_item & 1) != 0;
                         let prio = if (m & META_CHAIN_TAIL_TORCH_BIT) != 0 {
@@ -742,7 +744,6 @@ impl NativeHost {
                             ((next_due15.wrapping_sub(ctx.tick as u16)) & 0x7FFF).max(1) as u64;
                         self.schedule_flat(ctx, id, rem, prio);
                     }
-                    self.notify_fanout_generic(ctx, id, next_on);
                 }
             }
             KIND_EXT if ((m >> 3) & 7) == EXT_OBSERVER => {
@@ -4387,10 +4388,34 @@ fn emit_gate_fire(
                 offset_of!(DelayChainState, head) as i32,
             );
 
+            regs.inc_updates(b);
+            let next_bit = b.ins().band_imm(item, 1);
+            let next_on = b.ins().icmp_imm(IntCC::NotEqual, next_bit, 0);
+            let on_blk = b.create_block();
+            let off_blk = b.create_block();
+            let told_blk = b.create_block();
+            b.ins().brif(next_on, on_blk, &[], off_blk, &[]);
+
+            b.switch_to_block(on_blk);
+            b.seal_block(on_blk);
+            let v15 = b.ins().iconst(types::I32, 15);
+            store_state_byte(b, regs, id, v15);
+            emit_notify_fanout(b, regs, refs, graph, id, true, FanoutFilter::All, 0);
+            b.ins().jump(told_blk, &[]);
+
+            b.switch_to_block(off_blk);
+            b.seal_block(off_blk);
+            let v0 = b.ins().iconst(types::I32, 0);
+            store_state_byte(b, regs, id, v0);
+            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
+            b.ins().jump(told_blk, &[]);
+
+            // Re-arm only after telling the readers, see `TickGraph::fire_delay_chain`.
+            b.switch_to_block(told_blk);
+            b.seal_block(told_blk);
             let has_more = b.ins().icmp(IntCC::NotEqual, head_next, tail);
             let resched_blk = b.create_block();
-            let commit_blk = b.create_block();
-            b.ins().brif(has_more, resched_blk, &[], commit_blk, &[]);
+            b.ins().brif(has_more, resched_blk, &[], done_blk, &[]);
 
             b.switch_to_block(resched_blk);
             b.seal_block(resched_blk);
@@ -4428,29 +4453,6 @@ fn emit_gate_fire(
             let packed = b.ins().bor(rem_shl2, prio);
             let id_v = b.ins().iconst(types::I32, i64::from(id));
             b.ins().call(refs.sched_any, &[regs.ctx, id_v, packed]);
-            b.ins().jump(commit_blk, &[]);
-
-            b.switch_to_block(commit_blk);
-            b.seal_block(commit_blk);
-            regs.inc_updates(b);
-            let next_bit = b.ins().band_imm(item, 1);
-            let next_on = b.ins().icmp_imm(IntCC::NotEqual, next_bit, 0);
-            let on_blk = b.create_block();
-            let off_blk = b.create_block();
-            b.ins().brif(next_on, on_blk, &[], off_blk, &[]);
-
-            b.switch_to_block(on_blk);
-            b.seal_block(on_blk);
-            let v15 = b.ins().iconst(types::I32, 15);
-            store_state_byte(b, regs, id, v15);
-            emit_notify_fanout(b, regs, refs, graph, id, true, FanoutFilter::All, 0);
-            b.ins().jump(done_blk, &[]);
-
-            b.switch_to_block(off_blk);
-            b.seal_block(off_blk);
-            let v0 = b.ins().iconst(types::I32, 0);
-            store_state_byte(b, regs, id, v0);
-            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
         }
         TickNodeKind::Lever
