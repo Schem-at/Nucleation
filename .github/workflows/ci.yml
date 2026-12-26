@@ -826,7 +826,7 @@ jobs:
         run: |
           python3 tools/strip-git-deps.py
           cargo publish -p nucleation --allow-dirty --token ${{ secrets.CRATES_IO_TOKEN }}
-          git checkout crates/nucleation/Cargo.toml
+          git checkout Cargo.toml Cargo.lock crates/nucleation/Cargo.toml
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

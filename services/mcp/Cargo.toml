@@ -18,17 +18,17 @@ nucleation = { path = "../../crates/nucleation", features = ["mc-tick", "routing
 nucleation-hdl = { path = "../../crates/nucleation-hdl", features = ["mc-tick"] }
 mc-tick = { path = "../../crates/mc-tick" }
 mc-tick-jit = { path = "../../crates/mc-tick-jit", optional = true }
-serde = { version = "1", features = ["derive","rc"] }
-serde_json = "1"
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
 schemars = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net"] }
-base64 = "0.22"
-sha2 = "0.10"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net"] }
+base64.workspace = true
+sha2.workspace = true
 parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
 # Sandboxed Code Execution with MCP (QuickJS, already locked in workspace)
-rquickjs = { version = "0.9", optional = true }
+rquickjs = { workspace = true, optional = true }
 
 # Streamable HTTP transport (`nucleation mcp --http`)
 hyper = { version = "1", features = ["server", "http1"], optional = true }
@@ -40,7 +40,7 @@ bytes = { version = "1", optional = true }
 # Native macOS menu bar & Windows system tray companion (omitted on Linux to keep headless CI GTK-free)
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = { version = "0.28.0", default-features = false, optional = true }
-winit = { version = "0.30", optional = true }
+winit = { workspace = true, optional = true }
 
 [features]
 live-wire-plans = ["mc-tick/live-wire-plans"]

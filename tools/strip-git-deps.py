@@ -11,37 +11,51 @@ Simulation stays available from the git repo:
 
     nucleation = { git = "https://github.com/Schem-at/Nucleation", features = ["simulation"] }
 
-Run in CI right before `cargo publish --allow-dirty`; mutates Cargo.toml
-in place (the runner is ephemeral). For a local dry-run:
+Run in CI right before `cargo publish --allow-dirty`; mutates the root and
+crates/nucleation manifests in place (the runner is ephemeral). For a local
+dry-run, from a clean tree:
 
-    python3 tools/strip-git-deps.py && cargo publish --dry-run --allow-dirty && git checkout Cargo.toml
-
-Note: the local dry-run fails with "no matching package" for
-schematic-mesher until that crate is actually published to crates.io.
+    python3 tools/strip-git-deps.py
+    cargo publish -p nucleation --dry-run --allow-dirty
+    git checkout Cargo.toml Cargo.lock crates/nucleation/Cargo.toml
 """
 
 import re
 import sys
 from pathlib import Path
 
-manifest = Path(__file__).resolve().parent.parent / "crates" / "nucleation" / "Cargo.toml"
+ROOT = Path(__file__).resolve().parent.parent
+
+# Cargo resolves every workspace member before packaging one of them, and the
+# CLI, MCP server and JNI crate legitimately request nucleation features that
+# are removed below. Narrow the workspace to the published crate; it must stay a
+# workspace, because the member manifest inherits `[workspace.dependencies]`.
+root_manifest = ROOT / "Cargo.toml"
+root_text = root_manifest.read_text()
+root_text, narrowed = re.subn(
+    r"(?ms)^members = \[.*?^\]\n",
+    'members = ["crates/nucleation"]\n',
+    root_text,
+    count=1,
+)
+# [patch.crates-io] only redirects hematite-nbt, for the MCHPRS deps dropped below.
+root_text, unpatched = re.subn(
+    r"(?ms)^# Patch for MCHPRS compatibility\n\[patch\.crates-io\]\n.*?(?=^\[|\Z)",
+    "",
+    root_text,
+)
+if narrowed != 1 or unpatched != 1:
+    sys.exit("strip-git-deps: root Cargo.toml layout drifted, update the patterns")
+
+manifest = ROOT / "crates" / "nucleation" / "Cargo.toml"
 text = manifest.read_text()
 original = text
-
-# The registry package is the root library, not the monorepo workspace. Leaving
-# the workspace envelope in place makes Cargo resolve local members such as the
-# CLI, whose manifests legitimately request features removed below. The source
-# package does not include `crates/**` anyway, so stage it as a standalone crate.
-text = re.sub(r"(?ms)^\[workspace\]\n.*?(?=^\[package\])", "", text)
 
 # Drop the git-only deps (mchprs_* and the simulation-only hematite-nbt).
 # schematic-mesher is intentionally NOT dropped: it is a dual version+git
 # dep, cargo publish keeps the version side.
 text = re.sub(r"(?m)^mchprs_\w+ = \{[^}]*\}\n", "", text)
-text = re.sub(r'(?m)^hematite-nbt = "\*"\n', "", text)
-
-# Drop the [patch.crates-io] section (only patches hematite-nbt for MCHPRS).
-text = re.sub(r"(?ms)^# Patch for MCHPRS compatibility\n\[patch\.crates-io\]\n.*?(?=^\[|\Z)", "", text)
+text = re.sub(r"(?m)^hematite-nbt = \{[^}]*\}\n", "", text)
 
 # Drop the git-only feature definition.
 text = re.sub(r"(?ms)^# Redstone simulation support\nsimulation = \[.*?\]\n", "", text)
@@ -74,17 +88,15 @@ for dependency in ("mc-tick-trace", "mc-test"):
 
 for marker in (
     "mchprs",
-    'hematite-nbt = "*"',
+    "hematite-nbt",
     "simulation = [",
     '"simulation"',
-    "[patch.crates-io]",
     'mc-tick = { path =',
     'nucleation-routing = { path =',
     'pnr-core = { path =',
     'nucleation-hdl = { path =',
     'mc-tick-trace = { path =',
     'mc-test = { path =',
-    "[workspace]",
 ):
     if marker in text:
         sys.exit(f"strip-git-deps: marker still present after rewrite: {marker!r}")
@@ -99,5 +111,6 @@ for marker in (
 if text == original:
     sys.exit("strip-git-deps: no changes made — manifest layout drifted, update the patterns")
 
+root_manifest.write_text(root_text)
 manifest.write_text(text)
 print("Cargo.toml stripped for crates.io publish (git/local-only features removed)")
