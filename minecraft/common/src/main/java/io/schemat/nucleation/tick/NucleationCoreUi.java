@@ -1116,9 +1116,12 @@ public final class NucleationCoreUi {
         return items;
     }
 
+    private static final int MAX_JSON_DEPTH = 256;
+
     private static final class JsonParser {
         private final String s;
         private int pos;
+        private int depth;
 
         JsonParser(String s) {
             this.s = s;
@@ -1141,8 +1144,15 @@ public final class NucleationCoreUi {
             if (eof()) throw new IllegalArgumentException("Unexpected end of JSON");
             char c = s.charAt(pos);
             return switch (c) {
-                case '{' -> parseObject();
-                case '[' -> parseArray();
+                case '{', '[' -> {
+                    // Recursion is on the caller's stack; refuse nesting that would overflow it.
+                    if (++depth > MAX_JSON_DEPTH) {
+                        throw new IllegalArgumentException("JSON nested deeper than " + MAX_JSON_DEPTH);
+                    }
+                    Object nested = c == '{' ? parseObject() : parseArray();
+                    depth--;
+                    yield nested;
+                }
                 case '"' -> parseString();
                 case 't' -> parseLiteral("true", Boolean.TRUE);
                 case 'f' -> parseLiteral("false", Boolean.FALSE);
