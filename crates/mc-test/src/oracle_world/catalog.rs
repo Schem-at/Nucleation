@@ -22,6 +22,11 @@ pub fn all() -> Vec<Draft> {
     plots.extend(misc());
     plots.extend(composites());
     plots.extend(super::edge_cases::all());
+    plots.extend(super::minecarts::all());
+    plots.extend(super::projectiles::all());
+    plots.extend(super::entities::all());
+    plots.extend(super::fluids::all());
+    plots.extend(super::machines::all());
     plots
 }
 

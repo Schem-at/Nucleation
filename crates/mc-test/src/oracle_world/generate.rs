@@ -762,7 +762,7 @@ fn level_dat() -> NbtCompound {
         r#"{{Data:{{
         DataVersion:{DATA_VERSION}, version:19133, LevelName:"{LEVEL_NAME}",
         Version:{{Id:{DATA_VERSION},Name:"{VERSION_NAME}",Series:"main",Snapshot:0b}},
-        GameType:1, Difficulty:0b, DifficultyLocked:0b, allowCommands:1b, hardcore:0b, initialized:1b,
+        GameType:1, Difficulty:2b, DifficultyLocked:0b, allowCommands:1b, hardcore:0b, initialized:1b,
         spawn:{{dimension:"minecraft:overworld",pos:[I;8,65,14],yaw:180.0f,pitch:20.0f}},
         DayTime:6000L, Time:0L, LastPlayed:0L,
         raining:0b, rainTime:0, thundering:0b, thunderTime:0, clearWeatherTime:0,

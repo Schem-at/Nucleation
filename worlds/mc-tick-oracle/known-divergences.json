@@ -1,17 +1,645 @@
 {
   "plots": {
+    "arrow_cobweb_slow": {
+      "why": "arrow impact embed position differs by ~0.03 blocks after wall raycast",
+      "cells": [
+        "10-45 | projectile | arrow#0 | 9.950,2.412,1.500 ground=true | 9.952,2.376,1.500 ground=true",
+        "10-45 | projectile | arrow#1 | 9.950,2.412,5.500 ground=true | 9.952,2.376,5.500 ground=true"
+      ]
+    },
+    "arrow_gravity_arc": {
+      "why": "arrow impact embed position differs by ~0.03 blocks after wall raycast",
+      "cells": [
+        "15-45 | projectile | arrow#0 | 11.950,2.569,1.500 ground=true | 11.954,2.539,1.500 ground=true"
+      ]
+    },
+    "arrow_piston_retract_drop": {
+      "why": "arrows do not yet unstick on piston retraction or press wooden pressure plates",
+      "checks": [
+        "tick 40: at 3,1,2: expected minecraft:redstone_lamp[lit=true], got minecraft:redstone_lamp[lit=false]",
+        "tick 40: at 5,1,2: expected minecraft:oak_pressure_plate[powered=true], got minecraft:oak_pressure_plate[powered=false]"
+      ],
+      "cells": [
+        "13-14 | projectile | arrow#0 | 5.500,4.050,2.500 ground=true | 5.500,4.050,2.500 ground=false",
+        "15-15 | projectile | arrow#0 | 5.500,4.050,2.500 ground=false | 5.500,4.000,2.500 ground=false",
+        "16-16 | projectile | arrow#0 | 5.500,4.050,2.500 ground=false | 5.500,3.901,2.500 ground=false",
+        "17-17 | projectile | arrow#0 | 5.500,4.000,2.500 ground=false | 5.500,3.752,2.500 ground=false",
+        "18-18 | projectile | arrow#0 | 5.500,3.901,2.500 ground=false | 5.500,3.555,2.500 ground=false",
+        "19-19 | projectile | arrow#0 | 5.500,3.752,2.500 ground=false | 5.500,3.310,2.500 ground=false",
+        "20-20 | projectile | arrow#0 | 5.500,3.555,2.500 ground=false | 5.500,3.017,2.500 ground=false",
+        "21-21 | projectile | arrow#0 | 5.500,3.310,2.500 ground=false | 5.500,2.678,2.500 ground=false",
+        "22-22 | projectile | arrow#0 | 5.500,3.017,2.500 ground=false | 5.500,2.291,2.500 ground=false",
+        "23-23 | projectile | arrow#0 | 5.500,2.678,2.500 ground=false | 5.500,1.859,2.500 ground=false",
+        "24-24 | projectile | arrow#0 | 5.500,2.291,2.500 ground=false | 5.500,1.381,2.500 ground=false",
+        "25-25 | projectile | arrow#0 | 5.500,1.859,2.500 ground=false | 5.500,1.050,2.500 ground=true",
+        "26-26 | projectile | arrow#0 | 5.500,1.381,2.500 ground=false | 5.500,1.050,2.500 ground=true",
+        "27-48 | block | 3,1,2 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "27-48 | block | 4,1,2 | redstone_wire[power=15] | redstone_wire[power=0]",
+        "27-48 | block | 5,1,2 | oak_pressure_plate[powered=true] | oak_pressure_plate[powered=false]"
+      ]
+    },
+    "arrow_tripwire_trigger": {
+      "why": "arrows do not yet trigger tripwire hooks",
+      "checks": [
+        "tick 6: at 4,1,5: expected minecraft:tripwire_hook[attached=true,powered=true], got minecraft:tripwire_hook[attached=true,facing=north,powered=false]",
+        "tick 6: at 5,1,6: expected minecraft:redstone_lamp[lit=true], got minecraft:redstone_lamp[lit=false]"
+      ],
+      "cells": [
+        "3-12 | block | 4,1,1 | tripwire_hook[powered=true] | tripwire_hook[powered=false]",
+        "3-12 | block | 4,1,3 | tripwire[powered=true] | tripwire[powered=false]",
+        "3-12 | block | 4,1,5 | tripwire_hook[powered=true] | tripwire_hook[powered=false]",
+        "3-16 | block | 5,1,6 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "5-30 | projectile | arrow#0 | 6.611,1.050,3.500 ground=true | 6.611,1.003,3.500 ground=true"
+      ]
+    },
+    "arrow_water_drag": {
+      "why": "arrow water-drag trajectory and embed position differ slightly from vanilla",
+      "cells": [
+        "4-35 | projectile | arrow#1 | 2.825,3.050,5.500 ground=true | 2.828,3.019,5.500 ground=true",
+        "8-35 | projectile | arrow#0 | 6.828,1.050,1.500 ground=true | 6.835,1.026,1.500 ground=true"
+      ]
+    },
+    "arrow_wooden_button_hold": {
+      "why": "arrows do not yet activate or hold wooden buttons",
+      "checks": [
+        "tick 10: at 5,2,2: expected minecraft:oak_button[powered=true], got minecraft:oak_button[face=wall,facing=west,powered=false]",
+        "tick 10: at 7,2,2: expected minecraft:redstone_lamp[lit=true], got minecraft:redstone_lamp[lit=false]",
+        "tick 48: at 5,2,2: expected minecraft:oak_button[powered=true], got minecraft:oak_button[face=wall,facing=west,powered=false]",
+        "tick 48: at 7,2,2: expected minecraft:redstone_lamp[lit=true], got minecraft:redstone_lamp[lit=false]",
+        "tick 60: at 5,2,2: expected minecraft:air, got minecraft:oak_button[face=wall,facing=west,powered=false]"
+      ],
+      "cells": [
+        "4-52 | block | 5,2,2 | oak_button[powered=true] | oak_button[powered=false]",
+        "4-55 | block | 7,2,2 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "4-52 | projectile | arrow#0 | 5.950,2.441,2.500 ground=true | 5.950,2.392,2.500 ground=true",
+        "53-66 | block | 5,2,2 | air | oak_button[face=wall,facing=west,powered=false]",
+        "53-54 | projectile | arrow#0 | 5.950,2.441,2.500 ground=false | 5.950,2.392,2.500 ground=false",
+        "55-55 | projectile | arrow#0 | 5.950,2.391,2.500 ground=false | 5.950,2.342,2.500 ground=false",
+        "56-56 | projectile | arrow#0 | 5.950,2.292,2.500 ground=false | 5.950,2.243,2.500 ground=false",
+        "57-57 | projectile | arrow#0 | 5.950,2.143,2.500 ground=false | 5.950,2.094,2.500 ground=false",
+        "58-58 | projectile | arrow#0 | 5.950,1.946,2.500 ground=false | 5.950,1.897,2.500 ground=false",
+        "59-59 | projectile | arrow#0 | 5.950,1.701,2.500 ground=false | 5.950,1.652,2.500 ground=false",
+        "60-60 | projectile | arrow#0 | 5.950,1.409,2.500 ground=false | 5.950,1.359,2.500 ground=false",
+        "61-61 | projectile | arrow#0 | 5.950,1.069,2.500 ground=false | 5.950,1.020,2.500 ground=false"
+      ]
+    },
+    "arrow_wooden_pressure_plate": {
+      "why": "arrows do not yet activate wooden pressure plates",
+      "checks": [
+        "tick 20: at 6,1,1: expected minecraft:oak_pressure_plate[powered=true], got minecraft:oak_pressure_plate[powered=false]",
+        "tick 20: at 8,1,1: expected minecraft:redstone_lamp[lit=true], got minecraft:redstone_lamp[lit=false]"
+      ],
+      "cells": [
+        "10-35 | block | 6,1,1 | oak_pressure_plate[powered=true] | oak_pressure_plate[powered=false]",
+        "10-35 | block | 7,1,1 | redstone_wire[power=15] | redstone_wire[power=0]",
+        "10-35 | block | 8,1,1 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "10-35 | projectile | arrow#0 | 6.464,1.050,1.500 ground=true | 6.473,1.029,1.500 ground=true",
+        "10-35 | projectile | arrow#1 | 6.464,1.050,5.500 ground=true | 6.473,1.029,5.500 ground=true"
+      ]
+    },
+    "boat_water_buoyancy": {
+      "why": "boat buoyancy and horizontal drift in flowing water differ from vanilla",
+      "cells": [
+        "15-15 | body | oak_boat#0 | 3.513,1.000,2.500 | 3.500,1.000,2.500",
+        "16-16 | body | oak_boat#0 | 3.537,1.000,2.500 | 3.500,1.000,2.500",
+        "17-17 | body | oak_boat#0 | 3.571,1.000,2.500 | 3.500,1.000,2.500",
+        "18-18 | body | oak_boat#0 | 3.614,1.000,2.500 | 3.500,1.000,2.500",
+        "19-19 | body | oak_boat#0 | 3.666,1.000,2.500 | 3.500,1.000,2.500",
+        "20-20 | body | oak_boat#0 | 3.725,1.000,2.500 | 3.500,1.000,2.500",
+        "21-21 | body | oak_boat#0 | 3.790,1.000,2.500 | 3.500,1.000,2.500",
+        "22-22 | body | oak_boat#0 | 3.862,1.000,2.500 | 3.500,1.000,2.500",
+        "23-23 | body | oak_boat#0 | 3.939,1.000,2.500 | 3.500,1.000,2.500",
+        "24-24 | body | oak_boat#0 | 4.021,1.000,2.500 | 3.500,1.000,2.500",
+        "25-25 | body | oak_boat#0 | 4.108,1.000,2.500 | 3.500,1.000,2.500",
+        "26-26 | body | oak_boat#0 | 4.198,1.000,2.500 | 3.500,1.000,2.500",
+        "27-27 | body | oak_boat#0 | 4.292,1.000,2.500 | 3.500,1.000,2.500",
+        "28-50 | body | oak_boat#0 | 4.313,1.000,2.500 | 3.500,1.000,2.500"
+      ]
+    },
+    "breeze_deflect_arrow_aim": {
+      "why": "free-standing minecraft:breeze entities are currently refused by structure loader",
+      "refused": "unsupported `minecraft:breeze`"
+    },
+    "breeze_deflect_arrow_no_owner": {
+      "why": "free-standing minecraft:breeze entities are currently refused by structure loader",
+      "refused": "unsupported `minecraft:breeze`"
+    },
+    "breeze_deflect_wind_charge": {
+      "why": "free-standing minecraft:breeze entities are currently refused by structure loader",
+      "refused": "unsupported `minecraft:breeze`"
+    },
+    "breeze_wind_charge_wide_radius": {
+      "why": "breeze_wind_charge block-activation burst radius differs at outer edge levers",
+      "cells": [
+        "7-25 | block | 5,3,1 | lever[powered=true] | lever[powered=false]",
+        "7-25 | block | 5,3,7 | lever[powered=true] | lever[powered=false]"
+      ]
+    },
     "comparator_reads_frame": {
       "why": "item frames are refused",
       "refused": "unsupported entity type `minecraft:item_frame`"
     },
+    "dispenser_shoots_wind_charge": {
+      "why": "dispensers do not yet fire wind_charge items as live projectiles",
+      "checks": [
+        "tick 14: at 3,2,1: expected minecraft:lever[powered=true], got minecraft:lever[face=wall,facing=west,powered=false]",
+        "tick 14: at 5,2,1: expected minecraft:redstone_lamp[lit=true], got minecraft:redstone_lamp[lit=false]"
+      ],
+      "cells": [
+        "6-6 | projectile | arrow#0 | 3.297,2.519,5.481 ground=false | 3.295,2.609,5.500 ground=false",
+        "6-6 | projectile | wind_charge#0 | 3.478,2.502,1.506 | (gone)",
+        "7-36 | block | 3,2,1 | lever[powered=true] | lever[powered=false]",
+        "7-26 | block | 4,2,5 | target[power=14] | target[power=11]",
+        "7-36 | block | 5,2,1 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "7-36 | projectile | arrow#0 | 3.950,2.485,5.518 ground=true | 3.950,2.645,5.500 ground=true"
+      ]
+    },
+    "fall_anvil_lands_and_breaks": {
+      "why": "falling anvil placement and break-to-item physics differ from vanilla",
+      "checks": [
+        "tick 30: at 2,1,1: expected minecraft:anvil[facing=north], got minecraft:air"
+      ],
+      "cells": [
+        "6-40 | block | 2,2,1 | air | anvil[facing=north]",
+        "6-6 | body | falling_block#0 | 2.500,1.960,1.500 | (gone)",
+        "7-7 | body | falling_block#0 | 2.500,1.881,1.500 | (gone)",
+        "8-8 | body | falling_block#0 | 2.500,1.763,1.500 | (gone)",
+        "9-9 | body | falling_block#0 | 2.500,1.608,1.500 | (gone)",
+        "10-10 | body | falling_block#0 | 2.500,1.416,1.500 | (gone)",
+        "11-11 | body | falling_block#0 | 2.500,1.187,1.500 | (gone)",
+        "12-40 | block | 2,1,1 | anvil[facing=north] | air"
+      ]
+    },
+    "fall_sand_onto_slab_vs_torch": {
+      "why": "falling sand item-drop spawn height on slabs/torches differs by ~0.16 blocks",
+      "cells": [
+        "19-19 | item | sand#0 | 1.500,1.500,1.500 1x minecraft:sand | 1.500,1.660,1.500 1x minecraft:sand",
+        "20-20 | item | sand#0 | 1.551,1.660,1.516 1x minecraft:sand | 1.500,1.777,1.500 1x minecraft:sand",
+        "20-20 | item | sand#1 | 5.500,1.000,1.500 1x minecraft:sand | 5.500,1.160,1.500 1x minecraft:sand",
+        "21-21 | item | sand#0 | 1.600,1.777,1.532 1x minecraft:sand | 1.500,1.851,1.500 1x minecraft:sand",
+        "21-21 | item | sand#1 | 5.539,1.160,1.553 1x minecraft:sand | 5.500,1.277,1.500 1x minecraft:sand",
+        "22-22 | item | sand#0 | 1.649,1.851,1.548 1x minecraft:sand | 1.500,1.884,1.500 1x minecraft:sand",
+        "22-22 | item | sand#1 | 5.577,1.277,1.606 1x minecraft:sand | 5.500,1.351,1.500 1x minecraft:sand",
+        "23-23 | item | sand#0 | 1.697,1.884,1.563 1x minecraft:sand | 1.500,1.877,1.500 1x minecraft:sand",
+        "23-23 | item | sand#1 | 5.615,1.351,1.657 1x minecraft:sand | 5.500,1.384,1.500 1x minecraft:sand",
+        "24-24 | item | sand#0 | 1.744,1.877,1.578 1x minecraft:sand | 1.500,1.829,1.500 1x minecraft:sand",
+        "24-24 | item | sand#1 | 5.652,1.384,1.707 1x minecraft:sand | 5.500,1.377,1.500 1x minecraft:sand",
+        "25-25 | item | sand#0 | 1.789,1.829,1.592 1x minecraft:sand | 1.500,1.742,1.500 1x minecraft:sand",
+        "25-25 | item | sand#1 | 5.688,1.377,1.757 1x minecraft:sand | 5.500,1.329,1.500 1x minecraft:sand",
+        "26-26 | item | sand#0 | 1.834,1.742,1.607 1x minecraft:sand | 1.500,1.618,1.500 1x minecraft:sand",
+        "26-26 | item | sand#1 | 5.723,1.329,1.805 1x minecraft:sand | 5.500,1.242,1.500 1x minecraft:sand",
+        "27-27 | item | sand#0 | 1.878,1.618,1.621 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "27-27 | item | sand#1 | 5.758,1.242,1.852 1x minecraft:sand | 5.500,1.118,1.500 1x minecraft:sand",
+        "28-28 | item | sand#0 | 1.921,1.500,1.634 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "28-28 | item | sand#1 | 5.792,1.118,1.899 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "29-29 | item | sand#0 | 1.947,1.500,1.642 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "29-29 | item | sand#1 | 5.825,1.000,1.944 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "30-30 | item | sand#0 | 1.962,1.500,1.647 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "30-30 | item | sand#1 | 5.844,1.000,1.971 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "31-31 | item | sand#0 | 1.970,1.500,1.650 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "31-31 | item | sand#1 | 5.856,1.000,1.987 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "32-32 | item | sand#0 | 1.976,1.500,1.652 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "32-32 | item | sand#1 | 5.863,1.000,1.996 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "33-33 | item | sand#0 | 1.979,1.500,1.653 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "33-33 | item | sand#1 | 5.867,1.000,2.001 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "34-37 | item | sand#0 | 1.980,1.500,1.653 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "34-35 | item | sand#1 | 5.869,1.000,2.005 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "36-39 | item | sand#1 | 5.870,1.000,2.006 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand",
+        "38-40 | item | sand#0 | 1.981,1.500,1.654 1x minecraft:sand | 1.500,1.500,1.500 1x minecraft:sand",
+        "40-40 | item | sand#1 | 5.871,1.000,2.008 1x minecraft:sand | 5.500,1.000,1.500 1x minecraft:sand"
+      ]
+    },
+    "fall_sand_piston_timing": {
+      "why": "pistons pushing an in-flight falling block entity are currently refused",
+      "checks": [
+        "tick 14: a piston pushes a falling block at [3.5, 2.292719311245307, 1.5]"
+      ],
+      "cells": [
+        "15-15 | body | falling_block#0 | 4.000,2.293,1.500 | 3.500,2.293,1.500",
+        "15-15 | body | falling_block#1 | 4.000,3.924,1.500 | 3.500,3.924,1.500",
+        "16-80 | recording | - | recorded | missing"
+      ]
+    },
+    "fall_sand_slime_bounce": {
+      "why": "pistons pushing an in-flight falling block entity onto slime are currently refused",
+      "checks": [
+        "tick 11: a piston pushes a falling block at [2.5, 3.5, 1.5]"
+      ],
+      "cells": [
+        "12-12 | body | falling_block#0 | 2.500,4.010,1.500 | 2.500,3.500,1.500",
+        "13-80 | recording | - | recorded | missing"
+      ]
+    },
+    "fluid_lava_cobblestone_gen": {
+      "why": "lava is refused",
+      "refused": "fluid_lava_cobblestone_gen: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:lava[level=0]"
+    },
+    "fluid_lava_obsidian_gen": {
+      "why": "lava is refused",
+      "refused": "fluid_lava_obsidian_gen: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:lava[level=0]"
+    },
+    "fluid_lava_stone_gen": {
+      "why": "lava is refused",
+      "refused": "fluid_lava_stone_gen: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:lava[level=0]"
+    },
+    "fluid_waterlog_stairs": {
+      "why": "water outflow from waterlogged stairs and slabs is not yet modeled",
+      "checks": [
+        "tick 36: at 3,2,1: expected minecraft:water, got minecraft:air",
+        "tick 36: at 4,1,5: expected minecraft:water, got minecraft:air"
+      ],
+      "cells": [
+        "8-44 | block | 3,2,1 | water[level=1] | air",
+        "8-44 | block | 3,2,3 | water[level=1] | air",
+        "8-44 | block | 4,1,5 | water[level=8] | air",
+        "8-44 | block | 5,2,3 | water[level=1] | air",
+        "13-44 | block | 2,2,1 | water[level=2] | air",
+        "13-44 | block | 2,2,3 | water[level=2] | air",
+        "13-44 | block | 3,2,5 | water[level=1] | air",
+        "13-44 | block | 5,2,5 | water[level=1] | air",
+        "13-44 | block | 6,2,3 | water[level=2] | air",
+        "18-44 | block | 1,2,1 | water[level=3] | air",
+        "18-44 | block | 1,2,3 | water[level=3] | air",
+        "18-44 | block | 2,2,5 | water[level=2] | air",
+        "18-44 | block | 6,2,5 | water[level=2] | air",
+        "18-44 | block | 7,2,3 | water[level=3] | air",
+        "23-44 | block | 1,2,5 | water[level=3] | air",
+        "23-44 | block | 7,2,5 | water[level=3] | air"
+      ]
+    },
+    "fluid_waterlog_trapdoor": {
+      "why": "water outflow from waterlogged trapdoors is not yet modeled",
+      "checks": [
+        "tick 20: at 3,2,1: expected minecraft:water, got minecraft:air",
+        "tick 55: at 2,1,1: expected minecraft:water, got minecraft:air",
+        "tick 55: at 3,2,3: expected minecraft:water, got minecraft:air"
+      ],
+      "cells": [
+        "8-60 | block | 3,2,1 | water[level=1] | air",
+        "13-60 | block | 4,2,1 | water[level=2] | air",
+        "18-60 | block | 5,2,1 | water[level=3] | air",
+        "23-60 | block | 6,2,1 | water[level=4] | air",
+        "29-60 | block | 2,1,1 | water[level=8] | air",
+        "29-60 | block | 3,2,3 | water[level=1] | air",
+        "34-60 | block | 4,2,3 | water[level=2] | air",
+        "39-60 | block | 5,2,3 | water[level=3] | air",
+        "44-60 | block | 6,2,3 | water[level=4] | air"
+      ]
+    },
+    "item_bubble_column_up": {
+      "why": "item buoyancy acceleration in soul-sand bubble columns differs slightly from vanilla",
+      "cells": [
+        "15-15 | item | stone#0 | 2.500,5.682,1.500 1x minecraft:stone | 2.500,5.643,1.500 1x minecraft:stone",
+        "16-25 | block | 1,6,1 | tripwire_hook[powered=true] | tripwire_hook[powered=false]",
+        "16-25 | block | 2,6,1 | tripwire[powered=true] | tripwire[powered=false]",
+        "16-25 | block | 3,6,1 | tripwire_hook[powered=true] | tripwire_hook[powered=false]",
+        "16-29 | block | 5,6,1 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "16-16 | item | stone#0 | 2.500,6.398,1.500 1x minecraft:stone | 2.500,6.281,1.500 1x minecraft:stone",
+        "17-17 | item | stone#0 | 2.500,7.060,1.500 1x minecraft:stone | 2.500,6.867,1.500 1x minecraft:stone",
+        "18-18 | item | stone#0 | 2.500,7.669,1.500 1x minecraft:stone | 2.500,7.402,1.500 1x minecraft:stone",
+        "19-19 | item | stone#0 | 2.500,8.226,1.500 1x minecraft:stone | 2.500,7.885,1.500 1x minecraft:stone",
+        "20-20 | item | stone#0 | 2.500,8.731,1.500 1x minecraft:stone | 2.500,8.319,1.500 1x minecraft:stone",
+        "21-21 | item | stone#0 | 2.500,9.187,1.500 1x minecraft:stone | 2.500,8.704,1.500 1x minecraft:stone",
+        "22-22 | item | stone#0 | 2.500,9.593,1.500 1x minecraft:stone | 2.500,9.042,1.500 1x minecraft:stone",
+        "23-23 | item | stone#0 | 2.500,9.951,1.500 1x minecraft:stone | 2.500,9.333,1.500 1x minecraft:stone",
+        "24-24 | item | stone#0 | 2.500,10.262,1.500 1x minecraft:stone | 2.500,9.578,1.500 1x minecraft:stone",
+        "25-25 | item | stone#0 | (gone) | 2.500,9.778,1.500 1x minecraft:stone",
+        "26-26 | item | stone#0 | (gone) | 2.500,9.934,1.500 1x minecraft:stone",
+        "27-27 | item | stone#0 | (gone) | 2.500,10.047,1.500 1x minecraft:stone",
+        "28-28 | item | stone#0 | (gone) | 2.500,10.117,1.500 1x minecraft:stone",
+        "29-29 | item | stone#0 | (gone) | 2.500,10.147,1.500 1x minecraft:stone",
+        "30-30 | item | stone#0 | (gone) | 2.500,10.135,1.500 1x minecraft:stone",
+        "31-31 | item | stone#0 | (gone) | 2.500,10.084,1.500 1x minecraft:stone",
+        "32-32 | item | stone#0 | (gone) | 2.500,9.994,1.500 1x minecraft:stone",
+        "33-33 | item | stone#0 | (gone) | 2.500,9.866,1.500 1x minecraft:stone",
+        "34-34 | item | stone#0 | (gone) | 2.500,9.700,1.500 1x minecraft:stone",
+        "35-35 | item | stone#0 | (gone) | 2.500,9.498,1.500 1x minecraft:stone",
+        "36-36 | item | stone#0 | (gone) | 2.500,9.259,1.500 1x minecraft:stone",
+        "37-37 | item | stone#0 | 2.500,10.417,1.500 1x minecraft:stone | 2.500,8.986,1.500 1x minecraft:stone",
+        "38-38 | item | stone#0 | 2.500,10.159,1.500 1x minecraft:stone | 2.500,8.678,1.500 1x minecraft:stone",
+        "39-39 | item | stone#0 | 2.500,9.866,1.500 1x minecraft:stone | 2.500,8.336,1.500 1x minecraft:stone",
+        "40-40 | item | stone#0 | 2.500,9.539,1.500 1x minecraft:stone | 2.500,7.960,1.500 1x minecraft:stone",
+        "41-41 | item | stone#0 | 2.500,9.178,1.500 1x minecraft:stone | 2.500,7.553,1.500 1x minecraft:stone",
+        "42-42 | item | stone#0 | 2.500,8.784,1.500 1x minecraft:stone | 2.500,7.113,1.500 1x minecraft:stone",
+        "43-43 | item | stone#0 | 2.500,8.359,1.500 1x minecraft:stone | 2.500,6.643,1.500 1x minecraft:stone",
+        "44-47 | block | 1,6,1 | tripwire_hook[powered=false] | tripwire_hook[powered=true]",
+        "44-47 | block | 2,6,1 | tripwire[powered=false] | tripwire[powered=true]",
+        "44-47 | block | 3,6,1 | tripwire_hook[powered=false] | tripwire_hook[powered=true]",
+        "44-47 | block | 5,6,1 | redstone_lamp[lit=false] | redstone_lamp[lit=true]",
+        "44-44 | item | stone#0 | 2.500,7.901,1.500 1x minecraft:stone | 2.500,6.141,1.500 1x minecraft:stone",
+        "45-45 | item | stone#0 | 2.500,7.413,1.500 1x minecraft:stone | 2.500,5.610,1.500 1x minecraft:stone",
+        "46-46 | item | stone#0 | 2.500,6.895,1.500 1x minecraft:stone | 2.500,5.149,1.500 1x minecraft:stone",
+        "47-47 | item | stone#0 | 2.500,6.347,1.500 1x minecraft:stone | 2.500,4.756,1.500 1x minecraft:stone",
+        "48-48 | item | stone#0 | 2.500,5.770,1.500 1x minecraft:stone | 2.500,4.489,1.500 1x minecraft:stone",
+        "49-49 | item | stone#0 | 2.500,5.303,1.500 1x minecraft:stone | 2.500,4.287,1.500 1x minecraft:stone",
+        "50-50 | item | stone#0 | 2.500,4.944,1.500 1x minecraft:stone | 2.500,4.148,1.500 1x minecraft:stone"
+      ]
+    },
+    "item_cactus_destroy": {
+      "why": "cactus is refused",
+      "refused": "item_cactus_destroy: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:cactus[age=0]"
+    },
+    "item_honey_align": {
+      "why": "item stream drag/alignment against honey block and chest edges differs slightly",
+      "cells": [
+        "18-18 | item | iron_ingot#0 | 2.100,2.298,2.938 1x minecraft:iron_ingot | 2.100,2.298,2.948 1x minecraft:iron_ingot",
+        "19-19 | item | iron_ingot#0 | 2.261,2.305,2.938 1x minecraft:iron_ingot | 2.261,2.305,2.969 1x minecraft:iron_ingot",
+        "20-20 | item | iron_ingot#0 | 2.446,2.312,2.938 1x minecraft:iron_ingot | 2.446,2.312,2.989 1x minecraft:iron_ingot",
+        "21-21 | item | iron_ingot#0 | 2.653,2.319,2.938 1x minecraft:iron_ingot | 2.653,2.319,3.009 1x minecraft:iron_ingot",
+        "22-22 | item | iron_ingot#0 | 2.881,2.327,2.938 1x minecraft:iron_ingot | 2.881,2.327,3.028 1x minecraft:iron_ingot",
+        "23-23 | item | iron_ingot#0 | 3.130,2.335,2.938 1x minecraft:iron_ingot | 3.130,2.335,3.047 1x minecraft:iron_ingot",
+        "24-24 | item | iron_ingot#0 | 3.399,2.343,2.938 1x minecraft:iron_ingot | 3.399,2.343,3.065 1x minecraft:iron_ingot",
+        "25-25 | item | iron_ingot#0 | 3.689,2.351,2.938 1x minecraft:iron_ingot | 3.689,2.351,3.082 1x minecraft:iron_ingot"
+      ]
+    },
+    "item_lava_destroy": {
+      "why": "lava is refused",
+      "refused": "item_lava_destroy: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:lava[level=0]"
+    },
+    "item_merge_weighted_plate": {
+      "why": "adjacent identical item entities do not yet merge into a single stack",
+      "cells": [
+        "7-16 | block | 1,1,1 | light_weighted_pressure_plate[power=1] | light_weighted_pressure_plate[power=2]",
+        "7-16 | block | 1,1,3 | light_weighted_pressure_plate[power=1] | light_weighted_pressure_plate[power=2]",
+        "7-16 | block | 2,1,1 | redstone_wire[power=1] | redstone_wire[power=2]",
+        "7-16 | block | 2,1,3 | redstone_wire[power=1] | redstone_wire[power=2]",
+        "7-16 | block | 3,1,1 | redstone_wire[power=0] | redstone_wire[power=1]",
+        "7-16 | block | 3,1,3 | redstone_wire[power=0] | redstone_wire[power=1]"
+      ]
+    },
+    "item_piston_push": {
+      "why": "piston horizontal displacement of dropped item entities differs from vanilla",
+      "checks": [
+        "tick 20: at 3,1,1: expected minecraft:oak_pressure_plate[powered=true], got minecraft:oak_pressure_plate[powered=false]",
+        "tick 20: at 5,1,1: expected minecraft:redstone_lamp[lit=true], got minecraft:redstone_lamp[lit=false]",
+        "tick 36: at 3,1,1: expected minecraft:oak_pressure_plate[powered=true], got minecraft:oak_pressure_plate[powered=false]"
+      ],
+      "cells": [
+        "11-11 | item | stone#0 | 2.635,1.000,1.500 1x minecraft:stone | 2.500,1.000,1.500 1x minecraft:stone",
+        "12-45 | block | 3,1,1 | oak_pressure_plate[powered=true] | oak_pressure_plate[powered=false]",
+        "12-45 | block | 4,1,1 | redstone_wire[power=15] | redstone_wire[power=0]",
+        "12-45 | block | 5,1,1 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "12-45 | item | stone#0 | 3.135,1.000,1.500 1x minecraft:stone | 2.500,1.000,1.500 1x minecraft:stone"
+      ]
+    },
+    "item_slime_bounce": {
+      "why": "slime block vertical bounce impulse on dropped item entities is not yet applied",
+      "cells": [
+        "11-11 | item | slime_ball#0 | 2.500,3.510,1.500 1x minecraft:slime_ball | 2.500,3.000,1.500 1x minecraft:slime_ball",
+        "12-12 | item | slime_ball#0 | 2.500,4.470,1.500 1x minecraft:slime_ball | 2.500,2.840,1.500 1x minecraft:slime_ball",
+        "13-13 | item | slime_ball#0 | 2.500,5.371,1.500 1x minecraft:slime_ball | 2.500,2.643,1.500 1x minecraft:slime_ball",
+        "14-14 | item | slime_ball#0 | 2.500,6.214,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "15-15 | item | slime_ball#0 | 2.500,7.000,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "16-16 | item | slime_ball#0 | 2.500,7.730,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "17-17 | item | slime_ball#0 | 2.500,8.405,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "18-18 | item | slime_ball#0 | 2.500,9.027,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "19-19 | item | slime_ball#0 | 2.500,9.597,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "20-20 | item | slime_ball#0 | 2.500,10.115,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "21-21 | item | slime_ball#0 | 2.500,10.583,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "22-22 | item | slime_ball#0 | 2.500,11.002,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "23-23 | item | slime_ball#0 | 2.500,11.372,1.500 1x minecraft:slime_ball | 2.500,2.500,1.500 1x minecraft:slime_ball",
+        "24-24 | item | slime_ball#0 | 2.500,11.695,1.500 1x minecraft:slime_ball | 2.500,2.340,1.500 1x minecraft:slime_ball",
+        "25-25 | item | slime_ball#0 | 2.500,11.971,1.500 1x minecraft:slime_ball | 2.500,2.143,1.500 1x minecraft:slime_ball",
+        "26-26 | item | slime_ball#0 | 2.500,12.202,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "27-27 | item | slime_ball#0 | 2.500,12.388,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "28-28 | item | slime_ball#0 | 2.500,12.530,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "29-29 | item | slime_ball#0 | 2.500,12.630,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "30-30 | item | slime_ball#0 | 2.500,12.688,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "31-31 | item | slime_ball#0 | 2.500,12.704,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "32-32 | item | slime_ball#0 | 2.500,12.680,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "33-33 | item | slime_ball#0 | 2.500,12.617,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "34-34 | item | slime_ball#0 | 2.500,12.515,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "35-35 | item | slime_ball#0 | 2.500,12.375,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "36-36 | item | slime_ball#0 | 2.500,12.197,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "37-37 | item | slime_ball#0 | 2.500,11.983,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "38-38 | item | slime_ball#0 | 2.500,11.734,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "39-39 | item | slime_ball#0 | 2.500,11.450,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "40-40 | item | slime_ball#0 | 2.500,11.131,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "41-41 | item | slime_ball#0 | 2.500,10.778,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "42-42 | item | slime_ball#0 | 2.500,10.393,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "43-43 | item | slime_ball#0 | 2.500,9.975,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "44-44 | item | slime_ball#0 | 2.500,9.526,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "45-45 | item | slime_ball#0 | 2.500,9.046,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "46-46 | item | slime_ball#0 | 2.500,8.535,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "47-47 | item | slime_ball#0 | 2.500,7.994,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "48-48 | item | slime_ball#0 | 2.500,7.425,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "49-49 | item | slime_ball#0 | 2.500,6.826,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "50-50 | item | slime_ball#0 | 2.500,6.200,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "51-51 | item | slime_ball#0 | 2.500,5.546,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "52-52 | item | slime_ball#0 | 2.500,4.866,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "53-53 | item | slime_ball#0 | 2.500,4.159,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "54-54 | item | slime_ball#0 | 2.500,3.426,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "55-58 | item | slime_ball#0 | 2.500,3.000,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "59-59 | item | slime_ball#0 | 2.500,3.445,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "60-60 | item | slime_ball#0 | 2.500,3.842,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "61-61 | item | slime_ball#0 | 2.500,4.190,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "62-62 | item | slime_ball#0 | 2.500,4.491,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "63-63 | item | slime_ball#0 | 2.500,4.747,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "64-64 | item | slime_ball#0 | 2.500,4.957,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball",
+        "65-65 | item | slime_ball#0 | 2.500,5.123,1.500 1x minecraft:slime_ball | 2.500,2.000,1.500 1x minecraft:slime_ball"
+      ]
+    },
     "lava_flow": {
       "why": "lava is refused",
       "refused": "lava_flow: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:lava[level=0]"
+    },
+    "mach_cobble_generator_pusher": {
+      "why": "lava is refused",
+      "refused": "mach_cobble_generator_pusher: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:lava[level=0]"
+    },
+    "mc_cart_activator_hopper_lock": {
+      "why": "hopper minecarts do not yet pull dropped item entities from the world",
+      "cells": [
+        "27-27 | cart | hopper_minecart#0 | 8.887,1.063,2.500 0:1xminecraft:gold_ingot | 8.887,1.063,2.500",
+        "27-80 | item | gold_ingot#0 | (gone) | 9.500,1.000,2.500 1x minecraft:gold_ingot",
+        "28-28 | cart | hopper_minecart#0 | 9.287,1.063,2.500 0:1xminecraft:gold_ingot | 9.287,1.063,2.500",
+        "29-29 | cart | hopper_minecart#0 | 9.687,1.063,2.500 0:1xminecraft:gold_ingot | 9.687,1.063,2.500",
+        "30-30 | cart | hopper_minecart#0 | 10.087,1.063,2.500 0:1xminecraft:gold_ingot | 10.087,1.063,2.500",
+        "31-31 | cart | hopper_minecart#0 | 10.487,1.063,2.500 0:1xminecraft:gold_ingot | 10.487,1.063,2.500",
+        "32-80 | cart | hopper_minecart#0 | 10.510,1.063,2.500 0:1xminecraft:gold_ingot | 10.510,1.063,2.500"
+      ]
+    },
+    "mc_cart_cactus_break": {
+      "why": "cactus is refused",
+      "refused": "mc_cart_cactus_break: every block must have behaviour, or this runs a partially-simulated world — 1 block state(s) encountered missing or unsupported behaviour: minecraft:cactus[age=0]"
+    },
+    "mc_cart_hopper_through_full_block": {
+      "why": "hopper minecarts do not yet pull dropped item entities through full blocks",
+      "cells": [
+        "23-23 | cart | hopper_minecart#0 | 4.887,1.063,1.500 0:2xminecraft:iron_ingot | 4.887,1.063,1.500",
+        "23-70 | item | iron_ingot#0 | (gone) | 5.500,3.000,1.500 2x minecraft:iron_ingot",
+        "24-24 | cart | hopper_minecart#0 | 5.287,1.063,1.500 0:2xminecraft:iron_ingot | 5.287,1.063,1.500",
+        "25-25 | cart | hopper_minecart#0 | 5.687,1.063,1.500 0:2xminecraft:iron_ingot | 5.687,1.063,1.500",
+        "26-26 | cart | hopper_minecart#0 | 6.087,1.063,1.500 0:2xminecraft:iron_ingot | 6.087,1.063,1.500",
+        "27-27 | cart | hopper_minecart#0 | 6.487,1.063,1.500 0:2xminecraft:iron_ingot | 6.487,1.063,1.500",
+        "28-28 | cart | hopper_minecart#0 | 6.887,1.063,1.500 0:2xminecraft:iron_ingot | 6.887,1.063,1.500",
+        "29-29 | cart | hopper_minecart#0 | 7.287,1.063,1.500 0:2xminecraft:iron_ingot | 7.287,1.063,1.500",
+        "30-70 | block | 7,1,2 | comparator[powered=true] | comparator[powered=false]",
+        "30-70 | block | 7,1,3 | redstone_wire[power=1] | redstone_wire[power=0]",
+        "30-70 | signal | 7,1,2 | 1 | 0",
+        "30-70 | cart | hopper_minecart#0 | 7.510,1.063,1.500 0:2xminecraft:iron_ingot | 7.510,1.063,1.500"
+      ]
+    },
+    "mc_cart_hopper_through_slab": {
+      "why": "hopper minecarts do not yet pull dropped item entities through slabs or soul sand",
+      "cells": [
+        "21-21 | cart | hopper_minecart#0 | 4.087,1.063,1.500 0:1xminecraft:emerald | 4.087,1.063,1.500",
+        "21-70 | item | emerald#0 | (gone) | 4.500,2.500,1.500 1x minecraft:emerald",
+        "22-22 | cart | hopper_minecart#0 | 4.487,1.063,1.500 0:1xminecraft:emerald | 4.487,1.063,1.500",
+        "23-23 | cart | hopper_minecart#0 | 4.887,1.063,1.500 0:1xminecraft:emerald | 4.887,1.063,1.500",
+        "24-24 | cart | hopper_minecart#0 | 5.287,1.063,1.500 0:1xminecraft:emerald | 5.287,1.063,1.500",
+        "25-25 | cart | hopper_minecart#0 | 5.687,1.063,1.500 0:1xminecraft:emerald | 5.687,1.063,1.500",
+        "26-26 | cart | hopper_minecart#0 | 6.087,1.063,1.500 0:1xminecraft:emerald | 6.087,1.063,1.500",
+        "27-27 | cart | hopper_minecart#0 | 6.487,1.063,1.500 0:1xminecraft:emerald | 6.487,1.063,1.500",
+        "28-28 | cart | hopper_minecart#0 | 6.887,1.063,1.500 0:1xminecraft:emerald 1:1xminecraft:diamond | 6.887,1.063,1.500",
+        "28-70 | item | diamond#0 | (gone) | 7.500,2.875,1.500 1x minecraft:diamond",
+        "29-29 | cart | hopper_minecart#0 | 7.287,1.063,1.500 0:1xminecraft:emerald 1:1xminecraft:diamond | 7.287,1.063,1.500",
+        "30-30 | cart | hopper_minecart#0 | 7.687,1.063,1.500 0:1xminecraft:emerald 1:1xminecraft:diamond | 7.687,1.063,1.500",
+        "31-31 | cart | hopper_minecart#0 | 8.087,1.063,1.500 0:1xminecraft:emerald 1:1xminecraft:diamond | 8.087,1.063,1.500",
+        "32-32 | cart | hopper_minecart#0 | 8.487,1.063,1.500 0:1xminecraft:emerald 1:1xminecraft:diamond | 8.487,1.063,1.500",
+        "33-70 | cart | hopper_minecart#0 | 8.510,1.063,1.500 0:1xminecraft:emerald 1:1xminecraft:diamond | 8.510,1.063,1.500"
+      ]
+    },
+    "mc_cart_offrail_soul_sand": {
+      "why": "off-rail minecart deceleration on soul_sand and honey_block differs from vanilla",
+      "cells": [
+        "17-17 | cart | minecart#1 | 5.650,1.000,3.500 | 5.791,1.000,3.500",
+        "18-18 | cart | minecart#0 | 4.779,0.980,1.500 | 4.701,0.980,1.500",
+        "18-18 | cart | minecart#1 | 5.779,0.980,3.500 | 5.991,0.980,3.500",
+        "19-19 | cart | minecart#0 | 4.828,0.921,1.500 | 4.721,0.921,1.500",
+        "19-19 | cart | minecart#1 | 5.828,0.938,3.500 | 6.181,0.921,3.500",
+        "20-20 | cart | minecart#0 | 4.846,0.875,1.500 | 4.728,0.875,1.500",
+        "20-20 | cart | minecart#1 | 5.838,0.938,3.500 | 6.362,0.825,3.500",
+        "21-21 | cart | minecart#0 | 4.850,0.875,1.500 | 4.730,0.875,1.500",
+        "21-21 | cart | minecart#1 | 5.839,0.938,3.500 | 6.533,0.694,3.500",
+        "22-60 | cart | minecart#0 | 4.851,0.875,1.500 | 4.730,0.875,1.500",
+        "22-22 | cart | minecart#1 | 5.840,0.938,3.500 | 6.696,0.529,3.500",
+        "23-23 | cart | minecart#1 | 5.840,0.938,3.500 | 6.851,0.333,3.500",
+        "24-24 | cart | minecart#1 | 5.840,0.938,3.500 | 6.998,0.106,3.500",
+        "25-25 | cart | minecart#1 | 5.840,0.938,3.500 | 7.138,-0.149,3.500",
+        "26-26 | cart | minecart#1 | 5.840,0.938,3.500 | 7.270,-0.432,3.500",
+        "27-27 | cart | minecart#1 | 5.840,0.938,3.500 | 7.396,-0.740,3.500",
+        "28-28 | cart | minecart#1 | 5.840,0.938,3.500 | 7.516,-1.073,3.500",
+        "29-29 | cart | minecart#1 | 5.840,0.938,3.500 | 7.630,-1.430,3.500",
+        "30-30 | cart | minecart#1 | 5.840,0.938,3.500 | 7.738,-1.808,3.500",
+        "31-31 | cart | minecart#1 | 5.840,0.938,3.500 | 7.841,-2.208,3.500",
+        "32-32 | cart | minecart#1 | 5.840,0.938,3.500 | 7.938,-2.627,3.500",
+        "33-33 | cart | minecart#1 | 5.840,0.938,3.500 | 8.031,-3.066,3.500",
+        "34-34 | cart | minecart#1 | 5.840,0.938,3.500 | 8.119,-3.523,3.500",
+        "35-35 | cart | minecart#1 | 5.840,0.938,3.500 | 8.203,-3.997,3.500",
+        "36-36 | cart | minecart#1 | 5.840,0.938,3.500 | 8.282,-4.487,3.500",
+        "37-37 | cart | minecart#1 | 5.840,0.938,3.500 | 8.357,-4.992,3.500",
+        "38-38 | cart | minecart#1 | 5.840,0.938,3.500 | 8.429,-5.513,3.500",
+        "39-39 | cart | minecart#1 | 5.840,0.938,3.500 | 8.497,-6.047,3.500",
+        "40-40 | cart | minecart#1 | 5.840,0.938,3.500 | 8.562,-6.595,3.500",
+        "41-41 | cart | minecart#1 | 5.840,0.938,3.500 | 8.623,-7.155,3.500",
+        "42-42 | cart | minecart#1 | 5.840,0.938,3.500 | 8.682,-7.727,3.500",
+        "43-43 | cart | minecart#1 | 5.840,0.938,3.500 | 8.737,-8.311,3.500",
+        "44-44 | cart | minecart#1 | 5.840,0.938,3.500 | 8.790,-8.905,3.500",
+        "45-45 | cart | minecart#1 | 5.840,0.938,3.500 | 8.840,-9.510,3.500",
+        "46-46 | cart | minecart#1 | 5.840,0.938,3.500 | 8.888,-10.125,3.500",
+        "47-47 | cart | minecart#1 | 5.840,0.938,3.500 | 8.933,-10.748,3.500",
+        "48-48 | cart | minecart#1 | 5.840,0.938,3.500 | 8.976,-11.381,3.500",
+        "49-49 | cart | minecart#1 | 5.840,0.938,3.500 | 9.017,-12.022,3.500",
+        "50-50 | cart | minecart#1 | 5.840,0.938,3.500 | 9.055,-12.671,3.500",
+        "51-51 | cart | minecart#1 | 5.840,0.938,3.500 | 9.092,-13.327,3.500",
+        "52-52 | cart | minecart#1 | 5.840,0.938,3.500 | 9.127,-13.991,3.500",
+        "53-53 | cart | minecart#1 | 5.840,0.938,3.500 | 9.160,-14.661,3.500",
+        "54-54 | cart | minecart#1 | 5.840,0.938,3.500 | 9.192,-15.338,3.500",
+        "55-55 | cart | minecart#1 | 5.840,0.938,3.500 | 9.222,-16.021,3.500",
+        "56-56 | cart | minecart#1 | 5.840,0.938,3.500 | 9.250,-16.710,3.500",
+        "57-57 | cart | minecart#1 | 5.840,0.938,3.500 | 9.277,-17.405,3.500",
+        "58-58 | cart | minecart#1 | 5.840,0.938,3.500 | 9.303,-18.105,3.500",
+        "59-59 | cart | minecart#1 | 5.840,0.938,3.500 | 9.327,-18.809,3.500",
+        "60-60 | cart | minecart#1 | 5.840,0.938,3.500 | 9.351,-19.519,3.500"
+      ]
+    },
+    "mc_cart_offrail_water_drag": {
+      "why": "off-rail minecart drag and buoyancy in water differ from vanilla",
+      "cells": [
+        "21-21 | cart | minecart#0 | 5.533,1.729,2.500 | 5.533,1.694,2.500",
+        "22-22 | cart | minecart#0 | 5.696,1.632,2.500 | 5.696,1.529,2.500",
+        "23-23 | cart | minecart#0 | 5.851,1.536,2.500 | 5.851,1.333,2.500",
+        "24-24 | cart | minecart#0 | 5.998,1.439,2.500 | 5.998,1.106,2.500",
+        "25-25 | cart | minecart#0 | 6.138,1.342,2.500 | 6.138,1.000,2.500",
+        "26-26 | cart | minecart#0 | 6.270,1.245,2.500 | 6.208,1.000,2.500",
+        "27-27 | cart | minecart#0 | 6.396,1.148,2.500 | 6.242,1.000,2.500",
+        "28-28 | cart | minecart#0 | 6.516,1.050,2.500 | 6.260,1.000,2.500",
+        "29-29 | cart | minecart#0 | 6.630,1.000,2.500 | 6.269,1.000,2.500",
+        "30-30 | cart | minecart#0 | 6.687,1.000,2.500 | 6.273,1.000,2.500",
+        "31-31 | cart | minecart#0 | 6.715,1.000,2.500 | 6.275,1.000,2.500",
+        "32-32 | cart | minecart#0 | 6.730,1.000,2.500 | 6.276,1.000,2.500",
+        "33-33 | cart | minecart#0 | 6.737,1.000,2.500 | 6.277,1.000,2.500",
+        "34-34 | cart | minecart#0 | 6.740,1.000,2.500 | 6.277,1.000,2.500",
+        "35-35 | cart | minecart#0 | 6.742,1.000,2.500 | 6.277,1.000,2.500",
+        "36-80 | cart | minecart#0 | 6.743,1.000,2.500 | 6.277,1.000,2.500"
+      ]
+    },
+    "mob_chicken_egg_hopper": {
+      "why": "NoAI confined chicken egg-lay timer does not tick down in mc-tick",
+      "checks": [
+        "tick 79: expected items {\"minecraft:egg\": 1}, got {}"
+      ],
+      "cells": [
+        "0-80 | slot | 2,1,2#0 | 1x minecraft:egg | (empty)"
+      ]
+    },
+    "wind_charge_bell_ring": {
+      "why": "wind_charge block activation on bells and adjacent floor buttons differs from vanilla",
+      "checks": [
+        "tick 12: at 4,1,2: expected minecraft:oak_button[powered=true], got minecraft:oak_button[face=floor,facing=north,powered=false]"
+      ],
+      "cells": [
+        "6-35 | block | 4,1,2 | oak_button[powered=true] | oak_button[powered=false]",
+        "6-35 | block | 4,1,3 | redstone_wire[power=15] | redstone_wire[power=0]",
+        "6-39 | block | 4,1,4 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "6-35 | block | 5,1,2 | bell[powered=true] | bell[powered=false]",
+        "6-6 | projectile | wind_charge#0 | (gone) | 5.500,1.500,2.500",
+        "8-9 | block | 6,1,2 | observer[powered=true] | observer[powered=false]",
+        "8-13 | block | 7,1,2 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "38-39 | block | 6,1,2 | observer[powered=true] | observer[powered=false]",
+        "38-43 | block | 7,1,2 | redstone_lamp[lit=true] | redstone_lamp[lit=false]"
+      ]
+    },
+    "wind_charge_burst_radius": {
+      "why": "player wind_charge burst radius differs on adjacent diagonal levers",
+      "cells": [
+        "7-25 | block | 5,1,4 | lever[powered=true] | lever[powered=false]",
+        "7-25 | block | 5,3,2 | lever[powered=true] | lever[powered=false]",
+        "7-25 | block | 5,3,6 | lever[powered=true] | lever[powered=false]",
+        "7-25 | block | 5,5,4 | lever[powered=true] | lever[powered=false]"
+      ]
+    },
+    "wind_charge_stone_button": {
+      "why": "wind_charge stone_button press duration is off by 1 game tick",
+      "cells": [
+        "26-26 | block | 5,2,2 | stone_button[powered=true] | stone_button[powered=false]",
+        "30-30 | block | 7,2,2 | redstone_lamp[lit=true] | redstone_lamp[lit=false]"
+      ]
+    },
+    "wind_charge_wood_button": {
+      "why": "wind_charge oak_button press duration is off by 1 game tick",
+      "cells": [
+        "36-36 | block | 5,2,2 | oak_button[powered=true] | oak_button[powered=false]",
+        "40-40 | block | 7,2,2 | redstone_lamp[lit=true] | redstone_lamp[lit=false]"
+      ]
     }
   },
   "declined": {
     "compiled": [
+      "arrow_cobweb_slow",
+      "arrow_gravity_arc",
+      "arrow_piston_retract_drop",
+      "arrow_tripwire_trigger",
+      "arrow_water_drag",
+      "arrow_wooden_button_hold",
+      "arrow_wooden_pressure_plate",
+      "boat_pressure_plate",
+      "boat_water_buoyancy",
       "bookshelf_last_slot",
+      "breeze_deflect_arrow_aim",
+      "breeze_deflect_arrow_no_owner",
+      "breeze_deflect_wind_charge",
       "bulb_short_pulses",
       "cart_brake",
       "cart_climb",
@@ -32,6 +660,7 @@
       "crafter_compact",
       "crafter_disabled_slots",
       "crafter_planks",
+      "dispenser_shoots_wind_charge",
       "dispenser_water",
       "dropper_barrel",
       "dropper_qc",
@@ -50,6 +679,23 @@
       "dust_strong_power",
       "dust_weak_power",
       "etho_hopper_clock",
+      "fall_anvil_lands_and_breaks",
+      "fall_concrete_powder_midair_water",
+      "fall_red_sand_on_scaffolding",
+      "fall_sand_onto_slab_vs_torch",
+      "fall_sand_piston_timing",
+      "fall_sand_slime_bounce",
+      "fluid_bubble_soul_vs_magma",
+      "fluid_lava_cobblestone_gen",
+      "fluid_lava_obsidian_gen",
+      "fluid_lava_stone_gen",
+      "fluid_piston_blocks_water",
+      "fluid_water_downhill_reset",
+      "fluid_water_infinite_2x2",
+      "fluid_water_infinite_line",
+      "fluid_water_shortest_path",
+      "fluid_waterlog_stairs",
+      "fluid_waterlog_trapdoor",
       "flyer_honey",
       "flyer_long",
       "flyer_slime",
@@ -63,9 +709,51 @@
       "hopper_pickup",
       "hopper_tie",
       "hopper_timer",
+      "item_blue_ice_slide",
+      "item_bubble_column_up",
+      "item_cactus_destroy",
+      "item_cobweb_slow_fall",
+      "item_honey_align",
+      "item_hopper_through_carpet",
+      "item_hopper_through_slab",
+      "item_hopper_through_soul_sand",
+      "item_lava_destroy",
+      "item_merge_weighted_plate",
+      "item_piston_push",
+      "item_slime_bounce",
+      "item_water_stream_flow",
+      "item_weighted_plate_heavy",
+      "item_weighted_plate_light",
       "jukebox_discs",
       "lamp_off_delay",
       "lava_flow",
+      "mach_cobble_generator_pusher",
+      "mach_hopper_minecart_unloader",
+      "mach_impulsesv_item_sorter",
+      "mach_jeb_door_2x2",
+      "mach_shulker_unloader_comparator",
+      "mach_two_way_flyer_return",
+      "mc_cart_activator_hopper_lock",
+      "mc_cart_cactus_break",
+      "mc_cart_curve_turns",
+      "mc_cart_detector_comparator_levels",
+      "mc_cart_dispenser_slope_launch",
+      "mc_cart_furnace_push",
+      "mc_cart_head_on_collision",
+      "mc_cart_hopper_through_full_block",
+      "mc_cart_hopper_through_slab",
+      "mc_cart_offrail_air_jump",
+      "mc_cart_offrail_ice_slide",
+      "mc_cart_offrail_soul_sand",
+      "mc_cart_offrail_water_drag",
+      "mc_cart_s_curve",
+      "mc_cart_slope_crest_stall",
+      "mc_cart_slope_descend",
+      "mc_cart_sticky_piston_pull_rail",
+      "mc_cart_t_junction_switch",
+      "mc_cart_three_car_chain",
+      "mc_cart_unpowered_brake_slope",
+      "mob_chicken_egg_hopper",
       "note_block",
       "observer_clock",
       "observer_diode",
@@ -119,6 +807,8 @@
       "sculk_wool",
       "slime_carries_power",
       "slime_overload",
+      "stand_plate_piston_push",
+      "stand_trapdoor_drop",
       "target_block",
       "torch_burnout",
       "torch_inverter",
@@ -128,10 +818,29 @@
       "tripwire_item",
       "water_breaks_dust",
       "water_drain",
-      "water_flow"
+      "water_flow",
+      "wind_charge_copper_bulb",
+      "wind_charge_lever_toggle",
+      "wind_charge_stone_button",
+      "wind_charge_trapdoor_door_gate",
+      "wind_charge_wood_button"
     ],
     "jit": [
+      "arrow_cobweb_slow",
+      "arrow_gravity_arc",
+      "arrow_piston_retract_drop",
+      "arrow_target_center_vs_edge",
+      "arrow_tripwire_trigger",
+      "arrow_water_drag",
+      "arrow_wooden_button_hold",
+      "arrow_wooden_pressure_plate",
+      "boat_pressure_plate",
+      "boat_water_buoyancy",
       "bookshelf_last_slot",
+      "breeze_deflect_arrow_aim",
+      "breeze_deflect_arrow_no_owner",
+      "breeze_deflect_wind_charge",
+      "breeze_wind_charge_wide_radius",
       "bulb_short_pulses",
       "cart_brake",
       "cart_climb",
@@ -155,6 +864,7 @@
       "crafter_compact",
       "crafter_disabled_slots",
       "crafter_planks",
+      "dispenser_shoots_wind_charge",
       "dispenser_water",
       "dropper_barrel",
       "dropper_qc",
@@ -170,6 +880,24 @@
       "dust_redirect",
       "dust_step_cut",
       "etho_hopper_clock",
+      "fall_anvil_lands_and_breaks",
+      "fall_concrete_powder_midair_water",
+      "fall_red_sand_on_scaffolding",
+      "fall_sand_onto_slab_vs_torch",
+      "fall_sand_piston_timing",
+      "fall_sand_slime_bounce",
+      "fluid_bubble_soul_vs_magma",
+      "fluid_lava_cobblestone_gen",
+      "fluid_lava_obsidian_gen",
+      "fluid_lava_stone_gen",
+      "fluid_piston_blocks_water",
+      "fluid_water_downhill_reset",
+      "fluid_water_infinite_2x2",
+      "fluid_water_infinite_line",
+      "fluid_water_shortest_path",
+      "fluid_water_spares_lever_button",
+      "fluid_waterlog_stairs",
+      "fluid_waterlog_trapdoor",
       "flyer_honey",
       "flyer_long",
       "flyer_slime",
@@ -183,9 +911,55 @@
       "hopper_pickup",
       "hopper_tie",
       "hopper_timer",
+      "item_blue_ice_slide",
+      "item_bubble_column_up",
+      "item_cactus_destroy",
+      "item_cobweb_slow_fall",
+      "item_honey_align",
+      "item_hopper_through_carpet",
+      "item_hopper_through_slab",
+      "item_hopper_through_soul_sand",
+      "item_lava_destroy",
+      "item_merge_weighted_plate",
+      "item_piston_push",
+      "item_slime_bounce",
+      "item_water_stream_flow",
+      "item_weighted_plate_heavy",
+      "item_weighted_plate_light",
       "jukebox_discs",
       "lava_flow",
       "lectern_pages",
+      "mach_auto_crafter_iron_block",
+      "mach_cobble_generator_pusher",
+      "mach_dropper_hopper_tff",
+      "mach_dual_edge_detector",
+      "mach_hopper_minecart_unloader",
+      "mach_impulsesv_item_sorter",
+      "mach_jeb_door_2x2",
+      "mach_shulker_unloader_comparator",
+      "mach_two_way_flyer_return",
+      "mach_vertical_double_extender",
+      "mc_cart_activator_hopper_lock",
+      "mc_cart_cactus_break",
+      "mc_cart_curve_turns",
+      "mc_cart_detector_comparator_levels",
+      "mc_cart_dispenser_slope_launch",
+      "mc_cart_furnace_push",
+      "mc_cart_head_on_collision",
+      "mc_cart_hopper_through_full_block",
+      "mc_cart_hopper_through_slab",
+      "mc_cart_offrail_air_jump",
+      "mc_cart_offrail_ice_slide",
+      "mc_cart_offrail_soul_sand",
+      "mc_cart_offrail_water_drag",
+      "mc_cart_s_curve",
+      "mc_cart_slope_crest_stall",
+      "mc_cart_slope_descend",
+      "mc_cart_sticky_piston_pull_rail",
+      "mc_cart_t_junction_switch",
+      "mc_cart_three_car_chain",
+      "mc_cart_unpowered_brake_slope",
+      "mob_chicken_egg_hopper",
       "note_block",
       "observer_clock",
       "observer_fence",
@@ -238,13 +1012,22 @@
       "sculk_wool",
       "slime_carries_power",
       "slime_overload",
+      "stand_plate_piston_push",
+      "stand_trapdoor_drop",
       "target_block",
       "torch_tie",
       "tripwire_item",
       "water_breaks_dust",
       "water_drain",
       "water_flow",
-      "water_flush"
+      "water_flush",
+      "wind_charge_bell_ring",
+      "wind_charge_burst_radius",
+      "wind_charge_copper_bulb",
+      "wind_charge_lever_toggle",
+      "wind_charge_stone_button",
+      "wind_charge_trapdoor_door_gate",
+      "wind_charge_wood_button"
     ]
   }
 }
