@@ -1,8 +1,8 @@
 # Local services for exercising the networked Store backends' contract suites.
 #
-#   docker compose -f docker-compose.store-test.yml up -d
+#   docker compose -f deploy/docker/docker-compose.store-test.yml up -d
 #   cargo test --features store-s3,store-redis,store-pg store::
-#   docker compose -f docker-compose.store-test.yml down
+#   docker compose -f deploy/docker/docker-compose.store-test.yml down
 #
 # Each backend's test skips itself if its service isn't reachable (health-gated),
 # so these are only needed to actually run the networked suites.

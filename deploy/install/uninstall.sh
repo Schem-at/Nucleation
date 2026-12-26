@@ -101,11 +101,11 @@ rm -f "$WORK_DIR/daemon.json"
 
 # 3. Remove binaries and Studio UI bundle
 if [ -d "$WORK_DIR/bin" ]; then
-  rm -rf "$WORK_DIR/bin"
+  rm -rf "${WORK_DIR:?}/bin"
   ok "Removed binaries ($WORK_DIR/bin)"
 fi
 if [ -d "$WORK_DIR/ui" ]; then
-  rm -rf "$WORK_DIR/ui"
+  rm -rf "${WORK_DIR:?}/ui"
   ok "Removed Studio UI ($WORK_DIR/ui)"
 fi
 

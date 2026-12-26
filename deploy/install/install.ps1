@@ -8,9 +8,9 @@
   saves defaults in config.json, and optionally registers a logon background task.
 
 .EXAMPLE
-  .\scripts\install.ps1
-  .\scripts\install.ps1 -WorkDir "D:\nucleation" -Start
-  irm https://raw.githubusercontent.com/Schem-at/Nucleation/master/scripts/install.ps1 | iex
+  .\deploy\install\install.ps1
+  .\deploy\install\install.ps1 -WorkDir "D:\nucleation" -Start
+  irm https://raw.githubusercontent.com/Schem-at/Nucleation/master/deploy/install/install.ps1 | iex
 #>
 
 [CmdletBinding()]
@@ -47,13 +47,13 @@ $ArchTag = switch ($env:PROCESSOR_ARCHITECTURE) {
 # Auto-detect local repo checkout
 if (-not $SourceDir) {
     if ($PSScriptRoot) {
-        $cand = Split-Path -Parent $PSScriptRoot
-        if ((Test-Path (Join-Path $cand "Cargo.toml")) -and (Test-Path (Join-Path $cand "crates\nucleation-mcp"))) {
+        $cand = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+        if ((Test-Path (Join-Path $cand "Cargo.toml")) -and (Test-Path (Join-Path $cand "services\mcp"))) {
             $SourceDir = $cand
             $FromSource = $true
         }
     }
-    if (-not $SourceDir -and (Test-Path (Join-Path $PWD "Cargo.toml")) -and (Test-Path (Join-Path $PWD "crates\nucleation-mcp"))) {
+    if (-not $SourceDir -and (Test-Path (Join-Path $PWD "Cargo.toml")) -and (Test-Path (Join-Path $PWD "services\mcp"))) {
         $SourceDir = $PWD.Path
         $FromSource = $true
     }
@@ -172,7 +172,7 @@ function Build-FromSource {
         }
 
         if (-not $NoUi) {
-            $uiSrc = Join-Path $SourceDir "crates\nucleation-mcp\ui"
+            $uiSrc = Join-Path $SourceDir "services\mcp\ui"
             $uiDist = Join-Path $uiSrc "dist"
             if ((-not (Test-Path (Join-Path $uiDist "index.html"))) -and (Test-Path (Join-Path $uiSrc "package.json"))) {
                 if (Get-Command npm -ErrorAction SilentlyContinue) {
@@ -193,11 +193,11 @@ function Build-FromSource {
             }
         }
 
-        $srcInstall = Join-Path $SourceDir "scripts\install.ps1"
+        $srcInstall = Join-Path $SourceDir "deploy\install\install.ps1"
         if (Test-Path $srcInstall) {
             Copy-Item -Force $srcInstall (Join-Path $WorkDir "install.ps1")
         }
-        $srcUninstall = Join-Path $SourceDir "scripts\uninstall.ps1"
+        $srcUninstall = Join-Path $SourceDir "deploy\install\uninstall.ps1"
         if (Test-Path $srcUninstall) {
             Copy-Item -Force $srcUninstall (Join-Path $WorkDir "uninstall.ps1")
         }
@@ -233,14 +233,14 @@ try {
     $installedInstall = Join-Path $WorkDir "install.ps1"
     if (-not (Test-Path $installedInstall)) {
         try {
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$RepoSlug/master/scripts/install.ps1" `
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$RepoSlug/master/deploy/install/install.ps1" `
                 -OutFile $installedInstall -UseBasicParsing
         } catch {}
     }
     $installedUninstall = Join-Path $WorkDir "uninstall.ps1"
     if (-not (Test-Path $installedUninstall)) {
         try {
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$RepoSlug/master/scripts/uninstall.ps1" `
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$RepoSlug/master/deploy/install/uninstall.ps1" `
                 -OutFile $installedUninstall -UseBasicParsing
         } catch {}
     }

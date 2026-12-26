@@ -21,7 +21,7 @@
 # or breaks the verified chain is not a gain, so all three are reported together
 # and the diff mode flags a regression in any of them.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 # Must match tools/dev.sh's $CANON, or the report runs against a different
 # feature set than the dev loop and the two disagree about what is broken.

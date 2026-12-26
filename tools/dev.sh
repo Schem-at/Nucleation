@@ -19,8 +19,7 @@
 #
 # THE ONE RULE: iterate on $CANON. Other feature sets are checked by `full`.
 set -uo pipefail
-cd "$(dirname "$0")/.."
-ROOT="$PWD"
+cd "$(dirname "$0")/.." || exit 1
 
 # The canonical loop feature set. bridge-full already implies meshing,
 # simulation, rendering, scripting-*, voxelize, world-segment and mc-tick;
