@@ -5,164 +5,140 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 /**
- * Generates the 5 morphing 16x16 pixel-art handheld Omni-Wand textures,
- * item models, and MC 1.21.4+-26.3 item definition JSON entries for the
- * server-pushed resource pack.
+ * Generates 5 sober, minimalist brushed-titanium 16x16 pixel-art Omni-Wand textures,
+ * refined handheld item models, and MC 1.21.4+-26.3 item definition JSON entries for
+ * the server-pushed resource pack.
+ *
+ * <p>All 5 modes share one cohesive precision drafting-stylus silhouette in matte gunmetal
+ * and satin silver; only the fine collar LED and precision instrument tip morph per mode.
  */
 public final class WandItemAssets {
     private static final int SIZE = 16;
 
+    // 1. Bus: slim titanium stylus with fine precision dual-trace tip & subtle cyan LED collar
     private static final String[] WAND_BUS_ART = {
             "................",
-            ".........w...w..",
-            "........w...b...",
-            ".......b...b....",
-            "......b...b...w.",
-            "......db.b...b..",
-            ".......wbw..b...",
-            "......Ccsbbdb...",
-            ".....sk.Ccsb....",
-            "....sk...cd.....",
-            "...sk...........",
-            "..sk............",
-            "..cC............",
-            "..ck............",
+            "...........wb...",
+            "..........ba.w..",
+            "..........laab..",
+            ".........slla...",
+            "........sbm.....",
+            ".......sado.....",
+            "......slmo......",
+            ".....sdmo.......",
+            "....sdmo........",
+            "...sdmo.........",
+            "..sdmo..........",
+            "..dmo...........",
+            "..oo............",
             "................",
             "................"
     };
 
+    // 2. Waypoints (Path): same titanium stylus with a clean, restrained violet diamond nib
     private static final String[] WAND_PATH_ART = {
             "................",
-            "...........v....",
-            "..........vmv...",
-            ".........vmwmv..",
-            "........vmw.wmv.",
-            ".........v.w.v..",
-            "........Ccmwv...",
-            ".......kCcvv....",
-            "......pksC......",
-            ".....pks........",
-            "....pks.........",
-            "...pks..........",
-            "..pks...........",
-            "..kp............",
-            "................",
+            "............w...",
+            "...........wb...",
+            "..........wba...",
+            "..........baa...",
+            ".........sbm....",
+            "........sado....",
+            ".......slmo.....",
+            "......sdmo......",
+            ".....sdmo.......",
+            "....sdmo........",
+            "...sdmo.........",
+            "..sdmo..........",
+            "..dmo...........",
+            "..oo............",
             "................"
     };
 
+    // 3. Probe: same titanium stylus tapering to a razor-fine silver needle + emerald LED dot
     private static final String[] WAND_PROBE_ART = {
             "................",
             "..............w.",
-            ".............g..",
-            "............g...",
-            "...........g....",
-            "..........C.....",
-            "........csgC....",
-            ".......cgecs....",
-            "......kcsck.....",
-            ".....kckc.......",
-            "....ksk.........",
-            "...ksk..........",
-            "..Csk...........",
-            "..Cc............",
-            "................",
+            ".............l..",
+            "............l...",
+            "...........s....",
+            "..........ls....",
+            "........sbmo....",
+            ".......sado.....",
+            "......slmo......",
+            ".....sdmo.......",
+            "....sdmo........",
+            "...sdmo.........",
+            "..sdmo..........",
+            "..dmo...........",
+            "..oo............",
             "................"
     };
 
+    // 4. Stack: same titanium stylus with a subtle minimalist brass/amber caliper bracket
     private static final String[] WAND_STACK_ART = {
             "................",
-            "........gg......",
-            ".......gawg.....",
-            "......ga..g.....",
-            "......g...wa.g..",
-            ".......g....ga..",
-            ".......Cc...aag.",
-            "......Ccs..g.g..",
-            ".....skCc...ag..",
-            "....sk...gaag...",
-            "...sk.....gg....",
-            "..sk............",
-            ".sk.............",
-            ".ks.............",
-            "................",
+            "..........wb....",
+            ".........ba.b...",
+            ".........a..ba..",
+            "..........l..a..",
+            ".........sbm....",
+            "........sado....",
+            ".......slmo.....",
+            "......sdmo......",
+            ".....sdmo.......",
+            "....sdmo........",
+            "...sdmo.........",
+            "..sdmo..........",
+            "..dmo...........",
+            "..oo............",
             "................"
     };
 
+    // 5. Inspect: same titanium stylus with a thin satin-silver monocle lens (translucent glass)
     private static final String[] WAND_INSPECT_ART = {
             "................",
-            ".........ssss...",
-            "........lwwbbs..",
-            ".......lwgddbbs.",
-            ".......lgddddbs.",
-            ".......lsdddcbs.",
-            ".......ksdbbbk..",
-            "......kskssss...",
-            ".....lsk..kk....",
-            "....lsk.........",
-            "...lsk..........",
-            "..lsk...........",
-            ".lsk............",
-            ".lk.............",
+            "..........lll...",
+            ".........lwgbl..",
+            ".........lgggs..",
+            ".........lsgas..",
+            "........sbmos...",
+            ".......sado.....",
+            "......slmo......",
+            ".....sdmo.......",
+            "....sdmo........",
+            "...sdmo.........",
+            "..sdmo..........",
+            "..dmo...........",
+            "..oo............",
             "................",
             "................"
     };
 
-    private static final Map<Character, Integer> BUS_PALETTE = Map.of(
-            'O', 0xFF0A101D,
-            'k', 0xFF1E293B,
-            's', 0xFF475569,
-            'c', 0xFFB45309,
-            'C', 0xFFF59E0B,
-            'd', 0xFF0284C7,
-            'b', 0xFF26EBFF,
-            'w', 0xFFE0FCFF
-    );
+    private static Map<Character, Integer> stylusPalette(int accentDeep, int accentBright, int glassTint) {
+        return Map.of(
+                'o', 0xFF10151F, // refined deep slate underside shadow
+                'd', 0xFF1E2634, // matte gunmetal grip
+                'm', 0xFF334155, // brushed titanium body
+                's', 0xFF64748B, // satin steel bevel
+                'l', 0xFFCBD5E1, // crisp silver edge
+                'w', 0xFFF1F5F9, // tiny specular glint
+                'a', accentDeep,
+                'b', accentBright,
+                'g', glassTint
+        );
+    }
 
-    private static final Map<Character, Integer> PATH_PALETTE = Map.of(
-            'O', 0xFF0D0818,
-            'k', 0xFF1E1430,
-            'p', 0xFF4C286D,
-            's', 0xFF6B3FA0,
-            'c', 0xFFB45309,
-            'C', 0xFFF59E0B,
-            'v', 0xFF9333EA,
-            'm', 0xFFE066FF,
-            'w', 0xFFFCE7FF
-    );
-
-    private static final Map<Character, Integer> PROBE_PALETTE = Map.of(
-            'O', 0xFF091412,
-            'k', 0xFF1F2937,
-            's', 0xFF64748B,
-            'c', 0xFFB45309,
-            'C', 0xFFFBBF24,
-            'e', 0xFF10B981,
-            'g', 0xFF38F28C,
-            'w', 0xFFDCFFE9
-    );
-
-    private static final Map<Character, Integer> STACK_PALETTE = Map.of(
-            'O', 0xFF141008,
-            'k', 0xFF1E293B,
-            's', 0xFF475569,
-            'c', 0xFF92400E,
-            'C', 0xFFD97706,
-            'g', 0xFFF59E0B,
-            'a', 0xFFFBBF24,
-            'w', 0xFFFFF3C4
-    );
-
-    private static final Map<Character, Integer> INSPECT_PALETTE = Map.of(
-            'O', 0xFF0B1320,
-            'k', 0xFF334155,
-            's', 0xFF94A3B8,
-            'l', 0xFFE2E8F0,
-            'c', 0xFF0E7490,
-            'd', 0xFF0C4A6E,
-            'b', 0xFF38BDF8,
-            'g', 0xFFBAE6FD,
-            'w', 0xFFF0F9FF
-    );
+    private static final Map<Character, Integer> BUS_PALETTE =
+            stylusPalette(0xFF0284C7, 0xFF38BDF8, 0x8838BDF8);
+    private static final Map<Character, Integer> PATH_PALETTE =
+            stylusPalette(0xFF9333EA, 0xFFC084FC, 0x88C084FC);
+    private static final Map<Character, Integer> PROBE_PALETTE =
+            stylusPalette(0xFF059669, 0xFF34D399, 0x8834D399);
+    private static final Map<Character, Integer> STACK_PALETTE =
+            stylusPalette(0xFFD97706, 0xFFFBBF24, 0x88FBBF24);
+    private static final Map<Character, Integer> INSPECT_PALETTE =
+            stylusPalette(0xFF64748B, 0xFFE2E8F0, 0x6694A3B8);
 
     private record WandSpec(String modelId, String[] art, Map<Character, Integer> palette) {}
 
@@ -185,7 +161,7 @@ public final class WandItemAssets {
             String id = spec.modelId();
             files.put(
                     "assets/nucleation/textures/item/" + id + ".png",
-                    renderOutlinedSprite(spec.art(), spec.palette())
+                    renderCleanSprite(spec.art(), spec.palette())
             );
             files.put(
                     "assets/nucleation/models/item/" + id + ".json",
@@ -204,6 +180,18 @@ public final class WandItemAssets {
                   "parent": "minecraft:item/handheld",
                   "textures": {
                     "layer0": "nucleation:item/%s"
+                  },
+                  "display": {
+                    "firstperson_righthand": {
+                      "rotation": [ 0, -90, 22 ],
+                      "translation": [ 1.1, 2.4, 0.8 ],
+                      "scale": [ 0.56, 0.56, 0.56 ]
+                    },
+                    "firstperson_lefthand": {
+                      "rotation": [ 0, 90, -22 ],
+                      "translation": [ 1.1, 2.4, 0.8 ],
+                      "scale": [ 0.56, 0.56, 0.56 ]
+                    }
                   }
                 }
                 """.formatted(modelId);
@@ -220,43 +208,18 @@ public final class WandItemAssets {
                 """.formatted(modelId);
     }
 
-    private static byte[] renderOutlinedSprite(String[] art, Map<Character, Integer> palette) throws IOException {
+    private static byte[] renderCleanSprite(String[] art, Map<Character, Integer> palette) throws IOException {
         if (art.length != SIZE) {
             throw new IllegalStateException("Expected 16 rows in wand sprite, got " + art.length);
         }
-        char[][] grid = new char[SIZE][SIZE];
+        byte[] rgba = new byte[SIZE * SIZE * 4];
         for (int y = 0; y < SIZE; y++) {
             String row = art[y];
             if (row.length() != SIZE) {
                 throw new IllegalStateException("Expected 16 chars in wand sprite row " + y + ", got " + row.length());
             }
             for (int x = 0; x < SIZE; x++) {
-                grid[y][x] = row.charAt(x);
-            }
-        }
-
-        // Apply crisp 1px 4-neighbor dark pixel-art outline around silhouette
-        char[][] out = new char[SIZE][SIZE];
-        for (int y = 0; y < SIZE; y++) {
-            for (int x = 0; x < SIZE; x++) {
-                char c = grid[y][x];
-                if (c != '.') {
-                    out[y][x] = c;
-                } else if (isOpaque(grid, x - 1, y)
-                        || isOpaque(grid, x + 1, y)
-                        || isOpaque(grid, x, y - 1)
-                        || isOpaque(grid, x, y + 1)) {
-                    out[y][x] = 'O';
-                } else {
-                    out[y][x] = '.';
-                }
-            }
-        }
-
-        byte[] rgba = new byte[SIZE * SIZE * 4];
-        for (int y = 0; y < SIZE; y++) {
-            for (int x = 0; x < SIZE; x++) {
-                char c = out[y][x];
+                char c = row.charAt(x);
                 if (c == '.') {
                     continue;
                 }
@@ -272,9 +235,5 @@ public final class WandItemAssets {
             }
         }
         return HudSpriteAssets.encodePng(SIZE, SIZE, rgba);
-    }
-
-    private static boolean isOpaque(char[][] grid, int x, int y) {
-        return x >= 0 && x < SIZE && y >= 0 && y < SIZE && grid[y][x] != '.' && grid[y][x] != 'O';
     }
 }
