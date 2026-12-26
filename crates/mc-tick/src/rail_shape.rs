@@ -140,6 +140,57 @@ pub(crate) fn is_switch<P: PowerSource>(power: &P, world: &World, pos: Pos) -> b
     [Dir::North, Dir::South, Dir::West, Dir::East].into_iter().filter(|&d| near(d)).count() == 3
 }
 
+/// `BaseRailBlock.onPlace` -> `RailState.place(hasSignal, initialPlace=true)`:
+/// connect a newly placed (or piston-landed) plain rail to compatible
+/// neighboring rails, allowing adjacent straight rails to tilt into slopes.
+pub(crate) fn place_rail<P: PowerSource>(
+    power: &P,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    current: RailShape,
+) {
+    let sides = Sides::of(|dir| {
+        find(power, ctx.world, pos.offset(dir)).is_some_and(|mut rail| {
+            rail.remove_soft_connections(power, ctx.world);
+            rail.can_connect_to(pos)
+        })
+    });
+    let along = sides.north || sides.south;
+    let across = sides.west || sides.east;
+    let shape = sides.curve().unwrap_or(match (along, across) {
+        (true, false) => RailShape::NorthSouth,
+        (false, true) => RailShape::EastWest,
+        (false, false) => current,
+        (true, true) => {
+            let curves = [
+                (sides.south && sides.east, RailShape::SouthEast),
+                (sides.south && sides.west, RailShape::SouthWest),
+                (sides.north && sides.east, RailShape::NorthEast),
+                (sides.north && sides.west, RailShape::NorthWest),
+            ];
+            let mut fitting = curves.iter().filter(|(fits, _)| *fits).map(|(_, shape)| *shape);
+            if power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos) {
+                fitting.next_back()
+            } else {
+                fitting.next()
+            }
+            .unwrap_or(current)
+        }
+    });
+    let shape = sloped(power, ctx.world, pos, shape);
+    if shape != current {
+        write(ctx, pos, shape);
+    }
+    for at in connections(pos, shape) {
+        if let Some(mut rail) = find(power, ctx.world, at) {
+            rail.remove_soft_connections(power, ctx.world);
+            if rail.can_connect_to(pos) {
+                rail.connect_to(power, ctx, pos);
+            }
+        }
+    }
+}
+
 /// `RailBlock.updateState`: a plain rail with exactly three rails around it is
 /// a switch, and turns with its power.
 pub(crate) fn update_switch<P: PowerSource>(

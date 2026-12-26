@@ -108,6 +108,7 @@ struct SimCollision<'a> {
     bubble_kinds: &'a [Option<bool>],
     rails: &'a [Option<crate::minecart::Rail>],
     conductors: &'a [bool],
+    data_version: Option<i32>,
 }
 
 impl crate::entity::CollisionWorld for SimCollision<'_> {
@@ -265,6 +266,9 @@ impl crate::entity::CollisionWorld for SimCollision<'_> {
                 .copied()
                 .unwrap_or(1.0),
         )
+    }
+    fn legacy_move_gate(&self) -> bool {
+        !self.shapes.is_empty() && matches!(self.data_version, Some(..=4556))
     }
     fn legacy_cart_physics(&self) -> bool {
         !self.shapes.is_empty()

@@ -907,6 +907,7 @@ impl Simulation {
                 bubble_kinds: &self.bubble_kinds,
                 rails: &self.rails,
                 conductors: &self.conductors,
+                data_version: self.data_version,
             };
             for tnt in &mut self.tnts {
                 if tnt.removed {
@@ -1141,6 +1142,14 @@ impl Simulation {
                     continue;
                 };
                 if kind == "minecraft:armor_stand" {
+                    // `LivingEntity.aiStep`: tiny horizontal velocities under
+                    // 0.003 are zeroed before `travel`.
+                    if vel[0].abs() < 0.003 {
+                        vel[0] = 0.0;
+                    }
+                    if vel[2].abs() < 0.003 {
+                        vel[2] = 0.0;
+                    }
                     let (delta, hit) =
                         crate::entity::collide_move_among(&collision, min, max, *vel, &supports);
                     *on_ground = hit[1] && vel[1] < 0.0;
@@ -1150,7 +1159,48 @@ impl Simulation {
                             vel[axis] = 0.0;
                         }
                     }
+                    let h_friction = if *on_ground {
+                        let below = Pos::new(
+                            pos[0].floor() as i32,
+                            (pos[1] - 0.500001).floor() as i32,
+                            pos[2].floor() as i32,
+                        );
+                        f64::from(
+                            crate::entity::CollisionWorld::friction(&collision, below) * 0.91_f32,
+                        )
+                    } else {
+                        f64::from(0.91_f32)
+                    };
+                    vel[0] *= h_friction;
                     vel[1] = (vel[1] - 0.08) * f64::from(0.98_f32);
+                    vel[2] *= h_friction;
+                    // `ArmorStand.pushEntities`: after `travel`, push any
+                    // overlapping rideable minecart within `distanceToSqr <= 0.2`.
+                    if let Some((smin, smax)) = crate::entity::body_aabb(&kind, *pos) {
+                        for cart in &mut self.minecarts {
+                            if cart.removed || cart.kind != "minecraft:minecart" {
+                                continue;
+                            }
+                            let (cmin, cmax) = crate::minecart::cart_aabb(cart.pos);
+                            let overlaps = cmin[0] < smax[0]
+                                && cmax[0] > smin[0]
+                                && cmin[1] < smax[1]
+                                && cmax[1] > smin[1]
+                                && cmin[2] < smax[2]
+                                && cmax[2] > smin[2];
+                            if !overlaps {
+                                continue;
+                            }
+                            let dx = cart.pos[0] - pos[0];
+                            let dy = cart.pos[1] - pos[1];
+                            let dz = cart.pos[2] - pos[2];
+                            if dx * dx + dy * dy + dz * dz <= 0.2
+                                && crate::minecart::push_non_cart(cart, *pos, vel)
+                            {
+                                any_changed = true;
+                            }
+                        }
+                    }
                     if [pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()] != before_pos
                         || [vel[0].to_bits(), vel[1].to_bits(), vel[2].to_bits()] != before_vel
                         || *on_ground != before_ground
@@ -1325,6 +1375,7 @@ impl Simulation {
             bubble_kinds: &self.bubble_kinds,
             rails: &self.rails,
             conductors: &self.conductors,
+            data_version: self.data_version,
         };
         let registry = &self.registry;
         let world = &self.world;
@@ -2738,6 +2789,15 @@ impl Simulation {
                             cart.web_stuck = crate::minecart::touches_cobweb(cart.pos, |cell| {
                                 sim.webs.get(sim.world.get(cell).raw() as usize).copied().unwrap_or(false)
                             });
+                            if is_slime_block {
+                                let (dx, dy, dz) = travel.delta();
+                                let axis = travel.axis() as usize;
+                                let mut v = cart.vel;
+                                v[axis] = f64::from([dx, dy, dz][axis]);
+                                if v.iter().all(|c| c.is_finite()) {
+                                    cart.vel = v;
+                                }
+                            }
                             if sim.experimental_minecarts {
                                 cart_contact[*index] = collision;
                                 if collision {
@@ -3435,6 +3495,7 @@ impl Simulation {
             bubble_kinds: &self.bubble_kinds,
             rails: &self.rails,
             conductors: &self.conductors,
+            data_version: self.data_version,
         };
         let (clipped, _) =
             crate::entity::collide_move_among(&collision, min, max, movement, obstacles);
