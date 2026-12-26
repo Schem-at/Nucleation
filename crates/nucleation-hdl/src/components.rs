@@ -391,6 +391,10 @@ impl Component {
                 map.insert(*q, self.wire(format!("{name}.{}", child.wires[q.index])));
             }
         }
+        // Custom outputs come first because any gate may read them.
+        for bit in child.customs.iter().flat_map(|c| &c.outputs).flat_map(|(_, bits)| bits) {
+            map.insert(*bit, self.wire(format!("{name}.{}", child.wires[bit.index])));
+        }
         // Gate arguments always refer to existing wires, so this single
         // pass is topological even for deeply nested components.
         for gate in &child.gates {
@@ -451,6 +455,10 @@ impl Component {
         identifier(name)?;
         if kind.is_empty() {
             return Err(HdlError::Parse("custom instance kind must be non-empty".into()));
+        }
+        // The kind is one word of a `.subckt` line.
+        if kind.contains(|c: char| c.is_whitespace() || c == '#') {
+            return Err(HdlError::Parse(format!("invalid custom instance kind {kind:?}")));
         }
         let mut bound_in = Vec::new();
         let mut seen_in = BTreeSet::new();

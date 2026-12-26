@@ -238,12 +238,12 @@ impl BusNetSpec {
         if w == 0 {
             return Err(err(format!("bus {:?}: zero-width bit slice", self.name)));
         }
-        if self.src_offset + w > src_len {
+        if self.src_offset.saturating_add(w) > src_len {
             return Err(err(format!(
                 "bus {:?}: source slice {}..{} exceeds {}.{}[{}]",
                 self.name,
                 self.src_offset,
-                self.src_offset + w,
+                self.src_offset.saturating_add(w),
                 self.from_inst,
                 self.from_port,
                 src_len
@@ -254,12 +254,12 @@ impl BusNetSpec {
                 if self.slice_width.is_none() && w == 1 && self.dst_offset == 0 && dst_len > 1 {
                     return Ok((1, dst_len));
                 }
-                if self.dst_offset + w > dst_len {
+                if self.dst_offset.saturating_add(w) > dst_len {
                     return Err(err(format!(
                         "bus {:?}: VerticalControl destination slice {}..{} exceeds {}.{}[{}]",
                         self.name,
                         self.dst_offset,
-                        self.dst_offset + w,
+                        self.dst_offset.saturating_add(w),
                         self.to_inst,
                         self.to_port,
                         dst_len
@@ -268,12 +268,12 @@ impl BusNetSpec {
                 Ok((w, w))
             }
             BusRouteMode::WireOr => {
-                if self.dst_offset + w > dst_len {
+                if self.dst_offset.saturating_add(w) > dst_len {
                     return Err(err(format!(
                         "bus {:?}: WireOr destination slice {}..{} exceeds {}.{}[{}]",
                         self.name,
                         self.dst_offset,
-                        self.dst_offset + w,
+                        self.dst_offset.saturating_add(w),
                         self.to_inst,
                         self.to_port,
                         dst_len
@@ -283,7 +283,7 @@ impl BusNetSpec {
             }
             _ => {
                 if self.slice_width.is_none()
-                    && (src_len - self.src_offset != dst_len - self.dst_offset)
+                    && (Some(src_len - self.src_offset) != dst_len.checked_sub(self.dst_offset))
                 {
                     return Err(err(format!(
                         "bus {:?}: port width mismatch {}.{}[{}] -> {}.{}[{}]",
@@ -296,12 +296,12 @@ impl BusNetSpec {
                         dst_len
                     )));
                 }
-                if self.dst_offset + w > dst_len {
+                if self.dst_offset.saturating_add(w) > dst_len {
                     return Err(err(format!(
                         "bus {:?}: destination slice {}..{} exceeds {}.{}[{}]",
                         self.name,
                         self.dst_offset,
-                        self.dst_offset + w,
+                        self.dst_offset.saturating_add(w),
                         self.to_inst,
                         self.to_port,
                         dst_len

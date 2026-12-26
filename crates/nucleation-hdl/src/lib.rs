@@ -222,9 +222,7 @@ impl Compiled {
     /// `clock` for sequential designs. Hand-rolled (the crate
     /// is dependency-free); keys are sorted and stable.
     pub fn report_json(&self) -> String {
-        fn esc(s: &str) -> String {
-            s.replace('\\', "\\\\").replace('"', "\\\"")
-        }
+        use contract::esc;
         fn pos(p: (i32, i32, i32)) -> String {
             format!("[{},{},{}]", p.0, p.1, p.2)
         }
@@ -312,7 +310,6 @@ fn seq_checks(parsed: &blif::Blif) -> Result<Option<String>, HdlError> {
         return Ok(None);
     }
     let mut clock: Option<&str> = None;
-    let mut q_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for l in &parsed.latches {
         let c = l
             .control
@@ -327,12 +324,6 @@ fn seq_checks(parsed: &blif::Blif) -> Result<Option<String>, HdlError> {
             }
             _ => {}
         }
-        if !q_seen.insert(&l.output) {
-            return Err(HdlError::Parse(format!(
-                "two .latch lines drive {}",
-                l.output
-            )));
-        }
     }
     let clock = clock.expect("latches non-empty").to_string();
     if !parsed.inputs.contains(&clock) {
@@ -341,11 +332,6 @@ fn seq_checks(parsed: &blif::Blif) -> Result<Option<String>, HdlError> {
         )));
     }
     for (n, node) in &parsed.nodes {
-        if q_seen.contains(n.as_str()) {
-            return Err(HdlError::Parse(format!(
-                "net {n} driven by both .names and .latch"
-            )));
-        }
         if node.inputs.contains(&clock) {
             return Err(HdlError::Unsupported(format!(
                 "clock net {clock} feeds combinational logic ({n}) — the \

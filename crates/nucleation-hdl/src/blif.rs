@@ -7,9 +7,11 @@
 //! duplicate/constant inputs restricted away. `.latch` (rising-edge only) is
 //! parsed into [`Latch`] records — a latch output counts as a driven net for
 //! folding, exactly like a primary input. `.subckt` / `.gate` / `.mlatch`
-//! are rejected with a clear error.
+//! are rejected with a clear error. So is anything that would leave the
+//! netlist ambiguous: a second driver, a repeated port, a second `.model`, or
+//! a cover row that belongs to no `.names`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::HdlError;
 
@@ -91,6 +93,9 @@ impl Blif {
 ///
 /// Comment stripping (`#`), line continuations (`\`), and the "any other dot
 /// directive ends the current cover" rule match the Python parser exactly.
+/// Unlike the Python parser, a file must describe one flat model in which
+/// every net has a single driver. An `.exdc` network is skipped: it lists
+/// don't-care input patterns and drives nothing.
 pub fn parse_blif(text: &str) -> Result<Blif, HdlError> {
     parse_blif_inner(text, false)
 }
@@ -117,6 +122,10 @@ fn parse_blif_inner(text: &str, allow_subckt: bool) -> Result<Blif, HdlError> {
             lines.push(line);
         }
     }
+    // The file may end inside a continuation.
+    if !pend.trim().is_empty() {
+        lines.push(pend.trim().to_string());
+    }
 
     let mut inputs: Vec<String> = Vec::new();
     let mut outputs: Vec<String> = Vec::new();
@@ -125,10 +134,31 @@ fn parse_blif_inner(text: &str, allow_subckt: bool) -> Result<Blif, HdlError> {
     let mut subckts: Vec<Subckt> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut cur: Option<usize> = None;
+    let mut started = false;
+    let mut dont_care = false;
     for line in &lines {
         let tok: Vec<&str> = line.split_whitespace().collect();
+        if dont_care {
+            if !matches!(tok[0], ".model" | ".end") {
+                continue;
+            }
+            dont_care = false;
+        }
+        if tok[0] == ".model" && started {
+            return Err(HdlError::Unsupported(format!(
+                "more than one .model (at {line:?}); flatten the hierarchy first"
+            )));
+        }
+        started |= matches!(
+            tok[0],
+            ".model" | ".inputs" | ".outputs" | ".names" | ".latch" | ".subckt"
+        );
         match tok[0] {
             ".model" | ".end" => cur = None,
+            ".exdc" => {
+                dont_care = true;
+                cur = None;
+            }
             ".inputs" => {
                 inputs.extend(tok[1..].iter().map(|s| s.to_string()));
                 cur = None;
@@ -149,14 +179,11 @@ fn parse_blif_inner(text: &str, allow_subckt: bool) -> Result<Blif, HdlError> {
                         .collect(),
                     rows: Vec::new(),
                 };
-                if let Some(&i) = index.get(&out) {
-                    nodes[i] = (out, node); // same overwrite the Python dict does
-                    cur = Some(i);
-                } else {
-                    index.insert(out.clone(), nodes.len());
-                    cur = Some(nodes.len());
-                    nodes.push((out, node));
+                if index.insert(out.clone(), nodes.len()).is_some() {
+                    return Err(HdlError::Parse(format!("two .names lines drive {out}")));
                 }
+                cur = Some(nodes.len());
+                nodes.push((out, node));
             }
             ".latch" => {
                 latches.push(parse_latch(&tok)?);
@@ -174,27 +201,65 @@ fn parse_blif_inner(text: &str, allow_subckt: bool) -> Result<Blif, HdlError> {
             }
             t if t.starts_with('.') => cur = None, // .default_input_arrival etc
             _ => {
-                if let Some(i) = cur {
-                    if tok.len() == 1 {
-                        // 0-input node: row is just the out bit
-                        nodes[i].1.rows.push((String::new(), tok[0].to_string()));
-                    } else {
-                        nodes[i]
-                            .1
-                            .rows
-                            .push((tok[0].to_string(), tok[1].to_string()));
+                let row = match (cur, tok.as_slice()) {
+                    // 0-input node: row is just the out bit
+                    (Some(i), [out]) => (i, String::new(), out.to_string()),
+                    (Some(i), [pat, out]) => (i, pat.to_string(), out.to_string()),
+                    (Some(i), _) => {
+                        return Err(HdlError::Parse(format!(
+                            "bad cover row {line:?} for {}",
+                            nodes[i].0
+                        )))
                     }
-                }
+                    (None, _) => {
+                        return Err(HdlError::Parse(format!("{line:?} is outside any .names")))
+                    }
+                };
+                nodes[row.0].1.rows.push((row.1, row.2));
             }
         }
     }
-    Ok(Blif {
+    let blif = Blif {
         inputs,
         outputs,
         nodes,
         latches,
         subckts,
-    })
+    };
+    check_names(&blif, &index)?;
+    Ok(blif)
+}
+
+/// Ports are unique, and no net is driven twice. Two `.names` for one net are
+/// already refused while reading them.
+fn check_names(blif: &Blif, index: &HashMap<String, usize>) -> Result<(), HdlError> {
+    for (kind, names) in [("input", &blif.inputs), ("output", &blif.outputs)] {
+        let mut seen = HashSet::new();
+        if let Some(n) = names.iter().find(|n| !seen.insert(*n)) {
+            return Err(HdlError::Parse(format!("repeated primary {kind} {n}")));
+        }
+    }
+    let inputs: HashSet<&String> = blif.inputs.iter().collect();
+    if let Some(n) = blif.inputs.iter().find(|n| index.contains_key(*n)) {
+        return Err(HdlError::Parse(format!(
+            "primary input {n} is also driven by .names"
+        )));
+    }
+    let mut states = HashSet::new();
+    for l in &blif.latches {
+        let q = &l.output;
+        let other = if index.contains_key(q) {
+            format!("net {q} driven by both .names and .latch")
+        } else if inputs.contains(q) {
+            format!("primary input {q} is also driven by .latch")
+        } else if !states.insert(q) {
+            format!("two .latch lines drive {q}")
+        } else {
+            continue;
+        };
+        return Err(HdlError::Parse(other));
+    }
+    Ok(())
 }
 
 fn parse_subckt(tok: &[&str]) -> Result<Subckt, HdlError> {
@@ -294,17 +359,28 @@ pub fn tt_of(ins_len: usize, rows: &[(String, String)]) -> Result<(Vec<bool>, us
         return Err(HdlError::Parse("mixed-polarity .names cover".into()));
     }
     let onset = outs == ["1"];
+    // Each distinct cube marks its own minterms, so a long cover costs what
+    // it covers instead of a scan of every row for every assignment.
+    let cubes: BTreeSet<(usize, usize)> = rows
+        .iter()
+        .map(|(pat, _)| {
+            pat.bytes().enumerate().fold((0, 0), |(v, free), (i, c)| {
+                (
+                    v | usize::from(c == b'1') << i,
+                    free | usize::from(c == b'-') << i,
+                )
+            })
+        })
+        .collect();
     let mut tt = vec![false; size];
-    for (m, slot) in tt.iter_mut().enumerate() {
-        for (pat, _o) in rows {
-            let ok = pat
-                .chars()
-                .enumerate()
-                .all(|(i, c)| c == '-' || (c.to_digit(10).unwrap_or(2) as usize) == ((m >> i) & 1));
-            if ok {
-                *slot = true;
+    for (v, free) in cubes {
+        let mut sub = free;
+        loop {
+            tt[v | sub] = true;
+            if sub == 0 {
                 break;
             }
+            sub = (sub - 1) & free;
         }
     }
     if !onset {
@@ -326,39 +402,41 @@ pub fn fold(blif: &Blif) -> Result<(Vec<(String, Node)>, HashMap<String, u8>), H
     // Topo order over raw nodes, in file order, with cycle detection.
     let mut order: Vec<usize> = Vec::new();
     let mut seen: Vec<u8> = vec![0; blif.nodes.len()];
-    fn visit(
-        i: usize,
-        blif: &Blif,
-        index: &HashMap<&str, usize>,
-        seen: &mut Vec<u8>,
-        order: &mut Vec<usize>,
-    ) -> Result<(), HdlError> {
-        if seen[i] == 2 {
-            return Ok(());
+    // Depth first with its own stack of (node, next input): a chain can be as
+    // long as the file.
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    for root in 0..blif.nodes.len() {
+        if seen[root] == 0 {
+            seen[root] = 1;
+            path.push((root, 0));
         }
-        if seen[i] == 1 {
-            return Err(HdlError::Parse(format!(
-                "combinational loop through {}",
-                blif.nodes[i].0
-            )));
-        }
-        seen[i] = 1;
-        for s in &blif.nodes[i].1.inputs {
-            if let Some(&j) = index.get(s.as_str()) {
-                visit(j, blif, index, seen, order)?;
+        while let Some((i, next)) = path.last_mut() {
+            let Some(s) = blif.nodes[*i].1.inputs.get(*next) else {
+                seen[*i] = 2;
+                order.push(*i);
+                path.pop();
+                continue;
+            };
+            *next += 1;
+            let Some(&j) = index.get(s.as_str()) else {
+                continue;
+            };
+            if seen[j] == 1 {
+                return Err(HdlError::Parse(format!(
+                    "combinational loop through {}",
+                    blif.nodes[j].0
+                )));
+            }
+            if seen[j] == 0 {
+                seen[j] = 1;
+                path.push((j, 0));
             }
         }
-        seen[i] = 2;
-        order.push(i);
-        Ok(())
-    }
-    for i in 0..blif.nodes.len() {
-        visit(i, blif, &index, &mut seen, &mut order)?;
     }
 
     // Latch outputs are state: the combinational fabric reads them exactly
     // like primary inputs.
-    let pis: std::collections::HashSet<&str> = blif
+    let pis: HashSet<&str> = blif
         .inputs
         .iter()
         .map(|s| s.as_str())

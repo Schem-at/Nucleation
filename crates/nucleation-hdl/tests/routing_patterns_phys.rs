@@ -6,6 +6,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(feature = "mc-tick")]
+use nucleation_hdl::routing;
 use nucleation_hdl::routing::patterns::{
     even_odd_bus_cross, target_tap_array, top_bottom_control_fanout, BusPitch, DualEndDrive,
     TargetTapKind,
@@ -13,7 +15,7 @@ use nucleation_hdl::routing::patterns::{
 use nucleation_hdl::{
     hardware::Point,
     pla::DUST,
-    routing::{self, BoardRouter, Dir, GLASS},
+    routing::{BoardRouter, Dir, GLASS},
 };
 
 fn assert_zero_crosstalk(router: &BoardRouter, tag: &str) {

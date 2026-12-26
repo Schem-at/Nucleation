@@ -131,7 +131,20 @@ fn prop<'a>(descriptor: &'a str, key: &str) -> Option<&'a str> {
 /// run to quiescence under `settle_budget`.
 pub fn simulate(build: &Build, settle_budget: u64) -> Result<Sim, String> {
     const MARGIN: i32 = 4;
+    if build.cells.is_empty() {
+        return Err("cannot simulate an empty build".into());
+    }
     let (lo, hi) = build.bounds();
+    // The world is dense, so its volume counts rather than the block total.
+    let volume = [(lo.0, hi.0), (lo.1, hi.1), (lo.2, hi.2)]
+        .map(|(lo, hi)| u128::from(hi.abs_diff(lo)) + 1 + 2 * MARGIN as u128)
+        .iter()
+        .product::<u128>();
+    if volume > 1 << 30 {
+        return Err(format!(
+            "the build spans {lo:?} to {hi:?}, too much to simulate"
+        ));
+    }
     let size = (hi.0 - lo.0 + 1, hi.1 - lo.1 + 1, hi.2 - lo.2 + 1);
 
     // The cells as an mc_tick Structure, normalised to a zero min corner.
@@ -263,6 +276,9 @@ impl VerifyReport {
 /// levers and compare every probe — primary outputs and internal signals —
 /// against the prim-graph eval.
 pub fn verify(c: &Compiled, cases: &[u64], settle: u64) -> Result<VerifyReport, String> {
+    if c.inputs.len() > u64::BITS as usize {
+        return Err("input words support at most 64 inputs".into());
+    }
     let mut sim = simulate(&c.build, 4000)?;
     let lever_names: Vec<String> = c.levers.iter().map(|(s, _)| s.clone()).collect();
     let mut lv = Levers::new(&sim, c.levers.iter().map(|(_, p)| *p).collect());

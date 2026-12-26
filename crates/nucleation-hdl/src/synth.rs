@@ -401,7 +401,7 @@ impl<'a> BoardSynthesizer<'a> {
     /// building any blocks.
     pub fn audit_blif(&self, blif_text: &str) -> Result<SynthAudit, HdlError> {
         let parsed = parse_blif_hierarchical(blif_text)?;
-        let ir = lower_blif_to_ir(&parsed, self.library)?;
+        let ir = lower_blif_to_ir(&parsed)?;
         Ok(self.audit_ir(&ir))
     }
 
@@ -421,8 +421,19 @@ impl<'a> BoardSynthesizer<'a> {
         objective: PlanObjective,
     ) -> Result<SynthesizedBoard, HdlError> {
         let parsed = parse_blif_hierarchical(blif_text)?;
-        let ir = lower_blif_to_ir(&parsed, self.library)?;
-        let audit = self.audit_ir(&ir);
+        let ir = lower_blif_to_ir(&parsed)?;
+        self.synthesize_ir(blif_text, &parsed, &ir, name, objective)
+    }
+
+    fn synthesize_ir(
+        &self,
+        blif_text: &str,
+        parsed: &Blif,
+        ir: &LoweredIr,
+        name: &str,
+        objective: PlanObjective,
+    ) -> Result<SynthesizedBoard, HdlError> {
+        let audit = self.audit_ir(ir);
         if !audit.is_allowed() {
             return Err(HdlError::Unsupported(audit.blocked_reasons().join("; ")));
         }
@@ -495,7 +506,7 @@ impl<'a> BoardSynthesizer<'a> {
         if !ir.comb_nodes.is_empty() {
             let glue_name = format!("{}_comb", sanitize_macro_name(name));
             let (glue_tile, in_nets, out_nets) =
-                synthesize_comb_glue(&glue_name, &ir.comb_nodes, &ir.comb_inputs, &ir.comb_outputs)?;
+                synthesize_comb_glue(&glue_name, ir)?;
             default_synthesized.push(glue_name.clone());
             macros.push(MacroNode {
                 name: glue_name,
@@ -512,6 +523,9 @@ impl<'a> BoardSynthesizer<'a> {
             )));
         }
 
+        // Derive inter-macro bus connections from shared net vectors (after alias resolution).
+        let buses = derive_macro_buses(&macros, &ir.aliases)?;
+
         // 3. Single-macro direct path vs multi-macro AutoBoardPlanner assembly.
         if macros.len() == 1 {
             let only = macros.pop().unwrap();
@@ -525,8 +539,6 @@ impl<'a> BoardSynthesizer<'a> {
             });
         }
 
-        // Derive inter-macro bus connections from shared net vectors (after alias resolution).
-        let buses = derive_macro_buses(&macros, &ir.aliases);
         assign_groups(&mut macros, &buses);
 
         let mut planner = AutoBoardPlanner::new(objective);
@@ -557,7 +569,14 @@ impl<'a> BoardSynthesizer<'a> {
         objective: PlanObjective,
     ) -> Result<SynthesizedBoard, HdlError> {
         let blif_text = component.blif_hierarchical()?;
-        self.synthesize_blif(&blif_text, component.name(), objective)
+        let parsed = parse_blif_hierarchical(&blif_text)?;
+        let mut ir = lower_blif_to_ir(&parsed)?;
+        // BLIF has no syntax for parameters. Its `.subckt` records keep the
+        // order of the component's custom instances.
+        for (sub, custom) in ir.subckts.iter_mut().zip(component.custom_instances()) {
+            sub.req.params = custom.params.clone();
+        }
+        self.synthesize_ir(&blif_text, &parsed, &ir, component.name(), objective)
     }
 
     fn audit_ir(&self, ir: &LoweredIr) -> SynthAudit {
@@ -647,7 +666,8 @@ struct LoweredIr {
     comb_nodes: Vec<(String, RawNode)>,
     comb_inputs: Vec<String>,
     comb_outputs: Vec<String>,
-    /// Map of alias output net -> canonical driver net (for 1-input identity `.names`).
+    /// Map of alias output net -> canonical driver net (for 1-input identity
+    /// `.names`). Chains are already resolved, so no value is itself a key.
     aliases: HashMap<String, String>,
 }
 
@@ -695,19 +715,36 @@ fn is_identity_buffer(node: &RawNode) -> Option<&str> {
     }
 }
 
-fn canonical_net<'a>(mut net: &'a str, aliases: &'a HashMap<String, String>) -> &'a str {
-    let mut hops = 0;
-    while let Some(prev) = aliases.get(net) {
-        net = prev.as_str();
-        hops += 1;
-        if hops > 64 {
-            break;
-        }
-    }
-    net
+fn canonical_net<'a>(net: &'a str, aliases: &'a HashMap<String, String>) -> &'a str {
+    aliases.get(net).map_or(net, String::as_str)
 }
 
-fn lower_blif_to_ir(blif: &Blif, library: &HardwareLibrary) -> Result<LoweredIr, HdlError> {
+/// Point every alias straight at the net that drives its chain.
+fn resolve_aliases(
+    order: &[(String, RawNode)],
+    direct: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, HdlError> {
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    for (start, _) in order {
+        let mut chain: Vec<&String> = Vec::new();
+        let mut seen: BTreeSet<&String> = BTreeSet::new();
+        let mut net = start;
+        while let (None, Some(prev)) = (resolved.get(net), direct.get(net)) {
+            if !seen.insert(net) {
+                return Err(HdlError::Parse(format!("combinational loop through {net}")));
+            }
+            chain.push(net);
+            net = prev;
+        }
+        let root = canonical_net(net, &resolved).to_owned();
+        for alias in chain {
+            resolved.insert(alias.clone(), root.clone());
+        }
+    }
+    Ok(resolved)
+}
+
+fn lower_blif_to_ir(blif: &Blif) -> Result<LoweredIr, HdlError> {
     // 1. Separate pure 1-input identity aliases from real combinational `.names` nodes.
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut comb_nodes: Vec<(String, RawNode)> = Vec::new();
@@ -718,6 +755,8 @@ fn lower_blif_to_ir(blif: &Blif, library: &HardwareLibrary) -> Result<LoweredIr,
             comb_nodes.push((out.clone(), node.clone()));
         }
     }
+
+    let aliases = resolve_aliases(&blif.nodes, &aliases)?;
 
     // Nets known to be driven outside `.subckt` outputs: primary inputs, latch Qs, non-alias `.names`.
     let mut externally_driven: BTreeSet<String> = blif.inputs.iter().cloned().collect();
@@ -746,20 +785,28 @@ fn lower_blif_to_ir(blif: &Blif, library: &HardwareLibrary) -> Result<LoweredIr,
             vec.sort_by_key(|(b, _)| *b);
         }
 
-        // Infer direction for each port bus: if any actual net is NOT driven by
+        // Infer direction for each port bus: if its actual nets are NOT driven by
         // primary inputs / latches / comb / earlier subckts, it is an output of this subckt.
-        // If a static/registered tile exists and resolves ambiguity, match its declared ports too.
         let mut input_nets: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut output_nets: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-        // First check if a provider has a static tile or can hint port names when all nets look driven.
         for (port, pairs) in grouped {
             let actuals: Vec<String> = pairs.into_iter().map(|(_, n)| n).collect();
-            let all_driven = actuals.iter().all(|n| {
+            let driven = |n: &&String| {
                 let c = canonical_net(n, &aliases);
                 externally_driven.contains(c) || subckt_driven.contains(c)
-            });
-            if all_driven {
+            };
+            // Either an input bit has no driver or an output bit has two.
+            if let (Some(on), Some(off)) = (
+                actuals.iter().find(driven),
+                actuals.iter().find(|n| !driven(n)),
+            ) {
+                return Err(HdlError::Parse(format!(
+                    "port {port} of .subckt {} mixes the driven net {on} with the undriven net {off}",
+                    sub.model
+                )));
+            }
+            if actuals.iter().all(|n| driven(&n)) {
                 input_nets.insert(port, actuals);
             } else {
                 for n in &actuals {
@@ -791,7 +838,6 @@ fn lower_blif_to_ir(blif: &Blif, library: &HardwareLibrary) -> Result<LoweredIr,
             .max()
             .unwrap_or(0);
 
-        let _ = library;
         subckts.push(LoweredMacro {
             req: HardwareRequest {
                 instance: inst,
@@ -805,6 +851,29 @@ fn lower_blif_to_ir(blif: &Blif, library: &HardwareLibrary) -> Result<LoweredIr,
             input_nets,
             output_nets,
         });
+    }
+
+    // Every remaining reader needs a driver. Without this check an undriven
+    // net would turn into an unlabelled input lever or a missing output.
+    let latch_reads = blif.latches.iter().flat_map(|l| {
+        let clock = l.control.iter().map(move |c| (c, &l.output));
+        std::iter::once((&l.input, &l.output)).chain(clock)
+    });
+    let node_reads = blif
+        .nodes
+        .iter()
+        .flat_map(|(out, node)| node.inputs.iter().map(move |i| (i, out)));
+    for (net, reader) in blif
+        .outputs
+        .iter()
+        .map(|po| (po, po))
+        .chain(node_reads)
+        .chain(latch_reads)
+    {
+        let c = canonical_net(net, &aliases);
+        if !externally_driven.contains(c) && !subckt_driven.contains(c) {
+            return Err(HdlError::Unsupported(format!("undriven net {c} feeding {reader}")));
+        }
     }
 
     // 3. Group `.latch`es into bus-level `"register"` banks keyed by `(bus_prefix, clock_net)`.
@@ -867,7 +936,7 @@ fn lower_blif_to_ir(blif: &Blif, library: &HardwareLibrary) -> Result<LoweredIr,
         }
     }
 
-    // Any combinational node output that feeds a primary output, latch D, or subckt input
+    // Any combinational node output that feeds a primary output, latch D or clock, or subckt input
     // becomes an output of the combinational glue macro.
     let mut needed_comb_outs: BTreeSet<String> = BTreeSet::new();
     for po in &blif.outputs {
@@ -876,8 +945,8 @@ fn lower_blif_to_ir(blif: &Blif, library: &HardwareLibrary) -> Result<LoweredIr,
             needed_comb_outs.insert(c.to_owned());
         }
     }
-    for l in &blif.latches {
-        let c = canonical_net(&l.input, &aliases);
+    for net in blif.latches.iter().flat_map(|l| std::iter::once(&l.input).chain(&l.control)) {
+        let c = canonical_net(net, &aliases);
         if comb_defined.contains(c) {
             needed_comb_outs.insert(c.to_owned());
         }
@@ -928,10 +997,9 @@ fn unique_name(base: &str, used: &mut BTreeSet<String>) -> String {
 /// Compile a pure combinational `.names` glue partition (zero `.latch`es) into a [`Tile`].
 fn synthesize_comb_glue(
     name: &str,
-    nodes: &[(String, RawNode)],
-    inputs: &[String],
-    outputs: &[String],
+    ir: &LoweredIr,
 ) -> Result<(Tile, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>), HdlError> {
+    let (nodes, inputs, outputs) = (&ir.comb_nodes, &ir.comb_inputs, &ir.comb_outputs);
     let mut text = format!(".model {name}\n.inputs");
     for inp in inputs {
         text.push(' ');
@@ -943,6 +1011,13 @@ fn synthesize_comb_glue(
         text.push_str(out);
     }
     text.push('\n');
+    // The boundary lists canonical nets, so define the aliases that are read.
+    let read: BTreeSet<&String> = nodes.iter().flat_map(|(_, node)| &node.inputs).collect();
+    for alias in read {
+        if let Some(net) = ir.aliases.get(alias) {
+            text.push_str(&format!(".names {net} {alias}\n1 1\n"));
+        }
+    }
     for (out, node) in nodes {
         text.push_str(".names");
         for inp in &node.inputs {
@@ -1034,7 +1109,8 @@ fn compiled_to_tile(
     } else {
         tile.build.bounds()
     };
-    let mut const_slot = 0i32;
+    let mut const_y = lo.1.max(0);
+    let mut below = 0;
 
     for (bus, nets) in group_nets_by_bus(raw_outputs) {
         let mut pts = Vec::with_capacity(nets.len());
@@ -1048,9 +1124,13 @@ fn compiled_to_tile(
                 }
                 Some(Value::Const(bit)) => {
                     let x = hi.0 + 4;
-                    let y = lo.1.max(0) + const_slot * 2;
+                    // A torch powers the block above it, which would switch
+                    // off a second torch standing there.
+                    const_y += i32::from(below == 1 && *bit == 1);
+                    let y = const_y;
                     let z = lo.2;
-                    const_slot += 1;
+                    const_y += 2;
+                    below = *bit;
                     tile.build.force(x, y - 1, z, FLOOR);
                     if *bit == 1 {
                         tile.build.force(x - 1, y - 1, z, FLOOR);
@@ -1076,15 +1156,22 @@ fn compiled_to_tile(
 }
 
 /// Match producer macro output buses to consumer macro input buses via canonical net names.
-fn derive_macro_buses(macros: &[MacroNode], aliases: &HashMap<String, String>) -> Vec<BusNetSpec> {
+/// The planner connects whole buses. An input that reads macro outputs in any
+/// other arrangement is an error, since it would stay an unconnected lever.
+fn derive_macro_buses(
+    macros: &[MacroNode],
+    aliases: &HashMap<String, String>,
+) -> Result<Vec<BusNetSpec>, HdlError> {
     // Map canonical net sequence -> (macro_idx, output_port_name).
     let mut drivers: HashMap<Vec<String>, (usize, String)> = HashMap::new();
+    let mut driven: BTreeSet<String> = BTreeSet::new();
     for (mi, m) in macros.iter().enumerate() {
         for (port, nets) in &m.output_nets {
             let key: Vec<String> = nets
                 .iter()
                 .map(|n| canonical_net(n, aliases).to_owned())
                 .collect();
+            driven.extend(key.iter().cloned());
             drivers.insert(key, (mi, port.clone()));
         }
     }
@@ -1099,12 +1186,17 @@ fn derive_macro_buses(macros: &[MacroNode], aliases: &HashMap<String, String>) -
                 .iter()
                 .map(|n| canonical_net(n, aliases).to_owned())
                 .collect();
-            let Some((src_i, out_port)) = drivers.get(&key) else {
-                continue;
+            let (src_i, out_port) = match drivers.get(&key) {
+                Some(driver) if driver.0 != dst_i => driver,
+                None if !key.iter().any(|net| driven.contains(net)) => continue,
+                _ => {
+                    return Err(HdlError::Unsupported(format!(
+                        "input {}.{in_port} cannot be wired: nets [{}] are not one whole output bus of another macro",
+                        dst.name,
+                        key.join(" ")
+                    )))
+                }
             };
-            if *src_i == dst_i {
-                continue;
-            }
             let src = &macros[*src_i];
             let src_pts = src.tile.outputs.get(out_port);
             let dst_pts = dst.tile.inputs.get(in_port);
@@ -1132,7 +1224,7 @@ fn derive_macro_buses(macros: &[MacroNode], aliases: &HashMap<String, String>) -
         }
     }
 
-    buses
+    Ok(buses)
 }
 
 /// Assign clean topological `group` ranks to macros so feed-forward pipelines flow West->East.

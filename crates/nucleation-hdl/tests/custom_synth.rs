@@ -241,3 +241,227 @@ fn component_custom_instances_compose_via_autoplan_with_zero_default_synth() {
         }
     }
 }
+
+/// Buffers and inverters of any width, without any default synthesis.
+fn gate_library() -> HardwareLibrary {
+    let mut lib = HardwareLibrary::new();
+    lib.register_fn("inv", |req| Ok(custom_inverter_tile(req.width)));
+    lib.register_fn("buf", |req| Ok(custom_buffer_tile(req.width)));
+    lib
+}
+
+fn synthesize(blif: &str) -> Result<nucleation_hdl::synth::SynthesizedBoard, HdlError> {
+    let lib = gate_library();
+    BoardSynthesizer::new(&lib, SynthPolicy::custom_first()).synthesize_blif(
+        blif,
+        "board",
+        PlanObjective::Balanced,
+    )
+}
+
+#[test]
+fn nested_custom_instances_keep_their_wiring() {
+    let mut child = Component::new("child").unwrap();
+    let a = child.input("a", 2).unwrap();
+    let inv = child
+        .custom_instance("u_inv", "inv", [("a", &a)], [("y", 2)], BTreeMap::new())
+        .unwrap();
+    // A gate behind the macro needs the macro's output wire as well.
+    let y = inv.output("y").unwrap();
+    let both = child.lut("both", [y[0], y[1]], |[a, b]| a && b).unwrap();
+    child.output("y", y).unwrap();
+    child.output("all", &[both]).unwrap();
+
+    let mut top = Component::new("top").unwrap();
+    let x = top.input("x", 2).unwrap();
+    let left = top.instance("left", &child, [("a", &x)]).unwrap();
+    top.output("y", left.output("y").unwrap()).unwrap();
+    top.output("all", left.output("all").unwrap()).unwrap();
+
+    let custom = &top.custom_instances()[0];
+    assert_eq!(custom.name, "left.u_inv");
+    assert_eq!(custom.outputs[0].1, left.output("y").unwrap());
+    assert_eq!(top.signal("left.u_inv.y[1]"), Some(custom.outputs[0].1[1]));
+    let text = top.blif_hierarchical().unwrap();
+    assert!(
+        text.contains(".subckt inv a[0]=x[0] a[1]=x[1] y[0]=left.u_inv.y[0] y[1]=left.u_inv.y[1]"),
+        "{text}"
+    );
+    assert!(text.contains(".names left.u_inv.y[0] left.u_inv.y[1] left.both"), "{text}");
+}
+
+#[test]
+fn custom_kinds_are_single_blif_words() {
+    for kind in ["", "a b", "a\n.names y", "a#b"] {
+        let mut c = Component::new("top").unwrap();
+        let a = c.input("a", 1).unwrap();
+        assert!(
+            c.custom_instance("u", kind, [("a", &a)], [("y", 1)], BTreeMap::new())
+                .is_err(),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn opaque_hardware_is_not_simulated_as_zero() {
+    let mut c = Component::new("top").unwrap();
+    let a = c.input("a", 1).unwrap();
+    let inv = c
+        .custom_instance("u_inv", "inv", [("a", &a)], [("y", 1)], BTreeMap::new())
+        .unwrap();
+    c.output("y", inv.output("y").unwrap()).unwrap();
+    let err = c.simulator().err().expect("no model of the macro exists");
+    assert!(err.to_string().contains("u_inv"), "{err}");
+}
+
+#[test]
+fn custom_parameters_reach_their_provider() {
+    let mut c = Component::new("top").unwrap();
+    let a = c.input("a", 1).unwrap();
+    let mut last = a.clone();
+    for (name, depth) in [("first", "3"), ("second", "7")] {
+        let params = BTreeMap::from([("depth".to_string(), depth.to_string())]);
+        last = c
+            .custom_instance(name, "buf", [("a", &last)], [("y", 1)], params)
+            .unwrap()
+            .output("y")
+            .unwrap()
+            .to_vec();
+    }
+    c.output("y", &last).unwrap();
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let mut lib = HardwareLibrary::new();
+    lib.register_fn("buf", move |req| {
+        log.lock()
+            .unwrap()
+            .push((req.instance.clone(), req.params.get("depth").cloned()));
+        Ok(custom_buffer_tile(req.width))
+    });
+    BoardSynthesizer::new(&lib, SynthPolicy::custom_only())
+        .synthesize_component(&c, PlanObjective::Balanced)
+        .unwrap();
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        [
+            ("first".to_string(), Some("3".to_string())),
+            ("second".to_string(), Some("7".to_string())),
+        ]
+    );
+}
+
+#[test]
+fn aliases_resolve_at_any_depth() {
+    let mut text = String::from(".model m\n.inputs x\n.outputs y\n.subckt inv a=x y=n0\n");
+    for i in 0..100 {
+        text += &format!(".names n{i} n{}\n1 1\n", i + 1);
+    }
+    text += ".subckt buf a=n100 y=y\n.end\n";
+    let board = synthesize(&text).unwrap();
+    assert_eq!(board.planned.unwrap().timing.nets().len(), 1);
+
+    let ring = ".model m\n.inputs x\n.outputs y\n.names q p\n1 1\n.names p q\n1 1\n\
+                .subckt inv a=x y=y\n.subckt buf a=p y=z\n.end\n";
+    let err = synthesize(ring).unwrap_err();
+    assert!(err.to_string().contains("combinational loop"), "{err}");
+}
+
+#[test]
+fn glue_reads_through_aliases() {
+    let text = ".model m\n.inputs x b\n.outputs y\n.names x t\n1 1\n.names t b y\n11 1\n.end\n";
+    let board = synthesize(text).unwrap();
+    assert_eq!(board.tile.inputs.keys().collect::<Vec<_>>(), ["b", "x"]);
+}
+
+#[test]
+fn macro_inputs_are_wired_or_rejected() {
+    // Only half of the driver's bus is read, then the bus is read reversed,
+    // then a macro reads its own output.
+    for text in [
+        ".model m\n.inputs x[0] x[1]\n.outputs y\n\
+         .subckt inv a[0]=x[0] a[1]=x[1] y[0]=n[0] y[1]=n[1]\n.subckt buf a=n[1] y=y\n.end\n",
+        ".model m\n.inputs x[0] x[1]\n.outputs y[0] y[1]\n\
+         .subckt inv a[0]=x[0] a[1]=x[1] y[0]=n[0] y[1]=n[1]\n\
+         .subckt buf a[0]=n[1] a[1]=n[0] y[0]=y[0] y[1]=y[1]\n.end\n",
+        ".model m\n.inputs x clk\n.outputs q\n.latch q q re clk 0\n.subckt inv a=x y=z\n.end\n",
+    ] {
+        let mut lib = gate_library();
+        lib.register_registers(custom_register_tile);
+        let err = BoardSynthesizer::new(&lib, SynthPolicy::custom_first())
+            .synthesize_blif(text, "board", PlanObjective::Balanced)
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be wired"), "{err}");
+    }
+}
+
+#[test]
+fn undriven_nets_are_errors() {
+    for (net, text) in [
+        ("y", ".model m\n.inputs x\n.outputs y\n.subckt inv a=x y=z\n.end\n"),
+        ("ghost", ".model m\n.inputs x\n.outputs y\n.names x ghost y\n11 1\n.end\n"),
+        ("n", ".model m\n.inputs x\n.outputs y\n.subckt inv a[0]=x a[1]=n y[0]=y y[1]=z\n.end\n"),
+        ("ghost", ".model m\n.inputs clk\n.outputs q\n.latch ghost q re clk 0\n.end\n"),
+    ] {
+        let mut lib = gate_library();
+        lib.register_registers(custom_register_tile);
+        let err = BoardSynthesizer::new(&lib, SynthPolicy::custom_first())
+            .synthesize_blif(text, "board", PlanObjective::Balanced)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("undriven") && err.to_string().contains(net),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(feature = "mc-tick")]
+#[test]
+fn stacked_constant_outputs_hold_their_values() {
+    for word in 0..16u32 {
+        let mut text = String::from(".model m\n.inputs x\n.outputs y k[0] k[1] k[2] k[3]\n.names x y\n0 1\n");
+        for bit in 0..4 {
+            text += &format!(".names k[{bit}]\n{}\n", word >> bit & 1);
+        }
+        text += ".end\n";
+        let tile = synthesize(&text).unwrap().tile;
+        let sim = nucleation_hdl::verify::simulate(&tile.build, 1000).unwrap();
+        let got = tile.outputs["k"]
+            .iter()
+            .enumerate()
+            .fold(0, |acc, (bit, &(x, y, z))| acc | u32::from(sim.on(x, y, z)) << bit);
+        assert_eq!(got, word);
+    }
+}
+
+#[test]
+fn a_gated_clock_reaches_its_register() {
+    let mut lib = HardwareLibrary::new();
+    lib.register_registers(custom_register_tile);
+    let synth = BoardSynthesizer::new(&lib, SynthPolicy::custom_first());
+    // The second design keeps the glue alive even without the clock gate.
+    for extra in ["", "\n.outputs w\n.names en d w\n11 1"] {
+        let text = format!(
+            ".model m\n.inputs clk en d\n.outputs q{extra}\n.names clk en g\n11 1\n\
+             .latch d q re g 0\n.end\n"
+        );
+        let board = synth
+            .synthesize_blif(&text, "board", PlanObjective::Balanced)
+            .unwrap();
+        assert!(!board.planned.expect("two macros").timing.nets().is_empty());
+    }
+}
+
+#[test]
+fn a_subckt_cannot_drive_a_driven_net() {
+    let err = synthesize(
+        ".model m\n.inputs x[0] x[1]\n.outputs y\n\
+         .subckt inv a[0]=x[0] a[1]=x[1] y[0]=y y[1]=x[0]\n.end\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("x[0]"), "{err}");
+}

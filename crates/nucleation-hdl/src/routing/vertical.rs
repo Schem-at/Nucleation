@@ -139,6 +139,35 @@ fn err(msg: impl Into<String>) -> HdlError {
     HdlError::Layout(msg.into())
 }
 
+/// Largest absolute coordinate of a Minecraft world. Geometry inside it can
+/// be offset freely without leaving the range of `i32`.
+const WORLD_LIMIT: i32 = 30_000_000;
+/// Longest single wire or tower. Runs are planned cell by cell, so a stray
+/// coordinate must not fill the memory first.
+const MAX_RUN: i64 = 1 << 20;
+
+pub(super) fn check_world(points: &[Point]) -> Result<(), HdlError> {
+    let inside = |v: i32| (-WORLD_LIMIT..=WORLD_LIMIT).contains(&v);
+    match points.iter().find(|p| !(inside(p.0) && inside(p.1) && inside(p.2))) {
+        Some(p) => Err(err(format!("{p:?} is outside +/-{WORLD_LIMIT}"))),
+        None => Ok(()),
+    }
+}
+
+/// Refuse waypoints outside the world and runs too long to build.
+pub(super) fn check_run(name: &str, points: &[Point]) -> Result<(), HdlError> {
+    check_world(points)?;
+    let span = |a: i32, b: i32| i64::from(a.abs_diff(b));
+    let length: i64 = points
+        .windows(2)
+        .map(|w| span(w[0].0, w[1].0) + span(w[0].1, w[1].1) + span(w[0].2, w[1].2))
+        .sum();
+    if length > MAX_RUN {
+        return Err(err(format!("{name} is {length} blocks long, more than {MAX_RUN}")));
+    }
+    Ok(())
+}
+
 fn put(tile: &mut Tile, p: Point, block: &str) -> Result<(), HdlError> {
     if let Some(prev) = tile.build.cells.insert(p, block.to_owned()) {
         return Err(err(format!("vert collision at {p:?}: {prev} vs {block}")));
@@ -268,6 +297,7 @@ pub fn glow_riser_up(
             "glow_riser_up {label}: y_hi ({y_hi}) must exceed y_lo ({y_lo})"
         )));
     }
+    check_run(label, &[(x, y_lo, z), (x, y_hi, z)])?;
     if entry_from == exit_to && y_hi - y_lo < 2 {
         return Err(err(format!(
             "glow_riser_up {label}: same-side entry/exit ({entry_from:?}) requires height >= 2"
@@ -509,6 +539,7 @@ pub fn glass_tower_up(
             "glass_tower_up {label}: y_hi ({y_hi}) must exceed y_lo ({y_lo})"
         )));
     }
+    check_run(label, &[(x, y_lo, z), (x, y_hi, z)])?;
     let start_k = glass_entry_idx(entry_from);
     let target_k = glass_exit_idx(exit_to);
 
@@ -697,6 +728,7 @@ pub fn spiral_drop_down(
             "spiral_drop_down {label}: y_hi ({y_hi}) must exceed y_lo ({y_lo})"
         )));
     }
+    check_run(label, &[(x, y_lo, z), (x, y_hi, z)])?;
     let start_k = drop_edge_idx(entry_from);
     let target_k = drop_edge_idx(exit_to);
 

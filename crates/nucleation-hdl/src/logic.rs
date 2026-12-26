@@ -7,7 +7,7 @@
 //! (seg7 16/16, cmp4 256/256, popcnt4 16/16) and is the spec.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use crate::blif::Node;
 use crate::pla::Stage;
@@ -16,67 +16,140 @@ use crate::HdlError;
 /// A lone node can use all four product columns of the slice.
 pub const MAX_TERMS: usize = 4;
 
+/// Low `2^i` bits of every `2^(i+1)`-bit block; the last entry closes a word.
+const LOW: [u64; 6] = [
+    0x5555_5555_5555_5555,
+    0x3333_3333_3333_3333,
+    0x0f0f_0f0f_0f0f_0f0f,
+    0x00ff_00ff_00ff_00ff,
+    0x0000_ffff_0000_ffff,
+    0x0000_0000_ffff_ffff,
+];
+
+/// Points whose neighbour across the variable at `pos` is also in `set`, as a
+/// table over the remaining variables.
+fn merge(set: &[u64], pos: usize) -> Vec<u64> {
+    if pos >= 6 {
+        let half = 1 << (pos - 6);
+        return set
+            .chunks(2 * half)
+            .flat_map(|c| c[..half].iter().zip(&c[half..]).map(|(a, b)| a & b))
+            .collect();
+    }
+    let squeeze = |w: u64| {
+        let both = w & (w >> (1 << pos)) & LOW[pos];
+        (pos..5).fold(both, |x, j| (x | x >> (1 << j)) & LOW[j + 1])
+    };
+    set.chunks(2)
+        .map(|c| squeeze(c[0]) | c.get(1).map_or(0, |w| squeeze(*w) << 32))
+        .collect()
+}
+
+/// Mark in `seen` every point of `set` that has its neighbour across `pos`.
+fn mark_pairs(set: &[u64], pos: usize, seen: &mut [u64]) {
+    if pos >= 6 {
+        let half = 1 << (pos - 6);
+        for (c, s) in set.chunks(2 * half).zip(seen.chunks_mut(2 * half)) {
+            for i in 0..half {
+                let both = c[i] & c[i + half];
+                s[i] |= both;
+                s[i + half] |= both;
+            }
+        }
+        return;
+    }
+    for (w, s) in set.iter().zip(seen) {
+        let both = w & (w >> (1 << pos)) & LOW[pos];
+        *s |= both | both << (1 << pos);
+    }
+}
+
+/// Every prime implicant `(value, free-variable mask)` of the on-set.
+///
+/// One bit table per mask, over the variables the mask leaves fixed. A mask
+/// extends its parent by a variable above all of the parent's, which visits
+/// each one once and keeps at most `k` tables alive. An explicit cube set
+/// reaches `3^k` entries, 43 million for the widest `.names`.
+fn primes(on: Vec<u64>, k: usize) -> Vec<(usize, usize)> {
+    fn walk(set: &[u64], mask: usize, from: usize, k: usize, out: &mut Vec<(usize, usize)>) {
+        let fixed: Vec<usize> = (0..k).filter(|b| mask >> b & 1 == 0).collect();
+        let mut seen = vec![0; set.len()];
+        for pos in 0..fixed.len() {
+            mark_pairs(set, pos, &mut seen);
+        }
+        for (i, (w, s)) in set.iter().zip(&seen).enumerate() {
+            let mut left = w & !s;
+            while left != 0 {
+                let at = 64 * i + left.trailing_zeros() as usize;
+                left &= left - 1;
+                let v = fixed
+                    .iter()
+                    .enumerate()
+                    .fold(0, |v, (j, b)| v | (at >> j & 1) << b);
+                out.push((v, mask));
+            }
+        }
+        for b in from..k {
+            // `mask` only holds variables below `b`.
+            let next = merge(set, b - mask.count_ones() as usize);
+            if next.iter().any(|w| *w != 0) {
+                walk(&next, mask | 1 << b, b + 1, k, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&on, 0, 0, k, &mut out);
+    out
+}
+
 /// Minimal-ish SOP cover of `minterms` over `k` variables.
 ///
 /// Returns `[[(bit, polarity), ...], ...]`; deterministic.
 pub fn qm(minterms: &[usize], k: usize) -> Vec<Vec<(usize, u8)>> {
-    let mut cur: HashSet<(usize, usize)> = minterms.iter().map(|&m| (m, 0)).collect();
-    let mut primes: HashSet<(usize, usize)> = HashSet::new();
-    while !cur.is_empty() {
-        let mut nxt: HashSet<(usize, usize)> = HashSet::new();
-        let mut merged: HashSet<(usize, usize)> = HashSet::new();
-        let mut by: HashMap<usize, HashSet<usize>> = HashMap::new();
-        for &(v, mask) in &cur {
-            by.entry(mask).or_default().insert(v);
-        }
-        for (&mask, vs) in &by {
-            for &v in vs {
-                for b in 0..k {
-                    if mask & (1 << b) != 0 || (v >> b) & 1 != 0 {
-                        continue;
-                    }
-                    if vs.contains(&(v | (1 << b))) {
-                        nxt.insert((v, mask | (1 << b)));
-                        merged.insert((v, mask));
-                        merged.insert((v | (1 << b), mask));
-                    }
-                }
+    let mut remaining = vec![0u64; (1usize << k).div_ceil(64)];
+    for &m in minterms {
+        remaining[m / 64] |= 1 << (m % 64);
+    }
+    let mut left: usize = remaining.iter().map(|w| w.count_ones() as usize).sum();
+
+    /// Visit the minterms of a cube.
+    fn each(v: usize, mask: usize, mut f: impl FnMut(usize)) {
+        let mut sub = mask;
+        loop {
+            f(v | sub);
+            if sub == 0 {
+                return;
             }
+            sub = (sub - 1) & mask;
         }
-        for p in cur.difference(&merged) {
-            primes.insert(*p);
-        }
-        cur = nxt;
     }
 
-    fn covers(p: (usize, usize), m: usize) -> bool {
-        let (v, mask) = p;
-        (m & !mask) == (v & !mask)
-    }
-
-    let mut remaining: HashSet<usize> = minterms.iter().copied().collect();
+    // Greedy: always the prime with the largest key, whose first part is how
+    // many minterms it still adds. That part only ever falls, so a stale heap
+    // entry is an upper bound and one that recounts unchanged is the maximum.
+    // The key embeds v and mask, so no two primes tie.
+    let mut heap: BinaryHeap<_> = primes(remaining.clone(), k)
+        .into_iter()
+        .map(|(v, mask)| {
+            let ones = mask.count_ones();
+            (1usize << ones, ones, Reverse(v), Reverse(mask))
+        })
+        .collect();
     let mut chosen: Vec<(usize, usize)> = Vec::new();
-    let mut plist: Vec<(usize, usize)> = primes.into_iter().collect();
-    plist.sort_unstable_by_key(|&(v, mask)| (mask, v));
-    while !remaining.is_empty() {
-        // The key is injective over distinct primes (it embeds v and mask), so
-        // Python-max-vs-Rust-max tie behaviour cannot differ.
-        let (bi, best) = plist
-            .iter()
-            .enumerate()
-            .max_by_key(|&(_, &p)| {
-                (
-                    remaining.iter().filter(|&&m| covers(p, m)).count(),
-                    p.1.count_ones(),
-                    Reverse(p.0),
-                    Reverse(p.1),
-                )
-            })
-            .map(|(i, &p)| (i, p))
-            .expect("primes always cover every minterm");
-        chosen.push(best);
-        remaining.retain(|&m| !covers(best, m));
-        plist.remove(bi);
+    while left > 0 {
+        let (bound, ones, Reverse(v), Reverse(mask)) =
+            heap.pop().expect("primes always cover every minterm");
+        let mut count = 0;
+        each(v, mask, |m| {
+            count += (remaining[m / 64] >> (m % 64) & 1) as usize
+        });
+        if count < bound {
+            heap.push((count, ones, Reverse(v), Reverse(mask)));
+            continue;
+        }
+        each(v, mask, |m| remaining[m / 64] &= !(1 << (m % 64)));
+        left -= count;
+        chosen.push((v, mask));
     }
     chosen
         .iter()
@@ -223,6 +296,23 @@ impl Compiler {
 
     /// Construct (on demand) the dual-rail value of `net` at polarity `pol`.
     pub fn value(&mut self, net: &str, pol: u8) -> Result<Value, HdlError> {
+        // The cone below can be as deep as the netlist is long. A node's name
+        // is known before its terms are, so a worklist replaces recursion.
+        let mut todo = Vec::new();
+        let root = self.reference(net, pol, &mut todo)?;
+        while let Some((net, pol)) = todo.pop() {
+            self.expand(&net, pol, &mut todo)?;
+        }
+        Ok(root)
+    }
+
+    /// The value of `net` by name, queueing a node met for the first time.
+    fn reference(
+        &mut self,
+        net: &str,
+        pol: u8,
+        todo: &mut Vec<(String, u8)>,
+    ) -> Result<Value, HdlError> {
         let key = (net.to_string(), pol);
         if let Some(v) = self.memo.get(&key) {
             return Ok(v.clone());
@@ -232,27 +322,30 @@ impl Compiler {
             self.memo.insert(key, r.clone());
             return Ok(r);
         }
-        if self.pis.iter().any(|p| p == net) {
-            let r = Value::Vid(self.vid(net, pol));
-            self.memo.insert(key, r.clone());
-            return Ok(r);
+        if !self.pis.iter().any(|p| p == net) {
+            if !self.nodes.contains_key(net) {
+                return Err(HdlError::Parse(format!("no driver for net {net}")));
+            }
+            todo.push(key.clone());
         }
-        let (ins, tt, k) = self
-            .nodes
-            .get(net)
-            .cloned()
-            .ok_or_else(|| HdlError::Parse(format!("no driver for net {net}")))?;
+        let r = Value::Vid(self.vid(net, pol));
+        self.memo.insert(key, r.clone());
+        Ok(r)
+    }
+
+    /// Build the OR of ANDs that computes `net` at polarity `pol`.
+    fn expand(&mut self, net: &str, pol: u8, todo: &mut Vec<(String, u8)>) -> Result<(), HdlError> {
+        let (ins, tt, k) = self.nodes[net].clone();
         let want: Vec<usize> = (0..1usize << k)
             .filter(|&m| u8::from(tt[m]) == pol)
             .collect();
         let cover = qm(&want, k);
         let vid = self.vid(net, pol);
-        self.memo.insert(key, Value::Vid(vid.clone()));
         let mut terms: Vec<Vec<String>> = Vec::new();
         for term in cover {
             let mut lits: Vec<String> = Vec::new();
             for (b, p) in term {
-                match self.value(&ins[b], p)? {
+                match self.reference(&ins[b], p, todo)? {
                     Value::Vid(u) => lits.push(u),
                     Value::Const(_) => {
                         return Err(HdlError::Parse(format!(
@@ -266,7 +359,7 @@ impl Compiler {
             terms.push(lits);
         }
         self.emit(&vid, terms, 0);
-        Ok(Value::Vid(vid))
+        Ok(())
     }
 
     fn emit(&mut self, vid: &str, terms: Vec<Vec<String>>, depth: usize) {
@@ -296,7 +389,16 @@ impl Compiler {
                 self.alias.insert(v.clone(), terms[0][0].clone());
             }
         }
+        // Point every link of a chain straight at its survivor, or a long
+        // chain is walked again for each of its readers.
         let dead: Vec<String> = self.alias.keys().cloned().collect();
+        for v in &dead {
+            let end = self.resolve(v);
+            let mut v = v.clone();
+            while let Some(next) = self.alias.insert(v, end.clone()).filter(|n| *n != end) {
+                v = next;
+            }
+        }
         for v in &dead {
             self.val_terms.remove(v);
         }
@@ -329,31 +431,29 @@ impl Compiler {
     /// their first consumer band. Buffer later uses so inter-stage wires
     /// still cross just one boundary at a time.
     pub fn levelise(&mut self) {
-        fn lv(
-            v: &str,
-            val_terms: &BTreeMap<String, Vec<Vec<String>>>,
-            level: &mut HashMap<String, i32>,
-        ) -> i32 {
-            if let Some(&l) = level.get(v) {
-                return l;
+        // Revisit a node once everything it reads has a level.
+        let mut todo: Vec<&String> = self.val_terms.keys().rev().collect();
+        while let Some(v) = todo.last().copied() {
+            if self.level.contains_key(v) {
+                todo.pop();
+                continue;
             }
-            let m = val_terms[v]
-                .iter()
-                .flatten()
-                .map(|u| lv(u, val_terms, level))
-                .max()
-                .expect("a prim node always has at least one literal");
-            level.insert(v.to_string(), 1 + m);
-            1 + m
-        }
-        let keys: Vec<String> = self.val_terms.keys().cloned().collect();
-        for v in &keys {
-            lv(v, &self.val_terms, &mut self.level);
+            let reads = || self.val_terms[v].iter().flatten();
+            let before = todo.len();
+            todo.extend(reads().filter(|u| !self.level.contains_key(*u)));
+            if todo.len() == before {
+                let m = reads()
+                    .map(|u| self.level[u])
+                    .max()
+                    .expect("a prim node always has at least one literal");
+                self.level.insert(v.clone(), 1 + m);
+                todo.pop();
+            }
         }
         // Combinational levers can drive their first consumer directly.
         // A sequential bank wraps Q back to the front row, so retain its
         // input stage and the original level alignment there.
-        if self.external.is_empty() && !keys.is_empty() {
+        if self.external.is_empty() && !self.val_terms.is_empty() {
             let mut first = vec![i32::MAX; self.pis.len()];
             for (v, terms) in &self.val_terms {
                 for u in terms.iter().flatten() {
