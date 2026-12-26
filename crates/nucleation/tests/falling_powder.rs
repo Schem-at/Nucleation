@@ -55,8 +55,21 @@ fn dry_column_falls_after_two_ticks_and_lands_in_order() {
 }
 
 #[test]
-fn falling_out_of_the_crop_refuses() {
+fn falling_out_of_the_crop_stays_put() {
+    // A column with no floor in a cropped build is assumed to rest on unseen
+    // world ground rather than falling out of the crop or refusing the run.
     let mut sim = column(false);
     sim.run(40);
-    assert!(sim.refusal().unwrap().contains("falling concrete powder"));
+    assert!(sim.refusal().is_none(), "{:?}", sim.refusal());
+    assert!(sim.entity_bodies().is_empty());
+    for (y, state) in [
+        (2, "minecraft:magenta_concrete_powder"),
+        (3, "minecraft:white_concrete_powder"),
+    ] {
+        assert_eq!(
+            sim.registry()
+                .descriptor(sim.world().get(Pos::new(0, y, 0))),
+            Some(state)
+        );
+    }
 }

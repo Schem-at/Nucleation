@@ -164,6 +164,17 @@ jobs:
         with:
           key: minecraft-jni
       - run: cargo build --locked -p mc-tick-jni
+      - name: Warm Gradle dependencies (retry transient Maven 429s)
+        working-directory: minecraft
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew :common:testClasses :fabric-server:testClasses :spigot-plugin:testClasses :fabric-client:compileJava --no-daemon; then
+              exit 0
+            fi
+            echo "Gradle compile/resolve attempt $attempt failed; retrying in 15s..."
+            sleep 15
+          done
+          exit 1
       - working-directory: minecraft
         run: ./gradlew build --no-daemon
         env:
