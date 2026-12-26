@@ -215,6 +215,12 @@ fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
             }
             return Ok(());
         }
+        if is_daemon_listening(&info) {
+            return Err(format!(
+                "nucleation daemon (pid {}) is running but not answering on {}; it may be busy. Try again, or run `nucleation-mcp daemon stop`",
+                info.pid, info.addr
+            ));
+        }
         wf.remove_daemon_info();
     }
 
@@ -355,11 +361,13 @@ fn cmd_stop(wf: &WorkFolder) -> Result<(), String> {
         return Ok(());
     };
 
-    if !is_pid_alive(info.pid) {
+    // The pid alone proves nothing: after a crash or reboot another program may
+    // have it, and we are about to send that pid a signal.
+    if !is_daemon_listening(&info) {
         wf.remove_daemon_info();
         println!(
-            "removed stale daemon.json (pid {} was not running)",
-            info.pid
+            "removed stale daemon.json (no daemon with pid {} on {})",
+            info.pid, info.addr
         );
         return Ok(());
     }
@@ -385,6 +393,9 @@ fn cmd_stop(wf: &WorkFolder) -> Result<(), String> {
             break;
         }
         std::thread::sleep(Duration::from_millis(80));
+    }
+    if is_pid_alive(info.pid) {
+        return Err(format!("could not stop nucleation daemon (pid {})", info.pid));
     }
     wf.remove_daemon_info();
     println!("nucleation daemon stopped (pid {})", info.pid);
@@ -435,6 +446,9 @@ fn cmd_status(wf: &WorkFolder, as_json: bool) -> Result<(), String> {
         println!("  Library    : {}", wf.library_dir().display());
         println!();
         print_windows_table(&info.url, &live_workspaces);
+    } else if let Some(info) = wf.read_daemon_info().filter(is_daemon_listening) {
+        println!("nucleation daemon: NOT RESPONDING (it may be busy)");
+        print_daemon_summary(&info);
     } else {
         if wf.daemon_info_path().exists() {
             wf.remove_daemon_info();
@@ -620,6 +634,12 @@ fn require_running_daemon(wf: &WorkFolder) -> Result<DaemonInfo, String> {
         )
     })?;
     if !is_pid_alive(info.pid) || http_get_json(&info.addr, "/health").is_err() {
+        if is_daemon_listening(&info) {
+            return Err(format!(
+                "nucleation daemon (pid {}) is running but not answering on {}; it may be busy",
+                info.pid, info.addr
+            ));
+        }
         wf.remove_daemon_info();
         return Err(format!(
             "nucleation daemon (pid {}) is no longer running; run `nucleation-mcp daemon start`",
@@ -776,6 +796,15 @@ fn is_pid_alive(pid: u32) -> bool {
             .output()
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
     }
+}
+
+/// Whether the recorded daemon still exists: its pid is alive and something
+/// accepts connections on its address. True for one too busy to answer.
+fn is_daemon_listening(info: &DaemonInfo) -> bool {
+    is_pid_alive(info.pid)
+        && info.addr.parse::<SocketAddr>().is_ok_and(|addr| {
+            TcpStream::connect_timeout(&addr, Duration::from_millis(800)).is_ok()
+        })
 }
 
 fn terminate_pid(pid: u32) {
@@ -1074,13 +1103,19 @@ fn install_release_archive(
                     let _ = std::fs::remove_file(&old);
                     let _ = std::fs::rename(&dst, &old);
                 }
-                std::fs::copy(&src, &dst)
-                    .map_err(|e| format!("install {}: {e}", dst.display()))?;
+                // Copy beside the target, then rename: writing into the binary that
+                // is running this update fails (Linux) or kills it (macOS).
+                let staged = bin_dir.join(format!("{name}.new{exe_ext}"));
+                std::fs::copy(&src, &staged)
+                    .map_err(|e| format!("install {}: {e}", staged.display()))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+                    let _ =
+                        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
                 }
+                std::fs::rename(&staged, &dst)
+                    .map_err(|e| format!("install {}: {e}", dst.display()))?;
             }
         }
 
@@ -1126,7 +1161,7 @@ fn run_platform_installer(wf: &WorkFolder, tag: &str, from_source: bool) -> Resu
                 "nucleation-install-{}.sh",
                 uuid::Uuid::new_v4().simple()
             ));
-            let url = format!("https://raw.githubusercontent.com/{RELEASE_REPO}/master/scripts/install.sh");
+            let url = format!("https://raw.githubusercontent.com/{RELEASE_REPO}/master/deploy/install/install.sh");
             let st = Command::new("curl")
                 .args(["-fsSL", "-o"])
                 .arg(&tmp)
@@ -1164,7 +1199,7 @@ fn run_platform_installer(wf: &WorkFolder, tag: &str, from_source: bool) -> Resu
                 "nucleation-install-{}.ps1",
                 uuid::Uuid::new_v4().simple()
             ));
-            let url = format!("https://raw.githubusercontent.com/{RELEASE_REPO}/master/scripts/install.ps1");
+            let url = format!("https://raw.githubusercontent.com/{RELEASE_REPO}/master/deploy/install/install.ps1");
             let st = Command::new("powershell")
                 .args([
                     "-NoProfile",

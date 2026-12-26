@@ -10,7 +10,7 @@ mod cycles;
 
 use serde_json::{json, Value};
 
-use crate::domains::{parse_p3, parse_p3_list};
+use crate::domains::{parse_p3, parse_p3_list, tick_arg, MAX_SIM_TICKS};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{
     LiveSimState, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT,
@@ -162,7 +162,7 @@ pub fn register(reg: &mut OpRegistry) {
         }),
         ts_sig: "(args?: { settle_ticks?: number; generated_board?: boolean }): { loaded: boolean; blocks: number; quiescent: boolean; tick: number }",
         handler: Arc::new(|sessions, ws_id, args| {
-            let settle = args.get("settle_ticks").and_then(Value::as_u64).unwrap_or(200);
+            let settle = tick_arg(args, "settle_ticks", 200)?;
             load_sim_into_workspace(sessions, ws_id, settle, args["generated_board"].as_bool().unwrap_or(false))
         }),
     });
@@ -188,6 +188,9 @@ pub fn register(reg: &mut OpRegistry) {
                 .get("ticks")
                 .and_then(Value::as_u64)
                 .ok_or("missing integer `ticks`")?;
+            if ticks > MAX_SIM_TICKS {
+                return Err(format!("`ticks` is {ticks}; the limit is {MAX_SIM_TICKS}"));
+            }
             let fast = args.get("fast").and_then(Value::as_bool).unwrap_or(false);
             let t0 = std::time::Instant::now();
             let (rev, tick, quiescent, engine, watches, delta, blocks) =
@@ -289,7 +292,7 @@ pub fn register(reg: &mut OpRegistry) {
         }),
         ts_sig: "(args?: { quiescent?: boolean; watch?: string; equals?: number; max_ticks?: number }): { met: boolean; ticks_run: number; tick: number; watches: Record<string, any> }",
         handler: Arc::new(|sessions, ws_id, args| {
-            let max_ticks = args.get("max_ticks").and_then(Value::as_u64).unwrap_or(1000);
+            let max_ticks = tick_arg(args, "max_ticks", 1000)?;
             let watch_name = args.get("watch").and_then(Value::as_str);
             let target_eq = args.get("equals").and_then(Value::as_u64);
             sessions.with_ws_mut(ws_id, |ws| {
@@ -483,7 +486,7 @@ pub fn register(reg: &mut OpRegistry) {
         handler: Arc::new(|sessions, ws_id, args| {
             let pins = parse_p3_list(args.get("pins").ok_or("missing `pins`")?, "pins")?;
             let value = args.get("value").and_then(Value::as_u64).ok_or("missing `value`")?;
-            let settle = args.get("settle_ticks").and_then(Value::as_u64).unwrap_or(40);
+            let settle = tick_arg(args, "settle_ticks", 40)?;
             sessions.with_ws_mut(ws_id, |ws| {
                 let s = ws
                     .sim

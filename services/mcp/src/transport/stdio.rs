@@ -6,6 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ERR_PARSE};
 use crate::server::McpServer;
+use crate::transport::next_event;
 
 /// Run `server` over stdin/stdout until EOF.
 pub async fn run_stdio(server: McpServer) -> Result<(), String> {
@@ -16,7 +17,7 @@ pub async fn run_stdio(server: McpServer) -> Result<(), String> {
     let mut nrx = server.subscribe_notifications();
     let out_notify = stdout.clone();
     let notify_handle = tokio::spawn(async move {
-        while let Ok(note) = nrx.recv().await {
+        while let Some(note) = next_event(&mut nrx).await {
             if let Ok(line) = serde_json::to_string(&note) {
                 let mut g = out_notify.lock().await;
                 let _ = g.write_all(line.as_bytes()).await;
@@ -26,17 +27,24 @@ pub async fn run_stdio(server: McpServer) -> Result<(), String> {
         }
     });
 
-    let mut lines = BufReader::new(stdin).lines();
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|e| format!("stdin read error: {e}"))?
-    {
-        let trimmed = line.trim();
+    // Read bytes, not `lines()`: one line of invalid UTF-8 is a parse error for
+    // that request, not a reason to end the session.
+    let mut reader = BufReader::new(stdin);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| format!("stdin read error: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+        let resp = match serde_json::from_slice::<JsonRpcRequest>(trimmed) {
             Ok(req) => server.handle_request(req).await,
             Err(e) => Some(JsonRpcResponse::err(
                 serde_json::Value::Null,

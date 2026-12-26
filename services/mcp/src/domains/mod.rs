@@ -40,16 +40,31 @@ pub(crate) fn parse_p3(v: &serde_json::Value, field: &str) -> Result<(i32, i32, 
     if arr.len() != 3 {
         return Err(format!("{field} must have exactly 3 elements [x,y,z]"));
     }
-    let x = arr[0]
-        .as_i64()
-        .ok_or_else(|| format!("{field}[0] must be an integer"))? as i32;
-    let y = arr[1]
-        .as_i64()
-        .ok_or_else(|| format!("{field}[1] must be an integer"))? as i32;
-    let z = arr[2]
-        .as_i64()
-        .ok_or_else(|| format!("{field}[2] must be an integer"))? as i32;
-    Ok((x, y, z))
+    let axis = |i: usize| {
+        arr[i]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| format!("{field}[{i}] must be a 32-bit integer"))
+    };
+    Ok((axis(0)?, axis(1)?, axis(2)?))
+}
+
+/// Longest run one simulation call may request; matches the `sim.step` schema.
+pub(crate) const MAX_SIM_TICKS: u64 = 10_000_000;
+
+/// Helper: read an optional tick count, refusing runs that would hold the
+/// workspace lock for hours.
+pub(crate) fn tick_arg(args: &serde_json::Value, key: &str, default: u64) -> Result<u64, String> {
+    let ticks = args
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(default);
+    if ticks > MAX_SIM_TICKS {
+        return Err(format!(
+            "`{key}` is {ticks}; one call may run at most {MAX_SIM_TICKS} ticks"
+        ));
+    }
+    Ok(ticks)
 }
 
 /// Helper: parse array of `[x, y, z]` coordinates.

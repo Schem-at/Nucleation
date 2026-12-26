@@ -1604,8 +1604,15 @@ impl SessionManager {
             let state_file = dir.join("session.json");
             if state_file.is_file() {
                 if let Err(e) = mgr.load_state_from_dir(dir) {
+                    // The next save would overwrite the file we could not read,
+                    // so move it aside where it can still be recovered.
+                    let backup = dir.join(format!("session.unreadable-{}.json", now_unix_ms()));
+                    let kept = match std::fs::rename(&state_file, &backup) {
+                        Ok(()) => format!("kept as {}", backup.display()),
+                        Err(err) => format!("could not be moved aside: {err}"),
+                    };
                     eprintln!(
-                        "nucleation-mcp warning: failed to restore state from {}: {e}",
+                        "nucleation-mcp warning: failed to restore state from {}: {e}; the file was {kept}",
                         state_file.display()
                     );
                 }

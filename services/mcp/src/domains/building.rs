@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use nucleation::building::{
-    palette_by_name, BezierCurve, BrushEnum, BuildingTool, ColorBrush, Cone, Cuboid, Cylinder,
+    check_shape_args, check_shape_bounds, palette_by_name, BezierCurve, BrushEnum, BuildingTool, ColorBrush, Cone, Cuboid, Cylinder,
     Disk, Ellipsoid, FillMode, Hollow, Line, LinearGradientBrush, Pyramid, ShadedBrush, ShapeEnum,
     SolidBrush, Sphere, Torus,
 };
@@ -36,11 +36,13 @@ fn parse_rgb(v: &Value, field: &str) -> Result<(u8, u8, u8), String> {
     if arr.len() != 3 {
         return Err(format!("{field} must have 3 elements [r,g,b]"));
     }
-    Ok((
-        arr[0].as_u64().ok_or("r must be 0..=255")? as u8,
-        arr[1].as_u64().ok_or("g must be 0..=255")? as u8,
-        arr[2].as_u64().ok_or("b must be 0..=255")? as u8,
-    ))
+    let channel = |i: usize| {
+        arr[i]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| format!("{field}[{i}] must be 0..=255"))
+    };
+    Ok((channel(0)?, channel(1)?, channel(2)?))
 }
 
 fn parse_shape(args: &Value) -> Result<ShapeEnum, String> {
@@ -160,12 +162,15 @@ fn parse_shape(args: &Value) -> Result<ShapeEnum, String> {
                 .get("points")
                 .and_then(Value::as_array)
                 .ok_or("bezier requires `points` array of [x,y,z]")?;
+            if pts_arr.is_empty() || pts_arr.len() > 1024 {
+                return Err("bezier `points` needs 1 to 1024 entries".into());
+            }
             let mut pts = Vec::with_capacity(pts_arr.len());
             for (i, p) in pts_arr.iter().enumerate() {
                 pts.push(parse_f3(p, &format!("points[{i}]"))?);
             }
             let thickness = args.get("thickness").and_then(Value::as_f64).unwrap_or(1.5);
-            let resolution = args.get("resolution").and_then(Value::as_u64).unwrap_or(64) as u32;
+            let resolution = args.get("resolution").and_then(Value::as_u64).unwrap_or(64).min(4096) as u32;
             ShapeEnum::BezierCurve(BezierCurve::new(pts, thickness, resolution))
         }
         other => return Err(format!("unknown shape {other:?}")),
@@ -299,7 +304,9 @@ pub fn register(reg: &mut OpRegistry) {
         ts_sig: "(args: { shape: string; profile?: [number, number][]; axis?: P3; smooth?: boolean; palette?: string|string[]; start?: P3; end?: P3; points?: P3[]; center?: P3; radius?: number; block?: string; brush?: any; hollow?: number; mode?: 'replace'|'keep_existing'; [k: string]: any }): { blocks: number; bounds: any }",
         handler: Arc::new(|sessions, ws_id, args| {
             if smooth(args){return super::curves::draw(sessions,ws_id,args,false)}
+            check_shape_args(args)?;
             let shape = parse_shape(args)?;
+            check_shape_bounds(&shape)?;
             let brush = parse_brush(args)?;
             let fill_mode = match args.get("mode").and_then(Value::as_str).unwrap_or("replace") {
                 "keep_existing" => FillMode::KeepExisting,

@@ -8,6 +8,7 @@
 //! - `tasks/cancel` (cooperative cancellation via `AtomicBool`)
 
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -51,6 +52,9 @@ struct TaskRecord {
     status: TaskStatus,
     status_message: Option<String>,
     created_at: Instant,
+    /// When the task reached a terminal state; the TTL counts from here so a
+    /// long task's result does not expire the moment it is ready.
+    finished_at: Option<Instant>,
     ttl_ms: u64,
     poll_interval_ms: u64,
     cancel_flag: Arc<AtomicBool>,
@@ -99,6 +103,7 @@ impl TaskManager {
                     status: TaskStatus::Working,
                     status_message: Some(format!("running {label}")),
                     created_at: Instant::now(),
+                    finished_at: None,
                     ttl_ms,
                     poll_interval_ms,
                     cancel_flag: cancel_flag.clone(),
@@ -113,12 +118,28 @@ impl TaskManager {
         let tid = task_id.clone();
         let cf = cancel_flag.clone();
         tokio::task::spawn_blocking(move || {
-            let outcome = work(cf.clone());
+            // A panic must still finish the task, or clients poll it forever.
+            let outcome = catch_unwind(AssertUnwindSafe(|| work(cf.clone()))).unwrap_or_else(|p| {
+                let why = p
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| p.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown cause");
+                Err(format!("task panicked: {why}"))
+            });
             let mut g = store.lock().unwrap();
             if let Some(rec) = g.get_mut(&tid) {
+                rec.finished_at = Some(Instant::now());
                 if cf.load(Ordering::Relaxed) || rec.status == TaskStatus::Cancelled {
                     rec.status = TaskStatus::Cancelled;
-                    rec.status_message = Some("cancelled".into());
+                    rec.status_message = Some(
+                        if outcome.is_ok() {
+                            "cancelled too late: the work had finished and its changes were kept"
+                        } else {
+                            "cancelled"
+                        }
+                        .into(),
+                    );
                     return;
                 }
                 match outcome {
@@ -216,8 +237,29 @@ impl TaskManager {
     fn prune_expired(&self) {
         let mut g = self.inner.lock().unwrap();
         g.retain(|_, rec| {
-            !rec.status.is_terminal()
-                || rec.created_at.elapsed() < Duration::from_millis(rec.ttl_ms)
+            rec.finished_at
+                .is_none_or(|at| at.elapsed() < Duration::from_millis(rec.ttl_ms))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_task_ends_as_failed() {
+        let tasks = TaskManager::new();
+        let created = tasks.spawn_blocking("boom", |_| panic!("bad input"));
+        let id = created["task"]["taskId"].as_str().unwrap().to_string();
+        for _ in 0..200 {
+            if tasks.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let got = tasks.get(&id).unwrap();
+        assert_eq!(got["status"], "failed");
+        assert!(got["error"]["message"].as_str().unwrap().contains("bad input"));
     }
 }

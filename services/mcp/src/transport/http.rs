@@ -69,7 +69,12 @@ fn serve_static_ui(ui_dir: &Path, req_path: &str) -> Option<Response<HttpBody>> 
     let rel = req_path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
     // Prevent directory traversal
-    if rel.split('/').any(|seg| seg == ".." || seg.contains('\\')) {
+    // (`C:` parses as a prefix on Windows, where joining it would leave `ui_dir`).
+    if rel.contains('\\')
+        || !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
         return None;
     }
     let candidate = ui_dir.join(rel);
@@ -100,6 +105,7 @@ use uuid::Uuid;
 use crate::domains::{export, hdl, voxelize};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ERR_PARSE};
 use crate::server::{CallContext, McpServer};
+use crate::transport::next_event;
 use crate::session::{
     compute_cell_delta, Workspace, WorkspaceEvent, INLINE_PATCH_LIMIT,
 };
@@ -260,7 +266,102 @@ async fn read_body_limited(
     Ok(out)
 }
 
+/// Host names, besides loopback, that may reach a loopback-bound server and
+/// whose pages may call it (comma-separated `NUCLEATION_MCP_ALLOWED_HOSTS`).
+fn extra_allowed_hosts() -> &'static [String] {
+    static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| {
+        std::env::var("NUCLEATION_MCP_ALLOWED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    })
+}
+
+/// The lower-cased host of `host[:port]`, without IPv6 brackets.
+fn host_name(authority: &str) -> String {
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    host.to_ascii_lowercase()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether a request may reach the API.
+///
+/// There is no authentication, so on a loopback bind the browser is the threat:
+/// any web page can post to `127.0.0.1`, or point its own name at it (DNS
+/// rebinding). Refuse foreign `Origin`s and, on loopback, foreign `Host`s.
+/// Command-line and MCP clients send no `Origin` and are unaffected.
+fn request_allowed(
+    bind_addr: Option<&str>,
+    host: Option<&str>,
+    origin: Option<&str>,
+    extra: &[String],
+) -> bool {
+    let trusted = |name: &str| is_loopback_host(name) || extra.iter().any(|h| h == name);
+    let host = host.map(host_name);
+    let on_loopback = bind_addr
+        .and_then(|a| a.parse::<SocketAddr>().ok())
+        .is_none_or(|a| a.ip().is_loopback());
+    if on_loopback && host.as_deref().is_some_and(|h| !trusted(h)) {
+        return false;
+    }
+    let Some(origin) = origin else { return true };
+    // "null" (sandboxed frames, file://) has no scheme and is refused.
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let origin_host = host_name(authority);
+    trusted(&origin_host) || host.is_some_and(|h| h == origin_host)
+}
+
 async fn handle_http(
+    server: McpServer,
+    opts: Arc<HttpOptions>,
+    req: Request<Incoming>,
+) -> Result<Response<HttpBody>, Infallible> {
+    let text = |name| req.headers().get(name).and_then(|v| v.to_str().ok());
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let allowed = request_allowed(
+        opts.bind_addr.as_deref(),
+        text(header::HOST),
+        origin.as_ref().map(|o| o.to_str().unwrap_or("null")),
+        extra_allowed_hosts(),
+    );
+    if !allowed {
+        let body = json!({
+            "error": "request refused: unexpected Host or Origin; list trusted host names in NUCLEATION_MCP_ALLOWED_HOSTS"
+        });
+        let mut resp = json_response(StatusCode::FORBIDDEN, body.to_string(), None);
+        resp.headers_mut().remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        return Ok(resp);
+    }
+    let mut resp = route_http(server, opts, req).await?;
+    let headers = resp.headers_mut();
+    match origin {
+        Some(origin) => {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
+        }
+        None => {
+            headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        }
+    }
+    Ok(resp)
+}
+
+async fn route_http(
     server: McpServer,
     opts: Arc<HttpOptions>,
     req: Request<Incoming>,
@@ -553,17 +654,13 @@ async fn handle_http(
                 agent_id,
                 session_id: Some(sid.clone()),
             };
-            let collected = match req.into_body().collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(e) => {
-                    let err = JsonRpcResponse::err(
-                        serde_json::Value::Null,
-                        ERR_PARSE,
-                        format!("body read error: {e}"),
-                        None,
-                    );
+            let collected = match read_body_limited(req.into_body(), MAX_IMPORT_BYTES).await {
+                Ok(bytes) => bytes,
+                Err((status, msg)) => {
+                    let err =
+                        JsonRpcResponse::err(serde_json::Value::Null, ERR_PARSE, msg, None);
                     return Ok(json_response(
-                        StatusCode::BAD_REQUEST,
+                        status,
                         serde_json::to_string(&err).unwrap(),
                         Some(&sid),
                     ));
@@ -603,7 +700,7 @@ async fn handle_http(
             let mut nrx = server.subscribe_notifications();
             let _ = tx.send(Bytes::from(": connected to nucleation-mcp\n\n"));
             tokio::spawn(async move {
-                while let Ok(note) = nrx.recv().await {
+                while let Some(note) = next_event(&mut nrx).await {
                     if let Ok(data) = serde_json::to_string(&note) {
                         let frame = format!("event: message\ndata: {data}\n\n");
                         if tx.send(Bytes::from(frame)).is_err() {
@@ -625,7 +722,7 @@ async fn handle_http(
             let mut erx = server.sessions.subscribe();
             let _ = tx.send(Bytes::from(": nucleation workspace event stream\n\n"));
             tokio::spawn(async move {
-                while let Ok(ev) = erx.recv().await {
+                while let Some(ev) = next_event(&mut erx).await {
                     if let Ok(data) = serde_json::to_string(&ev) {
                         let frame = format!("event: workspace\ndata: {data}\n\n");
                         if tx.send(Bytes::from(frame)).is_err() {
@@ -1405,7 +1502,16 @@ async fn serve_listener_with_shutdown(
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             return Ok(());
         };
-        let (stream, _) = res.map_err(|e| format!("accept error: {e}"))?;
+        let (stream, _) = match res {
+            Ok(conn) => conn,
+            // Usually a transient shortage (EMFILE, ECONNABORTED). Every open
+            // workspace lives in this process, so back off instead of exiting.
+            Err(e) => {
+                eprintln!("nucleation-mcp accept error: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let io = TokioIo::new(stream);
         let srv = server.clone();
         let o = opts.clone();
@@ -1415,5 +1521,48 @@ async fn serve_listener_with_shutdown(
                 eprintln!("nucleation-mcp http connection error: {e}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod request_policy_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_server_refuses_foreign_pages_and_rebound_hosts() {
+        let check = |host, origin| {
+            request_allowed(Some("127.0.0.1:2565"), host, origin, &["studio.example".into()])
+        };
+        // Command-line clients and the bundled UI.
+        assert!(check(Some("127.0.0.1:2565"), None));
+        assert!(check(Some("localhost:2565"), Some("http://localhost:5173")));
+        assert!(check(Some("[::1]:2565"), Some("http://[::1]:2565")));
+        // Any other page, an opaque origin, and DNS rebinding.
+        assert!(!check(Some("127.0.0.1:2565"), Some("https://evil.example")));
+        assert!(!check(Some("127.0.0.1:2565"), Some("https://localhost.evil.example")));
+        assert!(!check(Some("127.0.0.1:2565"), Some("null")));
+        assert!(!check(Some("evil.example:2565"), None));
+        // Opted in through NUCLEATION_MCP_ALLOWED_HOSTS.
+        assert!(check(Some("studio.example"), Some("https://studio.example")));
+    }
+
+    #[test]
+    fn exposed_server_accepts_its_own_name_but_not_other_pages() {
+        let check =
+            |host, origin| request_allowed(Some("0.0.0.0:2565"), Some(host), origin, &[]);
+        assert!(check("build-box:2565", None));
+        assert!(check("build-box:2565", Some("http://build-box:2565")));
+        assert!(!check("build-box:2565", Some("https://evil.example")));
+    }
+
+    #[test]
+    fn static_files_stay_inside_the_ui_directory() {
+        let dir = std::env::temp_dir().join(format!("nuc-ui-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "ok").unwrap();
+        assert!(serve_static_ui(&dir, "/").is_some());
+        assert!(serve_static_ui(&dir, "/../secret.txt").is_none());
+        assert!(serve_static_ui(&dir, "/a/../../secret.txt").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
