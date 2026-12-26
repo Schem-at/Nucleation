@@ -20,10 +20,12 @@ pub mod insign_ext;
 pub mod io_layout_builder;
 pub mod io_mapping;
 pub mod io_type;
+mod json;
 pub mod layout_function;
 pub mod physical;
 pub mod routing;
 pub mod sort_strategy;
+pub mod suite;
 pub mod value;
 
 pub use bus::{BusEncoding, BusPort, BusSpec, Pitch};
@@ -41,4 +43,7 @@ pub use physical::{
 };
 pub use routing::{NetClassRule, RouteZoneMode, RoutingRegion};
 pub use sort_strategy::SortStrategy;
+pub use suite::{
+    parse_suite, BenchProfile, CircuitSuite, TestStep, TickWindow, UnitTest, Workload,
+};
 pub use value::Value;
