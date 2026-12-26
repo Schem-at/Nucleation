@@ -108,9 +108,9 @@ pub fn extract_signs(schematic: &UniversalSchematic) -> Vec<SignInput> {
 ///
 /// Sign text comes from players and from uploaded files. `insign` 0.1.1 never
 /// returns from a malformed JSON array or object, slices text at character
-/// positions as if they were byte positions, adds coordinates without checks, calls itself for every nested
-/// parenthesis and `+`, and copies a region's boxes at every mention, so that
-/// `@b=a+a`, `@c=b+b`, ... doubles with each line.
+/// positions as if they were byte positions, adds coordinates without checks,
+/// calls itself for every nested parenthesis and `+`, and copies a region's
+/// boxes at every mention, so that `@b=a+a`, `@c=b+b`, ... doubles each line.
 pub fn compile_signs(signs: &[([i32; 3], String)]) -> Result<DslMap, CompileError> {
     let mut checked = Vec::with_capacity(signs.len());
     let mut regions = Regions::default();
@@ -120,14 +120,27 @@ pub fn compile_signs(signs: &[([i32; 3], String)]) -> Result<DslMap, CompileErro
         }
         let text = filter_comments(text);
         let mut kept = String::with_capacity(text.len());
+        let mut statements = Vec::new();
         for statement in split_statements(&text) {
-            kept.push_str(match statement.text.trim_start().as_bytes().first() {
+            let statement = match statement.text.trim_start().as_bytes().first() {
                 Some(b'#') => check_metadata(statement.text)?,
                 Some(b'@') => regions.check_geometry(statement.text)?,
                 _ => statement.text,
-            });
+            };
+            kept.push_str(statement);
             // `split_statements` breaks before a `#` or `@`, wherever it stands.
             kept.push('\n');
+            statements.push(statement.trim());
+        }
+        // `insign` splits the text again. With a stray bracket or quote in a name it
+        // would find other statements than the ones checked here.
+        let again = filter_comments(&kept);
+        let again = split_statements(&again).into_iter().map(|s| s.text.trim());
+        if !again
+            .filter(|s| !s.is_empty())
+            .eq(statements.into_iter().filter(|s| !s.is_empty()))
+        {
+            return Err(refuse("matching brackets and quotes", text.trim(), 0));
         }
         checked.push((*pos, kept));
     }
@@ -150,13 +163,15 @@ fn refuse(expected: &'static str, found: &str, position: usize) -> CompileError 
 /// `#[target:]key=<json>`: the statement up to the end of its value. Anything may
 /// follow the value, such as a `//` comment.
 fn check_metadata(statement: &str) -> Result<&str, CompileError> {
-    let Some(equals) = statement.find('=') else {
-        return Ok(statement);
-    };
-    let (key, value) = (&statement[..equals], &statement[equals + 1..]);
+    let equals = statement.find('=');
+    let key = &statement[..equals.unwrap_or(statement.len())];
     if !key.is_ascii() || key.len() > 1024 {
         return Err(refuse("a short ASCII metadata key", key, 0));
     }
+    let Some(equals) = equals else {
+        return Ok(statement);
+    };
+    let value = &statement[equals + 1..];
     let mut values = serde_json::Deserializer::from_str(value).into_iter::<JsonValue>();
     match values.next() {
         Some(Ok(_)) => Ok(&statement[..equals + 1 + values.byte_offset()]),

@@ -502,6 +502,29 @@ fn deep_nesting_in_a_chunk_is_refused() {
 }
 
 #[test]
+#[ignore = "formats/schematic.rs sizes the palette by PaletteMax without a limit: -2 panics, and i32::MAX asks for over 100 GB"]
+fn a_wrong_palette_max_is_refused() {
+    for palette_max in [-2i32, 20_000_000] {
+        let short = |name, value: i16| tag(2, name, &value.to_be_bytes());
+        let int = |name, value: i32| tag(3, name, &value.to_be_bytes());
+        let schem = compound(
+            "Schematic",
+            &[
+                int("Version", 2),
+                int("DataVersion", 3465),
+                short("Width", 1),
+                short("Height", 1),
+                short("Length", 1),
+                int("PaletteMax", palette_max),
+                compound("Palette", &[int("minecraft:stone", 0)]),
+                tag(7, "BlockData", &[0, 0, 0, 1, 0]),
+            ],
+        );
+        assert!(!read_and_use(&gzip(&schem)), "{palette_max}");
+    }
+}
+
+#[test]
 fn a_far_away_block_entity_does_not_stretch_the_file() {
     let mut build = build();
     for y in [1 << 24, i32::MAX, i32::MIN] {
@@ -646,6 +669,12 @@ fn insign_refuses_what_it_cannot_finish() {
         (chain(40, |i| format!("@r{}=r{i}+r{i}\n", i + 1)), "boxes"),
         (chain(5000, |i| format!("@r{}=r{i}\n", i + 1)), "built on"),
         ("@é=rc([0,0,0],[1,1,1])".to_string(), "ASCII"),
+        // Found by the insign_text fuzz target.
+        ("#c\u{74}\u{754}:x1\t".to_string(), "ASCII"),
+        (
+            "+#]:x=[]:x=[\"x=[\" \u{b}  \"x=[\" \u{b}   @".to_string(),
+            "matching",
+        ),
     ] {
         let error = compile_one(&text).unwrap_err();
         assert!(error.contains(why), "{error}");

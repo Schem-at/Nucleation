@@ -411,6 +411,6 @@ Every built-in policy must cover:
 - malformed, deeply nested, oversized, unknown, and modded fixtures;
 - property-style mutation tests and parser fuzzing for untrusted data.
 
-The checked-in `fuzz/` package contains `bounded_decode` and `policy_json`
+The checked-in `crates/nucleation/fuzz` package contains `bounded_decode` and `policy_json`
 `cargo-fuzz` targets. `crates/nucleation/tests/policy_conformance.rs` supplies deterministic CI
 coverage for the same panic-safety and non-leak invariants.
