@@ -736,9 +736,11 @@ fn write_atlas(w: &mut impl Write, atlas: &TextureAtlas) -> Result<(), CacheErro
     write_u32(w, compressed.len() as u32)?; // compressed size
     write_bytes(w, &compressed)?;
 
-    // Regions
+    // Regions, by name so that equal atlases encode to equal bytes
     write_u32(w, atlas.regions.len() as u32)?;
-    for (name, region) in &atlas.regions {
+    let mut regions: Vec<_> = atlas.regions.iter().collect();
+    regions.sort_unstable_by_key(|(name, _)| *name);
+    for (name, region) in regions {
         let name_bytes = name.as_bytes();
         write_u32(w, name_bytes.len() as u32)?;
         write_bytes(w, name_bytes)?;

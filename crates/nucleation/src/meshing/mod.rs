@@ -578,45 +578,19 @@ fn mesh_output_from_mesher(
     mesh
 }
 
-/// Adapter to convert a single Nucleation Region into a BlockSource
-/// (palette-indexed flat Vec; the mesher only iterates it).
-struct RegionBlockSource {
-    palette: Vec<InputBlock>,
-    blocks: Vec<(MesherBlockPosition, u32)>,
+/// A block to mesh: its position and an index into a palette of unique
+/// `InputBlock`s. A 512³ region has millions of blocks but only thousands of
+/// distinct states, so nothing here owns an `InputBlock` per block.
+pub(super) type MeshBlock = (MesherBlockPosition, u32);
+
+/// Borrowed, palette-indexed block source; the mesher only *iterates* it.
+struct PaletteSource<'a> {
+    palette: &'a [InputBlock],
+    blocks: &'a [MeshBlock],
     bounds: MesherBoundingBox,
 }
 
-impl RegionBlockSource {
-    fn new(region: &Region) -> Self {
-        let bbox = region.get_bounding_box();
-        let mut palette: Vec<InputBlock> = Vec::new();
-        let mut blocks: Vec<(MesherBlockPosition, u32)> = Vec::new();
-        let mut min = [f32::MAX; 3];
-        let mut max = [f32::MIN; 3];
-
-        collect_region_blocks(region, &mut blocks, &mut palette, &mut min, &mut max);
-
-        // Use region bounds if no blocks found
-        if blocks.is_empty() {
-            min = [bbox.min.0 as f32, bbox.min.1 as f32, bbox.min.2 as f32];
-            max = [
-                bbox.max.0 as f32 + 1.0,
-                bbox.max.1 as f32 + 1.0,
-                bbox.max.2 as f32 + 1.0,
-            ];
-        }
-
-        let bounds = MesherBoundingBox::new(min, max);
-
-        Self {
-            palette,
-            blocks,
-            bounds,
-        }
-    }
-}
-
-impl BlockSource for RegionBlockSource {
+impl BlockSource for PaletteSource<'_> {
     fn get_block(&self, pos: MesherBlockPosition) -> Option<&InputBlock> {
         self.blocks
             .iter()
@@ -637,87 +611,76 @@ impl BlockSource for RegionBlockSource {
     }
 }
 
-/// Adapter for chunk-based meshing.
-struct ChunkBlockSource {
-    blocks: HashMap<MesherBlockPosition, InputBlock>,
-    bounds: MesherBoundingBox,
+/// Mesh `blocks`, in the order given. `blocks` must not be empty.
+fn mesh_blocks(mesher: &Mesher, palette: &[InputBlock], blocks: &[MeshBlock]) -> Result<MesherOutput> {
+    let mut min = [f32::MAX; 3];
+    let mut max = [f32::MIN; 3];
+    for (pos, _) in blocks {
+        for (axis, v) in [pos.x, pos.y, pos.z].into_iter().enumerate() {
+            min[axis] = min[axis].min(v as f32);
+            max[axis] = max[axis].max(v as f32 + 1.0);
+        }
+    }
+    mesher
+        .mesh(&PaletteSource {
+            palette,
+            blocks,
+            bounds: MesherBoundingBox::new(min, max),
+        })
+        .map_err(|e| MeshError::Meshing(e.to_string()))
 }
 
-impl ChunkBlockSource {
-    fn new(blocks: HashMap<MesherBlockPosition, InputBlock>, bounds: MesherBoundingBox) -> Self {
-        Self { blocks, bounds }
-    }
+/// Put blocks in a deterministic order with one entry per position; of several
+/// written to one position, the last wins.
+fn sort_blocks(blocks: &mut Vec<MeshBlock>) {
+    blocks.sort_by_key(|(p, _)| (p.x, p.y, p.z));
+    blocks.dedup_by(|next, kept| {
+        let same = next.0 == kept.0;
+        if same {
+            kept.1 = next.1;
+        }
+        same
+    });
 }
 
-impl BlockSource for ChunkBlockSource {
-    fn get_block(&self, pos: MesherBlockPosition) -> Option<&InputBlock> {
-        self.blocks.get(&pos)
-    }
-
-    fn iter_blocks(&self) -> Box<dyn Iterator<Item = (MesherBlockPosition, &InputBlock)> + '_> {
-        // Yield in sorted order so per-chunk meshes are deterministic (this source
-        // is hash-map-backed; the whole-schematic VecBlockSource is already
-        // ordered). Chunks are small, so the sort is cheap.
-        let mut v: Vec<(MesherBlockPosition, &InputBlock)> = self
-            .blocks
-            .iter()
-            .map(|(pos, block)| (*pos, block))
-            .collect();
-        v.sort_unstable_by_key(|(p, _)| (p.x, p.y, p.z));
-        Box::new(v.into_iter())
-    }
-
-    fn bounds(&self) -> MesherBoundingBox {
-        self.bounds
-    }
-}
-
-/// Flat, palette-indexed block source for whole-schematic meshing.
-///
-/// The mesher only *iterates* the source, so a `Vec` beats a hash map (no
-/// per-block hashing / re-collection). On top of that, blocks store a `u32`
-/// index into a shared `palette` of unique `InputBlock`s instead of owning their
-/// own `InputBlock` — a 512³ region has millions of blocks but only thousands of
-/// distinct states, so this avoids millions of `String`/property allocations.
-struct VecBlockSource {
+/// A schematic's visible blocks split into cubic chunks that share one palette.
+struct ChunkedBlocks {
     palette: Vec<InputBlock>,
-    blocks: Vec<(MesherBlockPosition, u32)>,
-    bounds: MesherBoundingBox,
+    /// Non-empty chunks, sorted by coordinate.
+    chunks: Vec<((i32, i32, i32), Vec<MeshBlock>)>,
 }
 
-impl VecBlockSource {
-    fn new(
-        palette: Vec<InputBlock>,
-        blocks: Vec<(MesherBlockPosition, u32)>,
-        bounds: MesherBoundingBox,
+impl ChunkedBlocks {
+    fn collect(
+        schematic: &UniversalSchematic,
+        pack: &ResourcePackSource,
+        config: &MeshConfig,
+        chunk_size: i32,
     ) -> Self {
-        Self {
-            palette,
-            blocks,
-            bounds,
+        let mut collector = surface_chunks::ExposedBlocks::new(chunk_size);
+        for region in schematic.regions_by_name() {
+            collector.add_region(region, &pack.pack, config.cull_occluded_blocks);
         }
+        let (palette, chunks) = collector.finish();
+        Self { palette, chunks }
+    }
+
+    fn mesh(&self, mesher: &Mesher, chunk: usize) -> Result<MeshOutput> {
+        let (coord, blocks) = &self.chunks[chunk];
+        let output = mesh_blocks(mesher, &self.palette, blocks)?;
+        Ok(mesh_output_from_mesher(output, Some(*coord)))
     }
 }
 
-impl BlockSource for VecBlockSource {
-    fn get_block(&self, pos: MesherBlockPosition) -> Option<&InputBlock> {
-        self.blocks
-            .iter()
-            .find(|(p, _)| *p == pos)
-            .map(|(_, idx)| &self.palette[*idx as usize])
+/// `(0..n).map(f)` on the rayon pool where there is one, results in order.
+fn map_parallel<T: Send>(n: usize, f: impl Fn(usize) -> Result<T> + Sync + Send) -> Result<Vec<T>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        (0..n).into_par_iter().map(f).collect()
     }
-
-    fn iter_blocks(&self) -> Box<dyn Iterator<Item = (MesherBlockPosition, &InputBlock)> + '_> {
-        Box::new(
-            self.blocks
-                .iter()
-                .map(|(pos, idx)| (*pos, &self.palette[*idx as usize])),
-        )
-    }
-
-    fn bounds(&self) -> MesherBoundingBox {
-        self.bounds
-    }
+    #[cfg(target_arch = "wasm32")]
+    (0..n).map(f).collect()
 }
 
 /// Convert a Nucleation BlockState to a schematic-mesher InputBlock.
@@ -908,35 +871,23 @@ fn dye_color_name(color: u8) -> String {
 /// Collect entities from a region and insert them into a block map as `entity:` blocks.
 fn collect_region_entities(
     region: &Region,
-    blocks: &mut Vec<(MesherBlockPosition, u32)>,
+    blocks: &mut Vec<MeshBlock>,
     palette: &mut Vec<InputBlock>,
-    min: &mut [f32; 3],
-    max: &mut [f32; 3],
 ) {
     // Entities are few and almost always occupy air positions, so we append them
     // directly (each gets its own palette entry). (Previously blocks took priority
     // via a hash-map membership check; with the flat Vec source we skip that — a
     // coincident block+entity now renders both, which is rare and harmless.)
     for entity in &region.entities {
-        let input_block = entity_to_input_block(entity);
-        let idx = palette.len() as u32;
-        palette.push(input_block);
-
-        // Use floored entity position as block position
-        let x = entity.position.0.floor() as i32;
-        let y = entity.position.1.floor() as i32;
-        let z = entity.position.2.floor() as i32;
-        let pos = MesherBlockPosition::new(x, y, z);
-
-        blocks.push((pos, idx));
-
-        min[0] = min[0].min(x as f32);
-        min[1] = min[1].min(y as f32);
-        min[2] = min[2].min(z as f32);
-        max[0] = max[0].max(x as f32 + 1.0);
-        max[1] = max[1].max(y as f32 + 1.0);
-        max[2] = max[2].max(z as f32 + 1.0);
+        blocks.push((entity_block_position(entity), palette.len() as u32));
+        palette.push(entity_to_input_block(entity));
     }
+}
+
+/// The block an entity stands in (its floored position).
+fn entity_block_position(entity: &Entity) -> MesherBlockPosition {
+    let (x, y, z) = entity.position;
+    MesherBlockPosition::new(x.floor() as i32, y.floor() as i32, z.floor() as i32)
 }
 
 // ─── Progress Reporting ─────────────────────────────────────────────────────
@@ -981,36 +932,20 @@ pub fn build_global_atlas(
 ) -> Result<TextureAtlas> {
     let mesher_config = config.to_mesher_config();
 
-    // Collect all unique block states from all regions' palettes
-    let mut unique_states: std::collections::HashSet<BlockState> = std::collections::HashSet::new();
-    for state in &schematic.default_region.palette {
-        if state.name != "minecraft:air" {
-            unique_states.insert(state.clone());
-        }
-    }
-    for region in schematic.other_regions.values() {
-        for state in &region.palette {
-            if state.name != "minecraft:air" {
-                unique_states.insert(state.clone());
-            }
-        }
-    }
-
     // Convert unique states to InputBlocks and build the shared atlas via the
     // mesher so BOTH resource-pack textures and dynamic textures (`_particle/*`,
     // `_banner/*`, `_sign/*`, player skins, etc.) are included with the exact
     // same packing layout that per-chunk meshing expects.
-    let mut blocks = HashMap::new();
-    let mut pos_idx = 0i32;
-    for state in &unique_states {
-        let pos = MesherBlockPosition::new(pos_idx, 0, 0);
-        let input = block_state_to_input_block(state);
-        blocks.insert(pos, input);
-        pos_idx += 2; // Spread blocks apart so neighbors never interact
-    }
+    let mut palette: Vec<InputBlock> = schematic
+        .state_cells()
+        .states
+        .into_iter()
+        .filter(|state| state.name != "minecraft:air")
+        .map(block_state_to_input_block)
+        .collect();
     // Player heads' skins and non-block entities come from region metadata, not palette states.
     let mut seen_extra = std::collections::HashSet::new();
-    for region in std::iter::once(&schematic.default_region).chain(schematic.other_regions.values()) {
+    for region in schematic.regions_by_name() {
         for (_, input) in player_heads::player_head_inputs(region) {
             let key: Vec<(String, String)> = {
                 let mut v: Vec<_> = input.properties.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -1018,8 +953,7 @@ pub fn build_global_atlas(
                 v
             };
             if seen_extra.insert((input.name.clone(), key)) {
-                blocks.insert(MesherBlockPosition::new(pos_idx, 0, 0), input);
-                pos_idx += 2;
+                palette.push(input);
             }
         }
         for entity in &region.entities {
@@ -1030,17 +964,18 @@ pub fn build_global_atlas(
                 v
             };
             if seen_extra.insert((input.name.clone(), key)) {
-                blocks.insert(MesherBlockPosition::new(pos_idx, 0, 0), input);
-                pos_idx += 2;
+                palette.push(input);
             }
         }
     }
 
-    if blocks.is_empty() {
+    if palette.is_empty() {
         return Ok(TextureAtlas::empty());
     }
-
-    let bounds = MesherBoundingBox::new([0.0, 0.0, 0.0], [pos_idx as f32, 1.0, 1.0]);
+    // Spread blocks apart so neighbors never interact.
+    let blocks: Vec<MeshBlock> = (0..palette.len() as u32)
+        .map(|i| (MesherBlockPosition::new(2 * i as i32, 0, 0), i))
+        .collect();
 
     // Skip culling/lighting/AO: we only need the packed TextureAtlas from every
     // unique state (O(unique_states), not O(volume)).
@@ -1051,12 +986,8 @@ pub fn build_global_atlas(
     discovery_config.enable_block_light = false;
     discovery_config.enable_sky_light = false;
 
-    let source = ChunkBlockSource::new(blocks, bounds);
     let mesher = Mesher::with_config(pack.pack.clone(), discovery_config);
-    let output = mesher
-        .mesh(&source)
-        .map_err(|e| MeshError::Meshing(e.to_string()))?;
-    Ok(output.atlas)
+    Ok(mesh_blocks(&mesher, &palette, &blocks)?.atlas)
 }
 
 impl UniversalSchematic {
@@ -1088,21 +1019,8 @@ impl UniversalSchematic {
         let t1 = prof_now();
         let mut all_blocks: Vec<(MesherBlockPosition, u32)> = Vec::new();
         let mut palette: Vec<InputBlock> = Vec::new();
-        let mut min = [f32::MAX; 3];
-        let mut max = [f32::MIN; 3];
-
-        // Process default region
-        collect_region_blocks(
-            &self.default_region,
-            &mut all_blocks,
-            &mut palette,
-            &mut min,
-            &mut max,
-        );
-
-        // Process other regions
-        for region in self.other_regions.values() {
-            collect_region_blocks(region, &mut all_blocks, &mut palette, &mut min, &mut max);
+        for region in self.regions_by_name() {
+            collect_region_blocks(region, &mut all_blocks, &mut palette);
         }
         phase!(t1, "collect_region_blocks");
 
@@ -1110,15 +1028,8 @@ impl UniversalSchematic {
             return Err(MeshError::Meshing("No blocks to mesh".to_string()));
         }
 
-        let t2 = prof_now();
-        let bounds = MesherBoundingBox::new(min, max);
-        let source = VecBlockSource::new(palette, all_blocks, bounds);
-        phase!(t2, "build_source");
-
         let t3 = prof_now();
-        let out = mesher
-            .mesh(&source)
-            .map_err(|e| MeshError::Meshing(e.to_string()));
+        let out = mesh_blocks(&mesher, &palette, &all_blocks);
         phase!(t3, "mesher.mesh");
         out
     }
@@ -1175,17 +1086,8 @@ impl UniversalSchematic {
 
         let mut blocks: Vec<(MesherBlockPosition, u32)> = Vec::new();
         let mut palette: Vec<InputBlock> = Vec::new();
-        let mut min = [f32::MAX; 3];
-        let mut max = [f32::MIN; 3];
-        collect_region_blocks(
-            &self.default_region,
-            &mut blocks,
-            &mut palette,
-            &mut min,
-            &mut max,
-        );
-        for region in self.other_regions.values() {
-            collect_region_blocks(region, &mut blocks, &mut palette, &mut min, &mut max);
+        for region in self.regions_by_name() {
+            collect_region_blocks(region, &mut blocks, &mut palette);
         }
 
         // Materialize owned InputBlocks for the animated-GLB builder (rare path).
@@ -1268,73 +1170,18 @@ impl UniversalSchematic {
         config: &MeshConfig,
         chunk_size: i32,
     ) -> Result<ChunkMeshResult> {
-        let mesher_config = config.to_mesher_config();
-
-        // Collect all blocks from all regions into chunks
-        let mut chunks: HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>> =
-            HashMap::new();
-
-        // Process default region
-        surface_chunks::collect_exposed_blocks_by_chunk(
-            &self.default_region,
-            &pack.pack,
-            &mut chunks,
-            chunk_size,
-            config.cull_occluded_blocks,
-        );
-
-        // Process other regions
-        for region in self.other_regions.values() {
-            surface_chunks::collect_exposed_blocks_by_chunk(
-                region,
-                &pack.pack,
-                &mut chunks,
-                chunk_size,
-                config.cull_occluded_blocks,
-            );
-        }
-
-        let mut meshes = HashMap::new();
-        let mut total_vertex_count = 0;
-        let mut total_triangle_count = 0;
-
-        for (chunk_coord, blocks) in chunks {
-            if blocks.is_empty() {
-                continue;
-            }
-
-            // Calculate bounds for this chunk
-            let mut min = [f32::MAX; 3];
-            let mut max = [f32::MIN; 3];
-
-            for pos in blocks.keys() {
-                min[0] = min[0].min(pos.x as f32);
-                min[1] = min[1].min(pos.y as f32);
-                min[2] = min[2].min(pos.z as f32);
-                max[0] = max[0].max(pos.x as f32 + 1.0);
-                max[1] = max[1].max(pos.y as f32 + 1.0);
-                max[2] = max[2].max(pos.z as f32 + 1.0);
-            }
-
-            let bounds = MesherBoundingBox::new(min, max);
-            let source = ChunkBlockSource::new(blocks, bounds);
-
-            let mesher = Mesher::with_config(pack.pack.clone(), mesher_config.clone());
-            let output = mesher
-                .mesh(&source)
-                .map_err(|e| MeshError::Meshing(e.to_string()))?;
-
-            let result = mesh_output_from_mesher(output, Some(chunk_coord));
-
-            total_vertex_count += result.total_vertices();
-            total_triangle_count += result.total_triangles();
-            meshes.insert(chunk_coord, result);
-        }
-
+        let chunked = ChunkedBlocks::collect(self, pack, config, chunk_size);
+        let mesher = Mesher::with_config(pack.pack.clone(), config.to_mesher_config());
+        let outputs = map_parallel(chunked.chunks.len(), |i| chunked.mesh(&mesher, i))?;
         Ok(ChunkMeshResult {
-            meshes,
-            total_vertex_count,
-            total_triangle_count,
+            total_vertex_count: outputs.iter().map(MeshOutput::total_vertices).sum(),
+            total_triangle_count: outputs.iter().map(MeshOutput::total_triangles).sum(),
+            meshes: chunked
+                .chunks
+                .iter()
+                .map(|(coord, _)| *coord)
+                .zip(outputs)
+                .collect(),
         })
     }
 
@@ -1389,42 +1236,48 @@ impl UniversalSchematic {
         region_name: Option<&str>,
         groups: &[crate::animation::Group],
     ) -> Result<Vec<MesherOutput>> {
-        let mesher_config = config.to_mesher_config();
         let region = region_name.and_then(|name| self.get_region(name));
         let entities = region
             .map(|region| region.entities.clone())
             .unwrap_or_else(|| self.get_entities_as_list());
-        let mut out = Vec::with_capacity(groups.len());
 
+        // Every group indexes one palette, so a block state shared by thousands
+        // of per-block groups is converted once.
+        let mut palette: Vec<InputBlock> = Vec::new();
+        let mut converted: rustc_hash::FxHashMap<&BlockState, u32> = Default::default();
+        let mut group_blocks: Vec<Vec<MeshBlock>> = Vec::with_capacity(groups.len());
         for group in groups {
-            let mut blocks: HashMap<MesherBlockPosition, InputBlock> = HashMap::new();
-            let mut min = [f32::MAX; 3];
-            let mut max = [f32::MIN; 3];
-
+            let mut blocks: Vec<MeshBlock> = Vec::with_capacity(group.blocks.len());
             for &(x, y, z) in &group.blocks {
-                let pos = MesherBlockPosition { x, y, z };
-                let block = match region {
+                let state = match region {
                     Some(region) => region.get_block(x, y, z),
                     None => self.get_block(x, y, z),
                 }
-                .filter(|block| !crate::fingerprint::is_air(block.get_name()))
-                .map(block_state_to_input_block)
-                .or_else(|| entity_input_at_position(&entities, (x, y, z)));
-                let Some(block) = block else {
-                    continue;
+                .filter(|block| !crate::fingerprint::is_air(block.get_name()));
+                let mut push = |input| {
+                    palette.push(input);
+                    (palette.len() - 1) as u32
                 };
-                blocks.insert(pos, block);
-                min[0] = min[0].min(x as f32);
-                min[1] = min[1].min(y as f32);
-                min[2] = min[2].min(z as f32);
-                max[0] = max[0].max(x as f32 + 1.0);
-                max[1] = max[1].max(y as f32 + 1.0);
-                max[2] = max[2].max(z as f32 + 1.0);
+                let index = match state {
+                    Some(state) => *converted
+                        .entry(state)
+                        .or_insert_with(|| push(block_state_to_input_block(state))),
+                    None => match entity_input_at_position(&entities, (x, y, z)) {
+                        Some(input) => push(input),
+                        None => continue,
+                    },
+                };
+                blocks.push((MesherBlockPosition { x, y, z }, index));
             }
+            sort_blocks(&mut blocks);
+            group_blocks.push(blocks);
+        }
 
-            if blocks.is_empty() {
+        let mesher = Mesher::with_config(pack.pack.clone(), config.to_mesher_config());
+        map_parallel(groups.len(), |i| {
+            if group_blocks[i].is_empty() {
                 // Keep index alignment with `groups` even when empty.
-                out.push(MesherOutput {
+                return Ok(MesherOutput {
                     opaque_mesh: MeshLayer::default(),
                     cutout_mesh: MeshLayer::default(),
                     transparent_mesh: MeshLayer::default(),
@@ -1433,18 +1286,9 @@ impl UniversalSchematic {
                     greedy_materials: Vec::new(),
                     animated_textures: Vec::new(),
                 });
-                continue;
             }
-
-            let bounds = MesherBoundingBox::new(min, max);
-            let source = ChunkBlockSource::new(blocks, bounds);
-            let mesher = Mesher::with_config(pack.pack.clone(), mesher_config.clone());
-            let output = mesher
-                .mesh(&source)
-                .map_err(|e| MeshError::Meshing(e.to_string()))?;
-            out.push(output);
-        }
-        Ok(out)
+            mesh_blocks(&mesher, &palette, &group_blocks[i])
+        })
     }
 
     /// Create a lazy chunk mesh iterator.
@@ -1488,82 +1332,37 @@ impl UniversalSchematic {
         chunk_size: i32,
         max_threads: usize,
     ) -> Result<Vec<MeshOutput>> {
-        let mesher_config = config.to_mesher_config();
-
-        let mut chunks: HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>> =
-            HashMap::new();
-
-        surface_chunks::collect_exposed_blocks_by_chunk(
-            &self.default_region,
-            &pack.pack,
-            &mut chunks,
-            chunk_size,
-            config.cull_occluded_blocks,
-        );
-        for region in self.other_regions.values() {
-            surface_chunks::collect_exposed_blocks_by_chunk(
-                region,
-                &pack.pack,
-                &mut chunks,
-                chunk_size,
-                config.cull_occluded_blocks,
-            );
-        }
-
-        let chunk_list: Vec<_> = chunks.into_iter().filter(|(_, b)| !b.is_empty()).collect();
-
-        if chunk_list.is_empty() {
+        let chunked = ChunkedBlocks::collect(self, pack, config, chunk_size);
+        let count = chunked.chunks.len();
+        if count == 0 {
             return Err(MeshError::Meshing("No blocks to mesh".to_string()));
         }
+        let mesher = Mesher::with_config(pack.pack.clone(), config.to_mesher_config());
 
-        let max_threads = max_threads.max(1);
-        let pack_ref = &pack.pack;
-        let config_ref = &mesher_config;
-
-        // Use std::thread::scope for safe parallel meshing without extra dependencies
-        let results: Vec<Result<MeshOutput>> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-
-            for batch in chunk_list.chunks(max_threads) {
-                let batch_handles: Vec<_> = batch
-                    .iter()
-                    .map(|(chunk_coord, blocks)| {
-                        let coord = *chunk_coord;
-                        scope.spawn(move || {
-                            let mut min = [f32::MAX; 3];
-                            let mut max = [f32::MIN; 3];
-                            for pos in blocks.keys() {
-                                min[0] = min[0].min(pos.x as f32);
-                                min[1] = min[1].min(pos.y as f32);
-                                min[2] = min[2].min(pos.z as f32);
-                                max[0] = max[0].max(pos.x as f32 + 1.0);
-                                max[1] = max[1].max(pos.y as f32 + 1.0);
-                                max[2] = max[2].max(pos.z as f32 + 1.0);
-                            }
-
-                            let bounds = MesherBoundingBox::new(min, max);
-                            let source = ChunkBlockSource::new(blocks.clone(), bounds);
-                            let mesher = Mesher::with_config(pack_ref.clone(), config_ref.clone());
-
-                            match mesher.mesh(&source) {
-                                Ok(output) => Ok(mesh_output_from_mesher(output, Some(coord))),
-                                Err(e) => Err(MeshError::Meshing(e.to_string())),
-                            }
-                        })
-                    })
-                    .collect();
-
-                // Wait for this batch to complete before spawning next batch
-                for handle in batch_handles {
-                    handles.push(handle.join().expect("Mesh thread panicked"));
+        // Workers pull the next chunk as they finish, so one slow chunk never
+        // holds the others back.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worker = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= count {
+                    return done;
                 }
+                done.push((i, chunked.mesh(&mesher, i)));
             }
-
+        };
+        let mut results: Vec<(usize, Result<MeshOutput>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..max_threads.clamp(1, count))
+                .map(|_| scope.spawn(worker))
+                .collect();
             handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("Mesh thread panicked"))
+                .collect()
         });
-
-        // Collect results, propagating first error
-        results.into_iter().collect()
+        results.sort_by_key(|(i, _)| *i);
+        results.into_iter().map(|(_, result)| result).collect()
     }
 
     pub fn mesh_chunks(
@@ -1572,38 +1371,7 @@ impl UniversalSchematic {
         config: &MeshConfig,
         chunk_size: i32,
     ) -> NucleationChunkIter {
-        let mut chunks: HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>> =
-            HashMap::new();
-
-        surface_chunks::collect_exposed_blocks_by_chunk(
-            &self.default_region,
-            &pack.pack,
-            &mut chunks,
-            chunk_size,
-            config.cull_occluded_blocks,
-        );
-        for region in self.other_regions.values() {
-            surface_chunks::collect_exposed_blocks_by_chunk(
-                region,
-                &pack.pack,
-                &mut chunks,
-                chunk_size,
-                config.cull_occluded_blocks,
-            );
-        }
-
-        let chunk_list: Vec<_> = chunks.into_iter().filter(|(_, b)| !b.is_empty()).collect();
-
-        NucleationChunkIter {
-            chunks: chunk_list,
-            index: 0,
-            pack: pack.pack.clone(),
-            config: config.to_mesher_config(),
-            shared_atlas: None,
-            progress_callback: None,
-            vertices_so_far: 0,
-            triangles_so_far: 0,
-        }
+        NucleationChunkIter::new(self, pack, config, chunk_size, None)
     }
 
     /// Create a lazy chunk mesh iterator that uses a pre-built global atlas.
@@ -1618,38 +1386,7 @@ impl UniversalSchematic {
         chunk_size: i32,
         atlas: TextureAtlas,
     ) -> NucleationChunkIter {
-        let mut chunks: HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>> =
-            HashMap::new();
-
-        surface_chunks::collect_exposed_blocks_by_chunk(
-            &self.default_region,
-            &pack.pack,
-            &mut chunks,
-            chunk_size,
-            config.cull_occluded_blocks,
-        );
-        for region in self.other_regions.values() {
-            surface_chunks::collect_exposed_blocks_by_chunk(
-                region,
-                &pack.pack,
-                &mut chunks,
-                chunk_size,
-                config.cull_occluded_blocks,
-            );
-        }
-
-        let chunk_list: Vec<_> = chunks.into_iter().filter(|(_, b)| !b.is_empty()).collect();
-
-        NucleationChunkIter {
-            chunks: chunk_list,
-            index: 0,
-            pack: pack.pack.clone(),
-            config: config.to_mesher_config(),
-            shared_atlas: Some(atlas),
-            progress_callback: None,
-            vertices_so_far: 0,
-            triangles_so_far: 0,
-        }
+        NucleationChunkIter::new(self, pack, config, chunk_size, Some(atlas))
     }
 
     /// Stream compact GPU-ready chunks (`CompactChunkMesh`) with one shared
@@ -1677,12 +1414,10 @@ impl UniversalSchematic {
 /// Supports an optional shared atlas (set via `mesh_chunks_with_atlas`) and
 /// progress callbacks (set via [`set_progress_callback`]).
 pub struct NucleationChunkIter {
-    chunks: Vec<((i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>)>,
+    chunked: ChunkedBlocks,
     index: usize,
-    pack: ResourcePack,
-    config: MesherConfig,
-    /// Pre-built global atlas shared across all chunks.
-    shared_atlas: Option<TextureAtlas>,
+    /// Owns the pack and, when given, the global atlas shared by all chunks.
+    mesher: Mesher,
     /// Optional progress callback invoked after each chunk.
     progress_callback: Option<Box<dyn Fn(MeshProgress)>>,
     /// Running totals for progress reporting.
@@ -1691,9 +1426,28 @@ pub struct NucleationChunkIter {
 }
 
 impl NucleationChunkIter {
+    fn new(
+        schematic: &UniversalSchematic,
+        pack: &ResourcePackSource,
+        config: &MeshConfig,
+        chunk_size: i32,
+        shared_atlas: Option<TextureAtlas>,
+    ) -> Self {
+        let mut mesher_config = config.to_mesher_config();
+        mesher_config.pre_built_atlas = shared_atlas;
+        Self {
+            chunked: ChunkedBlocks::collect(schematic, pack, config, chunk_size),
+            index: 0,
+            mesher: Mesher::with_config(pack.pack.clone(), mesher_config),
+            progress_callback: None,
+            vertices_so_far: 0,
+            triangles_so_far: 0,
+        }
+    }
+
     /// Total number of chunks that will be yielded.
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.chunked.chunks.len()
     }
 
     /// How many chunks have already been yielded.
@@ -1703,12 +1457,12 @@ impl NucleationChunkIter {
 
     /// Whether this iterator uses a shared global atlas.
     pub fn has_shared_atlas(&self) -> bool {
-        self.shared_atlas.is_some()
+        self.shared_atlas().is_some()
     }
 
     /// Get a reference to the shared atlas (if any).
     pub fn shared_atlas(&self) -> Option<&TextureAtlas> {
-        self.shared_atlas.as_ref()
+        self.mesher.config().pre_built_atlas.as_ref()
     }
 
     /// Set a callback that will be invoked after each chunk is meshed.
@@ -1723,42 +1477,17 @@ impl Iterator for NucleationChunkIter {
     type Item = Result<MeshOutput>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.chunks.len() {
+        if self.index >= self.chunked.chunks.len() {
             return None;
         }
 
-        let chunk_coord = self.chunks[self.index].0;
-        let blocks = std::mem::take(&mut self.chunks[self.index].1);
+        let result = self.chunked.mesh(&self.mesher, self.index);
+        self.chunked.chunks[self.index].1 = Vec::new();
         self.index += 1;
-
-        // Calculate bounds for this chunk
-        let mut min = [f32::MAX; 3];
-        let mut max = [f32::MIN; 3];
-        for pos in blocks.keys() {
-            min[0] = min[0].min(pos.x as f32);
-            min[1] = min[1].min(pos.y as f32);
-            min[2] = min[2].min(pos.z as f32);
-            max[0] = max[0].max(pos.x as f32 + 1.0);
-            max[1] = max[1].max(pos.y as f32 + 1.0);
-            max[2] = max[2].max(pos.z as f32 + 1.0);
-        }
-
-        let bounds = MesherBoundingBox::new(min, max);
-        let source = ChunkBlockSource::new(blocks, bounds);
-
-        // Inject shared atlas into per-chunk config if available
-        let mut chunk_config = self.config.clone();
-        if let Some(ref atlas) = self.shared_atlas {
-            chunk_config.pre_built_atlas = Some(atlas.clone());
-        }
-
-        let mesher = Mesher::with_config(self.pack.clone(), chunk_config);
-        let output = match mesher.mesh(&source) {
-            Ok(o) => o,
-            Err(e) => return Some(Err(MeshError::Meshing(e.to_string()))),
+        let mesh = match result {
+            Ok(mesh) => mesh,
+            Err(e) => return Some(Err(e)),
         };
-
-        let mesh = mesh_output_from_mesher(output, Some(chunk_coord));
 
         // Update running totals and fire progress callback
         self.vertices_so_far += mesh.total_vertices() as u64;
@@ -1766,13 +1495,13 @@ impl Iterator for NucleationChunkIter {
 
         if let Some(ref cb) = self.progress_callback {
             cb(MeshProgress {
-                phase: if self.index >= self.chunks.len() {
+                phase: if self.index >= self.chunked.chunks.len() {
                     MeshPhase::Complete
                 } else {
                     MeshPhase::MeshingChunks
                 },
                 chunks_done: self.index as u32,
-                chunks_total: self.chunks.len() as u32,
+                chunks_total: self.chunked.chunks.len() as u32,
                 vertices_so_far: self.vertices_so_far,
                 triangles_so_far: self.triangles_so_far,
             });
@@ -1782,7 +1511,7 @@ impl Iterator for NucleationChunkIter {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.chunks.len() - self.index;
+        let remaining = self.chunked.chunks.len() - self.index;
         (remaining, Some(remaining))
     }
 }
@@ -1793,17 +1522,13 @@ fn mesh_region(
     region: &Region,
     config: &MesherConfig,
 ) -> Result<Option<MeshOutput>> {
-    let source = RegionBlockSource::new(region);
-
-    if source.blocks.is_empty() {
+    let (mut blocks, mut palette) = (Vec::new(), Vec::new());
+    collect_region_blocks(region, &mut blocks, &mut palette);
+    if blocks.is_empty() {
         return Ok(None);
     }
-
     let mesher = Mesher::with_config(pack.clone(), config.clone());
-    let output = mesher
-        .mesh(&source)
-        .map_err(|e| MeshError::Meshing(e.to_string()))?;
-
+    let output = mesh_blocks(&mesher, &palette, &blocks)?;
     Ok(Some(mesh_output_from_mesher(output, None)))
 }
 
@@ -1833,10 +1558,8 @@ fn prof_now() -> Option<std::time::Instant> {
 
 fn collect_region_blocks(
     region: &Region,
-    blocks: &mut Vec<(MesherBlockPosition, u32)>,
+    blocks: &mut Vec<MeshBlock>,
     palette: &mut Vec<InputBlock>,
-    min: &mut [f32; 3],
-    max: &mut [f32; 3],
 ) {
     #[cfg(not(target_arch = "wasm32"))]
     use rayon::prelude::*;
@@ -1861,60 +1584,49 @@ fn collect_region_blocks(
         })
         .collect();
 
-    // Parallel volume scan (sequential on wasm32): emit (pos, global_palette_index)
-    // for each non-air block. No per-block InputBlock construction — just an index lookup.
+    // Volume scan by X rows, each borrowed straight from storage: just an index
+    // lookup per block, no `InputBlock` construction.
     let t_scan = prof_now();
-    let scan_cell = |index: usize| {
-        let (x, y, z) = region.bounds_cell(index);
-        let idx = region.get_block_index(x, y, z)?;
-        if is_air[idx] {
-            return None;
+    if let Some(b) = region.get_tight_bounds() {
+        let scan_layer = |y: i32| {
+            let mut layer: Vec<MeshBlock> = Vec::new();
+            for z in b.min.2..=b.max.2 {
+                for (x0, cells) in region.storage().row(y, z, b.min.0, b.max.0) {
+                    for (x, &idx) in (x0..).zip(cells.iter()) {
+                        if is_air[idx as usize] {
+                            continue;
+                        }
+                        let idx = if head_overrides.is_empty() {
+                            base + idx
+                        } else {
+                            let head = head_overrides.get(&(x, y, z));
+                            head.copied().unwrap_or(base + idx)
+                        };
+                        layer.push((MesherBlockPosition::new(x, y, z), idx));
+                    }
+                }
+            }
+            layer
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let layers: Vec<Vec<MeshBlock>> =
+            (b.min.1..=b.max.1).into_par_iter().map(scan_layer).collect();
+        #[cfg(target_arch = "wasm32")]
+        let layers = (b.min.1..=b.max.1).map(scan_layer);
+        #[cfg(not(target_arch = "wasm32"))]
+        blocks.reserve(layers.iter().map(Vec::len).sum());
+        for layer in layers {
+            blocks.extend(layer);
         }
-        Some((
-            MesherBlockPosition::new(x, y, z),
-            base + idx as u32,
-            x,
-            y,
-            z,
-        ))
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let collected: Vec<(MesherBlockPosition, u32, i32, i32, i32)> =
-        (0..region.volume()).into_par_iter().filter_map(scan_cell).collect();
-    #[cfg(target_arch = "wasm32")]
-    let collected: Vec<(MesherBlockPosition, u32, i32, i32, i32)> =
-        (0..region.volume()).filter_map(scan_cell).collect();
+    }
     if _prof {
         if let Some(t) = t_scan {
             eprintln!("PROFILE\t  scan\t{}", t.elapsed().as_micros());
         }
     }
 
-    let t_ins = prof_now();
-    blocks.reserve(collected.len());
-    for (pos, gidx, x, y, z) in collected {
-        let gidx = if head_overrides.is_empty() {
-            gidx
-        } else {
-            head_overrides.get(&(x, y, z)).copied().unwrap_or(gidx)
-        };
-        blocks.push((pos, gidx));
-
-        min[0] = min[0].min(x as f32);
-        min[1] = min[1].min(y as f32);
-        min[2] = min[2].min(z as f32);
-        max[0] = max[0].max(x as f32 + 1.0);
-        max[1] = max[1].max(y as f32 + 1.0);
-        max[2] = max[2].max(z as f32 + 1.0);
-    }
-    if _prof {
-        if let Some(t) = t_ins {
-            eprintln!("PROFILE\t  vec_push\t{}", t.elapsed().as_micros());
-        }
-    }
-
     // Also collect entities as entity: blocks
-    collect_region_entities(region, blocks, palette, min, max);
+    collect_region_entities(region, blocks, palette);
 }
 
 /// Split a "namespace:path" resource name into (namespace, path).

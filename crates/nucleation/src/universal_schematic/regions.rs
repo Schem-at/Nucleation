@@ -255,6 +255,14 @@ impl UniversalSchematic {
     }
 
 
+    /// Every region in precedence order: the default region, then named
+    /// regions by name. Unlike walking `other_regions` directly, the order is
+    /// the same on every run.
+    #[cfg_attr(not(feature = "meshing"), allow(dead_code))]
+    pub(crate) fn regions_by_name(&self) -> impl Iterator<Item = &Region> {
+        std::iter::once(&self.default_region).chain(Self::sorted_named_regions(self))
+    }
+
     pub(super) fn sorted_named_regions(source: &UniversalSchematic) -> Vec<&Region> {
         let mut regions: Vec<_> = source.other_regions.iter().collect();
         regions.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));

@@ -448,7 +448,31 @@ fn meshing_cases(r: &mut Runner) {
         let stream = nucleation::meshing::surface_chunks::stream_compact_chunks(&world, &pack, &cfg, 1).unwrap();
         stream.map(|b| b.unwrap()).collect::<Vec<_>>()
     }, |o, _| {
-        hash_of(o.iter().map(|b| (b.total_vertices(), b.total_triangles())).collect::<Vec<_>>())
+        o.iter().fold(0, |acc, c| {
+            let layers = [&c.opaque, &c.cutout, &c.transparent];
+            let bytes: Vec<_> = layers.iter().flat_map(|l| l.iter()).map(|b| (b.vertex_bytes(), b.index_bytes())).collect();
+            hash_of((acc, c.origin.map(f32::to_bits), bytes))
+        })
+    });
+    // A pack the size of vanilla's: about a thousand textures and models.
+    let mut vanilla = ResourcePackSource::builtin_procedural();
+    for i in 0..1000 {
+        let pixels = (0..16 * 16 * 4).map(|p| mix(i, p, 0) as u8).collect();
+        vanilla.add_texture(&format!("minecraft:block/filler_{i}"), 16, 16, pixels).unwrap();
+        let model = format!(r#"{{"parent":"minecraft:block/cube_all","textures":{{"all":"minecraft:block/filler_{i}"}}}}"#);
+        vanilla.add_model_json(&format!("minecraft:block/filler_{i}"), &model).unwrap();
+    }
+    r.case("mesh/by_chunk_vanilla_pack", || (), |_| {
+        src.mesh_by_chunk(&vanilla, &cfg).unwrap().meshes.into_values().collect::<Vec<_>>()
+    }, |o, _| chunk_digest(o));
+    r.case("mesh/chunk_iter_vanilla_pack", || (), |_| {
+        src.mesh_chunks(&vanilla, &cfg, 32).map(|m| m.unwrap()).collect::<Vec<_>>()
+    }, |o, _| chunk_digest(o));
+    r.case("mesh/chunks_parallel_32", || (), |_| src.mesh_chunks_parallel(&pack, &cfg, 32, 8).unwrap(), |o, _| chunk_digest(o));
+    let small = terrain(32, 32);
+    let layers = nucleation::animation::BuildAnimator::from_schematic(&small, nucleation::animation::Grouping::Layer(nucleation::animation::Axis::Y));
+    r.case("mesh/groups_by_layer", || (), |_| small.mesh_groups(&pack, &cfg, layers.groups()).unwrap(), |o, _| {
+        o.iter().fold(0, |acc, m| hash_of((acc, mesh_digest(m))))
     });
     let mut meshes = chunks();
     meshes.sort_by_key(|m| m.chunk_coord);
