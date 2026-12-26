@@ -393,7 +393,7 @@ impl MassFuzzer {
         let workers = if self.config.threads == 0 {
             hw_threads
         } else {
-            self.config.threads
+            self.config.threads.min(crate::MAX_THREADS)
         }
         .min(count)
         .max(1);

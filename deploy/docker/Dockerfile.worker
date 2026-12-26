@@ -1,8 +1,8 @@
 # Multi-stage minimal image for standalone / Kubernetes nucleation-worker daemon.
 # Build from repo root:
-#   docker build -f deploy/docker/Dockerfile.worker -t nucleation-worker:0.23.0 .
+#   docker build -f deploy/docker/Dockerfile.worker -t nucleation-worker .
 
-FROM rust:1.86-slim-bookworm AS builder
+FROM rust:1.92-slim-bookworm AS builder
 WORKDIR /src
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

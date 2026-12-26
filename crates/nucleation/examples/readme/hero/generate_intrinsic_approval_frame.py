@@ -199,7 +199,7 @@ def config() -> RenderConfig:
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[5]
     output = root / "render_work/scorched-3x7-intrinsic"
     output.mkdir(parents=True, exist_ok=True)
     # The resource pack is not redistributable, so it is not in the repo.

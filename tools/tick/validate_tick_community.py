@@ -5,7 +5,7 @@ This is deliberately specific to the two pinned captures. It verifies functional
 properties of their tick-end records, not engine parity, timing performance,
 runtime entities, item components, moving block entities, or intra-tick ordering.
 
-python3 tools/validate_tick_community.py \
+python3 tools/tick/validate_tick_community.py \
   --captures /path/to/archive/validation/candidate-run \
   --output docs/performance/schematic-candidates/validation/door-functional.json
 """
@@ -222,7 +222,7 @@ def validate(captures):
         }
     cycle = captures["cycle"]
     return {
-        "schema_version": 1, "validator": "tools/validate_tick_community.py", "result": "pass",
+        "schema_version": 1, "validator": "tools/tick/validate_tick_community.py", "result": "pass",
         "validation_kind": "retained vanilla capture functional assertions",
         "source": cycle["source"],
         "reference": {key: cycle[key] for key in
@@ -242,7 +242,7 @@ def validate(captures):
             "positive_activity_in_both_cycles_and_all_three_map_types": True,
         },
         "scope": SCOPE,
-        "reproduce": "python3 tools/validate_tick_community.py --captures <archive>/validation/candidate-run "
+        "reproduce": "python3 tools/tick/validate_tick_community.py --captures <archive>/validation/candidate-run "
                      "--output docs/performance/schematic-candidates/validation/door-functional.json",
     }
 

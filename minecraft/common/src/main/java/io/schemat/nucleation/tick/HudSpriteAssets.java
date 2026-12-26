@@ -195,12 +195,12 @@ public final class HudSpriteAssets {
         sb.append("    {\n      \"type\": \"space\",\n      \"advances\": {\n");
         for (int bit = 0; bit < SHIFT_BITS; bit++) {
             int step = 1 << bit;
-            sb.append(String.format("        \"\\u%04x\": %d,\n", (int) (NEG_BASE + bit), -step));
+            sb.append(String.format("        \"\\u%04x\": %d,\n", NEG_BASE + bit, -step));
         }
         for (int bit = 0; bit < SHIFT_BITS; bit++) {
             int step = 1 << bit;
             String comma = (bit == SHIFT_BITS - 1) ? "" : ",";
-            sb.append(String.format("        \"\\u%04x\": %d%s\n", (int) (POS_BASE + bit), step, comma));
+            sb.append(String.format("        \"\\u%04x\": %d%s\n", POS_BASE + bit, step, comma));
         }
         sb.append("      }\n    },\n");
 

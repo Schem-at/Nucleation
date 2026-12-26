@@ -388,7 +388,7 @@ The first all-air frame is one tick early on this door.
 `has_block_collision` checks the inclusive box between two local block
 positions against the simulation's physics tables, including neighbouring
 piston motion. It excludes entity collisions. Both corners must be inside
-the simulation. The [capture instructions](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/README.md#saved-door-captures)
+the simulation. The [capture instructions](https://github.com/Schem-at/Nucleation/blob/master/minecraft/gametest/README.md#saved-door-captures)
 explain how to compare every frame. A successful crop only proves that the
 world can be read. Inspect `TickSimulation.last_error_detail()` when a
 mechanic or an entity prevents simulation.
@@ -456,7 +456,7 @@ for _ in range(40):
 Reset the cursor when you clear the log or start a new timeline. Restoring
 a checkpoint rewinds the simulation but keeps the ordinary change log.
 If you only need the final state, call `sim.run(40)` and query it once.
-For a local comparison, run `node tools/benchmark_tick_changes.mjs path/to/nucleation.wasm`
+For a local comparison, run `node tools/tick/benchmark_tick_changes.mjs path/to/nucleation.wasm`
 with a build that includes `bridge,mc-tick`. It checks that both read methods
 return the same ordered changes on the 6×6 door.
 
@@ -655,9 +655,9 @@ This is the loop above, exactly as written:
 
 For polished animations: smooth piston interpolation, entities drawn as their
 real models, side-by-side comparison against a captured vanilla trace: there
-is a Rust pipeline in `examples/render_simulation_video.rs`. It consumes a
+is a Rust pipeline in `crates/nucleation/examples/render_simulation_video.rs`. It consumes a
 block-change trace and an entity-position log, both of which
-`examples/scenario_inspect.rs` dumps from an engine run (`--dump-trace`,
+`crates/nucleation/examples/scenario_inspect.rs` dumps from an engine run (`--dump-trace`,
 `--dump-entities`).
 
 ## Self-testing builds
@@ -667,7 +667,7 @@ embedded descriptor, and `cargo test --test litematic_cases` picks it up with
 no code naming the build. A scenario can pin a build at rest, assert the fill
 of a cell box after a press, or require the world to return bit-identical
 after a full cycle. The vocabulary and workflow are in
-[`tests/scenarios/README.md`](https://github.com/Schem-at/Nucleation/blob/master/tests/scenarios/README.md); the engine's
+[`crates/nucleation/tests/scenarios/README.md`](https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/tests/scenarios/README.md); the engine's
 own conformance suite runs the same way, diffed tick-for-tick against
 captures of real Minecraft.
 

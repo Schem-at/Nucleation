@@ -30,11 +30,13 @@ import org.bukkit.Material;
 import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.Container;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.structure.StructureRotation;
 import org.bukkit.entity.BlockDisplay;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.util.Transformation;
 import org.bukkit.util.Vector;
@@ -74,11 +76,12 @@ final class SpigotPlacementManager {
 
     record CapturedGrid(World world, IntBox box, String sourceLabel, NucleationBlockGrid grid) {}
 
-    private record SavedBlock(int x, int y, int z, BlockData oldData) {}
+    /** {@code contents} is null for blocks that hold no items. */
+    private record SavedBlock(int x, int y, int z, BlockData oldData, ItemStack[] contents) {}
 
     private record UndoEntry(String worldName, String label, List<SavedBlock> blocks) {}
 
-    private record BlockWrite(int x, int y, int z, BlockData data) {}
+    private record BlockWrite(int x, int y, int z, BlockData data, ItemStack[] contents) {}
 
     private static final class ActiveGhost {
         final UUID playerId;
@@ -258,7 +261,7 @@ final class SpigotPlacementManager {
             if (r == null) {
                 throw new IllegalArgumentException("Unknown region '" + explicitRegionName + "'.");
             }
-            return captureRegion(r);
+            return captureRegionFor(player, r);
         }
         if (WorldEditHook.isPresent()) {
             IntBox sel = WorldEditHook.getSelection(player);
@@ -268,10 +271,16 @@ final class SpigotPlacementManager {
         }
         SpigotRegionEngine r = SpigotRegionManager.resolveTarget(null, player);
         if (r != null && r.getWorld() != null) {
-            return captureRegion(r);
+            return captureRegionFor(player, r);
         }
         throw new IllegalArgumentException(
                 "Select a WorldEdit region (//pos1 & //pos2) or stand inside / name a bound Nucleation region.");
+    }
+
+    /** Copies a region on behalf of {@code player}, who must be allowed to control it. */
+    static CapturedGrid captureRegionFor(Player player, SpigotRegionEngine r) {
+        PlotSquaredHook.requireRegionControl(player, r, plugin.getPluginConfig());
+        return captureRegion(r);
     }
 
     static CapturedGrid captureRegion(SpigotRegionEngine r) {
@@ -727,11 +736,19 @@ final class SpigotPlacementManager {
             playSound(player, Sound.ENTITY_VILLAGER_NO, 0.45f, 1.0f);
             return;
         }
+        World world = g.world;
+        NucleationBlockGrid grid = g.grid;
+        boolean sideways = (g.rotationSteps & 1) == 1;
+        IntBox area = new IntBox(g.originX, g.originY, g.originZ,
+                g.originX + (sideways ? grid.sizeZ() : grid.sizeX()) - 1,
+                g.originY + grid.sizeY() - 1,
+                g.originZ + (sideways ? grid.sizeX() : grid.sizeZ()) - 1);
+        if (isDenied(player, world, area)) {
+            return;
+        }
         ACTIVE_GHOSTS.remove(player.getUniqueId());
         g.destroy();
 
-        World world = g.world;
-        NucleationBlockGrid grid = g.grid;
         int palSize = grid.paletteSize();
         BlockData[] palData = new BlockData[palSize];
         for (int i = 0; i < palSize; i++) {
@@ -777,8 +794,8 @@ final class SpigotPlacementManager {
                 continue;
             }
             Block blk = world.getBlockAt(wx, wy, wz);
-            undoBlocks.add(new SavedBlock(wx, wy, wz, blk.getBlockData().clone()));
-            writes.add(new BlockWrite(wx, wy, wz, bd));
+            undoBlocks.add(new SavedBlock(wx, wy, wz, blk.getBlockData().clone(), copyContents(blk)));
+            writes.add(new BlockWrite(wx, wy, wz, bd, null));
         }
 
         final int skippedFinal = skipped;
@@ -800,6 +817,27 @@ final class SpigotPlacementManager {
         });
     }
 
+    /** Tells the player and returns true when plot protection covers part of {@code area}. */
+    private static boolean isDenied(Player player, World world, IntBox area) {
+        String reason = PlotSquaredHook.checkBoxAccess(player, world, area, plugin.getPluginConfig());
+        if (reason == null) {
+            return false;
+        }
+        player.sendMessage(ChatColor.RED + "[Nucleation] " + reason);
+        playSound(player, Sound.ENTITY_VILLAGER_NO, 0.45f, 1.0f);
+        return true;
+    }
+
+    private static IntBox boundsOf(List<SavedBlock> blocks) {
+        int x0 = Integer.MAX_VALUE, y0 = Integer.MAX_VALUE, z0 = Integer.MAX_VALUE;
+        int x1 = Integer.MIN_VALUE, y1 = Integer.MIN_VALUE, z1 = Integer.MIN_VALUE;
+        for (SavedBlock b : blocks) {
+            x0 = Math.min(x0, b.x()); y0 = Math.min(y0, b.y()); z0 = Math.min(z0, b.z());
+            x1 = Math.max(x1, b.x()); y1 = Math.max(y1, b.y()); z1 = Math.max(z1, b.z());
+        }
+        return new IntBox(x0, y0, z0, x1, y1, z1);
+    }
+
     static void undo(Player player) {
         UUID pid = player.getUniqueId();
         Deque<UndoEntry> stack = UNDO_STACKS.get(pid);
@@ -808,15 +846,19 @@ final class SpigotPlacementManager {
             playSound(player, Sound.ENTITY_VILLAGER_NO, 0.45f, 1.0f);
             return;
         }
-        UndoEntry entry = stack.pop();
+        UndoEntry entry = stack.peek();
         World world = Bukkit.getWorld(entry.worldName());
         if (world == null) {
             player.sendMessage(ChatColor.RED + "[Nucleation] Undo failed — world '" + entry.worldName() + "' is unloaded.");
             return;
         }
+        if (!entry.blocks().isEmpty() && isDenied(player, world, boundsOf(entry.blocks()))) {
+            return;
+        }
+        stack.pop();
         List<BlockWrite> restores = new ArrayList<>(entry.blocks().size());
         for (SavedBlock sb : entry.blocks()) {
-            restores.add(new BlockWrite(sb.x(), sb.y(), sb.z(), sb.oldData()));
+            restores.add(new BlockWrite(sb.x(), sb.y(), sb.z(), sb.oldData(), sb.contents()));
         }
         int remaining = stack.size();
         applyWritesBatched(player, world, restores, "undo:" + entry.label(), () -> {
@@ -865,12 +907,39 @@ final class SpigotPlacementManager {
         }, 0L, 1L);
     }
 
+    private static Container containerAt(Block block) {
+        return SpigotRegionEngine.isContainerMaterial(block.getType())
+                && block.getState() instanceof Container container ? container : null;
+    }
+
+    private static ItemStack[] copyContents(Block block) {
+        Container container = containerAt(block);
+        if (container == null) {
+            return null;
+        }
+        ItemStack[] contents = SpigotRegionEngine.ownInventory(container).getContents();
+        for (int i = 0; i < contents.length; i++) {
+            contents[i] = contents[i] == null ? null : contents[i].clone();
+        }
+        return contents;
+    }
+
     private static void applyRange(World world, List<BlockWrite> writes, int start, int end) {
         SpigotRegionManager.beginFlush();
         try {
             for (int i = start; i < end; i++) {
                 BlockWrite w = writes.get(i);
-                world.getBlockAt(w.x(), w.y(), w.z()).setBlockData(w.data(), false);
+                Block block = world.getBlockAt(w.x(), w.y(), w.z());
+                // The undo entry holds these items; left in place they would also drop.
+                Container old = containerAt(block);
+                if (old != null) {
+                    SpigotRegionEngine.ownInventory(old).clear();
+                }
+                block.setBlockData(w.data(), false);
+                Container restored = w.contents() == null ? null : containerAt(block);
+                if (restored != null) {
+                    SpigotRegionEngine.ownInventory(restored).setContents(w.contents());
+                }
             }
         } finally {
             SpigotRegionManager.endFlush();

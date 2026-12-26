@@ -42,7 +42,7 @@ config.set_fitted_grid(1, 1, -0.502, False, 0.42, 0.52, 0.60, 0.26)
 # --8<-- [end:camera]
 
 # --8<-- [start:output]
-root = Path(__file__).resolve().parents[3]
+root = Path(__file__).resolve().parents[5]
 pack = Path(os.environ.get("NUCLEATION_PACK", root / "render_work/pack.zip")).read_bytes()
 gif_out = Path(
     os.environ.get(

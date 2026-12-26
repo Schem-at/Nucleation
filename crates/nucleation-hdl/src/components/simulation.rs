@@ -27,9 +27,16 @@ pub struct Simulator<'a> {
 
 impl Component {
     /// Start at the declared register values with all external inputs low.
-    /// The dedicated clock is pulsed by [Simulator::tick].
+    /// The dedicated clock is pulsed by [Simulator::tick]. Custom hardware
+    /// has no logical model, so a component containing any is refused.
     pub fn simulator(&self) -> Result<Simulator<'_>, HdlError> {
         self.complete()?;
+        if let Some(custom) = self.customs.first() {
+            return Err(HdlError::Unsupported(format!(
+                "cannot simulate custom hardware instance {} ({})",
+                custom.name, custom.kind
+            )));
+        }
         let mut values = vec![0; self.wires.len()];
         let mut users = vec![Vec::new(); self.wires.len()];
         for (i, gate) in self.gates.iter().enumerate() {

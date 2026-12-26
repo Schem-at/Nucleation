@@ -21,6 +21,12 @@ mc-tick = ["dep:mc-tick", "mc-tick/live-wire-plans"]
 [lints.rust]
 missing_docs = "warn"
 
+# Shapes that routing and synthesis code has by nature.
+[lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+
 [[test]]
 name = "verify"
 required-features = ["mc-tick"]

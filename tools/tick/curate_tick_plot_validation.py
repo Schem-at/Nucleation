@@ -3,7 +3,7 @@
 
 This reads every retained geometric candidate. It neither simulates nor promotes
 archive status. Candidates with a piston are not thereby functional doors.
-Run: python3 tools/curate_tick_plot_validation.py --archive /path/to/archive
+Run: python3 tools/tick/curate_tick_plot_validation.py --archive /path/to/archive
 """
 import argparse
 import collections
@@ -255,7 +255,7 @@ def main():
         lines += [f'### {pick["label"]}: `{pick["file"]}`', '', pick['rationale'], '',
                   f'Content: `{a["sha256"]}`. Control: `{a["control"]}` / `{a["control_state"]}`.', '',
                   f'Proposed plane: `{pick["aperture"]}`. Initial plane verified against saved NBT: {len(a["output_adapter"].get("cells", []))} air cells. Runtime output remains unvalidated.', '']
-    lines += ['## Reproduce', '', '```sh', 'python3 tools/curate_tick_plot_validation.py --archive /path/to/Nucleation-schematic-archive', '```', '',
+    lines += ['## Reproduce', '', '```sh', 'python3 tools/tick/curate_tick_plot_validation.py --archive /path/to/Nucleation-schematic-archive', '```', '',
               'The script changes only this selection report. Archive validation status and the original sources remain unchanged. Fresh simulation evidence is maintained by the separate batch and vanilla validation runners.', '']
     (args.output / 'selection.md').write_text('\n'.join(lines))
     print(json.dumps({'population': len(summaries), 'selected': len(adapters), 'risk_counts': dict(risks),

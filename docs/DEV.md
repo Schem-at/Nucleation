@@ -146,15 +146,12 @@ Measured proof of the mechanism: building the canonical set into a *fresh*
 target dir served **101 dependency compilations from cache** (20.6% Rust hit
 rate) instead of running rustc.
 
-`brew install sccache` is therefore a **prerequisite**: cargo hard-fails with
-"could not execute process sccache" if the wrapper binary is missing. Inspect it
-with `sccache -s`.
+`brew install sccache` is therefore recommended but not required: without it,
+the wrapper runs plain rustc. Inspect the cache with `sccache -s`.
 
-Because the wrapper is committed, any environment *without* sccache must opt
-out with an empty override — `RUSTC_WRAPPER=""`. `.github/workflows/ci.yml` (the
-release pipeline) does exactly that at workflow level, since it cross-compiles
-on three OSes and builds wheels inside manylinux containers where sccache is not
-installed. `dev-tiers.yml` installs sccache instead.
+`.github/workflows/ci.yml` (the release pipeline) turns the wrapper off with
+`RUSTC_WRAPPER=""`, since it cross-compiles on three OSes and builds wheels
+inside manylinux containers. `dev-tiers.yml` installs sccache instead.
 
 ### Not a cause: the linker
 
@@ -213,7 +210,7 @@ a new build directory, add it there in the same commit.
 ## Wheel and wasm rebuilds
 
 **The Python wheel and the npm/wasm package only need rebuilding when the bridge
-surface changes** — i.e. when you touch `src/bridge/**` (or anything it
+surface changes** — i.e. when you touch `crates/nucleation/src/bridge/**` (or anything it
 re-exports), the manifests, or the generated `bindings/`. Editing an internal
 crate, a test, or a doc does not require either.
 
@@ -230,5 +227,10 @@ Both are guarded, so a no-op rebuild is cheap rather than minutes:
 
 `.github/workflows/dev-tiers.yml` runs the tiers on push/PR with sccache and
 target caching: `fast` and `pre-land` on every push, `full` on pull requests
-into `master` and on tags. `.github/workflows/ci.yml` remains the
-release/publish pipeline.
+into `master` and on tags. The `workspace-core` and `workspace-apps` jobs lint
+and test the owned crates with warnings denied, and the `minecraft` job builds
+and tests the Fabric and Spigot plugins.
+
+Two workflows run on a `v*` tag: `.github/workflows/ci.yml` publishes the crate,
+wheels, npm package and CLI/MCP bundles, and `.github/workflows/release.yml`
+builds the native libraries and publishes the Minecraft JARs.

@@ -2,21 +2,21 @@
 # Run the sources embedded in docs/features/fast-generation.md and regenerate its media.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 WORK_DIR="$(mktemp -d /tmp/nucleation-fast-generation-docs.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 mkdir -p "$WORK_DIR/python" "$WORK_DIR/javascript/node_modules" "$WORK_DIR/rust" "$WORK_DIR/media"
 
 FAST_GENERATION_OUT="$WORK_DIR/python/campus.schem" \
-  .venv/bin/python examples/readme/fast-generation/fast_generation.py \
+  .venv/bin/python crates/nucleation/examples/readme/fast-generation/fast_generation.py \
   >"$WORK_DIR/python.log" 2>&1
 
 if ! ./tools/package-npm.sh dist/npm >"$WORK_DIR/package.log" 2>&1; then
   cat "$WORK_DIR/package.log"
   exit 1
 fi
-cp examples/readme/fast-generation/fast_generation.mjs "$WORK_DIR/javascript/"
+cp crates/nucleation/examples/readme/fast-generation/fast_generation.mjs "$WORK_DIR/javascript/"
 ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/node_modules/nucleation"
 (
   cd "$WORK_DIR/javascript"
@@ -25,13 +25,13 @@ ln -s "$REPO_ROOT/dist/npm" "$WORK_DIR/javascript/node_modules/nucleation"
 
 FAST_GENERATION_OUT="$WORK_DIR/rust/campus.schem" \
   cargo run --quiet \
-    --manifest-path examples/readme/fast-generation/rust/Cargo.toml \
+    --manifest-path crates/nucleation/examples/readme/fast-generation/rust/Cargo.toml \
     --target-dir target/fast-generation-docs \
   >"$WORK_DIR/rust.log" 2>&1
 
 NUCLEATION_OUT="$WORK_DIR/media/bulk-campus.gif" \
 NUCLEATION_SCHEM_OUT="$WORK_DIR/media/bulk-campus.schem" \
-  .venv/bin/python examples/readme/fast-generation/generate.py \
+  .venv/bin/python crates/nucleation/examples/readme/fast-generation/generate.py \
   >"$WORK_DIR/media.log" 2>&1
 
 .venv/bin/python - "$WORK_DIR" <<'PY'

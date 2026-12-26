@@ -831,6 +831,17 @@ impl FabricRegionEngine {
                 "region volume {vol} exceeds 128,000,000 cell safety limit"
             ));
         }
+        // The simulated world is wider than the region on every side. That is
+        // noise for a cube and an 81-fold increase for a one-block-wide strip.
+        let padded = [sx, sy, sz]
+            .iter()
+            .map(|&s| s as u64 + 2 * MARGIN as u64)
+            .product::<u64>();
+        if padded > 256_000_000 {
+            return Err(format!(
+                "region {sx}x{sy}x{sz} needs {padded} simulated cells, over the 256,000,000 limit; use a more compact box"
+            ));
+        }
 
         let bounds = Bounds::new(
             Pos::new(-MARGIN, -MARGIN, -MARGIN),

@@ -4,7 +4,7 @@
 was introduced in **1.21.11**. The 55x3x3 door's nan carts are genuinely
 version-locked; they survived a cold load when the door was built.
 
-Reproduce: `bash tools/gametest/nan-motion-bisect.sh <version>`
+Reproduce: `bash minecraft/gametest/nan-motion-bisect.sh <version>`
 
 ## The bytecode
 
@@ -60,7 +60,7 @@ the unguarded `setDeltaMovement(Vec3)`.
 
 ## The save satisfies those position/rotation guards
 
-Parsed `tests/samples/55_3x3.zip` -> `entities/*.mca` directly (2 non-empty
+Parsed `crates/nucleation/tests/samples/55_3x3.zip` -> `entities/*.mca` directly (2 non-empty
 region files, `DataVersion 4082`): **22 entities, 6 with non-finite Motion,
 0 with non-finite Pos, 0 with non-finite Rotation.** All six carry NaN in
 `Motion.z` only, and every `Motion.x` is within the +-10 clamp:

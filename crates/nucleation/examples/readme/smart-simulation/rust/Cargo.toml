@@ -8,4 +8,4 @@ publish = false
 
 [dependencies]
 nucleation = { path = "../../../..", features = ["bridge", "mc-tick"] }
-mc-tick = { path = "../../../../crates/mc-tick" }
+mc-tick = { path = "../../../../../mc-tick" }

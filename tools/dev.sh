@@ -19,8 +19,7 @@
 #
 # THE ONE RULE: iterate on $CANON. Other feature sets are checked by `full`.
 set -uo pipefail
-cd "$(dirname "$0")/.."
-ROOT="$PWD"
+cd "$(dirname "$0")/.." || exit 1
 
 # The canonical loop feature set. bridge-full already implies meshing,
 # simulation, rendering, scripting-*, voxelize, world-segment and mc-tick;
@@ -118,11 +117,11 @@ tier_workspace() {
           -p mc-tick-jit -p mc-lab -p mc-tick-jni -p blockpedia-core -p mc-test -p mc-tick-trace || true
       step "test: mc-tick (live-wire-plans)" \
         cargo test -p mc-tick --features live-wire-plans || true
-      # `mc-tick-jit`, `mc-lab`, and `mc-tick-jni` are clippy-clean, so enforce `-D warnings` there.
-      # `mc-tick` has pre-existing clippy lints outside our scope, so run
-      # clippy non-fatally (still fails on compile / deny-by-default errors).
-      step "clippy: mc-tick-jit + mc-lab + mc-tick-jni (-D warnings)" \
-        cargo clippy --no-deps -p mc-tick-jit -p mc-lab -p mc-tick-jni --all-targets -- -D warnings || true
+      # These are clippy-clean, so keep them that way. `mc-tick` still has older
+      # lints, so there clippy only fails on deny-by-default ones.
+      step "clippy: core crates (-D warnings)" \
+        cargo clippy --no-deps -p mc-tick-jit -p mc-lab -p mc-tick-jni -p pnr-core -p nucleation-hdl \
+          --all-targets -- -D warnings || true
       step "clippy: mc-tick (live-wire-plans)" \
         cargo clippy --no-deps -p mc-tick --features live-wire-plans --lib || true
       ;;
@@ -130,9 +129,9 @@ tier_workspace() {
       step "test: nucleation-cli" cargo test -p nucleation-cli || true
       step "test: nucleation-mcp" cargo test -p nucleation-mcp || true
       step "test: nucleation-worker" cargo test -p nucleation-worker || true
-      step "clippy: nucleation-cli" cargo clippy --no-deps -p nucleation-cli --bins || true
-      step "clippy: nucleation-mcp" cargo clippy --no-deps -p nucleation-mcp --all-targets || true
-      step "clippy: nucleation-worker" cargo clippy --no-deps -p nucleation-worker --all-targets || true
+      step "clippy: cli + mcp + worker (-D warnings)" \
+        cargo clippy --no-deps -p nucleation-cli -p nucleation-mcp -p nucleation-worker \
+          --all-targets -- -D warnings || true
       ;;
     all)
       tier_workspace core

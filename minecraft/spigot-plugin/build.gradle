@@ -32,6 +32,13 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    // NativeBoundaryTest needs the engine: `cargo build -p mc-tick-jni`, then
+    // NUCLEATION_JNI_LIB=<path to the library> ./gradlew test. Without it, it is skipped.
+    def nativeLib = System.getenv('NUCLEATION_JNI_LIB')
+    if (nativeLib) {
+        inputs.file(nativeLib)
+        systemProperty 'nucleation.native.path', nativeLib
+    }
 }
 
 jar {
@@ -42,6 +49,7 @@ processResources {
     dependsOn(':fabric-server:processResources')
     def pluginVersion = project.version
     inputs.property 'version', pluginVersion
+    inputs.files('../fabric-server/build/resources/main/nucleation/base_shaders')
     if (file('natives').isDirectory()) {
         inputs.dir(file('natives'))
     } else if (file('../fabric-server/natives').isDirectory()) {

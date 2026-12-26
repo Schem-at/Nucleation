@@ -12,9 +12,10 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
@@ -99,8 +100,6 @@ public final class NucleationUpdater {
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build();
 
-    private static final Pattern JSON_STRING = Pattern.compile("\"([a-zA-Z0-9_]+)\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
-
     private NucleationUpdater() {}
 
     /**
@@ -129,33 +128,43 @@ public final class NucleationUpdater {
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             throw new IOException("GitHub API returned HTTP " + resp.statusCode());
         }
-        String body = resp.body();
-        String tagName = extractTopLevelString(body, "tag_name");
-        String htmlUrl = extractTopLevelString(body, "html_url");
+        return parseRelease(resp.body(), slug, currentVersion, platform);
+    }
+
+    /** Reads the GitHub "latest release" document. */
+    static UpdateInfo parseRelease(String body, String slug, String currentVersion, Platform platform)
+            throws IOException {
+        Map<?, ?> release = parseObject(body);
+        String tagName = string(release, "tag_name");
         if (tagName == null || tagName.isBlank()) {
             throw new IOException("GitHub release response missing tag_name");
         }
-        String latestVer = stripLeadingV(tagName);
-
-        // Locate the exact matching asset in the "assets" array
-        AssetMatch match = findReleaseAsset(body, platform);
-        if (match == null) {
+        Map<?, ?> jar = null;
+        String checksumsUrl = null;
+        for (Map<?, ?> asset : objects(release, "assets")) {
+            String name = string(asset, "name");
+            String url = string(asset, "browser_download_url");
+            if (name == null || url == null) continue;
+            if (jar == null && platform.matchesAsset(name)) jar = asset;
+            if (name.equalsIgnoreCase("SHA256SUMS.txt")) checksumsUrl = url;
+        }
+        if (jar == null) {
             throw new IOException("Release " + tagName + " does not contain an asset matching '"
                     + platform.assetPrefix + "*.jar' (CI may still be building)");
         }
-        AssetMatch checksums = findNamedAsset(body, "SHA256SUMS.txt");
-        boolean newer = isNewerVersion(currentVersion, latestVer);
+        String latestVer = stripLeadingV(tagName);
+        String htmlUrl = string(release, "html_url");
         return new UpdateInfo(
                 stripLeadingV(currentVersion),
                 latestVer,
-                newer,
+                isNewerVersion(currentVersion, latestVer),
                 "release",
-                match.name,
-                match.downloadUrl,
+                string(jar, "name"),
+                string(jar, "browser_download_url"),
                 htmlUrl != null ? htmlUrl : ("https://github.com/" + slug + "/releases/tag/" + tagName),
-                match.sizeBytes,
+                number(jar, "size"),
                 false,
-                checksums != null ? checksums.downloadUrl : null
+                checksumsUrl
         );
     }
 
@@ -185,34 +194,28 @@ public final class NucleationUpdater {
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             throw new IOException("GitHub Actions API returned HTTP " + resp.statusCode());
         }
-        String body = resp.body();
-        // Find first non-expired artifact named "nucleation-minecraft-mods-*"
-        int idx = 0;
-        while (idx < body.length()) {
-            int objStart = body.indexOf("{\"id\":", idx);
-            if (objStart < 0) break;
-            int objEnd = body.indexOf("\"workflow_run\":", objStart);
-            if (objEnd < 0) objEnd = Math.min(body.length(), objStart + 1200);
-            String chunk = body.substring(objStart, objEnd);
-            String name = extractString(chunk, "name");
-            boolean expired = chunk.contains("\"expired\":true") || chunk.contains("\"expired\": true");
-            if (!expired && name != null && name.startsWith("nucleation-minecraft-mods")) {
-                String dlUrl = extractString(chunk, "archive_download_url");
-                long size = extractLong(chunk, "size_in_bytes");
-                String ver = name.contains("-v") ? name.substring(name.indexOf("-v") + 2) : "ci-latest";
-                return new UpdateInfo(
-                        stripLeadingV(currentVersion),
-                        ver,
-                        true,
-                        "actions-artifact",
-                        name + ".zip",
-                        dlUrl,
-                        "https://github.com/" + slug + "/actions",
-                        size,
-                        true
-                );
+        return parseCiArtifacts(resp.body(), slug, currentVersion);
+    }
+
+    /** Picks the newest unexpired mod bundle from the GitHub "list artifacts" document. */
+    static UpdateInfo parseCiArtifacts(String body, String slug, String currentVersion) throws IOException {
+        for (Map<?, ?> artifact : objects(parseObject(body), "artifacts")) {
+            String name = string(artifact, "name");
+            if (name == null || !name.startsWith("nucleation-minecraft-mods")
+                    || Boolean.TRUE.equals(artifact.get("expired"))) {
+                continue;
             }
-            idx = objStart + 6;
+            return new UpdateInfo(
+                    stripLeadingV(currentVersion),
+                    name.contains("-v") ? name.substring(name.indexOf("-v") + 2) : "ci-latest",
+                    true,
+                    "actions-artifact",
+                    name + ".zip",
+                    string(artifact, "archive_download_url"),
+                    "https://github.com/" + slug + "/actions",
+                    number(artifact, "size_in_bytes"),
+                    true
+            );
         }
         throw new IOException("No active 'nucleation-minecraft-mods-*' GitHub Actions artifact found");
     }
@@ -255,9 +258,11 @@ public final class NucleationUpdater {
             }
 
             // Verify SHA-256 against SHA256SUMS.txt when published alongside the release!
+            // Older releases have no checksum file; one that exists must vouch for this JAR.
             boolean shaVerified = false;
             if (!info.isZipBundle() && info.checksumsUrl() != null && !info.checksumsUrl().isBlank()) {
-                shaVerified = verifySha256FromChecksums(tmpJar, finalJarName, info.checksumsUrl(), info.currentVersion(), optionalToken);
+                verifySha256FromChecksums(tmpJar, finalJarName, info.checksumsUrl(), info.currentVersion(), optionalToken);
+                shaVerified = true;
             }
 
             // Validate integrity BEFORE touching existing jars!
@@ -321,7 +326,7 @@ public final class NucleationUpdater {
         throw new IOException("CI artifact ZIP did not contain a JAR matching '" + platform.assetPrefix + "*.jar'");
     }
 
-    private static boolean verifySha256FromChecksums(
+    private static void verifySha256FromChecksums(
             Path jarPath,
             String assetName,
             String checksumsUrl,
@@ -336,10 +341,22 @@ public final class NucleationUpdater {
         }
         HttpResponse<String> resp = HTTP.send(req.build(), HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            return false;
+            throw new IOException("Could not fetch SHA256SUMS.txt (HTTP " + resp.statusCode() + ")");
         }
-        String expected = null;
-        for (String rawLine : resp.body().split("\\R")) {
+        String expected = findChecksum(resp.body(), assetName);
+        if (expected == null) {
+            throw new IOException("SHA256SUMS.txt does not list " + assetName);
+        }
+        String actual = sha256Hex(jarPath);
+        if (!expected.equals(actual)) {
+            throw new IOException("SHA-256 verification failed for " + assetName
+                    + " (expected " + expected + ", got " + actual + ")");
+        }
+    }
+
+    /** The lower-case digest that {@code sha256sum} output lists for {@code assetName}, or null. */
+    static String findChecksum(String sums, String assetName) {
+        for (String rawLine : sums.split("\\R")) {
             String line = rawLine.trim();
             if (line.isEmpty() || line.startsWith("#")) continue;
             String[] parts = line.split("\\s+", 2);
@@ -347,20 +364,11 @@ public final class NucleationUpdater {
                 String listedName = parts[1].trim();
                 if (listedName.startsWith("*")) listedName = listedName.substring(1);
                 if (listedName.equals(assetName) || Path.of(listedName).getFileName().toString().equals(assetName)) {
-                    expected = parts[0].toLowerCase(Locale.ROOT);
-                    break;
+                    return parts[0].toLowerCase(Locale.ROOT);
                 }
             }
         }
-        if (expected == null) {
-            return false;
-        }
-        String actual = sha256Hex(jarPath);
-        if (!expected.equals(actual)) {
-            throw new IOException("SHA-256 verification failed for " + assetName
-                    + " (expected " + expected + ", got " + actual + ")");
-        }
-        return true;
+        return null;
     }
 
     private static String sha256Hex(Path file) throws IOException {
@@ -426,7 +434,12 @@ public final class NucleationUpdater {
                 return b[i] > a[i];
             }
         }
-        return false;
+        // 1.2.0 supersedes 1.2.0-rc1, never the other way round.
+        return isPreRelease(current) && !isPreRelease(candidate);
+    }
+
+    private static boolean isPreRelease(String version) {
+        return stripLeadingV(version).split("\\+", 2)[0].contains("-");
     }
 
     private static int[] parseSemver(String raw) {
@@ -447,74 +460,31 @@ public final class NucleationUpdater {
         return out;
     }
 
-    private record AssetMatch(String name, String downloadUrl, long sizeBytes) {}
-
-    private static AssetMatch findReleaseAsset(String json, Platform platform) {
-        int assetsPos = json.indexOf("\"assets\"");
-        if (assetsPos < 0) return null;
-        String sub = json.substring(assetsPos);
-        int idx = 0;
-        while (idx < sub.length()) {
-            int dlPos = sub.indexOf("\"browser_download_url\"", idx);
-            if (dlPos < 0) break;
-            int blockStart = Math.max(0, sub.lastIndexOf('{', dlPos));
-            int blockEnd = sub.indexOf('}', dlPos);
-            if (blockEnd < 0) blockEnd = Math.min(sub.length(), dlPos + 400);
-            String block = sub.substring(blockStart, blockEnd);
-            String name = extractString(block, "name");
-            String url = extractString(block, "browser_download_url");
-            long size = extractLong(block, "size");
-            if (name != null && url != null && platform.matchesAsset(name)) {
-                return new AssetMatch(name, url, size);
-            }
-            idx = dlPos + 22;
+    private static Map<?, ?> parseObject(String json) throws IOException {
+        try {
+            if (NucleationCoreUi.parseJson(json) instanceof Map<?, ?> map) return map;
+        } catch (IllegalArgumentException e) {
+            throw new IOException("GitHub returned malformed JSON: " + e.getMessage(), e);
         }
-        return null;
+        throw new IOException("GitHub returned an unexpected JSON document");
     }
 
-    private static AssetMatch findNamedAsset(String json, String exactName) {
-        int assetsPos = json.indexOf("\"assets\"");
-        if (assetsPos < 0) return null;
-        String sub = json.substring(assetsPos);
-        int idx = 0;
-        while (idx < sub.length()) {
-            int dlPos = sub.indexOf("\"browser_download_url\"", idx);
-            if (dlPos < 0) break;
-            int blockStart = Math.max(0, sub.lastIndexOf('{', dlPos));
-            int blockEnd = sub.indexOf('}', dlPos);
-            if (blockEnd < 0) blockEnd = Math.min(sub.length(), dlPos + 400);
-            String block = sub.substring(blockStart, blockEnd);
-            String name = extractString(block, "name");
-            String url = extractString(block, "browser_download_url");
-            long size = extractLong(block, "size");
-            if (name != null && url != null && name.equalsIgnoreCase(exactName)) {
-                return new AssetMatch(name, url, size);
-            }
-            idx = dlPos + 22;
-        }
-        return null;
-    }
-
-    private static String extractTopLevelString(String json, String key) {
-        int assetsPos = json.indexOf("\"assets\"");
-        String head = assetsPos > 0 ? json.substring(0, assetsPos) : json;
-        return extractString(head, key);
-    }
-
-    private static String extractString(String json, String key) {
-        Matcher m = JSON_STRING.matcher(json);
-        while (m.find()) {
-            if (key.equals(m.group(1))) {
-                return m.group(2).replace("\\/", "/").replace("\\\"", "\"");
+    private static List<Map<?, ?>> objects(Map<?, ?> parent, String key) {
+        List<Map<?, ?>> out = new ArrayList<>();
+        if (parent.get(key) instanceof List<?> items) {
+            for (Object item : items) {
+                if (item instanceof Map<?, ?> map) out.add(map);
             }
         }
-        return null;
+        return out;
     }
 
-    private static long extractLong(String json, String key) {
-        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*([0-9]+)");
-        Matcher m = p.matcher(json);
-        return m.find() ? Long.parseLong(m.group(1)) : 0L;
+    private static String string(Map<?, ?> obj, String key) {
+        return obj.get(key) instanceof String s ? s : null;
+    }
+
+    private static long number(Map<?, ?> obj, String key) {
+        return obj.get(key) instanceof Number n ? n.longValue() : 0L;
     }
 
     public static String formatBytes(long bytes) {

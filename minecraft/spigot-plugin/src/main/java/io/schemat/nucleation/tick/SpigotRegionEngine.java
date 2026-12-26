@@ -37,6 +37,7 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.Chest;
 import org.bukkit.block.Container;
 import org.bukkit.block.Crafter;
 import org.bukkit.block.ShulkerBox;
@@ -387,7 +388,7 @@ public final class SpigotRegionEngine {
                                 }
                             }
                         }
-                        Inventory inv = container.getInventory();
+                        Inventory inv = ownInventory(container);
                         int stackCount = 0;
                         int size = inv.getSize();
                         StringBuilder dig = new StringBuilder(64).append(blockName).append('#').append(blockedMask);
@@ -444,6 +445,7 @@ public final class SpigotRegionEngine {
             double lz = loc.getZ() - oz;
 
             try {
+                EntityLimits.requireSpeed(v.getX(), v.getY(), v.getZ());
                 if (ent instanceof Minecart cart) {
                     String kind = cart.getType().getKey().toString();
                     int fuel = (cart instanceof PoweredMinecart pm) ? pm.getFuel() : 0;
@@ -872,7 +874,12 @@ public final class SpigotRegionEngine {
         if (w == null) return;
         for (int cx = box.minX() >> 4; cx <= box.maxX() >> 4; cx++) {
             for (int cz = box.minZ() >> 4; cz <= box.maxZ() >> 4; cz++) {
-                w.setChunkForceLoaded(cx, cz, enabled);
+                // Tickets belong to this plugin, so chunks forced by others stay as they are.
+                if (enabled) {
+                    w.addPluginChunkTicket(cx, cz, plugin);
+                } else if (!SpigotRegionManager.isChunkKeptLoaded(w, cx, cz, this)) {
+                    w.removePluginChunkTicket(cx, cz, plugin);
+                }
             }
         }
     }
@@ -1562,7 +1569,7 @@ public final class SpigotRegionEngine {
                 if (crafter.isSlotDisabled(s)) blockedMask |= (1 << s);
             }
         }
-        Inventory inv = container.getInventory();
+        Inventory inv = ownInventory(container);
         int size = inv.getSize();
         List<String> ids = new ArrayList<>();
         IntBuffer sc = new IntBuffer(size * 2);
@@ -1765,12 +1772,17 @@ public final class SpigotRegionEngine {
         }
         saveCheckpoint();
         final long[] snapHolder = new long[1];
-        withNativeLock(() -> {
-            if (handle != 0) {
-                flushPendingEditsLocked();
-                snapHolder[0] = NativeTickBridge.nativeExportFuzzSnapshot(handle);
-            }
-        });
+        try {
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    flushPendingEditsLocked();
+                    snapHolder[0] = NativeTickBridge.nativeExportFuzzSnapshot(handle);
+                }
+            });
+        } catch (RuntimeException e) {
+            fuzzRunning.set(false);
+            throw e;
+        }
         long snapHandle = snapHolder[0];
         if (snapHandle == 0) {
             fuzzRunning.set(false);
@@ -1782,18 +1794,28 @@ public final class SpigotRegionEngine {
         int[] delays = spamDelays != null ? spamDelays : new int[0];
 
         Thread t = new Thread(() -> {
-            String json = "{}";
+            String json = null;
+            String failure = null;
             try {
                 json = NativeTickBridge.nativeRunFuzzSnapshot(
                         snapHandle, preset, seeds, seedStart, oxSpan, oySpan, ozSpan,
                         delays, false, 0, 0, 0, uses, dwell, ticks, stopFirst);
+            } catch (RuntimeException e) {
+                failure = String.valueOf(e.getMessage());
             } finally {
                 NativeTickBridge.nativeFreeFuzzSnapshot(snapHandle);
                 fuzzRunning.set(false);
             }
             final String finalJson = json;
+            final String finalFailure = failure;
+            // Bukkit refuses to schedule once the plugin is disabled.
+            if (!plugin.isEnabled()) return;
             Bukkit.getScheduler().runTask(plugin, () -> {
                 bar.removeAll();
+                if (finalFailure != null) {
+                    reportBackgroundFailure(initiator, "Fuzz", finalFailure);
+                    return;
+                }
                 try {
                     JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
                     if (obj.has("inputPos") && obj.get("inputPos").isJsonArray()) {
@@ -1814,6 +1836,13 @@ public final class SpigotRegionEngine {
         }, "nucleation-spigot-fuzz-" + name);
         t.setDaemon(true);
         t.start();
+    }
+
+    private void reportBackgroundFailure(Player initiator, String what, String reason) {
+        plugin.getLogger().severe(what + " run on '" + name + "' failed: " + reason);
+        if (initiator != null && initiator.isOnline()) {
+            initiator.sendMessage(ChatColor.RED + "[Nucleation] " + what + " run on '" + name + "' failed: " + reason);
+        }
     }
 
     public int[] replayFuzzSeed(long seed, boolean triggerInput) {
@@ -1851,12 +1880,17 @@ public final class SpigotRegionEngine {
             throw new IllegalStateException("An evolution run is already active on '" + name + "'.");
         }
         final long[] snapHolder = new long[1];
-        withNativeLock(() -> {
-            if (handle != 0) {
-                flushPendingEditsLocked();
-                snapHolder[0] = NativeTickBridge.nativeExportEvolveSnapshot(handle);
-            }
-        });
+        try {
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    flushPendingEditsLocked();
+                    snapHolder[0] = NativeTickBridge.nativeExportEvolveSnapshot(handle);
+                }
+            });
+        } catch (RuntimeException e) {
+            evolveRunning.set(false);
+            throw e;
+        }
         long snapHandle = snapHolder[0];
         if (snapHandle == 0) {
             evolveRunning.set(false);
@@ -1869,17 +1903,27 @@ public final class SpigotRegionEngine {
         if (initiator != null) bar.addPlayer(initiator);
 
         Thread t = new Thread(() -> {
-            String json = "{}";
+            String json = null;
+            String failure = null;
             try {
                 json = NativeTickBridge.nativeRunEvolveSnapshot(
                         snapHandle, preset, generations, population, seed, false, 0, 0, 0);
+            } catch (RuntimeException e) {
+                failure = String.valueOf(e.getMessage());
             } finally {
                 NativeTickBridge.nativeFreeEvolveSnapshot(snapHandle);
                 evolveRunning.set(false);
             }
             final String finalJson = json;
+            final String finalFailure = failure;
+            // Bukkit refuses to schedule once the plugin is disabled.
+            if (!plugin.isEnabled()) return;
             Bukkit.getScheduler().runTask(plugin, () -> {
                 bar.removeAll();
+                if (finalFailure != null) {
+                    reportBackgroundFailure(initiator, "Evolution", finalFailure);
+                    return;
+                }
                 try {
                     JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
                     List<EvolvedBlockChange> parsed = new ArrayList<>();
@@ -2355,6 +2399,10 @@ public final class SpigotRegionEngine {
         if (blockPalLen > paletteCache.size() || itemPalLen > itemPaletteCache.size()) {
             withNativeLock(() -> { if (handle != 0) syncPalettes(blockPalLen, itemPalLen); });
         }
+        // Older blocks still waiting for flush budget must land before newer ones.
+        if (overflowCursor < overflowCount) {
+            flushOverflowBlockDeltas(world, Long.MAX_VALUE);
+        }
 
         long budgetDeadline = (!ignoreBudget && flushBudgetMs > 0 && blockDeltaCount > 256)
                 ? (t0 + flushBudgetMs * 1_000_000L)
@@ -2463,7 +2511,7 @@ public final class SpigotRegionEngine {
                 int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
                 BlockState tile = world.getBlockAt(wx, wy, wz).getState();
                 if (tile instanceof Container c) {
-                    Inventory inv = c.getInventory();
+                    Inventory inv = ownInventory(c);
                     if (slot >= 0 && slot < inv.getSize()) {
                         if (count <= 0 || itemIdx < 0 || itemIdx >= itemPaletteCache.size()) {
                             inv.setItem(slot, null);
@@ -2800,7 +2848,7 @@ public final class SpigotRegionEngine {
                 if (crafter.isSlotDisabled(s)) blockedMask |= (1 << s);
             }
         }
-        Inventory inv = container.getInventory();
+        Inventory inv = ownInventory(container);
         StringBuilder dig = new StringBuilder(64).append(blockName).append('#').append(blockedMask);
         for (int slot = 0, size = inv.getSize(); slot < size; slot++) {
             ItemStack stack = inv.getItem(slot);
@@ -2967,7 +3015,15 @@ public final class SpigotRegionEngine {
         return m != null ? m : Material.STONE;
     }
 
-    private static boolean isContainerMaterial(Material m) {
+    /**
+     * The slots stored in this very block. For half of a double chest getInventory() returns both
+     * halves, which would count every item twice.
+     */
+    static Inventory ownInventory(Container container) {
+        return container instanceof Chest chest ? chest.getBlockInventory() : container.getInventory();
+    }
+
+    static boolean isContainerMaterial(Material m) {
         String n = m.name();
         return n.contains("CHEST") || n.contains("BARREL") || n.contains("HOPPER")
                 || n.contains("DROPPER") || n.contains("DISPENSER") || n.contains("SHULKER_BOX")

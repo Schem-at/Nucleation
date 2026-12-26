@@ -3,8 +3,8 @@ name: Dev tiers
 # The everyday gates, mirroring tools/dev.sh so CI and local runs cannot drift.
 # ci.yml stays the release/publish pipeline (tags + manual only, full LTO).
 #
-#   push            -> fast + workspace-core + workspace-apps + studio-wasm + pre-land-tests + hygiene + python-feature-subsets (all in parallel)
-#   PR into master  -> fast + workspace-core + workspace-apps + studio-wasm + full + hygiene + python-feature-subsets (all in parallel)
+#   push            -> fast + workspace-core + workspace-apps + minecraft + studio-wasm + pre-land-tests + hygiene + python-feature-subsets (all in parallel)
+#   PR into master  -> fast + workspace-core + workspace-apps + minecraft + studio-wasm + full + hygiene + python-feature-subsets (all in parallel)
 #   nightly         -> same as PR, to catch dependency/toolchain drift
 on:
   push:
@@ -90,7 +90,7 @@ jobs:
 
   # ------------------------------------------------------ workspace-apps tier
   workspace-apps:
-    name: workspace (cli + mcp)
+    name: workspace (cli + mcp + worker)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -109,6 +109,34 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache -s
+
+  # ---------------------------------------------------------- minecraft plugins
+  # Compiles the Fabric and Spigot plugins and runs their unit tests, including
+  # NativeBoundaryTest against the native engine. release.yml bundles the engine.
+  minecraft:
+    name: minecraft (fabric + spigot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+          cache-dependency-path: |
+            minecraft/gradle.properties
+            minecraft/settings.gradle
+            minecraft/*/build.gradle
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: minecraft-jni
+      - run: cargo build --locked -p mc-tick-jni
+      - working-directory: minecraft
+        run: ./gradlew build --no-daemon
+        env:
+          NUCLEATION_JNI_LIB: ${{ github.workspace }}/target/debug/libmc_tick_jni.so
 
   # --------------------------------------------------------- studio-wasm tier
   studio-wasm:
@@ -259,7 +287,7 @@ jobs:
           # actually tracked by git. target/ reached 102 GB locally; a single
           # committed artifact makes every clone pay for it forever.
           if git ls-files | grep -nE '(^|/)(target|dist|pkg)/|\.(o|rlib|rmeta|dylib|so|wasm)$' \
-               | grep -vE '^\s*[0-9]+:(tests/corpus/|docs/javascripts/vendor/)' ; then
+               | grep -vE '^\s*[0-9]+:docs/javascripts/vendor/' ; then
             echo "::error::tracked build artifacts found (see docs/DEV.md 'Disk hygiene')"
             exit 1
           fi

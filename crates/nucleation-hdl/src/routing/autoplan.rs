@@ -238,12 +238,12 @@ impl BusNetSpec {
         if w == 0 {
             return Err(err(format!("bus {:?}: zero-width bit slice", self.name)));
         }
-        if self.src_offset + w > src_len {
+        if self.src_offset.saturating_add(w) > src_len {
             return Err(err(format!(
                 "bus {:?}: source slice {}..{} exceeds {}.{}[{}]",
                 self.name,
                 self.src_offset,
-                self.src_offset + w,
+                self.src_offset.saturating_add(w),
                 self.from_inst,
                 self.from_port,
                 src_len
@@ -254,12 +254,12 @@ impl BusNetSpec {
                 if self.slice_width.is_none() && w == 1 && self.dst_offset == 0 && dst_len > 1 {
                     return Ok((1, dst_len));
                 }
-                if self.dst_offset + w > dst_len {
+                if self.dst_offset.saturating_add(w) > dst_len {
                     return Err(err(format!(
                         "bus {:?}: VerticalControl destination slice {}..{} exceeds {}.{}[{}]",
                         self.name,
                         self.dst_offset,
-                        self.dst_offset + w,
+                        self.dst_offset.saturating_add(w),
                         self.to_inst,
                         self.to_port,
                         dst_len
@@ -268,12 +268,12 @@ impl BusNetSpec {
                 Ok((w, w))
             }
             BusRouteMode::WireOr => {
-                if self.dst_offset + w > dst_len {
+                if self.dst_offset.saturating_add(w) > dst_len {
                     return Err(err(format!(
                         "bus {:?}: WireOr destination slice {}..{} exceeds {}.{}[{}]",
                         self.name,
                         self.dst_offset,
-                        self.dst_offset + w,
+                        self.dst_offset.saturating_add(w),
                         self.to_inst,
                         self.to_port,
                         dst_len
@@ -283,7 +283,7 @@ impl BusNetSpec {
             }
             _ => {
                 if self.slice_width.is_none()
-                    && (src_len - self.src_offset != dst_len - self.dst_offset)
+                    && (Some(src_len - self.src_offset) != dst_len.checked_sub(self.dst_offset))
                 {
                     return Err(err(format!(
                         "bus {:?}: port width mismatch {}.{}[{}] -> {}.{}[{}]",
@@ -296,12 +296,12 @@ impl BusNetSpec {
                         dst_len
                     )));
                 }
-                if self.dst_offset + w > dst_len {
+                if self.dst_offset.saturating_add(w) > dst_len {
                     return Err(err(format!(
                         "bus {:?}: destination slice {}..{} exceeds {}.{}[{}]",
                         self.name,
                         self.dst_offset,
-                        self.dst_offset + w,
+                        self.dst_offset.saturating_add(w),
                         self.to_inst,
                         self.to_port,
                         dst_len
@@ -1202,7 +1202,7 @@ fn build_candidate_placement(
             let split = if unfixed.len() <= 1 {
                 unfixed.len()
             } else {
-                (unfixed.len() + 1) / 2
+                unfixed.len().div_ceil(2)
             };
             let north_list = &unfixed[..split];
             let south_list = &unfixed[split..];
@@ -1467,9 +1467,7 @@ fn build_candidate_placement(
                             // of it and pure-trunk siblings SOUTH of it!
                             let bucket: u8 = if co && !fi {
                                 0
-                            } else if fi && co && other_east_south {
-                                1
-                            } else if fi && non_trunk_north {
+                            } else if fi && ((co && other_east_south) || non_trunk_north) {
                                 1
                             } else if fi {
                                 2
@@ -1890,8 +1888,7 @@ fn build_candidate_placement(
                 for &(m_idx, _) in &cavity_macros {
                     placed_mask[m_idx] = false;
                 }
-                let mut next_col_id = columns.len();
-                for &(m_idx, c_target) in &cavity_macros {
+                for (next_col_id, &(m_idx, c_target)) in (columns.len()..).zip(&cavity_macros) {
                     // Short corridors leave less headroom for the return bus.
                     // Also explore the upstream pocket for feedback sources.
                     let c_target = if padding < 100 && c_target > 1 {
@@ -1913,7 +1910,6 @@ fn build_candidate_placement(
                     aabbs[m_idx] = world_aabb(&prepared[m_idx], orig);
                     rows[m_idx] = 0;
                     cols[m_idx] = next_col_id;
-                    next_col_id += 1;
                     placed_mask[m_idx] = true;
                     cavity_forced_side.insert(m_idx, side);
                 }
@@ -6134,24 +6130,22 @@ fn synthesize_candidate(
             // Never flip a channel stub across a locally-routed horizontal wire on the same column face!
             if in_dir < 0 {
                 for &(lcol, lz) in &local_west_wires {
-                    if lcol == my_in_col && bp.z_in != lz {
-                        if (bp.z_in > lz && new_ch == ChannelSide::North)
-                            || (bp.z_in < lz && new_ch == ChannelSide::South)
+                    if lcol == my_in_col && bp.z_in != lz
+                        && ((bp.z_in > lz && new_ch == ChannelSide::North)
+                            || (bp.z_in < lz && new_ch == ChannelSide::South))
                         {
                             return true;
                         }
-                    }
                 }
             }
             if out_dir > 0 {
                 for &(lcol, lz) in &local_east_wires {
-                    if lcol == my_out_col && bp.z_out != lz {
-                        if (bp.z_out > lz && new_ch == ChannelSide::North)
-                            || (bp.z_out < lz && new_ch == ChannelSide::South)
+                    if lcol == my_out_col && bp.z_out != lz
+                        && ((bp.z_out > lz && new_ch == ChannelSide::North)
+                            || (bp.z_out < lz && new_ch == ChannelSide::South))
                         {
                             return true;
                         }
-                    }
                 }
             }
             for (j, other) in bus_plans.iter().enumerate() {
@@ -6163,17 +6157,15 @@ fn synthesize_candidate(
                 if plan.col_x_span[other.to_idx] == my_in_col
                     && o_in_dir == in_dir
                     && other.z_in != bp.z_in
-                {
-                    if (bp.z_in < other.z_in
+                    && ((bp.z_in < other.z_in
                         && new_ch == ChannelSide::South
                         && other.channel == ChannelSide::North)
                         || (bp.z_in > other.z_in
                             && new_ch == ChannelSide::North
-                            && other.channel == ChannelSide::South)
+                            && other.channel == ChannelSide::South))
                     {
                         return true;
                     }
-                }
                 // Check output corridor twist (including sibling fanout trunks!).
                 let o_out_dir = if out_dirs[j] == Dir::West { -1 } else { 1 };
                 if plan.col_x_span[other.from_idx] == my_out_col
@@ -6181,24 +6173,22 @@ fn synthesize_candidate(
                     && other.z_out != bp.z_out
                 {
                     // Single-fanout output sitting inside a sibling fanout trunk MUST NOT cross it!
-                    if !bp.from_fanout_trunk && other.from_fanout_trunk {
-                        if (bp.z_out < other.z_out && new_ch == ChannelSide::South)
-                            || (bp.z_out > other.z_out && new_ch == ChannelSide::North)
+                    if !bp.from_fanout_trunk && other.from_fanout_trunk
+                        && ((bp.z_out < other.z_out && new_ch == ChannelSide::South)
+                            || (bp.z_out > other.z_out && new_ch == ChannelSide::North))
                         {
                             return true;
                         }
-                    }
-                    if !bp.from_fanout_trunk && !other.from_fanout_trunk {
-                        if (bp.z_out < other.z_out
+                    if !bp.from_fanout_trunk && !other.from_fanout_trunk
+                        && ((bp.z_out < other.z_out
                             && new_ch == ChannelSide::South
                             && other.channel == ChannelSide::North)
                             || (bp.z_out > other.z_out
                                 && new_ch == ChannelSide::North
-                                && other.channel == ChannelSide::South)
+                                && other.channel == ChannelSide::South))
                         {
                             return true;
                         }
-                    }
                 }
             }
             false
@@ -6689,7 +6679,7 @@ fn synthesize_candidate(
                 ]
             } else {
                 let full: Vec<i32> = (0..8)
-                    .map(|k| top_full_y - (k as i32) * 3)
+                    .map(|k| top_full_y - k * 3)
                     .filter(|&y| y >= -50)
                     .collect();
                 if full.len() > 5 {
@@ -6906,7 +6896,7 @@ fn synthesize_candidate(
                             repeaters: 0,
                             delay_gt: 0,
                         },
-                        NetTiming::new(&format!("{}_sp", single_jobs[ji].name), 0, 0, 0, 0),
+                        NetTiming::new(format!("{}_sp", single_jobs[ji].name), 0, 0, 0, 0),
                     ));
                     let r = PinRay {
                         pin: tap_pt,
@@ -9378,7 +9368,7 @@ fn place_oriented_bus_cross(
             let c_net = format!("{cross_prefix}_{bit}");
             let c_start = (-10, y, 0);
             let c_end = (11, y, 0);
-            if bit == overlap && (overlap - 1) % 2 == 0 {
+            if bit == overlap && (overlap - 1).is_multiple_of(2) {
                 // Avoid even hop apex at `z = 0` by running flat along `z = 2`!
                 put_d(&mut tmp, c_start, &c_net)?;
                 for z in 0..=2 {
@@ -9432,7 +9422,7 @@ fn place_oriented_bus_cross(
         let wp = (p.0 + cx, p.1, p.2 + cz);
         router.tile.build.labels.insert(wp, lbl);
     }
-    for (_, nt) in tmp.timing.nets() {
+    for nt in tmp.timing.nets().values() {
         router.timing.record(nt.clone());
     }
 

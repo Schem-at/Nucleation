@@ -196,7 +196,7 @@ def main() -> None:
     parser.add_argument("--prototype", action="store_true")
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[5]
     output_root = root / "render_work/scorched-3x7-intrinsic"
     if args.prototype:
         output = output_root / "motion-prototype"

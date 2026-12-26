@@ -23,7 +23,11 @@ pub fn spawn_metrics_server(bind_addr: String, state: Arc<WorkerState>) -> std::
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let st = Arc::clone(&state);
-                    let _ = handle_http(stream, &st);
+                    // One thread each: a client that connects and says nothing
+                    // must not make the next liveness probe time out.
+                    let _ = thread::Builder::new()
+                        .name("nuc-worker-probe".into())
+                        .spawn(move || handle_http(stream, &st));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(25));
@@ -40,8 +44,15 @@ fn handle_http(mut stream: TcpStream, state: &WorkerState) -> std::io::Result<()
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
+    // The request line may arrive in pieces; the rest of the request is unused.
     let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf)?;
+    let mut n = 0;
+    while n < buf.len() && !buf[..n].contains(&b'\n') {
+        match stream.read(&mut buf[n..])? {
+            0 => break,
+            read => n += read,
+        }
+    }
     if n == 0 {
         return Ok(());
     }

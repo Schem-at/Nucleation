@@ -5,8 +5,8 @@ engine (`crates/mc-tick`) can be validated against the game rather than against 
 reading of its source.
 
 ```sh
-tools/gametest/run.sh                    # run every test
-tools/gametest/run.sh --tests nucleation # filter
+minecraft/gametest/run.sh                    # run every test
+minecraft/gametest/run.sh --tests nucleation # filter
 ```
 
 Output is a JUnit XML report at `tools/gametest/work/report.xml`.
@@ -107,7 +107,7 @@ the official `server.jar` and `server_mappings` (named `server.txt`) under
 runtime and reference frames outside the checkout. Use JDK 21.
 
 ```sh
-python3 tools/gametest/run_door_capture.py --case 99 \
+python3 minecraft/gametest/run_door_capture.py --case 99 \
     --runtime "$RUNTIME" --jdk "$JAVA_HOME" --output /tmp/door-reference
 ```
 
@@ -134,7 +134,7 @@ After building the Python bindings with `bridge-full`, run the cross-check
 and the Rust aperture regression from the repository root.
 
 ```sh
-python3 tools/gametest/verify_door.py /tmp/door-reference
+python3 minecraft/gametest/verify_door.py /tmp/door-reference
 cargo test --locked --features bridge,mc-tick --lib record_four_by_four
 ```
 
@@ -150,7 +150,7 @@ glass cycle checks, set `NUCLEATION_LONG_DOOR_TESTS=1` and run
 with `DOOR_CORPUS` pointing to the external corpus.
 
 To measure simulation throughput with the installed Python binding, run
-`python3 tools/gametest/verify_door.py --benchmark /tmp/door-reference`.
+`python3 minecraft/gametest/verify_door.py --benchmark /tmp/door-reference`.
 After verifying the 99 trace, the script restores a checkpoint taken after
 40 idle ticks. It measures lever input and batched `run` calls, excluding
 setup, restoration and frame inspection. Active time sums the close and
@@ -174,10 +174,10 @@ Run from the repository root with JDK 21, Python and Cargo. Use an empty
 external output directory. The three full traces require about 600 MB.
 
 ```sh
-python3 tools/gametest/run_door_capture.py --egg-seed 8 \
+python3 minecraft/gametest/run_door_capture.py --egg-seed 8 \
     --case 209-1.20.1 --case 209-1.20.2 --case 209-24w33a \
     --runtime "$RUNTIME" --jdk "$JAVA_HOME" --output /tmp/door-eggs
-python3 tools/gametest/verify_egg_doors.py /tmp/door-eggs
+python3 minecraft/gametest/verify_egg_doors.py /tmp/door-eggs
 ```
 
 The default capture leaves the server's random sources untouched. The
@@ -216,7 +216,7 @@ follows 5,000 closed-cycle ticks. The run ends after 2,000 consecutive clear
 ticks or the requested opening budget.
 
 ```sh
-python3 tools/gametest/run_door_capture.py --case 608 --opening-budget 300000 \
+python3 minecraft/gametest/run_door_capture.py --case 608 --opening-budget 300000 \
     --runtime "$RUNTIME" --jdk "$JAVA_HOME" --output /tmp/door-reference
 ```
 

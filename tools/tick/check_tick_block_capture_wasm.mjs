@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Replay a block-only vanilla capture through the exact Atlas WASM/glue.
-// Usage: node tools/check_tick_block_capture_wasm.mjs ENGINE CAPTURE[.gz] [SOURCE]
+// Usage: node tools/tick/check_tick_block_capture_wasm.mjs ENGINE CAPTURE[.gz] [SOURCE]
 // SOURCE selects the production schematic importer; otherwise use the fixture.
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';

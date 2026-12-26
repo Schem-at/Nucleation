@@ -29,6 +29,10 @@ pub mod simd_batch;
 pub mod structural;
 pub mod sweep;
 
+/// The most worker threads a sweep or evolution starts, whatever it is asked for:
+/// far beyond any machine's cores, far below where the system refuses to start more.
+pub const MAX_THREADS: usize = 1024;
+
 pub use check::{
     Baseline, Check, CheckFailure, CheckSet, FnCheck, ItemConservation, MustSettle,
     NoEscapedItems, NoLingeringItems, NoRefusal, ReturnToBaseline,

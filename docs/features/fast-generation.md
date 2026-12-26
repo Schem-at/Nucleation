@@ -45,19 +45,19 @@ the region palette directly.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/fast-generation/fast_generation.py:build"
+    --8<-- "crates/nucleation/examples/readme/fast-generation/fast_generation.py:build"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/fast-generation/fast_generation.mjs:build"
+    --8<-- "crates/nucleation/examples/readme/fast-generation/fast_generation.mjs:build"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/fast-generation/rust/src/main.rs:build"
+    --8<-- "crates/nucleation/examples/readme/fast-generation/rust/src/main.rs:build"
     ```
 
 The JavaScript batch is a flat `[x, y, z, ...]` array. One method call carries
@@ -74,19 +74,19 @@ and a few deliberate probes catch material-selection errors.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/fast-generation/fast_generation.py:inspect"
+    --8<-- "crates/nucleation/examples/readme/fast-generation/fast_generation.py:inspect"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/fast-generation/fast_generation.mjs:inspect"
+    --8<-- "crates/nucleation/examples/readme/fast-generation/fast_generation.mjs:inspect"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/fast-generation/rust/src/main.rs:inspect"
+    --8<-- "crates/nucleation/examples/readme/fast-generation/rust/src/main.rs:inspect"
     ```
 
 The page verifier goes further: it exports all three programs, loads their
@@ -167,8 +167,8 @@ once as animation groups. It refuses to render unless the two schematics have
 an exact diff distance of zero.
 
 ```bash
-.venv/bin/python examples/readme/fast-generation/generate.py
-./tools/verify-fast-generation-docs.sh
+.venv/bin/python crates/nucleation/examples/readme/fast-generation/generate.py
+./tools/docs/verify-fast-generation-docs.sh
 ```
 
 The verifier executes the Python, JavaScript, and Rust sources, checks their

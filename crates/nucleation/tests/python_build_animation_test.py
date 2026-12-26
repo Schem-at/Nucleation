@@ -1,6 +1,6 @@
 """Parity of the Python build-animation engine with the native fixtures.
 
-Run via tools/verify-build-animation.sh, or directly with the repository's
+Run via tools/docs/verify-build-animation.sh, or directly with the repository's
 virtualenv after `pip install ./bindings/python`.
 """
 

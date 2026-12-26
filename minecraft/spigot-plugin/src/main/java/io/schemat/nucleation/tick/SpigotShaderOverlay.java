@@ -505,6 +505,9 @@ final class SpigotShaderOverlay {
     }
 
     static ItemStack buildBoxShaderItem(int style, int state, int boost, int spanX, int spanY, int spanZ) {
+        if (!SpigotCompat.SHADER_ITEMS) {
+            return new ItemStack(Material.AIR);
+        }
         ItemStack stack = new ItemStack(Material.PAPER);
         ItemMeta meta = stack.getItemMeta();
         if (meta != null) {
@@ -523,6 +526,9 @@ final class SpigotShaderOverlay {
     }
 
     static ItemStack buildShaderItem(int encodedColor) {
+        if (!SpigotCompat.SHADER_ITEMS) {
+            return new ItemStack(Material.AIR);
+        }
         ItemStack stack = new ItemStack(Material.PAPER);
         ItemMeta meta = stack.getItemMeta();
         if (meta != null) {

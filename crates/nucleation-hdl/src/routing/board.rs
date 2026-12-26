@@ -9,7 +9,9 @@ use crate::{
 
 use super::drc::{check_crosstalk, BoardPlanner, CrosstalkIssue};
 use super::timing::{NetTiming, TimingBudget};
-use super::vertical::{glass_tower_up, glow_riser_up, spiral_drop_down, Dir, TowerEndpoints};
+use super::vertical::{
+    check_run, check_world, glass_tower_up, glow_riser_up, spiral_drop_down, Dir, TowerEndpoints,
+};
 
 /// Direction of the two arms of a center-fed or center-collected bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +227,7 @@ impl BoardRouter {
 
     /// Insert a single block at `p`, failing on collision.
     pub fn put(&mut self, p: Point, block: &str) -> Result<(), HdlError> {
+        check_world(&[p])?;
         if let Some(prev) = self.tile.build.cells.get(&p) {
             return Err(err(format!("collision at {p:?}: {prev} vs {block}")));
         }
@@ -234,18 +237,21 @@ impl BoardRouter {
 
     /// Place `block` at `(x, y, z)` on an explicitly requested [`GLASS`] floor at `(x, y - 1, z)`.
     pub fn on(&mut self, (x, y, z): Point, block: &str) -> Result<(), HdlError> {
+        check_world(&[(x, y, z)])?;
         self.put((x, y - 1, z), GLASS)?;
         self.put((x, y, z), block)
     }
 
     /// Place `block` at `(x, y, z)` on a conductive [`FLOOR`] at `(x, y - 1, z)`.
     pub fn on_solid(&mut self, (x, y, z): Point, block: &str) -> Result<(), HdlError> {
+        check_world(&[(x, y, z)])?;
         self.put((x, y - 1, z), FLOOR)?;
         self.put((x, y, z), block)
     }
 
     /// Place a flat component on concrete unless the wiring below needs isolation or headroom.
     pub fn on_auto(&mut self, p: Point, block: &str) -> Result<(), HdlError> {
+        check_world(&[p])?;
         let floor = self.safe_floor(p, p, p);
         self.put((p.0, p.1 - 1, p.2), floor)?;
         self.put(p, block)
@@ -279,15 +285,15 @@ impl BoardRouter {
 
     /// Replace an existing `minecraft:lever` at `p` with `block`, ensuring a floor block exists.
     pub fn replace(&mut self, p: Point, block: &str) -> Result<(), HdlError> {
-        let old = self
-            .tile
-            .build
-            .cells
-            .remove(&p)
-            .ok_or_else(|| err(format!("missing lever at {p:?}")))?;
-        if !old.starts_with("minecraft:lever") {
-            return Err(err(format!("unexpected {old} at {p:?}")));
-        }
+        check_world(&[p])?;
+        let cells = &mut self.tile.build.cells;
+        match cells.get(&p) {
+            None => return Err(err(format!("missing lever at {p:?}"))),
+            Some(old) if !old.starts_with("minecraft:lever") => {
+                return Err(err(format!("unexpected {old} at {p:?}")));
+            }
+            Some(_) => cells.remove(&p),
+        };
         let (x, y, z) = p;
         let floor = self.safe_floor(p, p, p);
         self.tile
@@ -397,6 +403,7 @@ impl BoardRouter {
             return Err(err(format!("invalid span {span} for {name} (must be 1..=15)")));
         }
 
+        check_run(name, points)?;
         let mut steps = vec![points[0]];
         for pair in points.windows(2) {
             let [(x, y, z), (a, b, c)] = [pair[0], pair[1]];
@@ -711,7 +718,10 @@ impl BoardRouter {
     ) -> Result<u32, HdlError> {
         let dir = Dir::from_delta(dx, dz)
             .ok_or_else(|| err(format!("equalize_delay: invalid step ({dx}, {dz})")))?;
-        let target_gt = ((extra_gt + 1) / 2) * 2;
+        check_world(&[start])?;
+        let target_gt = extra_gt
+            .checked_next_multiple_of(2)
+            .ok_or_else(|| err(format!("equalize_delay: {extra_gt} gt is out of range")))?;
         if target_gt == 0 {
             return Ok(0);
         }
@@ -836,6 +846,8 @@ impl BoardRouter {
         let Some(&last_pt) = approach_pts.last() else {
             return Err(err(format!("feed_vertical_pin {name}: empty approach_pts")));
         };
+        check_world(approach_pts)?;
+        check_world(&[target_pin])?;
         let (tx, ty, tz) = target_pin;
         let ox = last_pt.0 - tx;
         let oz = last_pt.2 - tz;
@@ -882,10 +894,17 @@ impl BoardRouter {
         self.put((tx, ty - 4, tz), "minecraft:redstone_torch[lit=true]")?;
         self.put((tx, ty - 3, tz), SOLID)?;
         self.put((tx, ty - 2, tz), "minecraft:redstone_torch[lit=false]")?;
-        self.tile
-            .build
-            .cells
-            .insert((tx, ty - 1, tz), SOLID.to_owned());
+        // The pin may already have a support, which the stack replaces.
+        let top = (tx, ty - 1, tz);
+        if let Some(prev) = self.tile.build.cells.get(&top) {
+            if ["redstone", "repeater", "comparator", "lever", "observer", "piston"]
+                .iter()
+                .any(|part| prev.contains(part))
+            {
+                return Err(err(format!("collision at {top:?}: {prev} vs {SOLID}")));
+            }
+        }
+        self.tile.build.cells.insert(top, SOLID.to_owned());
 
         if self
             .tile

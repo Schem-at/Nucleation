@@ -94,7 +94,7 @@ pub struct BusAnnotation {
 }
 
 fn compile(input: &[([i32; 3], String)]) -> Result<::insign::DslMap, InsignContractError> {
-    ::insign::compile(input).map_err(|e| InsignContractError::Compile(e.to_string()))
+    crate::insign::compile_signs(input).map_err(|e| InsignContractError::Compile(e.to_string()))
 }
 
 fn meta_str<'a>(

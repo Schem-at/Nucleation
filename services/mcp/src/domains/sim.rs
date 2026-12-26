@@ -10,7 +10,7 @@ mod cycles;
 
 use serde_json::{json, Value};
 
-use crate::domains::{parse_p3, parse_p3_list};
+use crate::domains::{parse_p3, parse_p3_list, tick_arg, MAX_SIM_TICKS};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{
     LiveSimState, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT,
@@ -25,6 +25,7 @@ fn load_sim_into_workspace(
     // Flattening an imported schematic to block states discards inventories
     // and saved comparator strengths. Keep the original structure for mc-tick.
     // HDL workspaces already have a compiled Build and its own probe offsets.
+    #[allow(clippy::large_enum_variant)] // One short-lived value, matched right below.
     enum Source {
         Board(nucleation_hdl::Build),
         Schematic(nucleation::UniversalSchematic),
@@ -162,7 +163,7 @@ pub fn register(reg: &mut OpRegistry) {
         }),
         ts_sig: "(args?: { settle_ticks?: number; generated_board?: boolean }): { loaded: boolean; blocks: number; quiescent: boolean; tick: number }",
         handler: Arc::new(|sessions, ws_id, args| {
-            let settle = args.get("settle_ticks").and_then(Value::as_u64).unwrap_or(200);
+            let settle = tick_arg(args, "settle_ticks", 200)?;
             load_sim_into_workspace(sessions, ws_id, settle, args["generated_board"].as_bool().unwrap_or(false))
         }),
     });
@@ -188,6 +189,9 @@ pub fn register(reg: &mut OpRegistry) {
                 .get("ticks")
                 .and_then(Value::as_u64)
                 .ok_or("missing integer `ticks`")?;
+            if ticks > MAX_SIM_TICKS {
+                return Err(format!("`ticks` is {ticks}; the limit is {MAX_SIM_TICKS}"));
+            }
             let fast = args.get("fast").and_then(Value::as_bool).unwrap_or(false);
             let t0 = std::time::Instant::now();
             let (rev, tick, quiescent, engine, watches, delta, blocks) =
@@ -289,7 +293,7 @@ pub fn register(reg: &mut OpRegistry) {
         }),
         ts_sig: "(args?: { quiescent?: boolean; watch?: string; equals?: number; max_ticks?: number }): { met: boolean; ticks_run: number; tick: number; watches: Record<string, any> }",
         handler: Arc::new(|sessions, ws_id, args| {
-            let max_ticks = args.get("max_ticks").and_then(Value::as_u64).unwrap_or(1000);
+            let max_ticks = tick_arg(args, "max_ticks", 1000)?;
             let watch_name = args.get("watch").and_then(Value::as_str);
             let target_eq = args.get("equals").and_then(Value::as_u64);
             sessions.with_ws_mut(ws_id, |ws| {
@@ -483,7 +487,7 @@ pub fn register(reg: &mut OpRegistry) {
         handler: Arc::new(|sessions, ws_id, args| {
             let pins = parse_p3_list(args.get("pins").ok_or("missing `pins`")?, "pins")?;
             let value = args.get("value").and_then(Value::as_u64).ok_or("missing `value`")?;
-            let settle = args.get("settle_ticks").and_then(Value::as_u64).unwrap_or(40);
+            let settle = tick_arg(args, "settle_ticks", 40)?;
             sessions.with_ws_mut(ws_id, |ws| {
                 let s = ws
                     .sim
@@ -747,7 +751,7 @@ pub fn register(reg: &mut OpRegistry) {
         mutates: false,
         long_running: false,
         args_schema: json!({ "type": "object", "properties": {} }),
-        ts_sig: "(args?: {}): { devices: number; edges: number }",
+        ts_sig: "(args?: {}): { devices: Array<{ id: number; pos: P3; kind: string; facing: string; push: P3[]; pull: P3[]; [k: string]: any }>; edges: Array<{ kind: string; from: string; to: string }>; groups: Array<{ id: number; cells: P3[] }>; engines: Array<{ devices: number[]; cells: P3[] }>; payload: P3[]; dead_weight: P3[]; rejected: boolean; rejections: any[]; [k: string]: any }",
         handler: Arc::new(|sessions, ws_id, _args| {
             sessions.with_ws(ws_id, |ws| {
                 let s = ws
@@ -758,10 +762,46 @@ pub fn register(reg: &mut OpRegistry) {
                 let mut table = mc_tick::BehaviourTable::default();
                 let rules = mc_tick::register_all_at(&mut scratch, &mut table, mc_tick::Pos::new(0, 0, 0));
                 let graph = mc_tick::machine_graph::analyse(s.sim.world(), s.sim.registry(), &rules);
-                let parsed: Value = serde_json::from_str(&graph.to_json())
-                    .unwrap_or_else(|_| json!({ "devices": graph.devices.len() }));
+                let mut parsed: Value = serde_json::from_str(&graph.to_json())
+                    .map_err(|e| format!("decode machine graph: {e}"))?;
+                to_workspace_positions(&mut parsed, s.offset);
                 Ok(parsed)
             })
         }),
     });
+}
+
+/// The analysis reports positions in the simulation's own coordinates. Move them to the
+/// workspace's, which every other operation takes. Other lists of numbers in the graph
+/// (`kickers`, an engine's `devices`) are ids, so positions are found by field name.
+fn to_workspace_positions(graph: &mut Value, offset: (i32, i32, i32)) {
+    fn shift(v: &mut Value, offset: [i64; 3]) {
+        let Some(items) = v.as_array_mut() else { return };
+        for (i, item) in items.iter_mut().enumerate() {
+            if let Some(n) = item.as_i64() {
+                *item = json!(n + offset[i % 3]);
+            } else {
+                shift(item, offset);
+            }
+        }
+    }
+    let by = [offset.0.into(), offset.1.into(), offset.2.into()];
+    match graph {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match key.as_str() {
+                    "pos" | "cells" | "push" | "pull" | "influence" | "payload" | "dead_weight" => {
+                        shift(value, by)
+                    }
+                    _ => to_workspace_positions(value, offset),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                to_workspace_positions(item, offset);
+            }
+        }
+        _ => {}
+    }
 }

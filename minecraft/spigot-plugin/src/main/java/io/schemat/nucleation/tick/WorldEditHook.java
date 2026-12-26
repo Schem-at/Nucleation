@@ -35,31 +35,44 @@ final class WorldEditHook {
     }
 
     public static void registerLiveSync(NucleationSpigotPlugin plugin) {
-        if (liveSyncRegistered || !isPresent()) {
-            return;
-        }
-        try {
-            WorldEdit.getInstance().getEventBus().register(new LiveSyncListener());
-            liveSyncRegistered = true;
-            plugin.getLogger().info("Hooked WorldEdit EditSessionEvent for live //paste & //set syncing.");
-        } catch (Throwable t) {
-            plugin.getLogger().warning("WorldEdit live-sync hook skipped (" + t.getMessage() + ")");
+        if (!liveSyncRegistered && isPresent()) {
+            Bridge.registerLiveSync(plugin);
         }
     }
 
     public static IntBox getSelection(Player player) {
-        if (!isPresent()) return null;
-        try {
-            var wePlayer = BukkitAdapter.adapt(player);
-            var session = WorldEdit.getInstance().getSessionManager().getIfPresent(wePlayer);
-            if (session == null) return null;
-            Region region = session.getSelection(wePlayer.getWorld());
-            if (region == null) return null;
-            BlockVector3 min = region.getMinimumPoint();
-            BlockVector3 max = region.getMaximumPoint();
-            return new IntBox(min.x(), min.y(), min.z(), max.x(), max.y(), max.z());
-        } catch (IncompleteRegionException | NoClassDefFoundError | RuntimeException e) {
-            return null;
+        return isPresent() ? Bridge.getSelection(player) : null;
+    }
+
+    /**
+     * Everything that touches WorldEdit types. The JVM may load the classes a method mentions as
+     * soon as its own class loads, so without this split even isPresent() fails when WorldEdit
+     * is not installed.
+     */
+    private static final class Bridge {
+        static void registerLiveSync(NucleationSpigotPlugin plugin) {
+            try {
+                WorldEdit.getInstance().getEventBus().register(new LiveSyncListener());
+                liveSyncRegistered = true;
+                plugin.getLogger().info("Hooked WorldEdit EditSessionEvent for live //paste & //set syncing.");
+            } catch (Throwable t) {
+                plugin.getLogger().warning("WorldEdit live-sync hook skipped (" + t.getMessage() + ")");
+            }
+        }
+
+        static IntBox getSelection(Player player) {
+            try {
+                var wePlayer = BukkitAdapter.adapt(player);
+                var session = WorldEdit.getInstance().getSessionManager().getIfPresent(wePlayer);
+                if (session == null) return null;
+                Region region = session.getSelection(wePlayer.getWorld());
+                if (region == null) return null;
+                BlockVector3 min = region.getMinimumPoint();
+                BlockVector3 max = region.getMaximumPoint();
+                return new IntBox(min.x(), min.y(), min.z(), max.x(), max.y(), max.z());
+            } catch (IncompleteRegionException | NoClassDefFoundError | RuntimeException e) {
+                return null;
+            }
         }
     }
 

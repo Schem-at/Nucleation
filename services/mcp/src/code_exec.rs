@@ -19,6 +19,12 @@ use serde_json::{json, Value};
 use crate::registry::OpRegistry;
 use crate::session::SessionManager;
 
+/// Twice QuickJS's own default. Scripts run on threads with 2 MiB of stack, which the
+/// operations they call need as well. A larger limit lets a runaway recursion reach the end
+/// of the thread's stack first, and that aborts the whole server.
+#[cfg(feature = "code-js")]
+const JS_STACK: usize = 512 * 1024;
+
 /// Execute a sandboxed JS script against `workspace` with optional atomic rollback.
 #[cfg(feature = "code-js")]
 pub fn run_js_exec(
@@ -42,7 +48,7 @@ pub fn run_js_exec(
 
     let rt = Runtime::new().map_err(|e| format!("QuickJS init: {e}"))?;
     rt.set_memory_limit(32 * 1024 * 1024); // 32 MB strict sandbox cap
-    rt.set_max_stack_size(2 * 1024 * 1024);
+    rt.set_max_stack_size(JS_STACK);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(100, 120_000));
     let cancel_clone = cancel.clone();
@@ -62,7 +68,7 @@ pub fn run_js_exec(
 
     let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let call_count_host = call_count.clone();
-    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
     let logs_host = logs.clone();
     let failure = Arc::new(std::sync::OnceLock::new());
     let host_failure = failure.clone();
@@ -94,7 +100,7 @@ pub fn run_js_exec(
             .map_err(|e| format!("set __nuc_call: {e}"))?;
 
         let host_log = Function::new(ctx.clone(), move |msg: String| {
-            let mut g = logs_host.lock().unwrap();
+            let mut g = logs_host.lock();
             if g.len() < 200 {
                 g.push(msg);
             }
@@ -151,7 +157,7 @@ pub fn run_js_exec(
                 return Err(e.clone());
             }
             let summary = sessions.with_ws(workspace, |ws| Ok(ws.summary_json()))?;
-            let captured_logs = logs.lock().unwrap().clone();
+            let captured_logs = logs.lock().clone();
             Ok(json!({
                 "ok": true,
                 "opsCalled": call_count.load(Ordering::Relaxed),
@@ -185,7 +191,7 @@ pub fn validate_generator_js(code: &str) -> Result<(), String> {
 
     let rt = Runtime::new().map_err(|e| format!("QuickJS init: {e}"))?;
     rt.set_memory_limit(16 * 1024 * 1024);
-    rt.set_max_stack_size(1024 * 1024);
+    rt.set_max_stack_size(JS_STACK);
 
     let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context: {e}"))?;
     // Parse the body as data. Interpolation could close the wrapper and run
@@ -218,7 +224,7 @@ pub fn run_generator_js(code: &str, params: &Value) -> Result<Value, String> {
 
     let rt = Runtime::new().map_err(|e| format!("QuickJS init: {e}"))?;
     rt.set_memory_limit(32 * 1024 * 1024);
-    rt.set_max_stack_size(2 * 1024 * 1024);
+    rt.set_max_stack_size(JS_STACK);
 
     let deadline = Instant::now() + Duration::from_millis(15_000);
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));

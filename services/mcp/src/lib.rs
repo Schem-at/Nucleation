@@ -146,6 +146,7 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
             None => ExposureMode::Compact,
         },
     };
+    let asked_for = initial_toolsets.clone();
     if initial_toolsets.is_empty() {
         initial_toolsets = wf_cfg.toolsets.clone();
     }
@@ -165,10 +166,15 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
         initial_toolsets,
         state_dir,
     });
+    if let Some(d) = asked_for.iter().find(|d| !server.registry.has_domain(d)) {
+        return Err(format!("--toolsets: unknown domain {d:?}"));
+    }
     server.sessions.resource_pack = pack_path.clone();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // Room for deep operations called from a script, on top of the script's own stack.
+        .thread_stack_size(8 * 1024 * 1024)
         .build()
         .map_err(|e| format!("tokio runtime init: {e}"))?;
 

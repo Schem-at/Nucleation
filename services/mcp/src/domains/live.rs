@@ -316,10 +316,7 @@ fn http_raw(
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let len_str = std::str::from_utf8(&data[..pos])
             .map_err(|_| "invalid chunked length header".to_string())?
             .split(';')

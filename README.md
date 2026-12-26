@@ -147,7 +147,7 @@ Nucleation is organized as a unified Rust + JVM + Web monorepo:
 
 ## Minecraft Mods, Plugins & Remote Workers
 
-See **[`minecraft/README.md`](minecraft/README.md)** for full install instructions, HUD presets, and the complete `/nuc` command reference, and **[`services/worker/README.md`](services/worker/README.md)** for running standalone remote compute workers.
+See **[`minecraft/README.md`](minecraft/README.md)** for full install instructions, HUD presets, the Omni-Wand and Glass Dock, the Core JNI and HTTP API, and the complete `/nuc` command reference, and **[`services/worker/README.md`](services/worker/README.md)** for running standalone remote compute workers.
 
 Build all Minecraft artifacts (`:common`, Fabric server mod, Fabric client companion, and Spigot/Paper plugin) from one Gradle root:
 
@@ -225,7 +225,7 @@ edit-check loops into hour-long ones. `docs/DEV.md` has the canonical feature
 set, the tier table, and the disk-hygiene rules.
 
 ```bash
-brew install sccache                # prerequisite (wired in .cargo/config.toml)
+brew install sccache                # recommended; used when installed
 tools/dev.sh fast [crate]           # the loop — seconds
 tools/dev.sh pre-land               # tests + wasm32 + studio + smoke — minutes
 tools/dev.sh full                   # the merge gate — exhaustive, all features

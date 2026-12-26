@@ -7,8 +7,9 @@ use nucleation::meshing::{MeshConfig, ResourcePackSource};
 /// The vanilla pack the docs generators use (`render_work/pack.zip`, or
 /// `NUCLEATION_PACK`); `apps/shared-pack` lacks the beacon and gold models.
 fn pack() -> Option<ResourcePackSource> {
-    let path = std::env::var("NUCLEATION_PACK")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/render_work/pack.zip").into());
+    let path = std::env::var("NUCLEATION_PACK").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../render_work/pack.zip").into()
+    });
     match std::fs::read(&path) {
         Ok(bytes) => Some(ResourcePackSource::from_bytes(&bytes).unwrap()),
         Err(_) => {

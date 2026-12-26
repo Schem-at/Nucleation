@@ -282,7 +282,7 @@ public final class SpigotPinnedHudOverlay {
     }
 
     private static float clampScale(float s) {
-        return Math.max(0.5f, Math.min(4.0f, s));
+        return Float.isNaN(s) ? 1.0f : Math.max(0.5f, Math.min(4.0f, s));
     }
 
     private static float defaultScaleForBox(IntBox b) {

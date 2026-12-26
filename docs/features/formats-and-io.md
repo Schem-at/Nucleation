@@ -18,19 +18,19 @@ properties and chest NBT because those are common format-loss boundaries.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/formats-and-io/formats_io.py:build"
+    --8<-- "crates/nucleation/examples/readme/formats-and-io/formats_io.py:build"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/formats-and-io/formats_io.mjs:build"
+    --8<-- "crates/nucleation/examples/readme/formats-and-io/formats_io.mjs:build"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/formats-and-io/rust/src/main.rs:build"
+    --8<-- "crates/nucleation/examples/readme/formats-and-io/rust/src/main.rs:build"
     ```
 
 <figure markdown="span">
@@ -73,19 +73,19 @@ same detection on a byte buffer and works in every generated binding.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/formats-and-io/formats_io.py:bytes"
+    --8<-- "crates/nucleation/examples/readme/formats-and-io/formats_io.py:bytes"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/formats-and-io/formats_io.mjs:bytes"
+    --8<-- "crates/nucleation/examples/readme/formats-and-io/formats_io.mjs:bytes"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/formats-and-io/rust/src/main.rs:bytes"
+    --8<-- "crates/nucleation/examples/readme/formats-and-io/rust/src/main.rs:bytes"
     ```
 
 If a detector recognizes the container but parsing fails, loading returns a
@@ -202,7 +202,7 @@ between their source schematics; reloads all five formats from each binding;
 and regenerates the still, downloads, and 53-frame animation.
 
 ```bash
-./tools/verify-formats-io-docs.sh
+./tools/docs/verify-formats-io-docs.sh
 ```
 
 Continue with [Basics](basics.md) for editing,

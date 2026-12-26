@@ -1,11 +1,11 @@
 # Nucleation fuzz targets
 
-Install `cargo-fuzz`, then run either bounded entry point from the repository
-root:
+Install `cargo-fuzz`, then run a target from `crates/nucleation`:
 
 ```sh
 cargo fuzz run bounded_decode
 cargo fuzz run policy_json
+cargo fuzz run insign_text
 ```
 
 `bounded_decode` uses deliberately small allocation ceilings. Crashes,

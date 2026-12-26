@@ -35,7 +35,7 @@ Nucleation-schematic-archive/validation/plot-oracles-v1/components-before/
 Committed input JSONs live in
 `docs/performance/schematic-candidates/plot-validation/component-oracles/`.
 For each `lamp` / `iron_trapdoor` and `cycle` / `idle` pair, run the pinned
-`tools/gametest/run_community_capture12111.py` with its scenario, fixture JSON as
+`minecraft/gametest/run_community_capture12111.py` with its scenario, fixture JSON as
 `--source-file`, existing runtime/JDK paths from the plot-validation report, and
 a new output directory. Then compare with `check_community_capture`.
 

@@ -1860,7 +1860,7 @@ impl SyncStateCache {
             self.flags.resize(reg_len, 0);
             self.targets.resize(reg_len, [u16::MAX; 4]);
             let reg = sim.registry();
-            for raw in old.max(1)..reg_len {
+            for (raw, flag) in self.flags.iter_mut().enumerate().skip(old.max(1)) {
                 let Some(desc) = reg.descriptor(StateId(raw as u16)) else {
                     continue;
                 };
@@ -1879,7 +1879,7 @@ impl SyncStateCache {
                 if has_pow {
                     f |= SYNC_LUT_POW_TRUE;
                 }
-                self.flags[raw] = f;
+                *flag = f;
             }
         }
         if self.wall_sids.len() < wall_state_descs.len() {

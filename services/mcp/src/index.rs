@@ -221,6 +221,12 @@ impl Workspace {
             }
             return Ok(());
         }
+        let (mut lo, mut hi) = (points[0], points[0]);
+        for p in &points {
+            lo = (lo.0.min(p.0), lo.1.min(p.1), lo.2.min(p.2));
+            hi = (hi.0.max(p.0), hi.1.max(p.1), hi.2.max(p.2));
+        }
+        self.check_growth(lo, hi)?;
         let states: Vec<&str> = palette.iter().map(|s| s.as_ref()).collect();
         self.schematic.set_blocks_indexed(&points, &indices, &states)?;
         if self.index.get().is_some() {
@@ -247,6 +253,35 @@ impl Workspace {
             f(&Index::build(self))
         }
     }
+    /// Refuse writes that would stretch the dense region past the size a
+    /// schematic file may have. Two blocks at opposite world corners would
+    /// otherwise ask the allocator for the whole box between them.
+    fn check_growth(&self, lo: Point, hi: Point) -> Result<(), String> {
+        crate::domains::check_world(lo)?;
+        crate::domains::check_world(hi)?;
+        let bounds = self.schematic.get_bounding_box();
+        if bounds.contains(lo) && bounds.contains(hi) {
+            return Ok(());
+        }
+        let span = |lo: i32, hi: i32, min: i32, max: i32| {
+            i64::from(hi.max(max)) - i64::from(lo.min(min)) + 1
+        };
+        let size = (
+            span(lo.0, hi.0, bounds.min.0, bounds.max.0),
+            span(lo.1, hi.1, bounds.min.1, bounds.max.1),
+            span(lo.2, hi.2, bounds.min.2, bounds.max.2),
+        );
+        nucleation::formats::limits::DecodeLimits::default()
+            .check_dimensions(size)
+            .map(drop)
+            .map_err(|e| {
+                format!(
+                    "placing blocks at {lo:?}..{hi:?} would grow the schematic to {}x{}x{}: {e}",
+                    size.0, size.1, size.2
+                )
+            })
+    }
+
     pub(crate) fn put(&mut self, p: Point, state: &str) -> Result<(), String> {
         let (x, y, z) = p;
         if self.kind == WorkspaceKind::Hdl {
@@ -264,6 +299,7 @@ impl Workspace {
                 cells.insert(p, state.into());
             }
         } else {
+            self.check_growth(p, p)?;
             self.schematic
                 .set_block_from_string(x, y, z, &qualified_state(state))
                 .map_err(|e| format!("set {p:?}: {e}"))?;

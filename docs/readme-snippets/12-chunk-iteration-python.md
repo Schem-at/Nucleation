@@ -44,4 +44,4 @@ reloaded blocks: 17329
 
 _Environment: CPython 3.14.6 + nucleation 0.3.10 wheel (bridge-full, cp312-abi3), macOS arm64._
 
-<!-- `get_chunks_with_strategy_json`'s last three args are the camera point (only used by `distance_to_camera`). WorldStream also has `.from_zip(bytes)` and `open_dir_bounded` / `from_zip_bounded` to clip to a box; WorldSink has `open_existing(dir)` + `put_chunk` to patch chunks of an existing world in place. See src/bridge/world_stream.rs. -->
+<!-- `get_chunks_with_strategy_json`'s last three args are the camera point (only used by `distance_to_camera`). WorldStream also has `.from_zip(bytes)` and `open_dir_bounded` / `from_zip_bounded` to clip to a box; WorldSink has `open_existing(dir)` + `put_chunk` to patch chunks of an existing world in place. See crates/nucleation/src/bridge/world_stream.rs. -->

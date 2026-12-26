@@ -32,6 +32,98 @@ pub fn build_registry() -> OpRegistry {
     reg
 }
 
+/// Minecraft's own limit on block coordinates. Two of them add up without overflowing an `i32`.
+pub(crate) const WORLD_LIMIT: u32 = 30_000_000;
+
+/// The widest area one wiring call may cover. A wire is built block by block, so a stray
+/// coordinate would otherwise fill the memory before anything could report it.
+const MAX_BOARD_SPAN: i32 = 65_536;
+
+pub(crate) fn check_world(p: (i32, i32, i32)) -> Result<(), String> {
+    if [p.0, p.1, p.2].iter().any(|v| v.unsigned_abs() > WORLD_LIMIT) {
+        return Err(format!("{p:?} is outside +/-30,000,000"));
+    }
+    Ok(())
+}
+
+/// Refuse points outside the world, or too far apart to wire together.
+pub(crate) fn check_span(
+    points: impl IntoIterator<Item = (i32, i32, i32)>,
+) -> Result<(), String> {
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for (x, y, z) in points {
+        check_world((x, y, z))?;
+        for (i, v) in [x, y, z].into_iter().enumerate() {
+            lo[i] = lo[i].min(v);
+            hi[i] = hi[i].max(v);
+        }
+    }
+    for i in 0..3 {
+        if lo[i] < hi[i] && hi[i] - lo[i] > MAX_BOARD_SPAN {
+            return Err(format!(
+                "points {} blocks apart; one call may cover at most {MAX_BOARD_SPAN}",
+                hi[i] - lo[i]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read an optional 32-bit integer. `as i32` would turn 4294967296 into 0.
+pub(crate) fn int_arg(args: &serde_json::Value, key: &str) -> Result<Option<i32>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a 32-bit integer, got {v}")),
+    }
+}
+
+/// Check the arguments against the types in the operation's schema. Handlers read with
+/// `as_u64` and the like, which take a wrong type for a missing value and use the default.
+pub(crate) fn check_arg_types(
+    schema: &serde_json::Value,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    use serde_json::Value;
+    let fields = match args {
+        Value::Null => return Ok(()),
+        Value::Object(fields) => fields,
+        other => return Err(format!("arguments must be an object, got {}", brief(other))),
+    };
+    for (key, value) in fields {
+        let expected = &schema["properties"][key]["type"];
+        let is = |t: &Value| match t.as_str() {
+            Some("string") => value.is_string(),
+            Some("integer") => value.is_i64() || value.is_u64(),
+            Some("number") => value.is_number(),
+            Some("boolean") => value.is_boolean(),
+            Some("array") => value.is_array(),
+            Some("object") => value.is_object(),
+            _ => true,
+        };
+        let ok = match expected {
+            Value::Array(any) => any.iter().any(is),
+            one => is(one),
+        };
+        // Clients send null for an option they leave out.
+        if !ok && !value.is_null() {
+            return Err(format!("`{key}` must be {expected}, got {}", brief(value)));
+        }
+    }
+    Ok(())
+}
+
+fn brief(v: &serde_json::Value) -> String {
+    let text = v.to_string();
+    match text.char_indices().nth(80) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text,
+    }
+}
+
 /// Helper: parse `[x, y, z]` JSON array into `(i32, i32, i32)`.
 pub(crate) fn parse_p3(v: &serde_json::Value, field: &str) -> Result<(i32, i32, i32), String> {
     let arr = v
@@ -40,16 +132,45 @@ pub(crate) fn parse_p3(v: &serde_json::Value, field: &str) -> Result<(i32, i32, 
     if arr.len() != 3 {
         return Err(format!("{field} must have exactly 3 elements [x,y,z]"));
     }
-    let x = arr[0]
-        .as_i64()
-        .ok_or_else(|| format!("{field}[0] must be an integer"))? as i32;
-    let y = arr[1]
-        .as_i64()
-        .ok_or_else(|| format!("{field}[1] must be an integer"))? as i32;
-    let z = arr[2]
-        .as_i64()
-        .ok_or_else(|| format!("{field}[2] must be an integer"))? as i32;
-    Ok((x, y, z))
+    let axis = |i: usize| {
+        arr[i]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|v| v.unsigned_abs() <= WORLD_LIMIT)
+            .ok_or_else(|| format!("{field}[{i}] must be an integer within +/-30,000,000"))
+    };
+    Ok((axis(0)?, axis(1)?, axis(2)?))
+}
+
+/// Move a block, refusing coordinates outside Minecraft's world limit.
+pub(crate) fn add_p3(
+    p: (i32, i32, i32),
+    by: (i32, i32, i32),
+) -> Result<(i32, i32, i32), String> {
+    let axis = |a: i32, b: i32| {
+        a.checked_add(b)
+            .filter(|v| v.unsigned_abs() <= WORLD_LIMIT)
+            .ok_or_else(|| format!("{p:?} moved by {by:?} is outside +/-30,000,000"))
+    };
+    Ok((axis(p.0, by.0)?, axis(p.1, by.1)?, axis(p.2, by.2)?))
+}
+
+/// Longest run one simulation call may request; matches the `sim.step` schema.
+pub(crate) const MAX_SIM_TICKS: u64 = 10_000_000;
+
+/// Helper: read an optional tick count, refusing runs that would hold the
+/// workspace lock for hours.
+pub(crate) fn tick_arg(args: &serde_json::Value, key: &str, default: u64) -> Result<u64, String> {
+    let ticks = args
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(default);
+    if ticks > MAX_SIM_TICKS {
+        return Err(format!(
+            "`{key}` is {ticks}; one call may run at most {MAX_SIM_TICKS} ticks"
+        ));
+    }
+    Ok(ticks)
 }
 
 /// Helper: parse array of `[x, y, z]` coordinates.

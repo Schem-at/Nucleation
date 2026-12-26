@@ -43,6 +43,16 @@ public final class NativeTickBridge {
         if (loaded) {
             return;
         }
+        try {
+            loadNative();
+        } catch (UnsatisfiedLinkError e) {
+            // An Error would escape the callers' error reporting and take the server down with it.
+            loadError = e.getMessage();
+            throw new IllegalStateException("Cannot load the native engine: " + loadError, e);
+        }
+    }
+
+    private static void loadNative() {
         String libName = platformLibFileName();
         String explicit = System.getProperty("nucleation.native.path");
         if (explicit != null && !explicit.isBlank()) {

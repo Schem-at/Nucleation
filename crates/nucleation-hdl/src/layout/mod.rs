@@ -228,11 +228,6 @@ fn compile_panel(
             "a pin panel needs inputs and outputs".into(),
         ));
     }
-    if parsed.nodes.iter().any(|(n, _)| parsed.inputs.contains(n)) {
-        return Err(HdlError::Parse(
-            "a primary input is also driven by logic".into(),
-        ));
-    }
     let mut pins = pins(&parsed, layout, fixed)?;
     let mut inputs = parsed.inputs.clone();
     if let Some(clk) = &clock_net {
@@ -242,11 +237,6 @@ fn compile_panel(
         inputs.remove(i);
     }
     let q: Vec<_> = parsed.latches.iter().map(|l| l.output.clone()).collect();
-    if q.iter().any(|n| parsed.inputs.contains(n)) {
-        return Err(HdlError::Parse(
-            "duplicate latch and primary input driver".into(),
-        ));
-    }
     let data: Vec<_> = inputs.iter().chain(&q).cloned().collect();
     let (nodes, consts) = blif::fold(&parsed)?;
     let const_nets = consts.len();

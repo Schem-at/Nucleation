@@ -111,7 +111,7 @@ def build_animation() -> BuildAnimation:
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[5]
     pack_path = Path(os.environ.get("NUCLEATION_PACK", root / "render_work/pack.zip"))
     gif_path = Path(
         os.environ.get("NUCLEATION_OUT", root / "render_work/trefoil/python-trefoil.gif")

@@ -20,6 +20,9 @@ public final class RemoteWorkerBackend implements RegionBackend {
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 60_000;
 
+    private static final int MAX_RESPONSE_BYTES = 1 << 30;
+    private static final System.Logger LOG = System.getLogger("nucleation-worker");
+
     private static final byte STATUS_OK = 0;
 
     private static final byte OP_PING = 0x01;
@@ -119,13 +122,18 @@ public final class RemoteWorkerBackend implements RegionBackend {
         this.port = port;
         this.token = token;
         this.socket = new Socket();
-        this.socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
-        this.socket.setTcpNoDelay(true);
-        this.socket.setSoTimeout(READ_TIMEOUT_MS);
-        this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 * 1024));
-        this.out = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024);
-        if (token != null && !token.isEmpty()) {
-            authenticate(token);
+        try {
+            this.socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+            this.socket.setTcpNoDelay(true);
+            this.socket.setSoTimeout(READ_TIMEOUT_MS);
+            this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 * 1024));
+            this.out = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024);
+            if (token != null && !token.isEmpty()) {
+                authenticate(token);
+            }
+        } catch (IOException | RuntimeException e) {
+            close();
+            throw e;
         }
     }
 
@@ -216,8 +224,9 @@ public final class RemoteWorkerBackend implements RegionBackend {
         byte[] lenBytes = new byte[4];
         in.readFully(lenBytes);
         int respLen = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN).getInt();
-        if (respLen < 1) {
-            throw new IOException("Invalid empty worker response");
+        if (respLen < 1 || respLen > MAX_RESPONSE_BYTES) {
+            // Out of step, or not a worker at all: "HTTP" reads as a 1.3 GB frame.
+            throw new IOException("Invalid worker response length " + respLen);
         }
         byte status = in.readByte();
         byte[] payload = new byte[respLen - 1];
@@ -226,9 +235,26 @@ public final class RemoteWorkerBackend implements RegionBackend {
         }
         if (status != STATUS_OK) {
             String msg = payload.length >= 4 ? readStr(le(payload)) : ("worker error status=" + status);
-            throw new RuntimeException("Remote worker (" + host + ":" + port + "): " + msg);
+            throw new RefusedException("Remote worker (" + host + ":" + port + "): " + msg);
         }
         return payload;
+    }
+
+    /**
+     * After a timeout or a short read the next bytes may belong to the previous request, so the
+     * connection cannot be reused: later calls would silently return each other's answers.
+     */
+    private RuntimeException connectionLost(IOException e) {
+        close();
+        return new RuntimeException(
+                "Remote worker I/O error (" + host + ":" + port + "): " + e.getMessage(), e);
+    }
+
+    /** The worker answered, and the answer was an error. The connection is still good. */
+    private static final class RefusedException extends RuntimeException {
+        RefusedException(String message) {
+            super(message);
+        }
     }
 
     private synchronized byte[] call(byte opcode, long handle, byte[] body) {
@@ -240,7 +266,7 @@ public final class RemoteWorkerBackend implements RegionBackend {
             lastRttMicros = (System.nanoTime() - t0) / 1000L;
             return payload;
         } catch (IOException e) {
-            throw new RuntimeException("Remote worker I/O error (" + host + ":" + port + "): " + e.getMessage(), e);
+            throw connectionLost(e);
         }
     }
 
@@ -278,7 +304,13 @@ public final class RemoteWorkerBackend implements RegionBackend {
             out.flush();
 
             for (int i = 0; i < uses.size(); i++) {
-                readFrame();
+                try {
+                    readFrame();
+                } catch (RefusedException refused) {
+                    // Every queued answer must be read, and the step that follows has already
+                    // drained its deltas, so one refused click must not abort the batch.
+                    LOG.log(System.Logger.Level.WARNING, refused.getMessage());
+                }
             }
             byte[] frame = readFrame();
             lastRttMicros = (System.nanoTime() - t0) / 1000L;
@@ -291,7 +323,7 @@ public final class RemoteWorkerBackend implements RegionBackend {
             outDirectBuffer.flip();
             return 0;
         } catch (IOException e) {
-            throw new RuntimeException("Remote worker I/O error (" + host + ":" + port + "): " + e.getMessage(), e);
+            throw connectionLost(e);
         }
     }
 

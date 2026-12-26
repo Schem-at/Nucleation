@@ -14,6 +14,7 @@ import java.util.function.ToIntFunction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.*;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.block.*;
@@ -113,8 +114,10 @@ final class BlockMaterials {
         Block block = state.getBlock();
         if (state.isAir()) return List.of();
         if (block instanceof LiquidBlock) {
-            var bucket = state.getFluidState().getType().getBucket();
-            return List.of(new Ingredient(id(bucket), counts(state, LiquidBlock.LEVEL, n -> n == 0 ? 1 : 0)));
+            // An Item up to MC 26.3, its registry key from 26.4.
+            Object bucket = state.getFluidState().getType().getBucket();
+            String item = bucket instanceof ResourceKey<?> key ? key.identifier().toString() : id((Item) bucket);
+            return List.of(new Ingredient(item, counts(state, LiquidBlock.LEVEL, n -> n == 0 ? 1 : 0)));
         }
         // The registered block-item mapping includes crops, tripwire, dust
         // and wall variants whose placing item does not share the block ID.

@@ -17,7 +17,7 @@
 //!   good for ordering/budgeting, not for cycle-exact timing,
 //! - `paste_safe: false` (unknown until proven).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Compiled, Value};
 
@@ -63,11 +63,21 @@ fn vector_index(name: &str) -> Option<(String, usize)> {
 /// - Digit-suffix members (`a0`, `a1`, ...) group only when there are at
 ///   least two, unique and contiguous from 0 — a lone `a0` keeps its name
 ///   (it is probably just a name, not a vector).
-/// - A base that collides with a scalar net name, or has duplicate or
+/// - A base that collides with a scalar port name, or has duplicate or
 ///   non-contiguous indices, degrades: every member stays a scalar boolean
-///   under its original name.
+///   under its original name. Port names are therefore unique.
 /// - Everything else is a scalar boolean port.
 pub fn group_ports(names: &[String]) -> Vec<PortGroup> {
+    group_ports_around(names, &[], |_| false)
+}
+
+/// [`group_ports`] next to `taken` port names, without any bus containing a
+/// bit that `lone` picks out.
+fn group_ports_around(
+    names: &[String],
+    taken: &[&str],
+    lone: impl Fn(&str) -> bool,
+) -> Vec<PortGroup> {
     #[derive(Default)]
     struct Cand {
         /// (bit index, member name), in appearance order.
@@ -75,13 +85,12 @@ pub fn group_ports(names: &[String]) -> Vec<PortGroup> {
         /// Any member used the bracket convention.
         bracket: bool,
     }
-    let scalars: Vec<&String> = names.iter().filter(|n| vector_index(n).is_none()).collect();
-    let mut cands: BTreeMap<String, Cand> = BTreeMap::new();
-    let mut order: Vec<Item> = Vec::new();
     enum Item {
         Scalar(String),
         Base(String),
     }
+    let mut cands: BTreeMap<String, Cand> = BTreeMap::new();
+    let mut order: Vec<Item> = Vec::new();
     for name in names.iter() {
         match vector_index(name) {
             Some((base, idx)) => {
@@ -95,42 +104,51 @@ pub fn group_ports(names: &[String]) -> Vec<PortGroup> {
             None => order.push(Item::Scalar(name.clone())),
         }
     }
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut scalars: BTreeSet<String> = taken.iter().map(|s| s.to_string()).collect();
+    scalars.extend(names.iter().filter(|n| vector_index(n).is_none()).cloned());
+    for (base, c) in &mut cands {
+        let mut sorted = c.members.clone();
+        sorted.sort_by_key(|(i, _)| *i);
+        let contiguous = sorted
+            .iter()
+            .enumerate()
+            .all(|(want, (have, _))| want == *have);
+        let big_enough = sorted.len() >= 2 || c.bracket;
+        let split = sorted.len() >= 2 && sorted.iter().any(|(_, n)| lone(n));
+        if split {
+            c.members.clone_from(&sorted); // the bits of a cut bus stay in order
+        }
+        let bits: Vec<String> = sorted.into_iter().map(|(_, n)| n).collect();
+        if contiguous && big_enough && !split {
+            groups.insert(base.clone(), bits);
+        } else {
+            scalars.extend(bits);
+        }
+    }
+    // A degraded group leaves scalars behind, and one of those can be the
+    // base of another group (`a1` next to `a1[0]`).
+    while let Some(base) = groups.keys().find(|b| scalars.contains(*b)).cloned() {
+        scalars.extend(groups.remove(&base).unwrap());
+    }
+
+    let scalar = |name: String| PortGroup {
+        name: name.clone(),
+        bits: vec![name],
+        boolean: true,
+    };
     let mut out = Vec::new();
     for item in order {
         match item {
-            Item::Scalar(name) => out.push(PortGroup {
-                name: name.clone(),
-                bits: vec![name],
-                boolean: true,
-            }),
-            Item::Base(base) => {
-                let c = &cands[&base];
-                let mut sorted = c.members.clone();
-                sorted.sort_by_key(|(i, _)| *i);
-                let unique = sorted.windows(2).all(|w| w[0].0 != w[1].0);
-                let contiguous = sorted
-                    .iter()
-                    .enumerate()
-                    .all(|(want, (have, _))| want == *have);
-                let collides = scalars.iter().any(|s| **s == base);
-                let big_enough = sorted.len() >= 2 || c.bracket;
-                if unique && contiguous && !collides && big_enough {
-                    let boolean = sorted.len() == 1;
-                    out.push(PortGroup {
-                        name: base,
-                        bits: sorted.into_iter().map(|(_, n)| n).collect(),
-                        boolean,
-                    });
-                } else {
-                    for (_, name) in c.members.iter() {
-                        out.push(PortGroup {
-                            name: name.clone(),
-                            bits: vec![name.clone()],
-                            boolean: true,
-                        });
-                    }
-                }
-            }
+            Item::Scalar(name) => out.push(scalar(name)),
+            Item::Base(base) => match groups.remove(&base) {
+                Some(bits) => out.push(PortGroup {
+                    name: base,
+                    boolean: bits.len() == 1,
+                    bits,
+                }),
+                None => out.extend(cands[&base].members.iter().map(|(_, n)| scalar(n.clone()))),
+            },
         }
     }
     out
@@ -183,8 +201,18 @@ fn uniform_pitch(positions: &[(i32, i32, i32)]) -> Option<(&'static str, i32)> {
     }
 }
 
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+/// Escape `s` for the inside of a JSON string. BLIF names may hold any byte
+/// but whitespace, and a design name is free text.
+pub(crate) fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn pos_json(p: (i32, i32, i32)) -> String {
@@ -250,7 +278,9 @@ impl Compiled {
             .zip(self.levers.iter())
             .map(|(pi, (_, cell))| (pi.as_str(), *cell))
             .collect();
-        group_ports(&self.inputs)
+        // The clock is listed as a port of its own.
+        let clock: Vec<&str> = self.clock.iter().map(|c| c.net.as_str()).collect();
+        group_ports_around(&self.inputs, &clock, |_| false)
             .into_iter()
             .map(|g| ResolvedPort {
                 positions: g.bits.iter().map(|b| lever_of[b.as_str()]).collect(),
@@ -273,24 +303,7 @@ impl Compiled {
             .map(|(po, v)| (po.as_str(), v))
             .collect();
         let names: Vec<String> = self.outputs.iter().map(|(po, _)| po.clone()).collect();
-        let mut groups = Vec::new();
-        for g in group_ports(&names) {
-            let any_const = g
-                .bits
-                .iter()
-                .any(|b| matches!(value_of[b.as_str()], Value::Const(_)));
-            if any_const && g.bits.len() > 1 {
-                for b in g.bits {
-                    groups.push(PortGroup {
-                        name: b.clone(),
-                        bits: vec![b],
-                        boolean: true,
-                    });
-                }
-            } else {
-                groups.push(g);
-            }
-        }
+        let groups = group_ports_around(&names, &[], |b| matches!(value_of[b], Value::Const(_)));
         let mut out = Vec::new();
         for g in groups {
             let mut positions = Vec::new();
@@ -334,7 +347,12 @@ impl Compiled {
                 esc(&p.name),
                 p.mapping_json("input", bounds)
             ));
-            if let Some(b) = p.bus_json("input", bounds) {
+            // One map holds both directions. Readers already kept the output
+            // when a bus feeds one of the same name.
+            let shadowed = outputs
+                .iter()
+                .any(|o| o.name == p.name && o.bus_json("output", bounds).is_some());
+            if let Some(b) = p.bus_json("input", bounds).filter(|_| !shadowed) {
                 bus_entries.push(format!("\"{}\":{}", esc(&p.name), b));
             }
         }

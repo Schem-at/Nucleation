@@ -92,6 +92,7 @@ fn long_routed_bus_uses_15_block_plus_pitch_and_matches_mc_tick() {
             writeln!(text, ".names a y{i}\n1 1").unwrap();
         }
         let (c, r) = plan_blif(&text, "long_bus", &pins, &PlanOptions::default()).unwrap();
+        assert_eq!(c.levers.len(), 1);
         let far_name = format!("out:y{taps}");
         let far = r.arcs.iter().find(|a| a.sink == far_name).unwrap();
         let wire_reps = far.wire_gt / 2;

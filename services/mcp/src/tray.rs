@@ -779,7 +779,7 @@ mod tests {
             let (rgba, w, h) = render_tray_icon_rgba(running, tmpl);
             assert_eq!((w, h), (44, 44));
             assert_eq!(rgba.len(), 44 * 44 * 4);
-            let opaque_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
+            let opaque_pixels = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
             assert!(
                 opaque_pixels > 100,
                 "expected visible icon pixels for running={running} tmpl={tmpl}, got {opaque_pixels}"

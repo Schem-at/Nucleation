@@ -133,68 +133,6 @@ pub(super) fn align(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn wires_are_not_logic_and_spread_is_translation_invariant() {
-        let mut tile = Tile::default();
-        tile.build
-            .cells
-            .insert((0, 0, 0), "minecraft:comparator".into());
-        tile.build
-            .cells
-            .insert((100, 0, 0), "minecraft:repeater".into());
-        tile.build
-            .cells
-            .insert((101, 0, 0), "minecraft:redstone_wire".into());
-        let atom = Moments::of(&tile);
-        assert_eq!(atom.n, 1.);
-        let mut pair = Moments::default();
-        pair.merge(&atom, (-20, 0, 11));
-        pair.merge(&atom, (-14, 0, 19));
-        assert_eq!(pair.radius(), 5.);
-    }
-
-    #[test]
-    fn sliced_datapath_snaps_to_matching_lanes_with_a_bounded_move() {
-        let mut alu = Tile::default();
-        alu.outputs
-            .insert("y".into(), vec![(3, 0, 0), (3, 0, 2), (3, 0, 4), (3, 0, 6)]);
-        let mut reg = Tile::default();
-        reg.inputs.insert("d".into(), vec![(0, 0, 0), (0, 0, 2)]);
-        reg.build
-            .cells
-            .insert((0, 0, 0), "minecraft:lever[face=wall,facing=west]".into());
-        let parts = [("alu", alu), ("reg", reg)].map(|(name, tile)| PreparedMacro {
-            spec: MacroSpec::new(name, Tile::default()),
-            logic: Moments::of(&tile),
-            tile,
-            local_min: (0, 0, 0),
-            local_max: (3, 0, 6),
-        });
-        let mut high = BusNetSpec::new("high", "alu", "y", "reg", "d").weight(3);
-        high.src_offset = 2;
-        let mut low = BusNetSpec::new("low", "alu", "y", "reg", "d");
-        low.slice_width = Some(2);
-        let buses = [high, low];
-        for (initial, expected) in [(0, 4), (19, 11)] {
-            let mut origins = [(0, 0, 0), (10, 0, initial)];
-            let mut boxes = [((0, 0, 0), (0, 0, 0)); 2];
-            align(
-                &[vec![0], vec![1]],
-                &parts,
-                &buses,
-                &BTreeMap::from([("alu", 0), ("reg", 1)]),
-                &mut origins,
-                &mut boxes,
-            );
-            assert_eq!(origins, [(0, 0, 0), (10, 0, expected)]);
-            assert_eq!(boxes[1].0, origins[1]);
-        }
-    }
-}
-
 impl AutoBoardPlanner {
     /// Place a west-fed unit north of an existing bank. Use the actual
     /// occupied Z interval of each X slice so empty corners can interlock.
@@ -258,5 +196,67 @@ impl AutoBoardPlanner {
             })
             .min_by_key(|z| (z + oz).abs_diff(receiver_z))
             .map(|z| (x, 0, z))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wires_are_not_logic_and_spread_is_translation_invariant() {
+        let mut tile = Tile::default();
+        tile.build
+            .cells
+            .insert((0, 0, 0), "minecraft:comparator".into());
+        tile.build
+            .cells
+            .insert((100, 0, 0), "minecraft:repeater".into());
+        tile.build
+            .cells
+            .insert((101, 0, 0), "minecraft:redstone_wire".into());
+        let atom = Moments::of(&tile);
+        assert_eq!(atom.n, 1.);
+        let mut pair = Moments::default();
+        pair.merge(&atom, (-20, 0, 11));
+        pair.merge(&atom, (-14, 0, 19));
+        assert_eq!(pair.radius(), 5.);
+    }
+
+    #[test]
+    fn sliced_datapath_snaps_to_matching_lanes_with_a_bounded_move() {
+        let mut alu = Tile::default();
+        alu.outputs
+            .insert("y".into(), vec![(3, 0, 0), (3, 0, 2), (3, 0, 4), (3, 0, 6)]);
+        let mut reg = Tile::default();
+        reg.inputs.insert("d".into(), vec![(0, 0, 0), (0, 0, 2)]);
+        reg.build
+            .cells
+            .insert((0, 0, 0), "minecraft:lever[face=wall,facing=west]".into());
+        let parts = [("alu", alu), ("reg", reg)].map(|(name, tile)| PreparedMacro {
+            spec: MacroSpec::new(name, Tile::default()),
+            logic: Moments::of(&tile),
+            tile,
+            local_min: (0, 0, 0),
+            local_max: (3, 0, 6),
+        });
+        let mut high = BusNetSpec::new("high", "alu", "y", "reg", "d").weight(3);
+        high.src_offset = 2;
+        let mut low = BusNetSpec::new("low", "alu", "y", "reg", "d");
+        low.slice_width = Some(2);
+        let buses = [high, low];
+        for (initial, expected) in [(0, 4), (19, 11)] {
+            let mut origins = [(0, 0, 0), (10, 0, initial)];
+            let mut boxes = [((0, 0, 0), (0, 0, 0)); 2];
+            align(
+                &[vec![0], vec![1]],
+                &parts,
+                &buses,
+                &BTreeMap::from([("alu", 0), ("reg", 1)]),
+                &mut origins,
+                &mut boxes,
+            );
+            assert_eq!(origins, [(0, 0, 0), (10, 0, expected)]);
+            assert_eq!(boxes[1].0, origins[1]);
+        }
     }
 }

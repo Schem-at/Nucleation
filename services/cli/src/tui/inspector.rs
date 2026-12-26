@@ -371,7 +371,7 @@ impl GpuMesh {
                     manager.read(&bytes).map_err(|e| format!("{e:?}"))?
                 };
                 let source =
-                    nucleation::meshing::ResourcePackSource::from_file(&pack.display().to_string())
+                    nucleation::meshing::ResourcePackSource::from_file(pack.display().to_string())
                         .map_err(|e| format!("pack: {e:?}"))?;
                 schematic
                     .to_mesh(&source, &nucleation::meshing::MeshConfig::default())

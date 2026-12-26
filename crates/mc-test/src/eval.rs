@@ -174,6 +174,25 @@ pub fn build_sim(
     .unwrap_or_else(|report| panic!("{report}"))
 }
 
+/// The most cells a simulated structure may have: the simulator stores every one,
+/// air included.
+const MAX_CELLS: i64 = 1 << 29;
+
+fn check_size(structure: &Structure) -> Result<(), String> {
+    let (x, y, z) = structure.size;
+    let cells = [x, y, z].iter().try_fold(1i64, |cells, &axis| {
+        // A size of 0 is legal: an empty structure.
+        let axis = i64::from(axis).checked_add(2 * i64::from(MARGIN))?;
+        (axis > 0).then(|| cells.checked_mul(axis)).flatten()
+    });
+    match cells {
+        Some(cells) if cells <= MAX_CELLS && [x, y, z].iter().all(|&axis| axis >= 0) => Ok(()),
+        _ => Err(format!(
+            "a structure of {x}x{y}x{z} is too large to simulate"
+        )),
+    }
+}
+
 /// [`build_sim`], reporting an unsimulable structure instead of panicking.
 ///
 /// `Err` is the unknown-block report — the caller can read the block names out
@@ -188,6 +207,7 @@ pub fn try_build_sim(
     motion_data_version: Option<i32>,
     label: &str,
 ) -> Result<Simulation, String> {
+    check_size(structure).map_err(|e| format!("{label}: {e}"))?;
     let mut sim = Simulation::new(structure.bounds(MARGIN));
     {
         let (registry, world) = sim.registry_and_world_mut();
@@ -212,14 +232,14 @@ pub fn try_build_sim(
             .iter()
             .find(|(p, _)| p == pos)
             .map(|(_, e)| *e)
-            .unwrap_or_else(|| panic!("{label}: inventory at {pos:?} with no block"));
+            .ok_or_else(|| format!("{label}: inventory at {pos:?} with no block"))?;
         let name = structure.palette[entry]
             .split('[')
             .next()
             .unwrap_or_default()
             .to_string();
         let slots = mc_tick::vanilla::container_slots(&name)
-            .unwrap_or_else(|| panic!("{label}: {name} has an inventory but no slot count"));
+            .ok_or_else(|| format!("{label}: {name} has an inventory but no slot count"))?;
         mc_tick::vanilla::validate_dispenser_contents_for_version(
             sim.world(),
             sim.registry(),
@@ -242,7 +262,7 @@ pub fn try_build_sim(
     for descriptor in extra_states {
         sim.registry_mut()
             .intern(descriptor)
-            .unwrap_or_else(|e| panic!("{label}: interning {descriptor}: {e:?}"));
+            .map_err(|e| format!("{label}: interning {descriptor}: {e:?}"))?;
     }
     // A dispenser can *place* a block it holds as an item — a shulker box, or a
     // bucket's contents. Those block states are not in the structure's palette,
@@ -262,37 +282,38 @@ pub fn try_build_sim(
         let Some(parsed) = mc_tick::vanilla::parse_command(text) else {
             continue;
         };
-        let program =
-            match parsed {
-                mc_tick::vanilla::ParsedCommand::SetBlock { offset, state } => {
-                    let state = sim.registry_mut().intern(&state).unwrap_or_else(|e| {
-                        panic!("{label}: interning command target {state}: {e:?}")
-                    });
-                    mc_tick::behaviour::CommandProgram::SetBlock { offset, state }
+        let program = match parsed {
+            mc_tick::vanilla::ParsedCommand::SetBlock { offset, state } => {
+                let state = sim
+                    .registry_mut()
+                    .intern(&state)
+                    .map_err(|e| format!("{label}: interning command target {state}: {e:?}"))?;
+                mc_tick::behaviour::CommandProgram::SetBlock { offset, state }
+            }
+            mc_tick::vanilla::ParsedCommand::Fill { a, b, state } => {
+                let state = sim
+                    .registry_mut()
+                    .intern(&state)
+                    .map_err(|e| format!("{label}: interning command target {state}: {e:?}"))?;
+                mc_tick::behaviour::CommandProgram::Fill { a, b, state }
+            }
+            mc_tick::vanilla::ParsedCommand::Summon { kind, offset, fuse } => {
+                // Leaked once per build, like the retype's item id.
+                mc_tick::behaviour::CommandProgram::Summon {
+                    kind: Box::leak(kind.into_boxed_str()),
+                    offset,
+                    fuse,
                 }
-                mc_tick::vanilla::ParsedCommand::Fill { a, b, state } => {
-                    let state = sim.registry_mut().intern(&state).unwrap_or_else(|e| {
-                        panic!("{label}: interning command target {state}: {e:?}")
-                    });
-                    mc_tick::behaviour::CommandProgram::Fill { a, b, state }
+            }
+            mc_tick::vanilla::ParsedCommand::RetypeNearestItem { radius, item } => {
+                // Leaked once per build: programs are build-time config and
+                // the id must live as long as the (Copy) program does.
+                mc_tick::behaviour::CommandProgram::RetypeNearestItem {
+                    radius,
+                    item: Box::leak(item.into_boxed_str()),
                 }
-                mc_tick::vanilla::ParsedCommand::Summon { kind, offset, fuse } => {
-                    // Leaked once per build, like the retype's item id.
-                    mc_tick::behaviour::CommandProgram::Summon {
-                        kind: Box::leak(kind.into_boxed_str()),
-                        offset,
-                        fuse,
-                    }
-                }
-                mc_tick::vanilla::ParsedCommand::RetypeNearestItem { radius, item } => {
-                    // Leaked once per build: programs are build-time config and
-                    // the id must live as long as the (Copy) program does.
-                    mc_tick::behaviour::CommandProgram::RetypeNearestItem {
-                        radius,
-                        item: Box::leak(item.into_boxed_str()),
-                    }
-                }
-            };
+            }
+        };
         sim.set_command(*pos, program);
     }
     mc_tick::intern_companions(sim.registry_mut());
@@ -470,7 +491,7 @@ fn run_inner(
         .iter()
         .filter_map(|a| a.state.clone())
         .collect();
-    let mut sim = build_sim(
+    let mut sim = match try_build_sim(
         structure,
         hash_origin,
         case.settle,
@@ -478,7 +499,10 @@ fn run_inner(
         &case.inert,
         motion_data_version,
         label,
-    );
+    ) {
+        Ok(sim) => sim,
+        Err(report) => return (0, Err(report)),
+    };
     if let Some(seed) = case.seed {
         sim.set_rng_seed(seed);
     }

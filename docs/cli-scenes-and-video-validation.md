@@ -13,7 +13,7 @@ was the existing Minecraft 1.21.11 model pack. No Rust compilation ran on the Ma
 | `cargo test --locked --release -p nucleation --features rendering,mc-tick --lib rendering::` | 32 passed |
 | `cargo check --locked --release -p nucleation-cli --no-default-features` | Passed |
 | `cargo build --locked --release -p nucleation-cli` | Passed |
-| `sh -n examples/cli/piston-camera.sh` and `git diff --check` | Passed |
+| `sh -n crates/nucleation/examples/cli/piston-camera.sh` and `git diff --check` | Passed |
 
 New coverage checks authored-scene file/pipe round trips, metadata, editing
 without modifying the source, invalid coordinates, full piston extension and
@@ -25,7 +25,7 @@ existing output file.
 
 ## Real command-line exports
 
-The documented `examples/cli/piston-camera.sh` created a Litematic and rendered
+The documented `crates/nucleation/examples/cli/piston-camera.sh` created a Litematic and rendered
 its 80-tick cycle using the ordinary `nucleation scene` and `nucleation render`
 commands. The lever is used at ticks 10 and 50. The camera changes yaw, pitch and
 zoom. The final state is quiescent: lever off, piston retracted, gold block back

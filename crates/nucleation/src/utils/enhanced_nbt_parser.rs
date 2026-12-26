@@ -62,7 +62,7 @@ pub fn parse_generic_nbt(nbt_str: &str) -> Result<HashMap<String, NbtValue>, Str
 
     let wrapped = format!("{{{}}}", raw_fields.join(","));
     let compound =
-        quartz_nbt::snbt::parse(&wrapped).map_err(|error| format!("Invalid raw NBT: {error}"))?;
+        crate::nbt::parse_snbt(&wrapped).map_err(|error| format!("Invalid raw NBT: {error}"))?;
     let mut nbt_map = HashMap::new();
     for (key, tag) in compound.inner() {
         nbt_map.insert(key.clone(), nbt_tag_to_value(tag));

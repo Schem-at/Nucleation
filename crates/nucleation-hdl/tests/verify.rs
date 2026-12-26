@@ -105,7 +105,7 @@ fn uart_tx_serializes_a_frame_bit_by_bit_in_sim() {
     let name = "uart_tx";
     let c = compile_blif(&fixture(name), name).unwrap();
     let mut cases = vec![1u64 | (0xA5 << 1)];
-    cases.extend(std::iter::repeat(0xA5 << 1).take(21));
+    cases.extend(std::iter::repeat_n(0xA5 << 1, 21));
 
     // the model's own tx/busy tape across the driven steps
     let n = c.inputs.len();
@@ -331,4 +331,31 @@ fn ripple_carries_stay_together_as_the_chain_grows() {
     }
     let report = verify(&c, &cases, 1000).unwrap();
     assert!(report.pass(), "{report:?}");
+}
+
+#[test]
+fn a_design_wider_than_a_case_word_is_refused() {
+    let nets = |p: &str| (0..65).map(|i| format!(" {p}{i}")).collect::<String>();
+    let mut text = format!(".model wide\n.inputs{}\n.outputs{}\n", nets("a"), nets("y"));
+    for i in 0..65 {
+        text += &format!(".names a{i} y{i}\n0 1\n");
+    }
+    let c = compile_blif(&text, "wide").unwrap();
+    let err = verify(&c, &[0], 400).unwrap_err();
+    assert!(err.contains("64"), "{err}");
+}
+
+#[test]
+fn builds_without_a_usable_volume_are_refused() {
+    use nucleation_hdl::{pla::Build, verify::simulate};
+    let mut build = Build::default();
+    assert!(simulate(&build, 10).is_err());
+    // Two blocks at opposite ends of the coordinate range or the world.
+    for far in [i32::MAX, 30_000_000] {
+        build.cells.clear();
+        for v in [-far, far] {
+            build.force(v, v, v, "minecraft:glass");
+        }
+        assert!(simulate(&build, 10).is_err(), "{far}");
+    }
 }

@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
@@ -63,6 +64,7 @@ public final class SpigotPackServer {
     private static final Set<UUID> PACK_LOADED_PLAYERS = ConcurrentHashMap.newKeySet();
 
     private static HttpServer server;
+    private static ExecutorService executor;
     private static byte[] packBytes;
     private static byte[] packSha1Bytes;
     private static String packSha1Hex;
@@ -164,11 +166,9 @@ public final class SpigotPackServer {
                 }
             });
             SpigotLiveBridgeApi.register(srv, plugin, cfg);
-            srv.setExecutor(Executors.newFixedThreadPool(2, r -> {
-                Thread t = new Thread(r, "nucleation-pack-http");
-                t.setDaemon(true);
-                return t;
-            }));
+            // Virtual threads: a few slow downloads must not block the API or other players.
+            executor = Executors.newVirtualThreadPerTaskExecutor();
+            srv.setExecutor(executor);
             srv.start();
             server = srv;
             plugin.getLogger().info("Shader resource pack server listening on "
@@ -183,6 +183,8 @@ public final class SpigotPackServer {
         if (server != null) {
             server.stop(0);
             server = null;
+            executor.shutdownNow();
+            executor = null;
         }
     }
 

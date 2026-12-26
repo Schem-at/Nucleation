@@ -47,6 +47,7 @@ pub struct Structure {
 pub enum AutostackError {
     NotPeriodic,
     BadUnits,
+    TooLarge,
 }
 
 impl std::fmt::Display for AutostackError {
@@ -54,6 +55,7 @@ impl std::fmt::Display for AutostackError {
         match self {
             AutostackError::NotPeriodic => write!(f, "build is not periodic"),
             AutostackError::BadUnits => write!(f, "invalid unit count"),
+            AutostackError::TooLarge => write!(f, "period or unit count is too large"),
         }
     }
 }
@@ -308,16 +310,55 @@ fn best_phase(grid: &Grid, v: Vec3, o: Vec3) -> (i64, Vec<i64>, usize, usize) {
     best.unwrap()
 }
 
+/// The most block visits spent looking for the phase of one period vector.
+const MAX_PHASE_WORK: i128 = 1 << 28;
+
+/// Refuse a resize that has no unit cell to repeat, or that would not finish.
+fn check_resize(grid: &Grid, periods: &[(Vec3, usize)]) -> Result<(), AutostackError> {
+    if grid.is_empty() {
+        return Err(AutostackError::NotPeriodic);
+    }
+    let blocks = grid.len() as i128;
+    let o = grid_origin(grid);
+    let end = grid
+        .keys()
+        .fold(o, |m, p| [m[0].max(p.0), m[1].max(p.1), m[2].max(p.2)]);
+    let mut size: [i128; 3] = std::array::from_fn(|k| i128::from(end[k]) - i128::from(o[k]) + 1);
+    let mut copies = blocks;
+    for &(v, units) in periods {
+        if units == 0 {
+            return Err(AutostackError::BadUnits);
+        }
+        let n2: i128 = v.iter().map(|&c| i128::from(c).pow(2)).sum();
+        if n2 == 0 {
+            return Err(AutostackError::NotPeriodic);
+        }
+        if n2 * blocks > MAX_PHASE_WORK {
+            return Err(AutostackError::TooLarge);
+        }
+        copies = copies.saturating_mul(units as i128);
+        for (axis, &c) in size.iter_mut().zip(&v) {
+            *axis += i128::from(c).abs() * units as i128;
+        }
+    }
+    let limits = crate::formats::limits::DecodeLimits::default();
+    let volume = size
+        .iter()
+        .fold(1i128, |all, &axis| all.saturating_mul(axis));
+    if copies.max(volume) > limits.max_volume as i128 {
+        return Err(AutostackError::TooLarge);
+    }
+    Ok(())
+}
+
 /// 1D resize: head + N copies of the unit cell + tail, stamped at `i*v`.
 pub fn resize_1d(
     s: &UniversalSchematic,
     v: Vec3,
     n_units: usize,
 ) -> Result<UniversalSchematic, AutostackError> {
-    if n_units == 0 {
-        return Err(AutostackError::BadUnits);
-    }
     let grid = build_grid(s);
+    check_resize(&grid, &[(v, n_units)])?;
     let o = grid_origin(&grid);
     let (phase, ks, run_start, run_len) = best_phase(&grid, v, o);
     let byk = lattice_slabs(&grid, v, o, phase);
@@ -370,10 +411,8 @@ pub fn resize_2d(
     m1: usize,
     m2: usize,
 ) -> Result<UniversalSchematic, AutostackError> {
-    if m1 == 0 || m2 == 0 {
-        return Err(AutostackError::BadUnits);
-    }
     let grid = build_grid(s);
+    check_resize(&grid, &[(v1, m1), (v2, m2)])?;
     let o = grid_origin(&grid);
     let (ph1, ks1, rs1, rl1) = run_of_axis(&grid, v1, o);
     let (ph2, ks2, rs2, rl2) = run_of_axis(&grid, v2, o);
@@ -486,6 +525,23 @@ mod tests {
         // and it re-detects with the same period
         let re = detect_structures(&bigger);
         assert_eq!(re[0].vectors[0], [2, 0, 0]);
+    }
+
+    #[test]
+    fn impossible_resizes_are_refused() {
+        let s = bar(6);
+        for v in [[0, 0, 0], [i32::MAX, 0, 0], [i32::MIN; 3], [1 << 20, 0, 0]] {
+            assert!(resize_1d(&s, v, 2).is_err(), "{v:?}");
+            assert!(resize_2d(&s, [2, 0, 0], v, 2, 2).is_err(), "{v:?}");
+        }
+        for units in [0, 1 << 31, usize::MAX] {
+            assert!(resize_1d(&s, [2, 0, 0], units).is_err(), "{units}");
+            assert!(resize_2d(&s, [2, 0, 0], [0, 1, 0], 2, units).is_err());
+        }
+        let empty = UniversalSchematic::new("empty".into());
+        assert!(resize_1d(&empty, [2, 0, 0], 2).is_err());
+        // Stacking a one-block-high build with a gap is still fine.
+        assert!(resize_1d(&s, [0, 3, 0], 4).is_ok());
     }
 
     #[test]

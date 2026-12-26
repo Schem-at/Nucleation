@@ -65,7 +65,7 @@ pub struct Schedule {
     pub cooling: f64,
     /// Proposals evaluated at each temperature.
     pub steps_per_temp: usize,
-    /// Stop when the temperature falls below this.
+    /// Stop when the temperature falls below this, or stops falling.
     pub t_min: f64,
 }
 
@@ -133,7 +133,13 @@ pub fn anneal<P: AnnealProblem>(
                 }
             }
         }
-        t *= schedule.cooling;
+        // A factor of one or more, an infinite start, or an underflow with
+        // `t_min <= 0` would otherwise hold the temperature up forever.
+        let next = t * schedule.cooling;
+        if next >= t {
+            break;
+        }
+        t = next;
     }
     AnnealResult {
         best,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::domains::parse_p3;
+use crate::domains::{add_p3, int_arg, parse_p3};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{now_unix_ms, WorkspaceDependency, WorkspaceKind};
 
@@ -155,7 +155,7 @@ pub fn register(reg: &mut OpRegistry) {
         }),
         ts_sig: "(args: { y: number; limit?: number }): { y: number; total_on_layer: number; blocks: any[] }",
         handler: Arc::new(|sessions, ws_id, args| {
-            let y_target = args.get("y").and_then(Value::as_i64).ok_or("missing `y`")? as i32;
+            let y_target = int_arg(args, "y")?.ok_or("missing `y`")?;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
             sessions.with_ws(ws_id, |ws| {
                 let build = ws.materialized_build();
@@ -379,10 +379,7 @@ pub fn register(reg: &mut OpRegistry) {
                     if skip_air && st == "minecraft:air" {
                         continue;
                     }
-                    let tx = x + offset.0;
-                    let ty = y + offset.1;
-                    let tz = z + offset.2;
-                    ws.put((tx,ty,tz),st)?;
+                    ws.put(add_p3((x, y, z), offset)?, st)?;
                     pasted += 1;
                 }
                 ws.dependencies.push(WorkspaceDependency {

@@ -127,11 +127,13 @@ pub fn register(reg: &mut OpRegistry) {
                 if replace_world {
                     ws.schematic = generated;
                 } else {
-                    for (bp, bs) in generated.iter_blocks() {
-                        if bs.name.as_str() != "minecraft:air" {
-                            ws.schematic.set_block(bp.x, bp.y, bp.z, bs);
-                        }
-                    }
+                    let blocks: Vec<_> = generated
+                        .iter_blocks()
+                        .filter(|(_, b)| b.name.as_str() != "minecraft:air")
+                        .map(|(p, b)| ((p.x, p.y, p.z), b.to_string()))
+                        .collect();
+                    // Refuses an offset that would stretch the schematic past its size limit.
+                    ws.put_many(blocks.iter().map(|(p, b)| (*p, b.as_str())))?;
                 }
                 let mut sum = ws.summary_json();
                 if let Some(o) = sum.as_object_mut() {

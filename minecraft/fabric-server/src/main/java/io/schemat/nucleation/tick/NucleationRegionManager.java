@@ -6,7 +6,6 @@ import com.google.gson.reflect.TypeToken;
 import io.schemat.nucleation.tick.mixin.AbstractArrowAccessor;
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -86,6 +85,12 @@ public final class NucleationRegionManager {
     private static final String REGIONS_FILENAME = "nucleation-regions.json";
 
     private static final Map<String, RegionEngine> REGIONS = new LinkedHashMap<>();
+    /**
+     * Saved regions that could not be restored on this start, for example because their dimension
+     * or schematic is missing. They are written back on every save so that a temporary problem
+     * does not erase them. Binding or unbinding the same name replaces or removes them.
+     */
+    private static final List<SavedRegionEntry> UNRESTORED = new ArrayList<>();
     /** Zero-allocation snapshot array for hot per-block hooks (setBlock / scheduleTick). */
     private static volatile RegionEngine[] REGION_ARRAY = new RegionEngine[0];
     private static final Map<UUID, WatchedContainer> WATCHED_CONTAINERS = new LinkedHashMap<>();
@@ -470,18 +475,32 @@ public final class NucleationRegionManager {
         }
     }
 
-    public static RegionEngine bind(String name, ServerLevel level, BoundingBox box) {
-        RegionEngine existing = REGIONS.remove(name);
-        if (existing != null) {
-            existing.unbind(level.getServer().getLevel(existing.getDimension()));
-        }
-        ResourceKey<Level> dim = level.dimension();
+    /**
+     * Throws unless {@code box} could be bound as {@code name}. Call it before unbinding a region
+     * or changing blocks, so that a refused request leaves everything as it was.
+     */
+    static void checkCanBind(String name, ResourceKey<Level> dim, BoundingBox box) {
+        RegionEngine.checkVolume(box);
         for (RegionEngine other : REGIONS.values()) {
-            if (other.getDimension().equals(dim) && other.getBox().intersects(box)) {
+            if (!other.getName().equals(name) && other.getDimension().equals(dim)
+                    && other.getBox().intersects(box)) {
                 throw new IllegalArgumentException(
                         "Region '" + name + "' overlaps existing region '" + other.getName() + "'.");
             }
         }
+    }
+
+    private static void unbindForReplacement(String name, MinecraftServer server) {
+        RegionEngine existing = REGIONS.remove(name);
+        if (existing != null) {
+            rebuildRegionArray();
+            existing.unbind(server.getLevel(existing.getDimension()));
+        }
+    }
+
+    public static RegionEngine bind(String name, ServerLevel level, BoundingBox box) {
+        checkCanBind(name, level.dimension(), box);
+        unbindForReplacement(name, level.getServer());
         RegionEngine engine = RegionEngine.bind(name, level, box);
         REGIONS.put(name, engine);
         rebuildRegionArray();
@@ -496,21 +515,11 @@ public final class NucleationRegionManager {
     public static RegionEngine loadFromSnbt(String name, ServerLevel level, BlockPos origin, Path snbtFile)
             throws IOException {
         String snbt = Files.readString(snbtFile);
-        RegionEngine existing = REGIONS.remove(name);
-        if (existing != null) {
-            rebuildRegionArray();
-            existing.unbind(level.getServer().getLevel(existing.getDimension()));
-        }
         RegionEngine engine = RegionEngine.loadFromSnbt(
-                name, level, origin, snbt, snbtFile.toAbsolutePath().toString());
-        ResourceKey<Level> dim = level.dimension();
-        for (RegionEngine other : REGIONS.values()) {
-            if (other.getDimension().equals(dim) && other.getBox().intersects(engine.getBox())) {
-                engine.unbind(level);
-                throw new IllegalArgumentException(
-                        "Region '" + name + "' overlaps existing region '" + other.getName() + "'.");
-            }
-        }
+                name, level, origin, snbt, snbtFile.toAbsolutePath().toString(), box -> {
+                    checkCanBind(name, level.dimension(), box);
+                    unbindForReplacement(name, level.getServer());
+                });
         REGIONS.put(name, engine);
         rebuildRegionArray();
         saveRegions(level.getServer());
@@ -560,7 +569,8 @@ public final class NucleationRegionManager {
                 try {
                     String snbt = Files.readString(Path.of(snbtPath));
                     fresh = RegionEngine.loadFromSnbt(
-                            name, level, new BlockPos(box.minX(), box.minY(), box.minZ()), snbt, snbtPath, targetBackend);
+                            name, level, new BlockPos(box.minX(), box.minY(), box.minZ()), snbt, snbtPath, targetBackend,
+                            loadedBox -> {});
                 } catch (IOException ex) {
                     fresh = RegionEngine.bind(name, level, box, targetBackend);
                 }
@@ -616,9 +626,12 @@ public final class NucleationRegionManager {
 
     public static RegionEngine unbind(String name, MinecraftServer server) {
         RegionEngine removed = REGIONS.remove(name);
+        boolean forgotten = UNRESTORED.removeIf(e -> name.equals(e.name));
         if (removed != null) {
             rebuildRegionArray();
             removed.unbind(server.getLevel(removed.getDimension()));
+        }
+        if (removed != null || forgotten) {
             saveRegions(server);
         }
         return removed;
@@ -627,6 +640,7 @@ public final class NucleationRegionManager {
     public static int unbindAll(MinecraftServer server) {
         List<RegionEngine> copy = new ArrayList<>(REGIONS.values());
         REGIONS.clear();
+        UNRESTORED.clear();
         rebuildRegionArray();
         WATCHED_CONTAINERS.clear();
         for (RegionEngine r : copy) {
@@ -752,21 +766,25 @@ public final class NucleationRegionManager {
             }
             list.add(e);
         }
+        for (SavedRegionEntry e : UNRESTORED) {
+            if (!REGIONS.containsKey(e.name)) {
+                list.add(e);
+            }
+        }
         try {
             if (list.isEmpty()) {
                 Files.deleteIfExists(path);
                 return;
             }
-            try (Writer w = Files.newBufferedWriter(path)) {
-                GSON.toJson(list, ENTRY_LIST_TYPE, w);
-            }
-        } catch (IOException ex) {
+            AtomicFiles.writeString(path, GSON.toJson(list, ENTRY_LIST_TYPE));
+        } catch (IOException | RuntimeException ex) {
             NucleationTickMod.LOGGER.warn("[nucleation-tick] Failed to save regions to {}: {}", path, ex.getMessage());
         }
     }
 
     public static void onServerStarted(MinecraftServer server) {
         NucleationWorkerManager.configureFromStartup();
+        UNRESTORED.clear();
         Path path = server.getWorldPath(LevelResource.ROOT).resolve(REGIONS_FILENAME);
         if (!Files.exists(path)) {
             return;
@@ -775,7 +793,13 @@ public final class NucleationRegionManager {
         try (Reader reader = Files.newBufferedReader(path)) {
             saved = GSON.fromJson(reader, ENTRY_LIST_TYPE);
         } catch (Exception ex) {
-            NucleationTickMod.LOGGER.warn("[nucleation-tick] Failed to load {}: {}", path, ex.getMessage());
+            NucleationTickMod.LOGGER.error("[nucleation-tick] Failed to load {}: {}", path, ex.getMessage());
+            try {
+                NucleationTickMod.LOGGER.error("[nucleation-tick] Kept the unreadable file as {}",
+                        AtomicFiles.setAside(path));
+            } catch (IOException e) {
+                NucleationTickMod.LOGGER.error("[nucleation-tick] Could not set it aside: {}", e.getMessage());
+            }
             return;
         }
         if (saved == null || saved.isEmpty()) {
@@ -792,6 +816,7 @@ public final class NucleationRegionManager {
                 if (level == null) {
                     NucleationTickMod.LOGGER.warn("[nucleation-tick] Skipping persisted region '{}': unknown dimension {}",
                             e.name, e.dimension);
+                    UNRESTORED.add(e);
                     continue;
                 }
                 BoundingBox box = new BoundingBox(e.minX, e.minY, e.minZ, e.maxX, e.maxY, e.maxZ);
@@ -805,7 +830,8 @@ public final class NucleationRegionManager {
                 if (e.snbtPath != null && Files.isRegularFile(Path.of(e.snbtPath))) {
                     String snbt = Files.readString(Path.of(e.snbtPath));
                     engine = RegionEngine.loadFromSnbt(
-                            e.name, level, new BlockPos(e.minX, e.minY, e.minZ), snbt, e.snbtPath);
+                            e.name, level, new BlockPos(e.minX, e.minY, e.minZ), snbt, e.snbtPath,
+                            loadedBox -> {});
                 } else {
                     engine = RegionEngine.bind(e.name, level, box);
                 }
@@ -841,6 +867,7 @@ public final class NucleationRegionManager {
             } catch (Exception ex) {
                 NucleationTickMod.LOGGER.warn("[nucleation-tick] Failed to restore region '{}': {}",
                         e.name, ex.getMessage());
+                UNRESTORED.add(e);
             }
         }
         if (restored > 0) {

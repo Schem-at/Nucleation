@@ -10,7 +10,7 @@ this doc is the *authoring* side — how to turn the API into a GIF for the READ
 ## The big picture
 
 ```
-README generator (examples/readme/<section>/*.{py,rs})
+README generator (crates/nucleation/examples/readme/<section>/*.{py,rs})
   build schematic ──► save .schem/.litematic     (the download beside the image)
                  └──► BuildAnimator + Timeline    (the animation, pure data)
                  └──► render transparent frames    (f0000.png … via the renderer)
@@ -100,7 +100,7 @@ ffmpeg -y -framerate 20 -i 'render_work/foo/f%04d.png' \
 `reserve_transparent=1` + `alpha_threshold=128` — omit either and the background
 comes back solid black.
 
-Every generator under `examples/readme/<section>/` follows this shape. Copy the
+Every generator under `crates/nucleation/examples/readme/<section>/` follows this shape. Copy the
 closest one.
 
 ---
@@ -109,7 +109,7 @@ closest one.
 
 A closed cycle (build → hold → dissolve → empty, or a travelling wave on a
 closed curve) loops if you **sample exactly one period and drop the last frame**
-(frame N duplicates frame 0 and stutters). See `examples/render_trefoil.rs`:
+(frame N duplicates frame 0 and stutters). See `crates/nucleation/examples/render_trefoil.rs`:
 
 - Start clips one full period early (`offset = -PERIOD`) so every group is
   mid-cycle at t=0.
@@ -121,7 +121,7 @@ closed curve) loops if you **sample exactly one period and drop the last frame**
 ## Code-synced illustrations (the flagship)
 
 "Highlight the code as the block it places drops in." Template:
-`examples/readme/animation/set-block.rs` + `tools/readme-media/compose_code.py`.
+`crates/nucleation/examples/readme/animation/set-block.rs` + `tools/readme-media/compose_code.py`.
 
 The generator emits `timing.json` beside the frames:
 
@@ -169,7 +169,7 @@ let vps = animation_view_projs(&meshes, &frames, &rc);   // GPU-free, per frame
 let (px, py) = camera::project_point(&vps[i], [2.5,2.5,2.5], rc.width, rc.height).unwrap();
 ```
 
-`examples/readme/animation/assemble.rs` writes these to `anchors.json`; an SVG/ffmpeg
+`crates/nucleation/examples/readme/animation/assemble.rs` writes these to `anchors.json`; an SVG/ffmpeg
 overlay draws a leader line that tracks the block. Proven: the line lands exactly
 on the block's pixels.
 
@@ -218,10 +218,10 @@ default → renders byte-identical to no-grid.
 
 | Piece | Path |
 | --- | --- |
-| Animation engine | `src/animation/` (easing, pose, track, timeline, stagger, presets) |
-| Renderer additions | `src/rendering/` — `render_animation*`, `set_poses`, `mesh_groups`, `GridConfig`, `project_point`, `animation_view_projs` |
-| Shader | `src/rendering/shader.wgsl` — per-draw pose/tint/emissive + line pipeline |
-| Regression harness | `examples/render_smoke.rs` — pixel hashes; run before/after any render change |
+| Animation engine | `crates/nucleation/src/animation/` (easing, pose, track, timeline, stagger, presets) |
+| Renderer additions | `crates/nucleation/src/rendering/` — `render_animation*`, `set_poses`, `mesh_groups`, `GridConfig`, `project_point`, `animation_view_projs` |
+| Shader | `crates/nucleation/src/rendering/shader.wgsl` — per-draw pose/tint/emissive + line pipeline |
+| Regression harness | `crates/nucleation/examples/render_smoke.rs` — pixel hashes; run before/after any render change |
 | Examples | `examples/readme_{setblock,assemble,formats}.rs`, `render_{animation,trefoil}.rs` |
 | Compositor | `tools/readme-media/compose_code.py` |
 
@@ -250,8 +250,8 @@ loops, the code-sync compositor, projection overlays, the 3D grid, wgpu 30.
 - Grid half-block offset + no origin option (see grid section).
 
 **Binding status:** `BuildAnimation`, `AnimationEffect`, and the construction
-timeline are generated for Python and JavaScript from `src/bridge/animation.rs`.
+timeline are generated for Python and JavaScript from `crates/nucleation/src/bridge/animation.rs`.
 Python can render GIFs through the native renderer. JavaScript can record and
 evaluate animation frames, but the native file renderer is disabled in WASM.
-The signed-coordinate GIF in `examples/readme/basics/generate_coordinates.py`
+The signed-coordinate GIF in `crates/nucleation/examples/readme/basics/generate_coordinates.py`
 is a current Python example.

@@ -51,19 +51,19 @@ The fixture uses four independent operations:
 === "Python"
 
     ```python
-    --8<-- "examples/readme/shapes-brushes/shapes_brushes.py:build"
+    --8<-- "crates/nucleation/examples/readme/shapes-brushes/shapes_brushes.py:build"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/shapes-brushes/shapes_brushes.mjs:build"
+    --8<-- "crates/nucleation/examples/readme/shapes-brushes/shapes_brushes.mjs:build"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/shapes-brushes/rust/src/main.rs:build"
+    --8<-- "crates/nucleation/examples/readme/shapes-brushes/rust/src/main.rs:build"
     ```
 
 <figure markdown="span">
@@ -184,19 +184,19 @@ known plinth cell before saving:
 === "Python"
 
     ```python
-    --8<-- "examples/readme/shapes-brushes/shapes_brushes.py:inspect"
+    --8<-- "crates/nucleation/examples/readme/shapes-brushes/shapes_brushes.py:inspect"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/shapes-brushes/shapes_brushes.mjs:inspect"
+    --8<-- "crates/nucleation/examples/readme/shapes-brushes/shapes_brushes.mjs:inspect"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/shapes-brushes/rust/src/main.rs:inspect"
+    --8<-- "crates/nucleation/examples/readme/shapes-brushes/rust/src/main.rs:inspect"
     ```
 
 The guide verifier executes all three sources, loads their exports, and checks
@@ -204,6 +204,6 @@ an exact diff distance of zero. It also regenerates the still and the 56-frame
 torus animation.
 
 ```bash
-.venv/bin/python examples/readme/shapes-brushes/generate.py
-./tools/verify-shapes-brushes-docs.sh
+.venv/bin/python crates/nucleation/examples/readme/shapes-brushes/generate.py
+./tools/docs/verify-shapes-brushes-docs.sh
 ```

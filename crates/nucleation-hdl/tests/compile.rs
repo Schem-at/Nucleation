@@ -212,7 +212,7 @@ fn toggle1_model_starts_at_one_and_toggles_on_enable() {
 fn uart_tx_model_matches_the_blif_over_a_frame() {
     // start pulse with data 0xA5, then idle inputs for the whole frame
     let mut cases = vec![1u64 | (0xA5 << 1)];
-    cases.extend(std::iter::repeat(0xA5 << 1).take(25));
+    cases.extend(std::iter::repeat_n(0xA5 << 1, 25));
     check_seq_against_blif("uart_tx", &cases);
 }
 

@@ -34,4 +34,4 @@ probe (16,4,8): minecraft:black_concrete
 
 _Environment: CPython 3.14.6 + nucleation 0.3.6 wheel (bridge-full, cp312-abi3), macOS arm64._
 
-<!-- `save_world(dir, options_json)` takes a second options-JSON arg ("" = defaults). The bounds of `from_world_directory_bounded` are inclusive block coordinates. For chunk-at-a-time work the streaming surface is `WorldStream` / `WorldChunkView` / `WorldSink` (see src/bridge/world_stream.rs); the whole-schematic round-trip shown here is the one-shot form. -->
+<!-- `save_world(dir, options_json)` takes a second options-JSON arg ("" = defaults). The bounds of `from_world_directory_bounded` are inclusive block coordinates. For chunk-at-a-time work the streaming surface is `WorldStream` / `WorldChunkView` / `WorldSink` (see crates/nucleation/src/bridge/world_stream.rs); the whole-schematic round-trip shown here is the one-shot form. -->

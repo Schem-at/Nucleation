@@ -249,10 +249,13 @@ fn run_evolve(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     let input_pos = if no_input {
         None
     } else if let Some(p) = input_override {
-        Some(p)
+        Some(super::fuzz::to_local(p, bb.min.into())?)
     } else {
         detect_input(&probe_sim)?
     };
+    if input_pos.is_none() && !no_input {
+        eprintln!("warning: no lever or button found, so nothing drives the build; pass --input X,Y,Z, or --no-input if that is intended");
+    }
     let num_uses = uses.unwrap_or_else(|| {
         if preset.eq_ignore_ascii_case("door") {
             2
@@ -261,11 +264,19 @@ fn run_evolve(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
         }
     });
 
+    super::fuzz::check_uses(num_uses)?;
+    if num_seeds > super::fuzz::MAX_RUNS || cfg.population > super::fuzz::MAX_RUNS {
+        return Err(format!(
+            "--seeds and --population are at most {}",
+            super::fuzz::MAX_RUNS
+        ));
+    }
+
     let mut actions = Vec::new();
     if let Some(p) = input_pos {
         for i in 0..num_uses {
             actions.push(TimedAction {
-                tick: (i as u64) * dwell,
+                tick: (i as u64).saturating_mul(dwell),
                 action: Action::UseBlock { pos: p },
             });
         }
@@ -313,26 +324,30 @@ fn run_evolve(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
         super::io::write_output(out_path, &encoded)?;
     }
 
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+    let text = if json_out {
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     } else {
-        print_report(&file, &report, output.as_deref());
-    }
+        report_text(&file, &report, output.as_deref())
+    };
+    let piping_out = output.as_deref().is_some_and(super::io::is_stdio);
+    super::io::status(&text, piping_out);
 
     Ok(if report.best.all_passed() { 0 } else { 1 })
 }
 
-fn print_report(file: &std::path::Path, r: &EvolutionReport, out: Option<&std::path::Path>) {
+fn report_text(
+    file: &std::path::Path,
+    r: &EvolutionReport,
+    out: Option<&std::path::Path>,
+) -> String {
+    let mut lines = Vec::new();
     let base_tag = if r.baseline.all_passed() {
         "PASS"
     } else {
         "FAIL"
     };
     let best_tag = if r.best.all_passed() { "PASS" } else { "FAIL" };
-    println!(
+    lines.push(format!(
         "Evolved {} ({} tunable genes, {} gens, {} unique evals in {:.1} ms — {:.0} evals/s, {:.0} agg TPS)",
         file.display(),
         r.gene_count,
@@ -341,35 +356,39 @@ fn print_report(file: &std::path::Path, r: &EvolutionReport, out: Option<&std::p
         r.elapsed_ms,
         r.evals_per_sec,
         r.aggregate_tps,
-    );
-    println!(
+    ));
+    lines.push(format!(
         "  Baseline: [{base_tag}] {}/{} scenarios | {} ticks | delay_sum={}",
         r.baseline.passed_scenarios,
         r.baseline.total_scenarios,
         r.baseline.total_settle_ticks,
         r.baseline.delay_sum,
-    );
-    println!(
+    ));
+    lines.push(format!(
         "  Best:     [{best_tag}] {}/{} scenarios | {} ticks | delay_sum={} | {} edits",
         r.best.passed_scenarios,
         r.best.total_scenarios,
         r.best.total_settle_ticks,
         r.best.delay_sum,
         r.changes.len(),
-    );
+    ));
     if !r.changes.is_empty() {
-        println!("  Applied edits:");
+        lines.push("  Applied edits:".to_string());
         for ch in r.changes.iter().take(16) {
-            println!(
+            lines.push(format!(
                 "    ({},{},{}) {} -> {}",
                 ch.pos[0], ch.pos[1], ch.pos[2], ch.from, ch.to
-            );
+            ));
         }
         if r.changes.len() > 16 {
-            println!("    ... and {} more", r.changes.len() - 16);
+            lines.push(format!("    ... and {} more", r.changes.len() - 16));
         }
     }
     if let Some(p) = out {
-        println!("  Wrote tuned schematic -> {}", p.display());
+        lines.push(format!(
+            "  Wrote tuned schematic -> {}",
+            super::io::display_out(p)
+        ));
     }
+    lines.join("\n")
 }

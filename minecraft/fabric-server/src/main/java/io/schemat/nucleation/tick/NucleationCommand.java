@@ -1728,7 +1728,7 @@ public final class NucleationCommand {
             return 0;
         }
         Path dir = ctx.getSource().getServer().getWorldPath(LevelResource.ROOT).resolve("nucleation-traces");
-        String file = r.getName() + "-" + Instant.now().getEpochSecond() + ".vcd";
+        String file = AtomicFiles.safeName(r.getName()) + "-" + Instant.now().getEpochSecond() + ".vcd";
         try {
             Path out = r.exportProbesVcd(dir.resolve(file));
             NucleationUi.okRegion(ctx.getSource(), r,

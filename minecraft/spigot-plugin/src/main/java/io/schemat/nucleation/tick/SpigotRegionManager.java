@@ -3,8 +3,8 @@ package io.schemat.nucleation.tick;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
+import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 import net.md_5.bungee.api.ChatColor;
 import net.md_5.bungee.api.ChatMessageType;
 import net.md_5.bungee.api.chat.TextComponent;
@@ -31,6 +32,11 @@ public final class SpigotRegionManager {
     private static final Type LIST_TYPE = new TypeToken<List<SavedRegion>>() {}.getType();
 
     private static final Map<String, SpigotRegionEngine> REGIONS = new LinkedHashMap<>();
+    /**
+     * Saved regions that are not bound, because their world is not loaded or binding failed. They
+     * are written back on every save so that a temporary problem does not erase them.
+     */
+    private static final List<SavedRegion> UNRESTORED = new ArrayList<>();
     private static volatile SpigotRegionEngine[] REGION_ARRAY = new SpigotRegionEngine[0];
     private static final Set<UUID> HUD_SUBSCRIBERS = ConcurrentHashMap.newKeySet();
     private static final ThreadLocal<Boolean> FLUSHING = ThreadLocal.withInitial(() -> Boolean.FALSE);
@@ -157,6 +163,19 @@ public final class SpigotRegionManager {
         }
     }
 
+    /** Whether a region other than {@code except} wants this chunk kept loaded. */
+    static boolean isChunkKeptLoaded(World world, int cx, int cz, SpigotRegionEngine except) {
+        for (SpigotRegionEngine r : REGIONS.values()) {
+            IntBox b = r.getBox();
+            if (r != except && r.isKeepLoaded() && r.getWorldName().equals(world.getName())
+                    && cx >= b.minX() >> 4 && cx <= b.maxX() >> 4
+                    && cz >= b.minZ() >> 4 && cz <= b.maxZ() >> 4) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static int countOwnedBy(UUID ownerUuid) {
         if (ownerUuid == null) return 0;
         int n = 0;
@@ -190,12 +209,20 @@ public final class SpigotRegionManager {
     }
 
     public static SpigotRegionEngine bind(NucleationSpigotPlugin plugin, String name, World world, IntBox box, UUID ownerUuid) {
-        SpigotRegionEngine existing = REGIONS.remove(name);
-        if (existing != null) existing.unbind();
+        // Check everything first: a refused request must not cost the region it would replace.
+        long maxVolume = plugin.getPluginConfig().maxRegionVolume;
+        if (box.volume() > maxVolume) {
+            throw new IllegalArgumentException("Region is larger than the limit of " + maxVolume + " blocks.");
+        }
         for (SpigotRegionEngine other : REGIONS.values()) {
-            if (other.getWorldName().equals(world.getName()) && other.getBox().intersects(box)) {
+            if (!other.getName().equals(name) && other.getWorldName().equals(world.getName()) && other.getBox().intersects(box)) {
                 throw new IllegalArgumentException("Region '" + name + "' overlaps existing region '" + other.getName() + "'.");
             }
+        }
+        SpigotRegionEngine existing = REGIONS.remove(name);
+        if (existing != null) {
+            rebuildArray();
+            existing.unbind();
         }
         SpigotRegionEngine engine = SpigotRegionEngine.bind(plugin, name, world, box);
         engine.setOwnerUuid(ownerUuid);
@@ -207,9 +234,10 @@ public final class SpigotRegionManager {
 
     public static boolean unbind(NucleationSpigotPlugin plugin, String name) {
         SpigotRegionEngine r = REGIONS.remove(name);
-        if (r == null) return false;
+        boolean forgotten = UNRESTORED.removeIf(sr -> name.equals(sr.name));
+        if (r == null && !forgotten) return false;
         rebuildArray();
-        r.unbind();
+        if (r != null) r.unbind();
         saveRegions(plugin);
         return true;
     }
@@ -220,6 +248,7 @@ public final class SpigotRegionManager {
             r.unbind();
         }
         REGIONS.clear();
+        UNRESTORED.clear();
         rebuildArray();
         if (plugin != null) saveRegions(plugin);
         return n;
@@ -230,6 +259,7 @@ public final class SpigotRegionManager {
             r.unbind();
         }
         REGIONS.clear();
+        UNRESTORED.clear();
         rebuildArray();
         HUD_SUBSCRIBERS.clear();
     }
@@ -268,7 +298,14 @@ public final class SpigotRegionManager {
     public static void tickAll() {
         SpigotRegionEngine[] arr = REGION_ARRAY;
         for (SpigotRegionEngine r : arr) {
-            r.onServerTick();
+            try {
+                r.onServerTick();
+            } catch (RuntimeException e) {
+                // One broken region must not stop the others.
+                Bukkit.getLogger().log(Level.SEVERE,
+                        "[Nucleation] Error stepping region '" + r.getName() + "'; pausing it.", e);
+                r.setPaused(true);
+            }
         }
         SpigotHudManager.onServerTick();
     }
@@ -278,7 +315,6 @@ public final class SpigotRegionManager {
     public static void saveRegions(NucleationSpigotPlugin plugin) {
         try {
             Path file = plugin.getDataFolder().toPath().resolve("regions.json");
-            Files.createDirectories(file.getParent());
             List<SavedRegion> list = new ArrayList<>();
             for (SpigotRegionEngine r : REGIONS.values()) {
                 IntBox b = r.getBox();
@@ -322,64 +358,94 @@ public final class SpigotRegionManager {
                 }
                 list.add(sr);
             }
-            try (Writer w = Files.newBufferedWriter(file)) {
-                GSON.toJson(list, LIST_TYPE, w);
+            for (SavedRegion sr : UNRESTORED) {
+                if (!REGIONS.containsKey(sr.name)) {
+                    list.add(sr);
+                }
             }
+            AtomicFiles.writeString(file, GSON.toJson(list, LIST_TYPE));
         } catch (Exception e) {
             plugin.getLogger().warning("Failed to save regions.json: " + e.getMessage());
         }
     }
 
     public static void loadRegions(NucleationSpigotPlugin plugin) {
+        UNRESTORED.clear();
         Path file = plugin.getDataFolder().toPath().resolve("regions.json");
         if (!Files.isRegularFile(file)) return;
+        List<SavedRegion> list;
         try (Reader reader = Files.newBufferedReader(file)) {
-            List<SavedRegion> list = GSON.fromJson(reader, LIST_TYPE);
-            if (list == null) return;
-            int loaded = 0;
-            for (SavedRegion sr : list) {
-                World w = Bukkit.getWorld(sr.world);
-                if (w == null) continue;
-                IntBox box = new IntBox(sr.minX, sr.minY, sr.minZ, sr.maxX, sr.maxY, sr.maxZ);
-                SpigotRegionEngine eng = SpigotRegionEngine.bind(plugin, sr.name, w, box);
-                if (sr.ownerUuid != null && !sr.ownerUuid.isBlank()) {
-                    try { eng.setOwnerUuid(UUID.fromString(sr.ownerUuid)); } catch (IllegalArgumentException ignored) {}
-                }
-                eng.setRate(sr.rate);
-                eng.setPaused(sr.paused);
-                eng.setJitEnabled(sr.jitEnabled);
-                eng.setFastWire(sr.fastWire);
-                eng.setPulseStretch(sr.pulseStretch);
-                eng.setAutocompile(sr.autocompile);
-                eng.setKeepLoaded(sr.keepLoaded);
-                eng.setFlushInterval(sr.flushInterval);
-                eng.setVisualSkipMask(sr.visualSkipMask);
-                eng.setFlushBudgetMs(sr.flushBudgetMs);
-                eng.setShaderStyle(sr.shaderStyle);
-                eng.setShaderActivityEnabled(sr.shaderActivity);
-                if (sr.probes != null) {
-                    for (SavedProbeEntry spe : sr.probes) {
-                        if (eng.contains(spe.x, spe.y, spe.z)) {
-                            eng.addProbe(w, spe.x, spe.y, spe.z, spe.label);
-                        }
-                    }
-                }
-                if (sr.scopeVisible) {
-                    eng.placeScope(w, sr.scopeX, sr.scopeY, sr.scopeZ, sr.scopeYaw);
-                }
-                if (sr.pinnedHuds != null && !sr.pinnedHuds.isEmpty()) {
-                    eng.restorePinnedHuds(sr.pinnedHuds);
-                }
-                REGIONS.put(sr.name, eng);
-                loaded++;
+            list = GSON.fromJson(reader, LIST_TYPE);
+        } catch (IOException | RuntimeException e) {
+            plugin.getLogger().severe("Failed to read regions.json: " + e.getMessage());
+            try {
+                plugin.getLogger().severe("Kept the unreadable file as " + AtomicFiles.setAside(file));
+            } catch (IOException e2) {
+                plugin.getLogger().severe("Could not set it aside: " + e2.getMessage());
             }
-            rebuildArray();
-            if (loaded > 0) {
-                plugin.getLogger().info("Restored " + loaded + " persisted region(s) from regions.json");
-            }
-        } catch (Exception e) {
-            plugin.getLogger().warning("Failed to load regions.json: " + e.getMessage());
+            return;
         }
+        if (list == null) return;
+        for (SavedRegion sr : list) {
+            if (sr != null && sr.name != null && sr.world != null) {
+                UNRESTORED.add(sr);
+            }
+        }
+        restorePending(plugin);
+    }
+
+    /** Binds saved regions whose world is loaded. Runs at startup and whenever a world loads. */
+    static void restorePending(NucleationSpigotPlugin plugin) {
+        int restored = 0;
+        for (SavedRegion sr : List.copyOf(UNRESTORED)) {
+            World w = Bukkit.getWorld(sr.world);
+            if (w == null || REGIONS.containsKey(sr.name)) continue;
+            try {
+                REGIONS.put(sr.name, restore(plugin, sr, w));
+                UNRESTORED.remove(sr);
+                restored++;
+            } catch (RuntimeException e) {
+                plugin.getLogger().warning("Could not restore region '" + sr.name + "': " + e.getMessage());
+            }
+        }
+        if (restored > 0) {
+            rebuildArray();
+            plugin.getLogger().info("Restored " + restored + " persisted region(s) from regions.json");
+        }
+    }
+
+    private static SpigotRegionEngine restore(NucleationSpigotPlugin plugin, SavedRegion sr, World w) {
+        IntBox box = new IntBox(sr.minX, sr.minY, sr.minZ, sr.maxX, sr.maxY, sr.maxZ);
+        SpigotRegionEngine eng = SpigotRegionEngine.bind(plugin, sr.name, w, box);
+        if (sr.ownerUuid != null && !sr.ownerUuid.isBlank()) {
+            try { eng.setOwnerUuid(UUID.fromString(sr.ownerUuid)); } catch (IllegalArgumentException ignored) {}
+        }
+        eng.setRate(sr.rate);
+        eng.setPaused(sr.paused);
+        eng.setJitEnabled(sr.jitEnabled);
+        eng.setFastWire(sr.fastWire);
+        eng.setPulseStretch(sr.pulseStretch);
+        eng.setAutocompile(sr.autocompile);
+        eng.setKeepLoaded(sr.keepLoaded);
+        eng.setFlushInterval(sr.flushInterval);
+        eng.setVisualSkipMask(sr.visualSkipMask);
+        eng.setFlushBudgetMs(sr.flushBudgetMs);
+        eng.setShaderStyle(sr.shaderStyle);
+        eng.setShaderActivityEnabled(sr.shaderActivity);
+        if (sr.probes != null) {
+            for (SavedProbeEntry spe : sr.probes) {
+                if (eng.contains(spe.x, spe.y, spe.z)) {
+                    eng.addProbe(w, spe.x, spe.y, spe.z, spe.label);
+                }
+            }
+        }
+        if (sr.scopeVisible) {
+            eng.placeScope(w, sr.scopeX, sr.scopeY, sr.scopeZ, sr.scopeYaw);
+        }
+        if (sr.pinnedHuds != null && !sr.pinnedHuds.isEmpty()) {
+            eng.restorePinnedHuds(sr.pinnedHuds);
+        }
+        return eng;
     }
 
     private static final class SavedProbeEntry {

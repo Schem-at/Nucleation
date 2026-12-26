@@ -2,18 +2,26 @@
 //! (`glass_tower_up`, `spiral_drop_down`, and tightly packed parallel arrays / bus converters).
 
 use nucleation_hdl::{
-    hardware::Point,
-    pla::{DUST, LEVER_OFF},
+    pla::DUST,
     routing::{
-        glass_tower_array_up, glass_tower_up, horizontal_to_vertical_bus, spiral_drop_array_down,
-        spiral_drop_down, Dir, RiserStyle, TowerEndpoints, GLASS_TOWER_FOOTPRINT,
-        GLASS_TOWER_MIN_PITCH_X, GLASS_TOWER_MIN_PITCH_Z, SPIRAL_DROP_FOOTPRINT,
-        SPIRAL_DROP_MIN_PITCH_X, SPIRAL_DROP_MIN_PITCH_Z,
+        glass_tower_up, horizontal_to_vertical_bus, spiral_drop_down, Dir, RiserStyle,
+        TowerEndpoints,
     },
     Tile,
 };
+#[cfg(feature = "mc-tick")]
+use nucleation_hdl::{
+    hardware::Point,
+    pla::LEVER_OFF,
+    routing::{
+        glass_tower_array_up, spiral_drop_array_down, GLASS_TOWER_FOOTPRINT,
+        GLASS_TOWER_MIN_PITCH_X, GLASS_TOWER_MIN_PITCH_Z, SPIRAL_DROP_FOOTPRINT,
+        SPIRAL_DROP_MIN_PITCH_X, SPIRAL_DROP_MIN_PITCH_Z,
+    },
+};
 use std::collections::BTreeSet;
 
+#[cfg(feature = "mc-tick")]
 fn attach_lever(tile: &mut Tile, name: &str, entry_pt: Point) {
     let old = tile
         .build

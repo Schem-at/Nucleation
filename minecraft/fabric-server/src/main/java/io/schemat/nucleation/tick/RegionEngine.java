@@ -228,7 +228,9 @@ public final class RegionEngine {
 
     private record RemoteFrame(
             byte[] buffer,
+            int blockPaletteBase,
             String[] addedBlockPalette,
+            int itemPaletteBase,
             String[] addedItemPalette,
             int[] blockEvents,
             int[] movingBlocks,
@@ -236,7 +238,23 @@ public final class RegionEngine {
             String[] exitedItems,
             String[] exitedArrows,
             String[] exitedCarts
-    ) {}
+    ) {
+        /** Deltas and events accumulate; positions of entities and pistons only matter once. */
+        RemoteFrame followedBy(RemoteFrame next) {
+            return new RemoteFrame(
+                    StepFrames.merge(buffer, next.buffer),
+                    addedBlockPalette != null ? blockPaletteBase : next.blockPaletteBase,
+                    StepFrames.concat(addedBlockPalette, next.addedBlockPalette),
+                    addedItemPalette != null ? itemPaletteBase : next.itemPaletteBase,
+                    StepFrames.concat(addedItemPalette, next.addedItemPalette),
+                    StepFrames.concat(blockEvents, next.blockEvents),
+                    next.movingBlocks,
+                    next.entities != null ? next.entities : entities,
+                    StepFrames.concat(exitedItems, next.exitedItems),
+                    StepFrames.concat(exitedArrows, next.exitedArrows),
+                    StepFrames.concat(exitedCarts, next.exitedCarts));
+        }
+    }
 
     private final ReentrantLock nativeLock = new ReentrantLock();
     private final Condition workerWake = nativeLock.newCondition();
@@ -512,9 +530,16 @@ public final class RegionEngine {
             ServerLevel level,
             BlockPos origin,
             String snbt,
-            String snbtPath
+            String snbtPath,
+            Consumer<BoundingBox> beforeClearing
     ) {
-        return loadFromSnbt(name, level, origin, snbt, snbtPath, NucleationWorkerManager.openDefaultBackend());
+        RegionBackend backend = NucleationWorkerManager.openDefaultBackend();
+        try {
+            return loadFromSnbt(name, level, origin, snbt, snbtPath, backend, beforeClearing);
+        } catch (RuntimeException e) {
+            backend.close();
+            throw e;
+        }
     }
 
     public static RegionEngine loadFromSnbt(
@@ -523,7 +548,8 @@ public final class RegionEngine {
             BlockPos origin,
             String snbt,
             String snbtPath,
-            RegionBackend backend
+            RegionBackend backend,
+            Consumer<BoundingBox> beforeClearing
     ) {
         int ox = origin.getX();
         int oy = origin.getY();
@@ -537,6 +563,14 @@ public final class RegionEngine {
         int sy = (int) meta[2];
         int sz = (int) meta[3];
         BoundingBox box = new BoundingBox(ox, oy, oz, ox + sx - 1, oy + sy - 1, oz + sz - 1);
+
+        // The size is only known now, and from here on the area is erased.
+        try {
+            beforeClearing.accept(box);
+        } catch (RuntimeException e) {
+            backend.nativeDestroy(handle);
+            throw e;
+        }
 
         // Ensure chunks covering the region are loaded.
         for (int cx = box.minX() >> 4; cx <= box.maxX() >> 4; cx++) {
@@ -672,7 +706,24 @@ public final class RegionEngine {
     }
 
     public static RegionEngine bind(String name, ServerLevel level, BoundingBox box) {
-        return bind(name, level, box, NucleationWorkerManager.openDefaultBackend());
+        RegionBackend backend = NucleationWorkerManager.openDefaultBackend();
+        try {
+            return bind(name, level, box, backend);
+        } catch (RuntimeException e) {
+            backend.close();
+            throw e;
+        }
+    }
+
+    static void checkVolume(BoundingBox box) {
+        long area = (long) box.getXSpan() * box.getZSpan();
+        long maxVol = NucleationConfig.get().maxRegionVolume;
+        if (box.getXSpan() <= 0 || box.getYSpan() <= 0 || box.getZSpan() <= 0
+                || area > maxVol || area * box.getYSpan() > maxVol) {
+            throw new IllegalArgumentException(
+                    "Region of " + box.getXSpan() + "x" + box.getYSpan() + "x" + box.getZSpan()
+                            + " must have between 1 and " + maxVol + " blocks.");
+        }
     }
 
     public static RegionEngine bind(String name, ServerLevel level, BoundingBox box, RegionBackend backend) {
@@ -683,12 +734,7 @@ public final class RegionEngine {
         int sx = box.getXSpan();
         int sy = box.getYSpan();
         int sz = box.getZSpan();
-        long vol = (long) sx * sy * sz;
-        long maxVol = NucleationConfig.get().maxRegionVolume;
-        if (vol <= 0 || vol > maxVol) {
-            throw new IllegalArgumentException(
-                    "Region volume " + vol + " must be between 1 and " + maxVol + " blocks.");
-        }
+        checkVolume(box);
 
         // 1. Ultra-fast chunk-section snapshot of interior blocks + 1-block outer halo.
         //    Skips empty 16x16x16 air sections in 1 ns and scans chunk.getBlockEntities()
@@ -884,6 +930,7 @@ public final class RegionEngine {
             double ly = p.y - oy;
             double lz = p.z - oz;
             try {
+                EntityLimits.requireSpeed(v.x, v.y, v.z);
                 if (ent instanceof AbstractMinecart cart) {
                     String kind = BuiltInRegistries.ENTITY_TYPE.getKey(cart.getType()).toString();
                     int fuel = 0;
@@ -2912,16 +2959,20 @@ public final class RegionEngine {
         if (!fuzzRunning.compareAndSet(false, true)) {
             throw new IllegalStateException("A fuzz sweep is already running on '" + name + "'.");
         }
-        // Auto-save checkpoint so [Replay Failure] can rewind cleanly to the pre-fuzz state!
-        saveCheckpoint();
-
         final long[] snapHolder = new long[1];
-        withNativeLock(() -> {
-            if (handle != 0) {
-                flushPendingEditsLocked();
-                snapHolder[0] = backend.nativeExportFuzzSnapshot(handle);
-            }
-        });
+        try {
+            // Auto-save checkpoint so [Replay Failure] can rewind cleanly to the pre-fuzz state!
+            saveCheckpoint();
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    flushPendingEditsLocked();
+                    snapHolder[0] = backend.nativeExportFuzzSnapshot(handle);
+                }
+            });
+        } catch (RuntimeException e) {
+            fuzzRunning.set(false);
+            throw e;
+        }
         long snapHandle = snapHolder[0];
         if (snapHandle == 0) {
             fuzzRunning.set(false);
@@ -2949,19 +3000,30 @@ public final class RegionEngine {
         int[] delays = spamDelays != null ? spamDelays : new int[0];
 
         Thread t = new Thread(() -> {
-            String json = "{}";
+            String json = null;
+            String failure = null;
             try {
-                json = backend.nativeRunFuzzSnapshot(
-                        snapHandle, preset, seeds, seedStart, oxSpan, oySpan, ozSpan,
-                        delays, hasInput, inX, inY, inZ, uses, dwell, ticks, stopFirst
-                );
+                try {
+                    json = backend.nativeRunFuzzSnapshot(
+                            snapHandle, preset, seeds, seedStart, oxSpan, oySpan, ozSpan,
+                            delays, hasInput, inX, inY, inZ, uses, dwell, ticks, stopFirst
+                    );
+                } finally {
+                    backend.nativeFreeFuzzSnapshot(snapHandle);
+                }
+            } catch (RuntimeException e) {
+                failure = String.valueOf(e.getMessage());
             } finally {
-                backend.nativeFreeFuzzSnapshot(snapHandle);
                 fuzzRunning.set(false);
             }
             final String finalJson = json;
+            final String finalFailure = failure;
             level.getServer().execute(() -> {
                 bar.removeAllPlayers();
+                if (finalFailure != null) {
+                    reportBackgroundFailure(level, initiatorUuid, "Fuzz", finalFailure);
+                    return;
+                }
                 try {
                     JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
                     if (!obj.has("preset")) {
@@ -2988,6 +3050,17 @@ public final class RegionEngine {
         }, "nucleation-fuzz-" + name);
         t.setDaemon(true);
         t.start();
+    }
+
+    private void reportBackgroundFailure(ServerLevel level, UUID initiatorUuid, String what, String reason) {
+        NucleationTickMod.LOGGER.error("[nucleation-tick] {} run on '{}' failed: {}", what, name, reason);
+        ServerPlayer player = initiatorUuid == null
+                ? null : level.getServer().getPlayerList().getPlayer(initiatorUuid);
+        if (player != null) {
+            player.sendSystemMessage(Component.literal(
+                    "[Nucleation] " + what + " run on '" + name + "' failed: " + reason)
+                    .withStyle(ChatFormatting.RED));
+        }
     }
 
     /**
@@ -3046,12 +3119,17 @@ public final class RegionEngine {
             throw new IllegalStateException("An evolution run is already active on '" + name + "'.");
         }
         final long[] snapHolder = new long[1];
-        withNativeLock(() -> {
-            if (handle != 0) {
-                flushPendingEditsLocked();
-                snapHolder[0] = backend.nativeExportEvolveSnapshot(handle);
-            }
-        });
+        try {
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    flushPendingEditsLocked();
+                    snapHolder[0] = backend.nativeExportEvolveSnapshot(handle);
+                }
+            });
+        } catch (RuntimeException e) {
+            evolveRunning.set(false);
+            throw e;
+        }
         long snapHandle = snapHolder[0];
         if (snapHandle == 0) {
             evolveRunning.set(false);
@@ -3078,19 +3156,30 @@ public final class RegionEngine {
         int inZ = hasInput ? explicitInput.getZ() - originZ : 0;
 
         Thread t = new Thread(() -> {
-            String json = "{}";
+            String json = null;
+            String failure = null;
             try {
-                json = backend.nativeRunEvolveSnapshot(
-                        snapHandle, preset, generations, population, seed,
-                        hasInput, inX, inY, inZ
-                );
+                try {
+                    json = backend.nativeRunEvolveSnapshot(
+                            snapHandle, preset, generations, population, seed,
+                            hasInput, inX, inY, inZ
+                    );
+                } finally {
+                    backend.nativeFreeEvolveSnapshot(snapHandle);
+                }
+            } catch (RuntimeException e) {
+                failure = String.valueOf(e.getMessage());
             } finally {
-                backend.nativeFreeEvolveSnapshot(snapHandle);
                 evolveRunning.set(false);
             }
             final String finalJson = json;
+            final String finalFailure = failure;
             level.getServer().execute(() -> {
                 bar.removeAllPlayers();
+                if (finalFailure != null) {
+                    reportBackgroundFailure(level, initiatorUuid, "Evolution", finalFailure);
+                    return;
+                }
                 try {
                     JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
                     if (!obj.has("preset")) {
@@ -3927,6 +4016,10 @@ public final class RegionEngine {
                 hasFinalFrame = true;
                 pending = backend.nativeExportPendingTicks(handle);
             }
+        } catch (RuntimeException e) {
+            // A lost remote worker must not keep the region from being released and recovered.
+            NucleationTickMod.LOGGER.warn(
+                    "[nucleation-tick] Unbinding '{}' without its final state: {}", name, e.getMessage());
         } finally {
             nativeLock.unlock();
         }
@@ -3951,11 +4044,16 @@ public final class RegionEngine {
             syncNativeEntitiesToLevel(level);
             // Hand back any live native item entities to vanilla ServerLevel before destroying native handle.
             final String[][] remainingItems = new String[1][];
-            withNativeLock(() -> {
-                if (handle != 0) {
-                    remainingItems[0] = backend.nativeExportAllItems(handle);
-                }
-            });
+            try {
+                withNativeLock(() -> {
+                    if (handle != 0) {
+                        remainingItems[0] = backend.nativeExportAllItems(handle);
+                    }
+                });
+            } catch (RuntimeException e) {
+                NucleationTickMod.LOGGER.warn(
+                        "[nucleation-tick] Could not hand back items from '{}': {}", name, e.getMessage());
+            }
             spawnHandedOffItems(level, remainingItems[0]);
             ownedEntityUuids.clear();
             nativeEntityToUuid.clear();
@@ -3983,6 +4081,10 @@ public final class RegionEngine {
             if (h != 0) {
                 backend.nativeDestroy(h);
             }
+        } catch (RuntimeException e) {
+            // The worker frees a region itself once its connection is gone.
+            NucleationTickMod.LOGGER.warn(
+                    "[nucleation-tick] Could not release '{}' on its backend: {}", name, e.getMessage());
         } finally {
             nativeLock.unlock();
         }
@@ -4106,6 +4208,8 @@ public final class RegionEngine {
                     if (remoteKnownItemPalLen == 0) {
                         remoteKnownItemPalLen = itemPaletteCache.size();
                     }
+                    int blockPalBase = remoteKnownBlockPalLen;
+                    int itemPalBase = remoteKnownItemPalLen;
                     String[] addedBlockPal = null;
                     if (blockPalLen > remoteKnownBlockPalLen) {
                         addedBlockPal = backend.nativeFetchPaletteSince(handle, remoteKnownBlockPalLen);
@@ -4148,32 +4252,13 @@ public final class RegionEngine {
                         byte[] copy = new byte[used];
                         workerRemoteBuf.position(0);
                         workerRemoteBuf.get(copy, 0, used);
-                        RemoteFrame prevFrame = readyRemoteFrame.get();
-                        // Preserve any unfetched palette entries if a prior frame wasn't consumed yet
-                        if (prevFrame != null && prevFrame.addedBlockPalette() != null) {
-                            if (addedBlockPal == null) {
-                                addedBlockPal = prevFrame.addedBlockPalette();
-                            } else {
-                                String[] merged = new String[prevFrame.addedBlockPalette().length + addedBlockPal.length];
-                                System.arraycopy(prevFrame.addedBlockPalette(), 0, merged, 0, prevFrame.addedBlockPalette().length);
-                                System.arraycopy(addedBlockPal, 0, merged, prevFrame.addedBlockPalette().length, addedBlockPal.length);
-                                addedBlockPal = merged;
-                            }
-                        }
-                        if (prevFrame != null && prevFrame.addedItemPalette() != null) {
-                            if (addedItemPal == null) {
-                                addedItemPal = prevFrame.addedItemPalette();
-                            } else {
-                                String[] merged = new String[prevFrame.addedItemPalette().length + addedItemPal.length];
-                                System.arraycopy(prevFrame.addedItemPalette(), 0, merged, 0, prevFrame.addedItemPalette().length);
-                                System.arraycopy(addedItemPal, 0, merged, prevFrame.addedItemPalette().length, addedItemPal.length);
-                                addedItemPal = merged;
-                            }
-                        }
-                        readyRemoteFrame.set(new RemoteFrame(
-                                copy, addedBlockPal, addedItemPal,
+                        RemoteFrame next = new RemoteFrame(
+                                copy, blockPalBase, addedBlockPal, itemPalBase, addedItemPal,
                                 blockEvents, movingBlocks, entities,
-                                exitedItems, exitedArrows, exitedCarts));
+                                exitedItems, exitedArrows, exitedCarts);
+                        // Take the unconsumed frame out first so the server thread cannot apply it too.
+                        RemoteFrame unconsumed = readyRemoteFrame.getAndSet(null);
+                        readyRemoteFrame.set(unconsumed == null ? next : unconsumed.followedBy(next));
                     }
                     if (elapsedNs > 0 && ran > 0) {
                         long nsPerTick = Math.max(1L, elapsedNs / ran);
@@ -4362,7 +4447,34 @@ public final class RegionEngine {
             this.prefetchedExitedCarts = !nativeEntityToUuid.isEmpty()
                     ? backend.nativeDrainExitedMinecarts(handle) : null;
             this.hasPrefetchedExited = true;
+            absorbReadyRemoteFrame();
         }
+    }
+
+    /**
+     * Puts the worker thread's unconsumed deltas in front of the ones just drained. Applying that
+     * frame afterwards would write older blocks over newer ones.
+     */
+    private void absorbReadyRemoteFrame() {
+        RemoteFrame ready = readyRemoteFrame.getAndSet(null);
+        if (ready == null) {
+            return;
+        }
+        long words = directBuf.getLong(72) * 4 + directBuf.getLong(80) * 4 + directBuf.getLong(88) * 6;
+        byte[] drained = new byte[Math.toIntExact(NativeTickBridge.BUFFER_HEADER_BYTES + words * 4)];
+        directBuf.get(0, drained);
+        long ticksRun = directBuf.getLong(0);
+        byte[] merged = StepFrames.merge(ready.buffer(), drained);
+        if (directBuf.capacity() < merged.length) {
+            directBuf = ByteBuffer.allocateDirect(Math.max(merged.length, directBuf.capacity() * 2))
+                    .order(ByteOrder.LITTLE_ENDIAN);
+        }
+        directBuf.clear();
+        directBuf.put(0, merged);
+        directBuf.putLong(0, ticksRun);
+        prefetchedExitedItems = StepFrames.concat(ready.exitedItems(), prefetchedExitedItems);
+        prefetchedExitedArrows = StepFrames.concat(ready.exitedArrows(), prefetchedExitedArrows);
+        prefetchedExitedCarts = StepFrames.concat(ready.exitedCarts(), prefetchedExitedCarts);
     }
 
     private void syncPalettes(ServerLevel level, int expectedBlockPalLen, int expectedItemPalLen) {
@@ -4799,14 +4911,21 @@ public final class RegionEngine {
         // Apply any prefetched remote palette additions off-lock before reading deltas
         if (remoteFrame != null) {
             if (remoteFrame.addedBlockPalette() != null) {
-                for (String desc : remoteFrame.addedBlockPalette()) {
-                    paletteDescriptors.add(desc);
-                    paletteCache.add(knownBlockStates.get(desc));
+                // A direct step on this thread may have fetched some of these already.
+                String[] added = remoteFrame.addedBlockPalette();
+                for (int i = 0; i < added.length; i++) {
+                    if (remoteFrame.blockPaletteBase() + i == paletteDescriptors.size()) {
+                        paletteDescriptors.add(added[i]);
+                        paletteCache.add(knownBlockStates.get(added[i]));
+                    }
                 }
             }
             if (remoteFrame.addedItemPalette() != null) {
-                for (String itemSpec : remoteFrame.addedItemPalette()) {
-                    itemPaletteCache.add(decodeItemTemplate(itemSpec));
+                String[] added = remoteFrame.addedItemPalette();
+                for (int i = 0; i < added.length; i++) {
+                    if (remoteFrame.itemPaletteBase() + i == itemPaletteCache.size()) {
+                        itemPaletteCache.add(decodeItemTemplate(added[i]));
+                    }
                 }
             }
         }
@@ -4865,7 +4984,7 @@ public final class RegionEngine {
             return;
         }
 
-        if (remoteFrame == null && (blockPalLen > paletteCache.size() || itemPalLen > itemPaletteCache.size())) {
+        if (blockPalLen > paletteCache.size() || itemPalLen > itemPaletteCache.size()) {
             withNativeLock(() -> {
                 if (handle != 0) {
                     syncPalettes(level, blockPalLen, itemPalLen);
@@ -4918,6 +5037,11 @@ public final class RegionEngine {
                     }
                 }
             }
+        }
+
+        // Older blocks still waiting for flush budget must land before newer ones.
+        if (overflowCursor < overflowCount) {
+            flushOverflowBlockDeltas(level, Long.MAX_VALUE);
         }
 
         long budgetDeadline = (!ignoreBudget && flushBudgetMs > 0 && blockDeltaCount > 256)

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.25.0; leave blank to use v<minecraft/gradle.properties version>)"
+        description: "Release tag to publish (e.g. v0.25.0; leave blank to use v<minecraft/gradle.properties version>). An existing tag is rebuilt from its own commit."
         required: false
         type: string
       prerelease:
@@ -36,6 +36,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      ref: ${{ steps.meta.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve release tag & version
@@ -60,10 +61,18 @@ jobs:
           else
             PRERELEASE="false"
           fi
-          echo "Resolved release: tag=${TAG} version=${VERSION} prerelease=${PRERELEASE}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
+            REF="refs/tags/${TAG}"
+          else
+            REF="$GITHUB_SHA"
+          fi
+          echo "Resolved release: tag=${TAG} version=${VERSION} prerelease=${PRERELEASE} ref=${REF}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "ref=${REF}"
+          } >> "$GITHUB_OUTPUT"
 
   build-natives:
     needs: resolve-version
@@ -77,6 +86,10 @@ jobs:
             triple: linux-x86_64
             lib: libmc_tick_jni.so
             macos_target: ""
+          - os: ubuntu-22.04-arm
+            triple: linux-arm64
+            lib: libmc_tick_jni.so
+            macos_target: ""
           - os: macos-latest
             triple: macos-arm64
             lib: libmc_tick_jni.dylib
@@ -88,6 +101,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-version.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -122,6 +137,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-version.outputs.ref }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -165,10 +182,11 @@ jobs:
             fi
           done
 
-          # Verify all 3 multi-OS native libraries are bundled inside both server JARs
+          # Verify every native library is bundled inside both server JARs
           for jar_file in "$FABRIC_JAR" "$SPIGOT_JAR"; do
             for native_entry in \
               "natives/linux-x86_64/libmc_tick_jni.so" \
+              "natives/linux-arm64/libmc_tick_jni.so" \
               "natives/macos-arm64/libmc_tick_jni.dylib" \
               "natives/windows-x86_64/mc_tick_jni.dll"; do
               if ! jar tf "$jar_file" | grep -qx "$native_entry"; then
@@ -220,7 +238,7 @@ jobs:
             release-assets/nucleation-client-${{ needs.resolve-version.outputs.version }}.jar
             release-assets/SHA256SUMS.txt
           body: |
-            ### Self-Contained Minecraft Downloads (bundled Linux x86_64, macOS arm64, Windows x86_64 natives)
+            ### Self-Contained Minecraft Downloads (bundled Linux x86_64 and arm64, macOS arm64, Windows x86_64 natives)
 
             - **Fabric Server**: `nucleation-tick-${{ needs.resolve-version.outputs.version }}.jar` (drop into `mods/`)
             - **Spigot / Paper / Purpur**: `nucleation-tick-spigot-${{ needs.resolve-version.outputs.version }}.jar` (drop into `plugins/`)

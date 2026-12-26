@@ -30,7 +30,7 @@ dies *after* wiping `bindings/php` (it did exactly this on 2026-07-17).
 ## 2. The nanobind ==2.12.0 pin — RESOLVED (2026-07-18)
 
 **Was:** the Python wheel pinned `nanobind ==2.12.0`
-(bindings/python/pyproject.toml and examples/bridge_smoke/python/run.sh)
+(bindings/python/pyproject.toml and crates/nucleation/examples/bridge_smoke/python/run.sh)
 because diplomat's generated dealloc shim reached into nanobind's private
 `nb_inst` struct, whose layout changed in nanobind 2.13 (the
 destruct/cpp_delete bools were repacked into a `nb_inst_state` bitfield).

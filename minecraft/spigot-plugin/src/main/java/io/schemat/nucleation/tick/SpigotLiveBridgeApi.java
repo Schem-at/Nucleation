@@ -13,7 +13,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
-import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -64,7 +63,7 @@ final class SpigotLiveBridgeApi {
                     exchange.sendResponseHeaders(204, -1);
                     return;
                 }
-                if (!isAuthorized(exchange, token, allowRemote)) {
+                if (!ApiAccess.isAuthorized(exchange, token, allowRemote)) {
                     sendJson(exchange, 403, errorObj("forbidden: configure api.token (Bearer) or connect from localhost"));
                     return;
                 }
@@ -878,6 +877,7 @@ final class SpigotLiveBridgeApi {
             }
             case "warp" -> {
                 long ticks = req.has("ticks") ? Math.max(1L, req.get("ticks").getAsLong()) : 1000L;
+                ticks = Math.min(ticks, plugin.getPluginConfig().maxWarpTicks);
                 boolean stopQ = !req.has("stopOnQuiescent") || req.get("stopOnQuiescent").getAsBoolean();
                 r.startAsyncWarp(ticks, stopQ, null);
                 out.addProperty("requestedTicks", ticks);
@@ -949,22 +949,6 @@ final class SpigotLiveBridgeApi {
             }
         });
         return fut.get(15, TimeUnit.SECONDS);
-    }
-
-    private static boolean isAuthorized(HttpExchange exchange, String token, boolean allowRemote) {
-        if (!token.isEmpty()) {
-            String auth = exchange.getRequestHeaders().getFirst("Authorization");
-            if (auth != null && auth.equals("Bearer " + token)) {
-                return true;
-            }
-            String xTok = exchange.getRequestHeaders().getFirst("X-Nucleation-Token");
-            return token.equals(xTok);
-        }
-        if (allowRemote) {
-            return true;
-        }
-        InetAddress addr = exchange.getRemoteAddress() != null ? exchange.getRemoteAddress().getAddress() : null;
-        return addr != null && addr.isLoopbackAddress();
     }
 
     private static void addCorsHeaders(HttpExchange exchange) {

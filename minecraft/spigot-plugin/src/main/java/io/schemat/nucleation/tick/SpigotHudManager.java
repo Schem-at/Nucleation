@@ -332,10 +332,17 @@ public final class SpigotHudManager {
     }
 
     private static BaseComponent createBlockSwatchComponent(String spriteId) {
-        ObjectComponent swatch = new ObjectComponent(new SpriteObject("minecraft:blocks", spriteId));
-        swatch.setColor(ChatColor.WHITE);
-        swatch.setShadowColor(NO_SHADOW);
-        return swatch;
+        return SpigotCompat.SPRITE_COMPONENTS ? BlockSwatch.create(spriteId) : new TextComponent("▪");
+    }
+
+    /** Kept apart because servers before 1.21.9 cannot load a class that uses ObjectComponent. */
+    private static final class BlockSwatch {
+        static BaseComponent create(String spriteId) {
+            ObjectComponent swatch = new ObjectComponent(new SpriteObject("minecraft:blocks", spriteId));
+            swatch.setColor(ChatColor.WHITE);
+            swatch.setShadowColor(NO_SHADOW);
+            return swatch;
+        }
     }
 
     private static String extractPinCounts(String summary) {
@@ -387,7 +394,7 @@ public final class SpigotHudManager {
         c.setFont(HUD_FONT);
         c.setColor(chatColor(rgb));
         c.setBold(false);
-        c.setShadowColor(NO_SHADOW);
+        SpigotCompat.setShadow(c, NO_SHADOW);
         return c;
     }
 
@@ -396,7 +403,7 @@ public final class SpigotHudManager {
         c.setFont(DEFAULT_FONT);
         c.setColor(chatColor(rgb));
         c.setBold(bold);
-        c.setShadowColor(TEXT_SHADOW);
+        SpigotCompat.setShadow(c, TEXT_SHADOW);
         return c;
     }
 

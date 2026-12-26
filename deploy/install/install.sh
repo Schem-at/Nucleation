@@ -2,8 +2,8 @@
 # Nucleation MCP + Studio + CLI installer for macOS and Linux.
 #
 # Usage (from a local checkout or via curl):
-#   ./scripts/install.sh [OPTIONS]
-#   curl -fsSL https://raw.githubusercontent.com/Schem-at/Nucleation/master/scripts/install.sh | bash -s -- [OPTIONS]
+#   ./deploy/install/install.sh [OPTIONS]
+#   curl -fsSL https://raw.githubusercontent.com/Schem-at/Nucleation/master/deploy/install/install.sh | bash -s -- [OPTIONS]
 #
 # Installs into a fixed Nucleation workfolder (default: ~/.nucleation):
 #   ~/.nucleation/
@@ -104,7 +104,7 @@ ARCH="$(uname -m)"
 case "$OS" in
   Darwin) OS_TAG="macos" ;;
   Linux)  OS_TAG="linux" ;;
-  *)      die "Unsupported OS for install.sh: $OS (use scripts/install.ps1 on Windows)" ;;
+  *)      die "Unsupported OS for install.sh: $OS (use deploy/install/install.ps1 on Windows)" ;;
 esac
 case "$ARCH" in
   arm64|aarch64) ARCH_TAG="aarch64" ;;
@@ -262,11 +262,11 @@ ok "Saved defaults to $WORK_DIR/config.json"
 
 # Ensure install.sh and uninstall.sh exist in $WORK_DIR even for remote installs
 if [ ! -f "$WORK_DIR/install.sh" ] && command -v curl >/dev/null 2>&1; then
-  curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/master/scripts/install.sh" \
+  curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/master/deploy/install/install.sh" \
     -o "$WORK_DIR/install.sh" 2>/dev/null && chmod +x "$WORK_DIR/install.sh" || true
 fi
 if [ ! -f "$WORK_DIR/uninstall.sh" ] && command -v curl >/dev/null 2>&1; then
-  curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/master/scripts/uninstall.sh" \
+  curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/master/deploy/install/uninstall.sh" \
     -o "$WORK_DIR/uninstall.sh" 2>/dev/null && chmod +x "$WORK_DIR/uninstall.sh" || true
 fi
 

@@ -8,7 +8,7 @@
 # with 774k files in debug/deps made a NO-OP `cargo check` take longer than 30s
 # purely scanning fingerprints.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 QUIET=0
 [[ "${1:-}" == "--quiet" ]] && QUIET=1

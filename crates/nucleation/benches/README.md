@@ -142,7 +142,7 @@ at boundaries 0 and 3,000. It requires the final uninterrupted quartz panel
 from tick 47 and collision clearance from 3,745 ticks after the second input.
 Each timed sample restores the appropriate checkpoint and measures the
 47 or 3,745 calls to advance the engine. This excludes the long idle gap
-and all collision and panel queries. See the [headless verifier](../tools/gametest/README.md)
+and all collision and panel queries. See the [headless verifier](../../../minecraft/gametest/README.md)
 for the independent comparison to both Java cycles.
 
 Set `DOOR_LONG_SAMPLES=3` to add complete 312b, 432, 493 and 608 openings

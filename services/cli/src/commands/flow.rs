@@ -336,13 +336,11 @@ fn find_flow_runtime(explicit: Option<&str>) -> Result<PathBuf, String> {
         }
     }
 
-    Err(format!(
-        "could not locate @flow/runtime CLI bundle (`flow-cli.mjs`).\n\
+    Err("could not locate @flow/runtime CLI bundle (`flow-cli.mjs`).\n\
          Build it with `bun run --filter @flow/runtime build` and either:\n\
          \x20 - pass `--runtime /path/to/flow-cli.mjs`,\n\
          \x20 - set `NUCLEATION_FLOW_RUNTIME=/path/to/flow-cli.mjs`, or\n\
-         \x20 - copy `packages/runtime/dist/*` into `~/.nucleation/`."
-    ))
+         \x20 - copy `packages/runtime/dist/*` into `~/.nucleation/`.".to_string())
 }
 
 fn find_js_engine() -> Result<&'static str, String> {
@@ -465,7 +463,7 @@ pub(crate) fn flow_main(args: impl Iterator<Item = String>) {
             }
             Err(e) => {
                 eprintln!("nucleation flow inspect: {e}");
-                std::process::exit(1);
+                std::process::exit(2);
             }
         }
     }

@@ -980,31 +980,48 @@ impl Region {
     /// Exporters use this (not `tight_bounds`) to ensure entity and block
     /// entity positions are covered by the region size written to disk —
     /// Litematica filters out entities outside the region bounding box.
+    ///
+    /// An entity so far away that no reader would accept a file spanning it
+    /// does not stretch the box: one stray position in a tiny file must not
+    /// make every export allocate and walk millions of empty cells.
     pub fn get_content_bounds(&self) -> Option<BoundingBox> {
-        let mut result = self.tight_bounds.clone();
-
-        let mut expand = |p: (i32, i32, i32)| {
-            result = Some(match result.take() {
-                Some(bb) => BoundingBox::new(
-                    (bb.min.0.min(p.0), bb.min.1.min(p.1), bb.min.2.min(p.2)),
-                    (bb.max.0.max(p.0), bb.max.1.max(p.1), bb.max.2.max(p.2)),
-                ),
-                None => BoundingBox::new(p, p),
+        let points = || {
+            let floor = |v: f64| v.floor() as i32;
+            let entities = self.entities.iter().map(move |entity| {
+                let (x, y, z) = entity.position;
+                (floor(x), floor(y), floor(z))
             });
+            self.block_entities.keys().copied().chain(entities)
+        };
+        let cover = |bounds: BoundingBox, p: (i32, i32, i32)| {
+            BoundingBox::new(
+                (bounds.min.0.min(p.0), bounds.min.1.min(p.1), bounds.min.2.min(p.2)),
+                (bounds.max.0.max(p.0), bounds.max.1.max(p.1), bounds.max.2.max(p.2)),
+            )
+        };
+        let readable = |bounds: &BoundingBox| {
+            let span = |min: i32, max: i32| i64::from(max) - i64::from(min) + 1;
+            crate::formats::limits::DecodeLimits::default()
+                .check_dimensions((
+                    span(bounds.min.0, bounds.max.0),
+                    span(bounds.min.1, bounds.max.1),
+                    span(bounds.min.2, bounds.max.2),
+                ))
+                .is_ok()
         };
 
-        for &pos in self.block_entities.keys() {
-            expand(pos);
+        let blocks = match &self.tight_bounds {
+            Some(bounds) => bounds.clone(),
+            None => points().next().map(|p| BoundingBox::new(p, p))?,
+        };
+        let all = points().fold(blocks.clone(), cover);
+        if readable(&all) || !readable(&blocks) {
+            return Some(all);
         }
-        for entity in &self.entities {
-            expand((
-                entity.position.0.floor() as i32,
-                entity.position.1.floor() as i32,
-                entity.position.2.floor() as i32,
-            ));
-        }
-
-        result
+        let near = points()
+            .filter(|&p| readable(&cover(blocks.clone(), p)))
+            .fold(blocks.clone(), cover);
+        Some(if readable(&near) { near } else { blocks })
     }
 
     pub fn remove_entity(&mut self, index: usize) -> Option<Entity> {

@@ -6,7 +6,7 @@ The four real input levers are `(6,1,z)` for `z=4,6,8,10`, in LSB-first order. T
 
 Each source row has east-facing repeaters at `(1,y,4)` and `(1,y,8)`, west-facing wall torches at `(1,y,6)` and `(1,y,10)`, and a north-facing output-inversion wall torch at `(0,y,1)`. Thus each row computes `!(bit0 | !bit1 | bit2 | !bit3)`. All four rows are identically programmed: output is `0b1111` for input `0b1010`, otherwise zero. Claiming a one-hot or full 4-to-16 decoder for this original would be incorrect.
 
-These positions and the equation follow the static inspection in `tools/prepare_tick_logic_archive.py` and the existing `check_logic_candidates.rs` port checks. The source hash and fresh NBT inspection fix the evidence independently of simulator outputs. The generated oracle is ordinary integer/Boolean logic with no simulation calls.
+These positions and the equation follow the static inspection in `tools/tick/prepare_tick_logic_archive.py` and the existing `check_logic_candidates.rs` port checks. The source hash and fresh NBT inspection fix the evidence independently of simulator outputs. The generated oracle is ordinary integer/Boolean logic with no simulation calls.
 
 The 608-vector suite exhausts all 16 input values and all 256 ordered source/destination transitions, including unchanged values. Ascending, descending, Gray-code and reverse-Gray traversals additionally exercise different input sequences, followed by repeated transitions into/out of the programmed word. Actual within-boundary bit writes always follow the profile's declared LSB-first positions; this suite does not claim to test alternative intra-tick write order or transient glitch freedom.
 

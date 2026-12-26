@@ -78,6 +78,14 @@ public final class NucleationBlockGridTest {
         assertThrows(() -> NucleationBlockGrid.fromBlocks(
                 0, 0, 0, 1, 1, 1, new String[]{"minecraft:stone"}, new int[]{0, 0, 0, 5}, "{}"
         ), "bad palette index");
+        for (byte count : new byte[] {0x7F, (byte) 0xFF}) {
+            byte[] hugePalette = NucleationBlockGrid.fromBlocks(
+                    0, 0, 0, 0, 0, 0, new String[0], new int[0], "{}"
+            ).encode();
+            Arrays.fill(hugePalette, 28, 31, (byte) 0xFF);
+            hugePalette[31] = count;
+            assertThrows(() -> NucleationBlockGrid.decode(hugePalette), "palette longer than the payload");
+        }
         passed++;
     }
 

@@ -3,7 +3,7 @@
 //!
 //! 1. Fetches Mojang's version manifest and resolves the target version
 //!    (first CLI arg; defaults to the manifest's latest release — keep it in
-//!    sync with the Java block-data pin in `data/blockpedia/`, i.e. run
+//!    sync with the Java block-data pin in `crates/nucleation/data/blockpedia/`, i.e. run
 //!    `refresh-block-data` first).
 //! 2. Downloads the client jar and extracts
 //!    `assets/minecraft/textures/block/*.png` into `target/mc-data/textures/`.
@@ -13,7 +13,7 @@
 //! 4. Computes an alpha-weighted average color per block and applies the
 //!    default plains-biome tints for grayscale-tinted blocks (grass, leaves,
 //!    water, vines, stems, ...; see `texture_mapping` for the constants).
-//! 5. Regenerates `data/blockpedia/color_cache.json.gz`, which `build.rs`
+//! 5. Regenerates `crates/nucleation/data/blockpedia/color_cache.json.gz`, which `build.rs`
 //!    bakes into the generated block table on the next build.
 //!
 //! Run from the repo root:
@@ -178,7 +178,10 @@ fn main() -> Result<()> {
     }
 
     // 5. Write the cache (gzipped, as build.rs consumes it)
-    let cache_path = Path::new("data/blockpedia/color_cache.json.gz");
+    let cache_path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/data/blockpedia/color_cache.json.gz"
+    ));
     write_gz(cache_path, &serde_json::to_string_pretty(&cache)?)?;
 
     println!();

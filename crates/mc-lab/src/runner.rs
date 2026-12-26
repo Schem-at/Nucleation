@@ -113,9 +113,9 @@ impl LabRunner {
         }
     }
 
-    /// Override worker thread count (minimum `1`).
+    /// Override worker thread count (between `1` and [`crate::MAX_THREADS`]).
     pub fn with_threads(mut self, threads: usize) -> Self {
-        self.threads = threads.max(1);
+        self.threads = threads.clamp(1, crate::MAX_THREADS);
         self
     }
 

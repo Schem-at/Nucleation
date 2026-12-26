@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::commands::test::{discover, display_path, load_structure};
+use crate::commands::test::{discover_or_exit, display_path, load_structure};
 use crate::usage_and_exit;
 
 pub(crate) fn port_main(args: impl Iterator<Item = String>) {
@@ -43,7 +43,7 @@ pub(crate) fn port_main(args: impl Iterator<Item = String>) {
     }
 
     let (mut ported, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for (root, file) in discover(&paths, "") {
+    for (root, file) in discover_or_exit(&paths, "") {
         if !file.extension().is_some_and(|e| e == "snbt") {
             continue;
         }
@@ -106,7 +106,9 @@ fn port_one(
     // sidecar descriptors already and needs no porting.
     let mut schematic =
         nucleation::formats::structure_snbt::from_structure_snbt(text.as_bytes())
-            .map_err(|_| "skipped: engine-flavor snbt, keep its sidecar descriptor".to_string())?;
+            .map_err(|e| {
+                format!("skipped: not a `data:`-flavor structure, keep its sidecar descriptor ({e})")
+            })?;
 
     // A hand-written descriptor wins; the synthesizer is the fallback.
     let sidecar = file.with_extension("").with_extension("test.json");
@@ -187,6 +189,7 @@ fn port_one(
         (spec, "synthesized from test blocks")
     };
 
+    mc_test::parse_suite(&spec, &what).map_err(|e| format!("{source}: {e}"))?;
     schematic.metadata.embedded_test = Some(spec.trim().to_string());
     let bytes = nucleation::formats::litematic::to_litematic(&schematic)
         .map_err(|e| format!("writing litematic: {e:?}"))?;

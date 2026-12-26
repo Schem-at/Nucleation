@@ -17,8 +17,8 @@ The server runs headlessly and starts no client.
 
 ```sh
 work=$(mktemp -d)
-javac -d "$work/classes" tools/gametest/src/TraceCapture12111.java \
-  tools/gametest/src/PassengerProbe.java
+javac -d "$work/classes" minecraft/gametest/src/TraceCapture12111.java \
+  minecraft/gametest/src/PassengerProbe.java
 (
   cd "$work" || exit 1
   printf 'soundCategory_master:0.0\n' > options.txt

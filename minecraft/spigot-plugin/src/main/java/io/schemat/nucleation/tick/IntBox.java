@@ -15,7 +15,18 @@ public record IntBox(int minX, int minY, int minZ, int maxX, int maxY, int maxZ)
     public int spanX() { return maxX - minX + 1; }
     public int spanY() { return maxY - minY + 1; }
     public int spanZ() { return maxZ - minZ + 1; }
-    public long volume() { return (long) spanX() * spanY() * spanZ(); }
+
+    /** Number of blocks, or {@link Long#MAX_VALUE} for boxes too large to count. */
+    public long volume() {
+        long x = (long) maxX - minX + 1;
+        long y = (long) maxY - minY + 1;
+        long z = (long) maxZ - minZ + 1;
+        try {
+            return Math.multiplyExact(Math.multiplyExact(x, y), z);
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
+    }
 
     public boolean contains(int x, int y, int z) {
         return x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ;

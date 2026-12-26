@@ -25,5 +25,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "insign_text"
+path = "fuzz_targets/insign_text.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

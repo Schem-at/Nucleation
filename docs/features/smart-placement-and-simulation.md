@@ -28,19 +28,19 @@ simulation setup, so their connection states are stored in the schematic.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/smart-simulation/smart_simulation.py:author"
+    --8<-- "crates/nucleation/examples/readme/smart-simulation/smart_simulation.py:author"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/smart-simulation/smart_simulation.mjs:author"
+    --8<-- "crates/nucleation/examples/readme/smart-simulation/smart_simulation.mjs:author"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/smart-simulation/rust/src/main.rs:author"
+    --8<-- "crates/nucleation/examples/readme/smart-simulation/rust/src/main.rs:author"
     ```
 
 Python and JavaScript expose `set_blocks_simulated` as a batch convenience.
@@ -163,7 +163,7 @@ The Python example flips the fixture's lever, advances two redstone ticks, and
 reads both the lamp and the final dust strength:
 
 ```python
---8<-- "examples/readme/smart-simulation/smart_simulation.py:mchprs"
+--8<-- "crates/nucleation/examples/readme/smart-simulation/smart_simulation.py:mchprs"
 ```
 
 <div class="grid cards" markdown>
@@ -198,19 +198,19 @@ outside compiled redstone logic.
 === "Python"
 
     ```python
-    --8<-- "examples/readme/smart-simulation/smart_simulation.py:tick"
+    --8<-- "crates/nucleation/examples/readme/smart-simulation/smart_simulation.py:tick"
     ```
 
 === "JavaScript"
 
     ```javascript
-    --8<-- "examples/readme/smart-simulation/smart_simulation.mjs:tick"
+    --8<-- "crates/nucleation/examples/readme/smart-simulation/smart_simulation.mjs:tick"
     ```
 
 === "Rust"
 
     ```rust
-    --8<-- "examples/readme/smart-simulation/rust/src/main.rs:tick"
+    --8<-- "crates/nucleation/examples/readme/smart-simulation/rust/src/main.rs:tick"
     ```
 
 Python and JavaScript load a `Schematic` through the generated
@@ -240,5 +240,5 @@ with an exact diff, checks the derived wire and barrel NBT, runs both simulation
 paths, and regenerates the PNGs and 56-frame GIF.
 
 ```bash
-./tools/verify-smart-simulation-docs.sh
+./tools/docs/verify-smart-simulation-docs.sh
 ```

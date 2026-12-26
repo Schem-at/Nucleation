@@ -18,7 +18,7 @@ use nucleation_hdl::{
 use serde_json::{json, Value};
 
 use crate::code_exec;
-use crate::domains::{parse_dir, parse_p3, parse_p3_list};
+use crate::domains::{check_span, int_arg, parse_dir, parse_p3, parse_p3_list};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{
     now_unix_ms, GeneratorDef, HdlBoardState, InstanceMeta, WorkspaceDependency, WorkspaceKind,
@@ -90,9 +90,9 @@ pub(crate) fn drc_report_for_http(
     })
 }
 
-fn ensure_hdl<'a>(
-    ws: &'a mut crate::session::Workspace,
-) -> Result<&'a mut HdlBoardState, String> {
+fn ensure_hdl(
+    ws: &mut crate::session::Workspace,
+) -> Result<&mut HdlBoardState, String> {
     if ws.kind != WorkspaceKind::Hdl {
         return Err(format!(
             "workspace {:?} has kind {:?}; create an 'hdl' workspace for hdl.* ops",
@@ -177,7 +177,7 @@ fn place_tile_and_record(
 }
 
 fn parse_rotate_y(args: &Value) -> Result<i32, String> {
-    let deg = args.get("rotate_y").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let deg = int_arg(args, "rotate_y")?.unwrap_or(0);
     if deg % 90 != 0 {
         return Err(format!(
             "invalid `rotate_y` {deg}; expected 0, 90, 180, or 270"
@@ -812,6 +812,7 @@ pub fn register(reg: &mut OpRegistry) {
             if pts.len() < 2 {
                 return Err("points must have at least 2 coordinates".into());
             }
+            check_span(pts.iter().copied())?;
             let first = args.get("first").and_then(Value::as_bool).unwrap_or(true);
             let last = args.get("last").and_then(Value::as_bool).unwrap_or(true);
             let span = args
@@ -891,6 +892,7 @@ pub fn register(reg: &mut OpRegistry) {
             let label = args.get("label").and_then(Value::as_str).ok_or("missing `label`")?;
             let pts = parse_p3_list(args.get("points").ok_or("missing `points`")?, "points")?;
             let target = parse_p3(args.get("target").ok_or("missing `target`")?, "target")?;
+            check_span(pts.iter().copied().chain([target]))?;
             sessions.with_ws_mut(ws_id, |ws| {
                 let hdl = ensure_hdl(ws)?;
                 let nt = hdl
@@ -947,10 +949,11 @@ pub fn register(reg: &mut OpRegistry) {
             ts_sig: "(args: { label: string; x: number; z: number; y_lo: number; y_hi: number; entry_from: Dir; exit_to: Dir }): { entry: P3; exit: P3; repeaters: number; delay_gt: number }",
             handler: Arc::new(move |sessions, ws_id, args| {
                 let label = args.get("label").and_then(Value::as_str).ok_or("missing `label`")?;
-                let x = args.get("x").and_then(Value::as_i64).ok_or("missing `x`")? as i32;
-                let z = args.get("z").and_then(Value::as_i64).ok_or("missing `z`")? as i32;
-                let y_lo = args.get("y_lo").and_then(Value::as_i64).ok_or("missing `y_lo`")? as i32;
-                let y_hi = args.get("y_hi").and_then(Value::as_i64).ok_or("missing `y_hi`")? as i32;
+                let x = int_arg(args, "x")?.ok_or("missing `x`")?;
+                let z = int_arg(args, "z")?.ok_or("missing `z`")?;
+                let y_lo = int_arg(args, "y_lo")?.ok_or("missing `y_lo`")?;
+                let y_hi = int_arg(args, "y_hi")?.ok_or("missing `y_hi`")?;
+                check_span([(x, y_lo, z), (x, y_hi, z)])?;
                 let ef = parse_dir(args.get("entry_from").and_then(Value::as_str).ok_or("missing `entry_from`")?)?;
                 let et = parse_dir(args.get("exit_to").and_then(Value::as_str).ok_or("missing `exit_to`")?)?;
                 sessions.with_ws_mut(ws_id, |ws| {
@@ -993,9 +996,10 @@ pub fn register(reg: &mut OpRegistry) {
         ts_sig: "(args: { start: P3; dx: number; dz: number; extra_gt: number }): { added_gt: number }",
         handler: Arc::new(|sessions, ws_id, args| {
             let start = parse_p3(args.get("start").ok_or("missing `start`")?, "start")?;
-            let dx = args.get("dx").and_then(Value::as_i64).ok_or("missing `dx`")? as i32;
-            let dz = args.get("dz").and_then(Value::as_i64).ok_or("missing `dz`")? as i32;
-            let extra = args.get("extra_gt").and_then(Value::as_u64).ok_or("missing `extra_gt`")? as u32;
+            let dx = int_arg(args, "dx")?.ok_or("missing `dx`")?;
+            let dz = int_arg(args, "dz")?.ok_or("missing `dz`")?;
+            let extra = u32::try_from(int_arg(args, "extra_gt")?.ok_or("missing `extra_gt`")?)
+                .map_err(|_| "`extra_gt` cannot be negative")?;
             sessions.with_ws_mut(ws_id, |ws| {
                 let hdl = ensure_hdl(ws)?;
                 let added = hdl

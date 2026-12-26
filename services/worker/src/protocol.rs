@@ -104,6 +104,10 @@ pub const OP_EXPORT_EVOLVE_SNAPSHOT: u8 = 0xA3;
 pub const OP_FREE_EVOLVE_SNAPSHOT: u8 = 0xA4;
 pub const OP_RUN_EVOLVE_SNAPSHOT: u8 = 0xA5;
 
+/// Largest frame accepted before a client has authenticated. Only the token and
+/// a ping are legal then, and neither needs more.
+pub const MAX_UNAUTHED_FRAME_BYTES: usize = 64 * 1024;
+
 /// Max allowed RPC frame size (128 MiB safety guard).
 pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
@@ -117,8 +121,12 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.buf.len() {
+        if n > self.remaining() {
             return Err(format!(
                 "truncated frame: need {} bytes at offset {}, len {}",
                 n,
@@ -178,7 +186,7 @@ impl<'a> Reader<'a> {
         let n = self.read_u32()? as usize;
         let b = self.take(n.checked_mul(4).ok_or("i32 vec overflow")?)?;
         let mut out = Vec::with_capacity(n);
-        for c in b.chunks_exact(4) {
+        for c in b.as_chunks::<4>().0 {
             out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         }
         Ok(out)
@@ -186,6 +194,11 @@ impl<'a> Reader<'a> {
 
     pub fn read_string_vec(&mut self) -> Result<Vec<String>, String> {
         let n = self.read_u32()? as usize;
+        // Each string costs at least its 4-byte length, so a larger count is a
+        // lie; reserving it would abort the worker on a failed allocation.
+        if n > self.remaining() / 4 {
+            return Err(format!("string count {n} exceeds the frame"));
+        }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             out.push(self.read_string()?);
@@ -295,7 +308,11 @@ impl Writer {
     }
 }
 
-pub fn read_frame<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<Option<(u8, u64)>> {
+pub fn read_frame<R: Read>(
+    r: &mut R,
+    scratch: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<(u8, u64)>> {
     let mut len_buf = [0u8; 4];
     match r.read_exact(&mut len_buf) {
         Ok(()) => {}
@@ -303,7 +320,7 @@ pub fn read_frame<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<Optio
         Err(e) => return Err(e),
     }
     let payload_len = u32::from_le_bytes(len_buf) as usize;
-    if payload_len < 9 || payload_len > MAX_FRAME_BYTES {
+    if !(9..=max_bytes).contains(&payload_len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid frame length {payload_len}"),
@@ -316,9 +333,10 @@ pub fn read_frame<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<Optio
         hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8],
     ]);
     let body_len = payload_len - 9;
-    scratch.resize(body_len, 0);
-    if body_len > 0 {
-        r.read_exact(scratch)?;
+    // Grow as bytes arrive rather than trusting the claimed length up front.
+    scratch.clear();
+    if r.take(body_len as u64).read_to_end(scratch)? != body_len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(Some((opcode, handle)))
 }
@@ -331,4 +349,31 @@ pub fn write_response<W: Write>(w: &mut W, status: u8, payload: &[u8]) -> io::Re
         w.write_all(payload)?;
     }
     w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_counts_are_errors_not_allocations() {
+        let count = u32::MAX.to_le_bytes();
+        assert!(Reader::new(&count).read_string_vec().is_err());
+        assert!(Reader::new(&count).read_i32_vec().is_err());
+        assert!(Reader::new(&count).read_string().is_err());
+    }
+
+    #[test]
+    fn read_frame_rejects_oversized_and_truncated_frames() {
+        let mut scratch = Vec::new();
+        let mut frame = (MAX_UNAUTHED_FRAME_BYTES as u32 + 1).to_le_bytes().to_vec();
+        frame.extend([0; 32]);
+        let res = read_frame(&mut frame.as_slice(), &mut scratch, MAX_UNAUTHED_FRAME_BYTES);
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let mut frame = 100u32.to_le_bytes().to_vec();
+        frame.extend([0; 32]);
+        let res = read_frame(&mut frame.as_slice(), &mut scratch, MAX_FRAME_BYTES);
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
 }

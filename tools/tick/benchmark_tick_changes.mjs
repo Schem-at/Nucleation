@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Compare the cost of simulating the 6×6 fixture and consuming its block log.
-// Usage: node tools/benchmark_tick_changes.mjs [path/to/nucleation.wasm]
+// Usage: node tools/tick/benchmark_tick_changes.mjs [path/to/nucleation.wasm]
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -9,7 +9,7 @@ import config from '../bindings/diplomat.config.mjs';
 
 if (process.argv[2]) config.wasm_path = resolve(process.argv[2]);
 const { TickSimulation, TickSettleMode } = await import('../bindings/js/index.mjs');
-const door = new URL('../crates/mc-tick/tests/corpus/structures/door_6x6_inworld.snbt', import.meta.url);
+const door = new URL('../../crates/mc-tick/tests/corpus/structures/door_6x6_inworld.snbt', import.meta.url);
 const sim = TickSimulation.fromSnbt(readFileSync(door, 'utf8'), TickSettleMode.InWorld, 15, -64, 0, '');
 const checkpoint = sim.checkpoint();
 const ticks = 40;

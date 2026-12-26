@@ -147,7 +147,7 @@ pub(crate) fn sdf_main(args: impl Iterator<Item = String>) {
                 let (lo_y, hi_y) = sample_bounds
                     .map(|b| (b.min[1] as f32, b.max[1] as f32))
                     .unwrap_or((-16.0, 16.0));
-                let blocks: Vec<BlockState> = ids.iter().map(|s| BlockState::new(s)).collect();
+                let blocks: Vec<BlockState> = ids.iter().map(BlockState::new).collect();
                 Material::channel_ramp(Channel::WorldY, lo_y, hi_y, blocks, true)
                     .map_err(|e| format!("building palette ramp: {e}"))?
             }

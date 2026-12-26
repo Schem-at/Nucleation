@@ -6,7 +6,7 @@
 /site-pagina/
 /site-pagina.pgz
 /.pagina-toolchain/
-/tests/output/*
+/crates/nucleation/tests/output/*
 /pkg/
 .history/
 .DS_Store
@@ -28,24 +28,26 @@ __pycache__/
 /python/nucleation/__pycache__/
 
 # Generated test .nucm files (large binaries, regenerate with gen_test_nucm example)
-examples/nucm-viewer/test-files/
+/crates/nucleation/examples/nucm-viewer/test-files/
 
 # Upstream Minecraft GameTest fixtures collected for local research
-/tests/fixtures/lithium-gametests/
+/crates/nucleation/tests/fixtures/lithium-gametests/
 
 # Haskell example build output
-examples/haskell/dist-newstyle/
+/crates/nucleation/examples/haskell/dist-newstyle/
 
 # Experimental benchmarks (not part of main build)
 experiments/
 
 # Meshing-bench WIP: large .schem region fixtures + generated output artifacts
-benches/fixtures/
-benches/meshing-bench/
+/crates/nucleation/benches/fixtures/
+/crates/nucleation/benches/meshing-bench/
 
 # Generated test artifacts at repo root (regenerate via `cargo run --example …`)
 /*.schem
 /*.litematic
+/crates/nucleation/*.schem
+/crates/nucleation/*.litematic
 /*.glb
 /*.schematic
 /item_model_pack.zip
@@ -60,8 +62,8 @@ benches/meshing-bench/
 /nucleation-jvm/jvm/src/main/resources/native/
 
 # Java consumer example build output
-/examples/java/build/
-/examples/java/.gradle/
+/crates/nucleation/examples/java/build/
+/crates/nucleation/examples/java/.gradle/
 
 # Pytest temp directories + ad-hoc world-IO test outputs at repo root
 /pytest-of-*/
@@ -77,7 +79,7 @@ CLAUDE.md
 /docs/superpowers
 /node-compile-cache/
 dist/
-examples/bridge_smoke/python/.venv/
+/crates/nucleation/examples/bridge_smoke/python/.venv/
 bindings/kotlin/build/
 bindings/kotlin/.gradle/
 bindings/python/build/
@@ -89,10 +91,9 @@ bindings/kotlin/.kotlin/
 /wol-project/
 
 # Vanilla oracle scratch: server jar, extracted libraries, test worlds.
-/tools/gametest/work/
-/tools/gametest/work-1213/
-/tools/gametest/work-bisect/
-/tools/gametest/logs/
+/minecraft/gametest/work/
+/minecraft/gametest/work-*/
+/minecraft/gametest/logs/
 
 # Docs CSS build (source is docs/stylesheets/tailwind.src.css)
 /node_modules/
@@ -136,7 +137,6 @@ apps/preview.pid
 
 # Per-agent gametest scratch dirs (jars, .class files, staged worlds)
 worlds/
-/tools/gametest/work-*/
 
 # Stray nanobind object files: the Python binding build writes these into the
 # repo root when run outside its build dir (91 of them after one gen-bindings run).
@@ -144,9 +144,9 @@ worlds/
 *.o.tmp
 # Raw lithium gametest structures, fetched at a pinned commit by
 # tools/fetch-lithium-gametests.sh. The converted self-contained .litematic
-# tests in tests/corpus/lithium-litematic/ ARE tracked (with their NOTICE);
+# tests in crates/nucleation/tests/corpus/lithium-litematic/ ARE tracked (with their NOTICE);
 # this raw mirror regenerates on demand.
-tests/corpus/lithium/
+/crates/nucleation/tests/corpus/lithium/
 
 # Scratch run logs.
 /logs

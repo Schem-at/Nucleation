@@ -39,7 +39,7 @@ Learn these once and the whole surface reads predictably:
 
 The same API exists in JavaScript (camelCase, `BigInt` for 64-bit ints),
 PHP, C and Kotlin — one generated surface for all of them, from
-`src/bridge/`.
+`crates/nucleation/src/bridge/`.
 
 ## Quick start
 

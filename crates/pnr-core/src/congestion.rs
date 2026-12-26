@@ -7,7 +7,7 @@
 //! first" whack-a-mole); negotiation is the scalable replacement and the
 //! default entry point here.
 
-use crate::astar::{route, PathStep, RouteRequest};
+use crate::astar::{path_cells, route_with_footprint, PathStep, RouteRequest};
 use crate::fabric::{Fabric, RouteCtx};
 use crate::grid::Pos;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -49,7 +49,8 @@ impl Default for CongestionOpts {
 pub struct RouteAllError {
     /// Nets for which A* found no path in the final round.
     pub unrouted: Vec<usize>,
-    /// Cells still claimed by more than one net after the last round.
+    /// Cells still claimed by more than one net after the last round, plus
+    /// the caller-declared conflicts of that round.
     pub contested: Vec<Pos>,
 }
 
@@ -59,13 +60,16 @@ pub struct RouteAllError {
 // count as a conflict at the end of a round.
 #[derive(Default)]
 struct Usage {
+    positions: BTreeMap<usize, Vec<Pos>>,
+    /// Positions plus everything the moves between them occupy.
     footprints: BTreeMap<usize, Vec<Pos>>,
     present: HashMap<Pos, u32>,
 }
 
 impl Usage {
     fn rip(&mut self, net: usize) {
-        if let Some(cells) = self.footprints.remove(&net) {
+        self.footprints.remove(&net);
+        if let Some(cells) = self.positions.remove(&net) {
             for p in cells {
                 let count = self.present.get_mut(&p).expect("routed cell is counted");
                 *count -= 1;
@@ -76,28 +80,28 @@ impl Usage {
         }
     }
 
-    fn add(&mut self, net: usize, cells: Vec<Pos>) {
-        debug_assert!(!self.footprints.contains_key(&net));
-        for &p in &cells {
+    fn add(&mut self, net: usize, positions: Vec<Pos>, footprint: Vec<Pos>) {
+        debug_assert!(!self.positions.contains_key(&net));
+        for &p in &positions {
             *self.present.entry(p).or_default() += 1;
         }
-        self.footprints.insert(net, cells);
+        self.positions.insert(net, positions);
+        self.footprints.insert(net, footprint);
     }
+}
 
-    fn shared(&self) -> BTreeSet<Pos> {
-        // Resolve ownership only where multiple visits could be a short.
-        // Repeated visits by a single net are legal.
-        let mut first = HashMap::new();
-        let mut shared = BTreeSet::new();
-        for (&net, cells) in &self.footprints {
-            for &p in cells {
-                if self.present[&p] > 1 && *first.entry(p).or_insert(net) != net {
-                    shared.insert(p);
-                }
+/// Cells claimed by two or more nets. Repeated visits by one net are legal.
+fn shared(claims: &BTreeMap<usize, Vec<Pos>>) -> BTreeSet<Pos> {
+    let mut first = HashMap::new();
+    let mut shared = BTreeSet::new();
+    for (&net, cells) in claims {
+        for &p in cells {
+            if *first.entry(p).or_insert(net) != net {
+                shared.insert(p);
             }
         }
-        shared
     }
+    shared
 }
 
 /// Route all nets with negotiated congestion.
@@ -105,8 +109,10 @@ impl Usage {
 /// `extra_conflicts` lets the caller declare additional conflicts between
 /// tentative paths that plain cell-sharing cannot see — the redstone fabric
 /// uses it for electrical adjacency (two dust runs one cell apart short
-/// without ever sharing a cell). It receives every net's footprint and
-/// returns the cells to penalize.
+/// without ever sharing a cell). It receives every net's path positions and
+/// returns the cells to penalize. Once those are settled, full move
+/// footprints must not overlap either, so the inside of a via needs no
+/// declaration.
 pub fn route_all<F: Fabric>(
     fabric: &F,
     nets: &[NetReq],
@@ -116,6 +122,7 @@ pub fn route_all<F: Fabric>(
     let mut history: BTreeMap<Pos, u32> = BTreeMap::new();
     let mut paths: BTreeMap<usize, Vec<PathStep<F::Tag>>> = BTreeMap::new();
     let mut usage = Usage::default();
+    let mut contested = BTreeSet::new();
 
     for _round in 0..opts.max_rounds {
         let mut unrouted = Vec::new();
@@ -125,14 +132,17 @@ pub fn route_all<F: Fabric>(
             paths.remove(&nr.net);
 
             let extra = |p: Pos| -> u32 {
-                history.get(&p).copied().unwrap_or(0)
-                    + usage.present.get(&p).copied().unwrap_or(0) * opts.present_penalty
+                let present = usage.present.get(&p).copied().unwrap_or(0);
+                history
+                    .get(&p)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(present.saturating_mul(opts.present_penalty))
             };
             let ctx = RouteCtx { net: nr.net };
-            match route(fabric, &nr.req, &ctx, &extra) {
-                Some(path) => {
-                    let cells: Vec<Pos> = path.iter().map(|s| s.pos).collect();
-                    usage.add(nr.net, cells);
+            match route_with_footprint(fabric, &nr.req, &ctx, &extra) {
+                Some((path, cells)) => {
+                    usage.add(nr.net, path_cells(&path), cells);
                     paths.insert(nr.net, path);
                 }
                 None => unrouted.push(nr.net),
@@ -140,8 +150,13 @@ pub fn route_all<F: Fabric>(
         }
 
         // Conflicts: cells shared by 2+ nets, plus caller-declared ones.
-        let mut contested = usage.shared();
-        contested.extend(extra_conflicts(&usage.footprints));
+        contested = shared(&usage.positions);
+        contested.extend(extra_conflicts(&usage.positions));
+        if contested.is_empty() && unrouted.is_empty() {
+            // The heads are apart. A solution also needs the insides of the
+            // moves apart, which matters for a via through another net.
+            contested = shared(&usage.footprints);
+        }
 
         if contested.is_empty() && unrouted.is_empty() {
             return Ok(paths);
@@ -154,12 +169,12 @@ pub fn route_all<F: Fabric>(
             });
         }
         for p in &contested {
-            *history.entry(*p).or_insert(0) += opts.history_increment;
+            let h = history.entry(*p).or_insert(0);
+            *h = h.saturating_add(opts.history_increment);
         }
     }
 
     // Round budget exhausted: report the residual state.
-    let contested = usage.shared().into_iter().collect();
     let routed: BTreeSet<usize> = paths.keys().copied().collect();
     let unrouted: Vec<usize> = nets
         .iter()
@@ -168,7 +183,7 @@ pub fn route_all<F: Fabric>(
         .collect();
     Err(RouteAllError {
         unrouted,
-        contested,
+        contested: contested.into_iter().collect(),
     })
 }
 
@@ -231,7 +246,7 @@ mod tests {
             usage.rip(net);
             expected.remove(&net);
             if let Some(cells) = path {
-                usage.add(net, cells.clone());
+                usage.add(net, cells.clone(), cells.clone());
                 expected.insert(net, cells);
             }
             let mut recount = HashMap::new();
@@ -242,11 +257,12 @@ mod tests {
                     owners.entry(p).or_insert_with(BTreeSet::new).insert(id);
                 }
             }
-            let shared = owners
+            let owned = owners
                 .into_iter()
                 .filter_map(|(p, nets)| (nets.len() > 1).then_some(p));
-            assert_eq!(usage.shared(), shared.collect());
+            assert_eq!(shared(&usage.positions), owned.collect());
             assert_eq!(usage.present, recount);
+            assert_eq!(usage.positions, expected);
             assert_eq!(usage.footprints, expected);
         }
     }

@@ -1,5 +1,5 @@
 //! The native engine is the source of truth for the WASM/JS and Python parity
-//! suites (`tools/verify-build-animation.sh`). Run with
+//! suites (`tools/docs/verify-build-animation.sh`). Run with
 //! `NUCLEATION_WRITE_FIXTURES=1` to (re)generate the fixtures under
 //! tests/fixtures/build-animation; without it the test asserts that the engine
 //! still produces exactly the committed fixtures.

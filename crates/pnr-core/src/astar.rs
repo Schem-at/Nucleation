@@ -82,6 +82,18 @@ pub fn route<F: Fabric>(
     ctx: &RouteCtx,
     extra_cost: &dyn Fn(Pos) -> u32,
 ) -> Option<Vec<PathStep<F::Tag>>> {
+    route_with_footprint(fabric, req, ctx, extra_cost).map(|(path, _)| path)
+}
+
+/// [`route`], also returning every cell the path occupies: the source, then
+/// each move's footprint. Path steps alone omit the inside of a via.
+#[allow(clippy::type_complexity)]
+pub(crate) fn route_with_footprint<F: Fabric>(
+    fabric: &F,
+    req: &RouteRequest,
+    ctx: &RouteCtx,
+    extra_cost: &dyn Fn(Pos) -> u32,
+) -> Option<(Vec<PathStep<F::Tag>>, Vec<Pos>)> {
     if req.dsts.is_empty() {
         return None;
     }
@@ -104,10 +116,11 @@ pub fn route<F: Fabric>(
     // Trivial completion: the source is already on the target net. Callers
     // joining a net must exclude the source side (see RouteRequest docs).
     if req.dsts.contains(&req.src) {
-        return Some(vec![PathStep {
+        let path = vec![PathStep {
             pos: req.src,
             tag: None,
-        }]);
+        }];
+        return Some((path, vec![req.src]));
     }
 
     let mut seq: u64 = 0;
@@ -115,7 +128,8 @@ pub fn route<F: Fabric>(
     // Heap entries carry an id into `states`; states/came/gbest are parallel.
     let mut states: Vec<State<F::Memory>> = vec![start.clone()];
     let mut tags: Vec<Option<F::Tag>> = vec![None];
-    let mut parent: Vec<Option<usize>> = vec![None];
+    // Parent state, and which of its moves led here.
+    let mut parent: Vec<Option<(usize, usize)>> = vec![None];
     let mut gbest: HashMap<State<F::Memory>, (u64, usize)> = HashMap::new();
     gbest.insert(start.clone(), (0, 0));
     open.push(Reverse((f(0, h(req.src)), seq, 0)));
@@ -134,23 +148,29 @@ pub fn route<F: Fabric>(
         if req.dsts.contains(&s.pos) {
             // Reconstruct.
             let mut path = Vec::new();
-            let mut cur = Some(id);
-            while let Some(i) = cur {
+            let mut cells = vec![req.src];
+            let mut cur = id;
+            loop {
                 path.push(PathStep {
-                    pos: states[i].pos,
-                    tag: tags[i].clone(),
+                    pos: states[cur].pos,
+                    tag: tags[cur].clone(),
                 });
-                cur = parent[i];
+                let Some((from, k)) = parent[cur] else {
+                    break;
+                };
+                // Enumeration is stable, so replaying it here saves holding
+                // a footprint for every state the search ever opened.
+                cells.extend(fabric.moves(&states[from], ctx).swap_remove(k).footprint);
+                cur = from;
             }
             path.reverse();
-            return Some(path);
+            return Some((path, cells));
         }
-        let ctx = *ctx;
-        for cand in fabric.moves(&s, &ctx) {
-            if !fabric.legal(&s, &cand, &ctx) {
+        for (k, cand) in fabric.moves(&s, ctx).into_iter().enumerate() {
+            if !fabric.legal(&s, &cand, ctx) {
                 continue;
             }
-            let step: u64 = fabric.cost(&cand, &ctx) as u64
+            let step: u64 = fabric.cost(&cand, ctx) as u64
                 + cand
                     .footprint
                     .iter()
@@ -166,7 +186,7 @@ pub fn route<F: Fabric>(
                 let nid = states.len();
                 states.push(cand.to.clone());
                 tags.push(Some(cand.tag.clone()));
-                parent.push(Some(id));
+                parent.push(Some((id, k)));
                 gbest.insert(cand.to.clone(), (ng, nid));
                 open.push(Reverse((f(ng, h(cand.to.pos)), seq, nid)));
             }

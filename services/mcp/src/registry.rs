@@ -39,6 +39,21 @@ pub struct OpSpec {
     pub handler: OpHandler,
 }
 
+impl OpSpec {
+    /// Whether a client may call this without asking. `mutates` only covers the workspace's
+    /// blocks: other operations write files, step the simulation or change server state.
+    pub fn read_only(&self) -> bool {
+        !self.mutates
+            && match self.name {
+                "sim.read" | "sim.read_bus" | "sim.trace_net" | "sim.machine_graph"
+                | "sim.eval_settled" | "sim.test_cycles" => true,
+                "ui.simulate" | "render.screenshot" | "collab.post_note"
+                | "hdl.register_generator" | "hdl.remove_generator" => false,
+                _ => !matches!(self.domain, "sim" | "export"),
+            }
+    }
+}
+
 /// Central registry of all Nucleation operations across every domain.
 #[derive(Clone, Default)]
 pub struct OpRegistry {
@@ -253,12 +268,16 @@ impl OpRegistry {
                 description: format!("[{}] {}", op.name, op.summary),
                 input_schema: schema,
                 annotations: Some(json!({
-                    "readOnlyHint": !op.mutates && op.name != "ui.simulate",
+                    "readOnlyHint": op.read_only(),
                     "openWorldHint": false
                 })),
             });
         }
         out
+    }
+
+    pub fn has_domain(&self, domain: &str) -> bool {
+        self.ops.values().any(|op| op.domain == domain)
     }
 
     /// Resolve a flat tool name (`hdl_place_tile`) back to its canonical dot name (`hdl.place_tile`).
@@ -285,8 +304,18 @@ impl OpRegistry {
                 "unknown op {op_name:?}; call `catalog({{ action: \"search\", query: ... }})` to discover ops"
             )
         })?;
+        crate::domains::check_arg_types(&op.args_schema, args)
+            .map_err(|e| format!("{op_name}: {e}"))?;
         if !op.mutates {
-            return (op.handler)(sessions, workspace, args);
+            let result = guarded(op_name, || (op.handler)(sessions, workspace, args));
+            if matches!(&result, Err(e) if e.contains(PANICKED)) {
+                // The simulation may have stopped half way through a tick.
+                let _ = sessions.with_ws_mut(workspace, |ws| {
+                    ws.sim = None;
+                    Ok(())
+                });
+            }
+            return result;
         }
         if !sessions.deferred {
             return self.transaction(sessions, workspace, op_name, record_undo, |tx| {
@@ -349,7 +378,7 @@ impl OpRegistry {
     ) -> Result<Value, String> {
         let edit = sessions.begin_edit(id)?;
         let tx = &edit.tx;
-        let mut result = run(tx);
+        let mut result = guarded(label, || run(tx));
         if !edit.has_writes() {
             return result;
         }
@@ -500,7 +529,7 @@ impl OpRegistry {
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("batch step {idx} ({step_id}) missing string `op`"))?;
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-            let resolved_args = resolve_refs(&raw_args, &step_outputs, &prev_out)
+            let resolved_args = resolve_refs(&raw_args, &step_outputs, &prev_out, &mut MAX_RESOLVED_VALUES.clone())
                 .map_err(|e| format!("batch step {idx} ({step_id}, {op_name}): {e}"))?;
 
             match self.invoke(sessions, workspace, op_name, &resolved_args, !atomic) {
@@ -530,17 +559,28 @@ impl OpRegistry {
     }
 }
 
+const PANICKED: &str = "failed with an internal error";
+
+/// Turn a panic into an error, so the caller hears about it and the edit is rolled back.
+fn guarded(op: &str, run: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
+        Err(format!("{op} {PANICKED} (please report it): {}", crate::tasks::panic_text(&*p)))
+    })
+}
+
 /// Recursively resolve `$prev` and `$steps.<id>.<dot.or.slash.path>` references inside batch args.
 fn resolve_refs(
     val: &Value,
     steps: &BTreeMap<String, Value>,
     prev: &Value,
+    budget: &mut usize,
 ) -> Result<Value, String> {
     match val {
-        Value::String(s) if s == "$prev" => Ok(prev.clone()),
+        Value::String(s) if s == "$prev" => copy_ref(prev, budget),
         Value::String(s) if s.starts_with("$prev.") => {
             let path = &s["$prev.".len()..];
-            lookup_path(prev, path).ok_or_else(|| format!("unresolved ref {s:?}"))
+            let found = lookup_path(prev, path).ok_or_else(|| format!("unresolved ref {s:?}"))?;
+            copy_ref(found, budget)
         }
         Value::String(s) if s.starts_with("$steps.") => {
             let rest = &s["$steps.".len()..];
@@ -549,22 +589,23 @@ fn resolve_refs(
                 .get(id)
                 .ok_or_else(|| format!("unknown batch step ref {id:?} in {s:?}"))?;
             if sub.is_empty() {
-                Ok(base.clone())
+                copy_ref(base, budget)
             } else {
-                lookup_path(base, sub).ok_or_else(|| format!("unresolved ref {s:?}"))
+                let found = lookup_path(base, sub).ok_or_else(|| format!("unresolved ref {s:?}"))?;
+                copy_ref(found, budget)
             }
         }
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                out.push(resolve_refs(item, steps, prev)?);
+                out.push(resolve_refs(item, steps, prev, budget)?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                out.insert(k.clone(), resolve_refs(v, steps, prev)?);
+                out.insert(k.clone(), resolve_refs(v, steps, prev, budget)?);
             }
             Ok(Value::Object(out))
         }
@@ -572,14 +613,93 @@ fn resolve_refs(
     }
 }
 
-fn lookup_path(root: &Value, path: &str) -> Option<Value> {
+fn lookup_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
     for seg in path.split('.') {
-        if let Ok(idx) = seg.parse::<usize>() {
-            cur = cur.get(idx)?;
-        } else {
-            cur = cur.get(seg)?;
+        cur = match cur {
+            Value::Array(items) => items.get(seg.parse::<usize>().ok()?)?,
+            other => other.get(seg)?,
+        };
+    }
+    Some(cur)
+}
+
+/// The most values one step's references may expand to. Steps can hold their predecessor's
+/// output more than once, which would otherwise double with every step.
+const MAX_RESOLVED_VALUES: usize = 500_000;
+
+fn copy_ref(v: &Value, budget: &mut usize) -> Result<Value, String> {
+    fn charge(v: &Value, budget: &mut usize) -> Option<()> {
+        *budget = budget.checked_sub(1)?;
+        match v {
+            Value::Array(items) => items.iter().try_for_each(|v| charge(v, budget)),
+            Value::Object(fields) => fields.values().try_for_each(|v| charge(v, budget)),
+            _ => Some(()),
         }
     }
-    Some(cur.clone())
+    charge(v, budget).ok_or("the referenced step outputs are too large")?;
+    Ok(v.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::WorkspaceKind;
+
+    /// A handler that places a block, then hits a bug.
+    fn faulty(mutates: bool) -> (OpRegistry, SessionManager) {
+        let mut reg = crate::domains::build_registry();
+        reg.register(OpSpec {
+            name: "schematic.faulty",
+            domain: "schematic",
+            summary: "",
+            tags: &[],
+            mutates,
+            long_running: false,
+            args_schema: json!({ "properties": { "n": { "type": "integer" } } }),
+            ts_sig: "",
+            handler: std::sync::Arc::new(|sessions, id, _| {
+                sessions.with_ws_mut(id, |ws| {
+                    ws.put((0, 0, 0), "minecraft:stone")?;
+                    panic!("a bug in the handler")
+                })
+            }),
+        });
+        let sessions = SessionManager::new();
+        sessions.create("w", WorkspaceKind::Schematic, false, None, None).unwrap();
+        (reg, sessions)
+    }
+
+    #[test]
+    fn a_panicking_edit_is_rolled_back_and_the_workspace_still_works() {
+        let (reg, sessions) = faulty(true);
+        let err = reg.invoke(&sessions, "w", "schematic.faulty", &json!({}), true).unwrap_err();
+        assert!(err.contains("a bug in the handler"), "{err}");
+        sessions
+            .with_ws("w", |ws| {
+                assert_eq!((ws.block_count(), ws.revision, ws.undo.len()), (0, 0, 0));
+                Ok(())
+            })
+            .unwrap();
+        let blocks = json!({"blocks":[{"pos":[1,1,1],"state":"stone"}]});
+        reg.invoke(&sessions, "w", "schematic.set_blocks", &blocks, true).unwrap();
+    }
+
+    #[test]
+    fn a_panicking_read_does_not_lock_the_workspace() {
+        let (reg, sessions) = faulty(false);
+        assert!(reg.invoke(&sessions, "w", "schematic.faulty", &json!({}), true).is_err());
+        assert!(sessions.with_ws("w", |ws| Ok(ws.revision)).is_ok());
+        assert_eq!(sessions.list().len(), 1);
+    }
+
+    #[test]
+    fn arguments_of_the_wrong_type_are_refused_and_null_means_left_out() {
+        let (reg, sessions) = faulty(false);
+        let run = |args: Value| reg.invoke(&sessions, "w", "schematic.palette", &args, false);
+        assert!(run(json!({"top_n":"5"})).unwrap_err().contains("`top_n` must be \"integer\""));
+        assert!(run(json!([1])).unwrap_err().contains("must be an object"));
+        assert!(run(json!({"top_n":null})).is_ok());
+        assert!(run(Value::Null).is_ok());
+    }
 }
