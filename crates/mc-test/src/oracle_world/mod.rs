@@ -1,0 +1,22 @@
+//! A Minecraft world that is its own test suite.
+//!
+//! Every plot in an oracle world is a small build next to a chest, and the
+//! chest holds a written book saying what to do to the build and what should
+//! happen ([`spec`]). [`scan`] opens the save and finds them all; [`run`] puts
+//! each through mc-tick; [`export`] writes the same plots out for real
+//! Minecraft; [`capture`] compares the two, tick by tick.
+//!
+//! The spec lives in the world rather than beside it so that Minecraft itself
+//! carries it forward: when a new version opens the save, its own data fixers
+//! upgrade blocks, block entities and books together.
+
+pub mod anvil;
+pub mod book;
+pub mod capture;
+pub mod catalog;
+pub mod export;
+pub mod generate;
+pub mod run;
+pub mod scan;
+pub mod spec;
+pub mod state;

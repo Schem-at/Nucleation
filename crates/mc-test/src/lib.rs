@@ -12,12 +12,15 @@
 //! - a `*.test.json` beside an `.snbt` structure (mc-tick's `cases` test),
 //! - a `.litematic` or `.schem` with the descriptor embedded in its root
 //!   `NucleationTest` tag (nucleation's `litematic_cases` test and the
-//!   `nucleation-test` CLI).
+//!   `nucleation-test` CLI),
+//! - a written book in a chest beside the build, in a world you can walk
+//!   around in ([`oracle_world`]).
 //!
 //! See `crates/mc-tick/tests/cases/README.md` for the descriptor format.
 
 pub mod block_based;
 pub mod eval;
+pub mod oracle_world;
 pub mod spec;
 
 pub use block_based::synthesize_block_based;

@@ -3358,9 +3358,13 @@ dependencies = [
 name = "mc-test"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "flate2",
+ "insign",
  "mc-tick",
  "mc-tick-jit",
  "mc-tick-trace",
+ "quartz_nbt",
  "serde",
  "serde_json",
 ]

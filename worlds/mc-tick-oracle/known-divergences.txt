@@ -1,0 +1,22 @@
+; Where mc-tick is known to part from vanilla 26.2, one `plot: reason` a line.
+; `run` and `compare` still print these but do not fail on them, and `compare`
+; says when one starts agreeing: delete its line then. Details and reproduction
+; steps are in ORACLE_REPORT.md.
+comparator_fader: a comparator misses an input change that its own tick causes
+comparator_reads_blocks: cake, respawn anchor, beehive and end portal frame read as 0
+comparator_reads_frame: item frames are refused
+comparator_reads_lectern: a lectern reads as 0
+crafter_compact: the crafting flag clears one tick late
+crafter_planks: the recipe is unknown, so nothing is crafted
+dust_dot_cross: clicking dust does not toggle its shape
+dust_redirect: dust placed beside a live wire stays at power 0
+gravel_fall: gravel does not fall
+lava_flow: lava is refused
+openables: clicking a fence gate does nothing
+sand_fall: sand does not fall
+sand_pushed: sand does not fall after a piston moves it
+torch_burnout: a burnt-out torch never relights
+water_breaks_dust: water does not wash dust away
+; The JIT against mc-tick's own interpreter.
+observer_dust@jit: an observer misses dust changing between two non-zero strengths
+torch_burnout@jit: torches never burn out
