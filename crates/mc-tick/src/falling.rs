@@ -101,7 +101,7 @@ pub(crate) fn fall(ctx: &mut TickCtx<'_>, pos: Pos, state: StateId, behind: Stat
             f64::from(pos.y),
             f64::from(pos.z) + 0.5,
         ],
-        vy: 0.0,
+        vel: [0.0; 3],
         age: 0,
     });
 }
@@ -110,7 +110,7 @@ pub(crate) fn fall(ctx: &mut TickCtx<'_>, pos: Pos, state: StateId, behind: Stat
 pub(crate) struct FallingBlock {
     pub id: u32,
     pub pos: [f64; 3],
-    pub vy: f64,
+    pub vel: [f64; 3],
     state: StateId,
     age: u16,
 }
@@ -157,23 +157,30 @@ impl Simulation {
                 physics_origin: self.physics_origin,
                 webs: &self.webs,
                 water_kinds: &self.water_kinds,
+                lava_kinds: &self.lava_kinds,
                 bubble_kinds: &self.bubble_kinds,
                 rails: &self.rails,
                 conductors: &self.conductors,
             };
             entity.age += 1;
-            entity.vy -= 0.04;
+            entity.vel[1] -= 0.04;
             let fell_from = entity.pos[1];
+            let attempted_vy = entity.vel[1];
             let (min, max) = entity.bounds();
             let (delta, hit) = crate::entity::collide_move_among(
                 &collision,
                 min,
                 max,
-                [0.0, entity.vy, 0.0],
+                entity.vel,
                 &supports,
             );
-            let origin = self.physics_origin[1];
-            entity.pos[1] = (entity.pos[1] + origin + delta[1]) - origin;
+            for axis in 0..3 {
+                let origin = self.physics_origin[axis];
+                entity.pos[axis] = (entity.pos[axis] + origin + delta[axis]) - origin;
+                if hit[axis] {
+                    entity.vel[axis] = 0.0;
+                }
+            }
             let mut pos = {
                 let [x, y, z] = entity.pos.map(|v| v.floor() as i32);
                 Pos::new(x, y, z)
@@ -188,7 +195,7 @@ impl Simulation {
             let name = crate::state::block_name(self.registry.descriptor(state).unwrap_or_default());
             let is_powder = name.ends_with("_concrete_powder");
             let mut in_water = is_powder && self.registry.is_wet(self.world.get(pos));
-            if is_powder && entity.vy * entity.vy > 1.0 {
+            if is_powder && entity.vel[1] * entity.vel[1] > 1.0 {
                 // Fast enough to pass a cell: vanilla clips against sources.
                 let crossed = (pos.y..=fell_from.floor() as i32).rev().map(|y| Pos::new(pos.x, y, pos.z));
                 if let Some(source) = crossed.into_iter().find(|&at| {
@@ -201,23 +208,26 @@ impl Simulation {
                 }
             }
             let item = name.to_string();
-            let on_ground = hit[1];
-            if on_ground {
-                entity.vy = 0.0;
-            }
+            let on_ground = hit[1] && attempted_vy < 0.0;
             if !on_ground && !in_water {
-                entity.vy *= 0.98;
+                for v in &mut entity.vel {
+                    *v *= 0.98;
+                }
                 if entity.age > 600 {
                     self.drop_fallen(&item, entity.pos);
                     return false;
                 }
                 return true;
             }
-            entity.vy *= -0.5;
+            entity.vel[0] *= 0.7;
+            entity.vel[1] *= -0.5;
+            entity.vel[2] *= 0.7;
             let replaced = self.world.get(pos);
             let descriptor = self.registry.descriptor(replaced).unwrap_or_default();
             if crate::state::block_name(descriptor) == "minecraft:moving_piston" {
-                entity.vy *= 0.98;
+                for v in &mut entity.vel {
+                    *v *= 0.98;
+                }
                 return true;
             }
             let deep_snow = crate::state::prop(descriptor, "layers").is_some_and(|layers| layers != "1");

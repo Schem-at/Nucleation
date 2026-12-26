@@ -257,7 +257,7 @@ impl Simulation {
         // Keep the last *emitted* position for sub-threshold movements.
         // Marking it in place avoids building a second set of live ids.
         let falling = self.item_entities.falling.iter().map(|p| {
-            (p.id, "minecraft:falling_block", p.pos, [0.0, p.vy, 0.0])
+            (p.id, "minecraft:falling_block", p.pos, p.vel)
         });
         let arrows = self
             .arrows

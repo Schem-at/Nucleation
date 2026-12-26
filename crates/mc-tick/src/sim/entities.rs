@@ -833,6 +833,7 @@ impl Simulation {
                 physics_origin: self.physics_origin,
                 webs: &self.webs,
                 water_kinds: &self.water_kinds,
+                lava_kinds: &self.lava_kinds,
                 bubble_kinds: &self.bubble_kinds,
                 rails: &self.rails,
                 conductors: &self.conductors,
@@ -1093,6 +1094,7 @@ impl Simulation {
             physics_origin: self.physics_origin,
             webs: &self.webs,
             water_kinds: &self.water_kinds,
+            lava_kinds: &self.lava_kinds,
             bubble_kinds: &self.bubble_kinds,
             rails: &self.rails,
             conductors: &self.conductors,
@@ -1814,6 +1816,7 @@ impl Simulation {
             Cart(usize),
             Body(usize),
             Tnt(usize),
+            Falling(usize),
         }
         // Per-tick tight envelopes across carts, TNTs, and all bodies so
         // distant piston sweeps reject in ~2 ns before scanning any entity list.
@@ -1945,31 +1948,7 @@ impl Simulation {
             {
                 continue;
             }
-            let mut shape_built = false;
-            if !self.item_entities.falling.is_empty() {
-                let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
-                crate::piston::shove_shape_with_parts_into(
-                    destination,
-                    sweep,
-                    progress,
-                    source_piston,
-                    parts,
-                    &mut boxes,
-                );
-                shape_built = true;
-                for block in &self.item_entities.falling {
-                    let (min, max) = block.bounds();
-                    if crate::piston::moved_shape_displacement(&boxes, sweep.travel, min, max)
-                        .is_some()
-                    {
-                        self.item_entities.refusal.get_or_insert_with(|| {
-                            format!("a piston pushes a falling block at {:?}", block.pos)
-                        });
-                        self.piston_displace_scratch = scratch;
-                        return;
-                    }
-                }
-            }
+            let shape_built = false;
             // Carts first, followed by the other bodies including riders.
             slots.clear();
             let carts_near = has_carts
@@ -2135,6 +2114,20 @@ impl Simulation {
                     }
                 }
             }
+            if has_falling {
+                for (index, block) in self.item_entities.falling.iter().enumerate() {
+                    let pos = block.pos;
+                    if pos[0] >= fx - 2.0
+                        && pos[0] <= fx + 3.0
+                        && pos[2] >= fz - 2.0
+                        && pos[2] <= fz + 3.0
+                        && pos[1] >= fy - 2.5
+                        && pos[1] <= fy + 3.0
+                    {
+                        slots.push(Slot::Falling(index));
+                    }
+                }
+            }
             if !slots.is_empty() {
             if !shape_built {
                 let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
@@ -2155,6 +2148,7 @@ impl Simulation {
                     Slot::Cart(index) => self.minecarts[*index].id,
                     Slot::Body(index) => self.bodies[*index].id,
                     Slot::Tnt(index) => self.tnts[*index].id,
+                    Slot::Falling(index) => self.item_entities.falling[*index].id,
                 });
             }
             let is_slime_block = slime_state.is_some_and(|s| s == state);
@@ -2206,6 +2200,11 @@ impl Simulation {
                         let tnt = &self.tnts[*index];
                         let (min, max) = crate::explosion::tnt_aabb(tnt.pos);
                         (tnt.id, false, min, max)
+                    }
+                    Slot::Falling(index) => {
+                        let block = &self.item_entities.falling[*index];
+                        let (min, max) = block.bounds();
+                        (block.id, false, min, max)
                     }
                 };
                 // Fast path for identical stacked Frozen non-hard-colliding bodies
@@ -2538,6 +2537,20 @@ impl Simulation {
                                 let axis = travel.axis() as usize;
                                 tnt.vel[axis] = f64::from([dx, dy, dz][axis]);
                             }
+                        }
+                        Slot::Falling(index) => {
+                            let block = &mut sim.item_entities.falling[*index];
+                            for (a, (p, &m)) in block.pos.iter_mut().zip(&moved).enumerate() {
+                                *p += m;
+                                all_min[a] = all_min[a].min(*p);
+                                all_max[a] = all_max[a].max(*p);
+                            }
+                            if is_slime_block {
+                                let (dx, dy, dz) = travel.delta();
+                                let axis = travel.axis() as usize;
+                                block.vel[axis] = f64::from([dx, dy, dz][axis]);
+                            }
+                            sim.bodies_dirty = true;
                         }
                     }
                     // `moveEntityByPiston` ends with `applyEffectsFromBlocks`:
@@ -3113,6 +3126,7 @@ impl Simulation {
             physics_origin: self.physics_origin,
             webs: &self.webs,
             water_kinds: &self.water_kinds,
+            lava_kinds: &self.lava_kinds,
             bubble_kinds: &self.bubble_kinds,
             rails: &self.rails,
             conductors: &self.conductors,

@@ -1627,6 +1627,77 @@ impl crate::fluid::FluidWorld for VanillaRules {
     fn is_plain_water_source(&self, state: StateId) -> bool {
         self.water_levels[0] == Some(state)
     }
+
+    #[inline]
+    fn can_pass_wall(&self, world: &World, from: Pos, to: Pos, dir: Dir) -> bool {
+        if !self.has_partial_fluid_walls {
+            return true;
+        }
+        let fb = self
+            .fluid_blocked_faces
+            .get(world.get(from).raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        if fb & (1 << (dir as u8)) != 0 {
+            return false;
+        }
+        let tb = self
+            .fluid_blocked_faces
+            .get(world.get(to).raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        tb & (1 << (dir.opposite() as u8)) == 0
+    }
+
+    #[inline]
+    fn has_partial_fluid_walls(&self) -> bool {
+        self.has_partial_fluid_walls
+    }
+
+    #[inline]
+    fn lava(&self, world: &World, pos: Pos) -> Option<crate::fluid::WaterKind> {
+        self.lavas.get(&world.get(pos)).copied()
+    }
+
+    #[inline]
+    fn lava_state(&self, level: u8) -> Option<StateId> {
+        self.lava_levels.get(usize::from(level)).copied().flatten()
+    }
+
+    #[inline]
+    fn cobblestone_state(&self) -> Option<StateId> {
+        self.cobblestone_state
+    }
+
+    #[inline]
+    fn obsidian_state(&self) -> Option<StateId> {
+        self.obsidian_state
+    }
+
+    #[inline]
+    fn stone_state(&self) -> Option<StateId> {
+        self.stone_state
+    }
+
+    #[inline]
+    fn basalt_state(&self) -> Option<StateId> {
+        self.basalt_state
+    }
+
+    #[inline]
+    fn is_soul_soil(&self, state: StateId) -> bool {
+        self.soul_soil_state == Some(state)
+    }
+
+    #[inline]
+    fn is_blue_ice(&self, state: StateId) -> bool {
+        self.blue_ice_state == Some(state)
+    }
+
+    #[inline]
+    fn is_plain_water(&self, state: StateId) -> bool {
+        self.water_levels[..=8].contains(&Some(state))
+    }
 }
 
 impl crate::fluid::FluidWorld for Arc<VanillaRules> {
@@ -1698,6 +1769,61 @@ impl crate::fluid::FluidWorld for Arc<VanillaRules> {
     #[inline]
     fn is_plain_water_source(&self, state: StateId) -> bool {
         <VanillaRules as crate::fluid::FluidWorld>::is_plain_water_source(self.as_ref(), state)
+    }
+
+    #[inline]
+    fn can_pass_wall(&self, world: &World, from: Pos, to: Pos, dir: Dir) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::can_pass_wall(self.as_ref(), world, from, to, dir)
+    }
+
+    #[inline]
+    fn has_partial_fluid_walls(&self) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::has_partial_fluid_walls(self.as_ref())
+    }
+
+    #[inline]
+    fn lava(&self, world: &World, pos: Pos) -> Option<crate::fluid::WaterKind> {
+        <VanillaRules as crate::fluid::FluidWorld>::lava(self.as_ref(), world, pos)
+    }
+
+    #[inline]
+    fn lava_state(&self, level: u8) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::lava_state(self.as_ref(), level)
+    }
+
+    #[inline]
+    fn cobblestone_state(&self) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::cobblestone_state(self.as_ref())
+    }
+
+    #[inline]
+    fn obsidian_state(&self) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::obsidian_state(self.as_ref())
+    }
+
+    #[inline]
+    fn stone_state(&self) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::stone_state(self.as_ref())
+    }
+
+    #[inline]
+    fn basalt_state(&self) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::basalt_state(self.as_ref())
+    }
+
+    #[inline]
+    fn is_soul_soil(&self, state: StateId) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::is_soul_soil(self.as_ref(), state)
+    }
+
+    #[inline]
+    fn is_blue_ice(&self, state: StateId) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::is_blue_ice(self.as_ref(), state)
+    }
+
+    #[inline]
+    fn is_plain_water(&self, state: StateId) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::is_plain_water(self.as_ref(), state)
     }
 }
 
