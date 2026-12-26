@@ -1,6 +1,6 @@
 name: Minecraft data refresh
 
-# Weekly check of Mojang's version manifest against data/blockpedia/DATA_VERSION.
+# Weekly check of Mojang's version manifest against crates/nucleation/data/blockpedia/DATA_VERSION.
 # When a new release ships, regenerates the blockpedia snapshots and opens (or
 # updates) a PR on branch data-refresh/<version>. See the "Minecraft block data"
 # section of the README.
@@ -42,7 +42,7 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version || '' }}
         run: |
           set -euo pipefail
-          current="$(tr -d '[:space:]' < data/blockpedia/DATA_VERSION)"
+          current="$(tr -d '[:space:]' < crates/nucleation/data/blockpedia/DATA_VERSION)"
           manifest="$(curl -fsSL --retry 3 https://launchermeta.mojang.com/mc/game/version_manifest_v2.json)"
           latest="$(jq -r '.latest.release // empty' <<<"$manifest")"
           if [[ -z "$latest" ]]; then
@@ -91,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/data-refresh"
-          for f in data/blockpedia/*.gz; do
+          for f in crates/nucleation/data/blockpedia/*.gz; do
             printf '%s %s\n' "$(basename "$f")" "$(stat -c%s "$f")"
           done > "$RUNNER_TEMP/data-refresh/sizes-before.txt"
 
@@ -102,7 +102,7 @@ jobs:
           VERSION: ${{ steps.detect.outputs.version }}
         run: |
           set -euo pipefail
-          cargo run --release --bin refresh-block-data --features mc-data-refresh -- "$VERSION" \
+          cargo run --release -p nucleation --bin refresh-block-data --features mc-data-refresh -- "$VERSION" \
             | tee "$RUNNER_TEMP/data-refresh/refresh-block-data.log"
 
       - name: Refresh texture colors
@@ -112,7 +112,7 @@ jobs:
           VERSION: ${{ steps.detect.outputs.version }}
         run: |
           set -euo pipefail
-          cargo run --release --bin fetch-texture-colors --features mc-data-refresh -- "$VERSION" \
+          cargo run --release -p nucleation --bin fetch-texture-colors --features mc-data-refresh -- "$VERSION" \
             | tee "$RUNNER_TEMP/data-refresh/fetch-texture-colors.log"
 
       # Geyser's mappings routinely lag a new Java release, so a failure here
@@ -133,17 +133,17 @@ jobs:
             world_version="$(unzip -p "$server_jar" version.json 2>/dev/null | jq -r '.world_version // empty' || true)"
             [[ -n "${world_version}" ]] && args+=(--data-version "$world_version")
           fi
-          if cargo run --release --bin refresh-bedrock-mappings --features mc-data-refresh -- "${args[@]}" \
+          if cargo run --release -p nucleation --bin refresh-bedrock-mappings --features mc-data-refresh -- "${args[@]}" \
               2>&1 | tee "$RUNNER_TEMP/data-refresh/refresh-bedrock-mappings.log"; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
             echo "::warning::refresh-bedrock-mappings failed (Geyser mappings often lag new Java releases); keeping the previous geyser_mappings.json.gz"
-            git checkout -- data/blockpedia/geyser_mappings.json.gz
+            git checkout -- crates/nucleation/data/blockpedia/geyser_mappings.json.gz
           fi
 
       # A new MC version legitimately breaks tests (new-block asserts in
-      # tests/blockpedia_data_refresh.rs need human updates), so the PR is
+      # crates/nucleation/tests/blockpedia_data_refresh.rs need human updates), so the PR is
       # still opened, clearly marked failing, with the failure tail.
       - name: Run tests (tolerates failure)
         if: steps.detect.outputs.refresh == 'true'
@@ -174,7 +174,7 @@ jobs:
           dir="$RUNNER_TEMP/data-refresh"
           body="$dir/pr-body.md"
 
-          for f in data/blockpedia/*.gz; do
+          for f in crates/nucleation/data/blockpedia/*.gz; do
             printf '%s %s\n' "$(basename "$f")" "$(stat -c%s "$f")"
           done > "$dir/sizes-after.txt"
 
@@ -194,7 +194,7 @@ jobs:
             if [[ "$TESTS_OK" == "true" ]]; then
               echo "- cargo test: passed"
             else
-              echo "- cargo test: **FAILING** — new MC versions legitimately need human test updates (e.g. new-block asserts in tests/blockpedia_data_refresh.rs). Do not merge until fixed (tail below)."
+              echo "- cargo test: **FAILING** — new MC versions legitimately need human test updates (e.g. new-block asserts in crates/nucleation/tests/blockpedia_data_refresh.rs). Do not merge until fixed (tail below)."
             fi
             echo
             echo "### File size deltas"
@@ -209,7 +209,7 @@ jobs:
             echo "<details><summary>added/removed blocks, property changes, derived facts</summary>"
             echo
             echo '```'
-            sed -n '/^Vanilla .* report:/,/^Wrote data\/blockpedia\/prismarinejs/p' "$dir/refresh-block-data.log" | sed '$d'
+            sed -n '/^Vanilla .* report:/,/^Wrote .*prismarinejs/p' "$dir/refresh-block-data.log" | sed '$d'
             echo '```'
             echo
             echo "</details>"
@@ -250,7 +250,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add data/blockpedia/DATA_VERSION data/blockpedia/*.gz
+          git add crates/nucleation/data/blockpedia/DATA_VERSION crates/nucleation/data/blockpedia/*.gz
           if git diff --cached --quiet; then
             echo "::error::refresh reported a new version but produced no data changes"
             exit 1
