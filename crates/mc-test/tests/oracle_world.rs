@@ -1,12 +1,15 @@
 //! The committed oracle world, end to end: it is what the generator makes, its
-//! books parse, and mc-tick does what they say wherever it is known to.
+//! books parse, vanilla's recording is of this world, and mc-tick strays from
+//! that recording only as the ledger says, tick by tick.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use mc_test::oracle_world::anvil::AnvilWorld;
 use mc_test::oracle_world::capture::{compare, verify};
-use mc_test::oracle_world::export::{write_datapack, write_plan};
-use mc_test::oracle_world::run::{known_divergences, run_plot, Outcome};
+use mc_test::oracle_world::export::{drivable, write_datapack, write_plan};
+use mc_test::oracle_world::ledger::{audit_all, Audit, Ledger, Truth};
+use mc_test::oracle_world::run::{run_plot, Outcome};
 use mc_test::oracle_world::scan::{scan, scan_world, Scan};
 use mc_test::oracle_world::{catalog, generate};
 use mc_test::Engine;
@@ -89,7 +92,7 @@ fn a_foreign_save_is_never_overwritten() {
 #[test]
 fn every_plot_covers_something() {
     let scan = committed();
-    assert!(scan.plots.len() >= 60, "{} plots", scan.plots.len());
+    assert!(scan.plots.len() >= 130, "{} plots", scan.plots.len());
     for plot in &scan.plots {
         let spec = &plot.spec;
         assert!(
@@ -107,35 +110,121 @@ fn every_plot_covers_something() {
     }
 }
 
+fn recorded() -> Truth {
+    Truth::load(&world_dir())
+        .expect("vanilla.json.gz reads")
+        .expect("vanilla.json.gz is there")
+}
+
+fn ledger() -> Ledger {
+    Ledger::load(&world_dir()).expect("the ledger reads")
+}
+
+/// The world, its recording, and every plot run on every engine this build has:
+/// made once for all the tests that look at it.
+struct Runs {
+    scan: Scan,
+    truth: Truth,
+    /// By plot; the interpreter first.
+    audits: Vec<Vec<Audit>>,
+}
+
+fn runs() -> &'static Runs {
+    static RUNS: OnceLock<Runs> = OnceLock::new();
+    RUNS.get_or_init(|| {
+        let (scan, truth) = (committed(), recorded());
+        let vanilla: Vec<_> = scan.plots.iter().map(|p| truth.of(p).ok()).collect();
+        let others: &[Engine] = match cfg!(feature = "jit") {
+            true => &[Engine::Compiled, Engine::Jit],
+            false => &[],
+        };
+        let audits = audit_all(&scan.plots, &vanilla, MC, others);
+        Runs {
+            audits,
+            scan,
+            truth,
+        }
+    })
+}
+
 #[test]
-fn mc_tick_keeps_the_books_it_is_known_to_keep() {
-    let known = known_divergences(&world_dir()).expect("the list parses");
+fn vanilla_was_recorded_on_this_very_world_and_keeps_its_books() {
+    let truth = recorded();
+    assert_eq!((&*truth.mc_version, truth.data_version), MC);
     let scan = committed();
-    for id in known.keys() {
-        let id = id.split('@').next().unwrap_or(id);
-        assert!(
-            scan.plots.iter().any(|p| p.spec.id == id),
-            "{id} is listed but is not a plot"
-        );
+    for plot in scan.plots.iter().filter(|p| drivable(p).is_ok()) {
+        let vanilla = truth.of(plot).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(vanilla.engine, "vanilla");
+        let misses = verify(&plot.spec, vanilla);
+        assert!(misses.is_empty(), "{}: {misses:?}", plot.spec.id);
     }
-    let mut broken = Vec::new();
-    for plot in scan
-        .plots
-        .iter()
-        .filter(|p| !known.contains_key(&p.spec.id))
-    {
-        match run_plot(plot, Engine::Interpreted, MC) {
-            // The recording must hold to the book as well as the live run did:
-            // it is the recording that vanilla is compared with.
-            Outcome::Pass(capture) => {
-                let misses = verify(&plot.spec, &capture);
-                assert!(misses.is_empty(), "{}: {misses:?}", plot.spec.id);
-            }
-            Outcome::Fail(_, why) => broken.push(why),
-            Outcome::Unsupported(why) => broken.push(format!("{}: {why}", plot.spec.id)),
+    for id in truth.plots.keys() {
+        assert!(scan.plots.iter().any(|p| p.spec.id == *id), "{id} is gone");
+    }
+}
+
+#[test]
+fn every_ledger_entry_names_a_plot_and_says_why() {
+    let (scan, ledger) = (committed(), ledger());
+    let is_plot = |id: &str| scan.plots.iter().any(|p| p.spec.id == id);
+    for (key, entry) in &ledger.plots {
+        let id = key.split('@').next().unwrap_or(key);
+        assert!(is_plot(id), "{key} is listed but is not a plot");
+        assert!(!entry.why.is_empty(), "{key} has no reason");
+    }
+    for id in ledger.declined.values().flatten() {
+        assert!(is_plot(id), "{id} is listed as declined but is not a plot");
+    }
+}
+
+/// Every plot, listed or not, is held to vanilla on every tick. Being listed
+/// excuses exactly the cells and ticks listed.
+#[test]
+fn mc_tick_strays_from_vanilla_only_as_the_ledger_says() {
+    let ledger = ledger();
+    let mut news = Vec::new();
+    for audits in &runs().audits {
+        let run = &audits[0];
+        for line in ledger.judge(&run.key, &run.found).new.lines() {
+            news.push(format!("{}: {line}", run.key));
         }
     }
-    assert!(broken.is_empty(), "{}", broken.join("\n"));
+    assert!(news.is_empty(), "new divergences:\n{}", news.join("\n"));
+}
+
+/// The point of the ledger: a plot with a known bug still catches the next one.
+#[test]
+fn a_second_regression_in_a_listed_plot_is_news() {
+    let (ledger, runs) = (ledger(), runs());
+    let mut tried = 0;
+    for (plot, audits) in runs.scan.plots.iter().zip(&runs.audits) {
+        let run = &audits[0];
+        let listed = ledger.plots.contains_key(&run.key);
+        let Some(got) = run.outcome.capture().filter(|_| listed) else {
+            continue;
+        };
+        // Lose one block that no known divergence mentions.
+        let mentioned = |at: &str| run.found.cells.iter().any(|span| span.at == at);
+        let mut broken = got.clone();
+        let cells = broken.initial.blocks.keys();
+        let at = cells
+            .into_iter()
+            .find(|at| !mentioned(at))
+            .expect("a cell")
+            .clone();
+        broken.initial.blocks.remove(&at);
+        let vanilla = runs.truth.of(plot).expect("recorded");
+        let mut found = run.found.clone();
+        found.cells = compare(vanilla, &broken).spans;
+        let new = ledger.judge(&run.key, &found).new;
+        assert!(
+            new.cells.iter().any(|span| span.at == at),
+            "{}: losing {at} went unnoticed",
+            plot.spec.id
+        );
+        tried += 1;
+    }
+    assert!(tried >= 30, "only {tried} listed plots were tried");
 }
 
 /// Books hold no absolute coordinate that matters, so a plot and its chest can
@@ -237,22 +326,27 @@ fn the_export_covers_every_plot() {
 
 #[cfg(feature = "jit")]
 #[test]
-fn the_compiled_engines_match_the_interpreter() {
-    use mc_test::oracle_world::run::cross_check;
-    let known = known_divergences(&world_dir()).expect("the list parses");
-    for (engine, name, at_least) in [(Engine::Compiled, "compiled", 10), (Engine::Jit, "jit", 15)] {
-        let mut ran = 0;
-        for plot in &committed().plots {
+fn the_compiled_engines_stray_only_as_the_ledger_says() {
+    let (ledger, runs) = (ledger(), runs());
+    let mut news = Vec::new();
+    let mut ran = [0; 2];
+    for (plot, audits) in runs.scan.plots.iter().zip(&runs.audits) {
+        for (i, run) in audits[1..].iter().enumerate() {
+            let name = run.key.rsplit('@').next().unwrap_or_default();
             let id = &plot.spec.id;
-            if known.contains_key(&format!("{id}@{name}")) {
-                continue;
+            match &run.declined {
+                Some(why) if !ledger.declined[name].contains(id) => {
+                    news.push(format!("{}: no longer taken: {why}", run.key));
+                }
+                Some(_) => {}
+                None => ran[i] += 1,
             }
-            if let Ok(diff) = cross_check(plot, engine, MC) {
-                assert_eq!(diff.first, None, "{id} on {name}");
-                ran += 1;
+            for line in ledger.judge(&run.key, &run.found).new.lines() {
+                news.push(format!("{}: {line}", run.key));
             }
         }
-        // Declining every plot would otherwise look like agreement.
-        assert!(ran >= at_least, "{name} took only {ran} plots");
     }
+    assert!(news.is_empty(), "{}", news.join("\n"));
+    // Declining every plot would otherwise look like agreement.
+    assert!(ran[0] >= 20 && ran[1] >= 25, "took only {ran:?} plots");
 }

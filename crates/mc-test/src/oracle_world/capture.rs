@@ -21,7 +21,8 @@ use crate::spec::state_matches;
 type State = BTreeMap<String, String>;
 
 /// The observable state of a plot at one instant. Air, silent comparators and
-/// empty slots are absent.
+/// empty slots are absent. Minecarts are the only entities in it: items and
+/// falling blocks show through the blocks they end up in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame {
     /// Block states.
@@ -30,6 +31,23 @@ pub struct Frame {
     pub signals: State,
     /// Occupied container slots.
     pub inventories: State,
+    /// Minecarts by `kind#n`: plot-relative position to a thousandth of a
+    /// block, then any cargo.
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    pub carts: State,
+}
+
+/// A minecart moving, or its cargo changing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CartChange {
+    /// The tick, as in [`TickRecord`].
+    pub tick: u64,
+    /// Which one, as in [`Frame::carts`].
+    pub cart: String,
+    /// Before; empty if it was not there.
+    pub from: String,
+    /// After; empty if it is gone.
+    pub to: String,
 }
 
 /// A comparator's output strength changing.
@@ -69,6 +87,9 @@ pub struct Capture {
     /// Comparator changes.
     #[serde(default)]
     pub signals: Vec<SignalChange>,
+    /// Minecart changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carts: Vec<CartChange>,
     /// What moved in vanilla before anything was touched. The save should be at
     /// rest, so an entry here is a fault in the plot, not in an engine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -95,6 +116,7 @@ impl<'a> Recorder<'a> {
             initial: Frame::default(),
             ticks: Vec::new(),
             signals: Vec::new(),
+            carts: Vec::new(),
             unrest: Vec::new(),
         };
         Self {
@@ -124,16 +146,15 @@ fn look(spec: &PlotSpec, sim: &Simulation) -> Frame {
     for_each_cell(spec.watch, |cell| {
         let pos = Pos::new(cell[0], cell[1], cell[2]);
         let key = cell_key(cell);
-        if spec.fields.blocks {
-            let state = sim
-                .registry()
-                .descriptor(sim.world().get(pos))
-                .unwrap_or("<unknown>");
-            if state != "minecraft:air" {
-                frame.blocks.insert(key.clone(), state.to_string());
-            }
+        let state = sim
+            .registry()
+            .descriptor(sim.world().get(pos))
+            .unwrap_or("<unknown>");
+        if spec.fields.blocks && state != "minecraft:air" {
+            frame.blocks.insert(key.clone(), state.to_string());
         }
-        if spec.fields.signals {
+        // mc-tick keeps a playing jukebox in the same table.
+        if spec.fields.signals && state.starts_with("minecraft:comparator[") {
             if let Some(&strength) = sim.comparator_outputs().get(&pos).filter(|s| **s > 0) {
                 frame.signals.insert(key.clone(), strength.to_string());
             }
@@ -149,7 +170,33 @@ fn look(spec: &PlotSpec, sim: &Simulation) -> Frame {
             }
         }
     });
+    if spec.fields.carts {
+        let mut carts: Vec<_> = sim.minecarts().iter().filter(|c| !c.removed).collect();
+        carts.sort_by_key(|cart| cart.id);
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for cart in carts {
+            let kind = cart.kind.trim_start_matches("minecraft:");
+            let n = seen.entry(kind).or_default();
+            let mut text = cart.pos.map(thousandths).join(",");
+            for stack in cart.inventory.iter().flat_map(|inv| &inv.stacks) {
+                if stack.count > 0 {
+                    text += &format!(" {}:{}x{}", stack.slot, stack.count, stack.id);
+                }
+            }
+            frame.carts.insert(format!("{kind}#{n}"), text);
+            *n += 1;
+        }
+    }
     frame
+}
+
+/// Three decimals, rounded the way the Java recorder rounds. The nudge keeps an
+/// exact half, such as a rail's 0.0625, from falling either way with the
+/// world position it was computed at.
+fn thousandths(value: f64) -> String {
+    let n = (value * 1000.0 + 0.5 + 1e-6).floor() as i64;
+    let sign = if n < 0 { "-" } else { "" };
+    format!("{sign}{}.{:03}", n.abs() / 1000, n.abs() % 1000)
 }
 
 impl Capture {
@@ -190,6 +237,14 @@ impl Capture {
                 pos: trace_pos(key),
                 from,
                 to,
+            });
+        }
+        for (cart, from, to) in changes(&before.carts, &after.carts) {
+            self.carts.push(CartChange {
+                tick,
+                cart: cart.clone(),
+                from: from.cloned().unwrap_or_default(),
+                to: to.cloned().unwrap_or_default(),
             });
         }
     }
@@ -245,6 +300,9 @@ impl Capture {
                     &change.to.to_string(),
                     "0",
                 );
+            }
+            for change in self.carts.iter().filter(|c| c.tick == tick) {
+                set(&mut frame.carts, change.cart.clone(), &change.to, "");
             }
             frames.push(frame.clone());
         }
@@ -332,10 +390,63 @@ pub fn verify(spec: &PlotSpec, capture: &Capture) -> Vec<String> {
     misses
 }
 
-/// One thing two captures disagree about.
+/// One thing two captures disagree about, for as long as it stays the same: the
+/// unit in which [`ledger`](super::ledger) remembers known divergences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Span {
+    /// First frame, inclusive.
+    pub from: u64,
+    /// Last frame, inclusive.
+    pub to: u64,
+    /// As in [`Mismatch`], or `recording` when one side stops early.
+    pub field: String,
+    /// As in [`Mismatch`].
+    pub at: String,
+    /// What the reference has, without the properties both agree on.
+    pub want: String,
+    /// What the subject has, likewise.
+    pub got: String,
+}
+
+impl std::fmt::Display for Span {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            from,
+            to,
+            field,
+            at,
+            want,
+            got,
+        } = self;
+        write!(f, "{from}-{to} | {field} | {at} | {want} | {got}")
+    }
+}
+
+impl std::str::FromStr for Span {
+    type Err = String;
+
+    fn from_str(line: &str) -> Result<Self, String> {
+        let bad = || format!("{line:?} is not `from-to | field | cell | want | got`");
+        let parts: Vec<&str> = line.split(" | ").collect();
+        let [ticks, field, at, want, got] = parts[..] else {
+            return Err(bad());
+        };
+        let (from, to) = ticks.split_once('-').ok_or_else(bad)?;
+        Ok(Self {
+            from: from.parse().map_err(|_| bad())?,
+            to: to.parse().map_err(|_| bad())?,
+            field: field.to_string(),
+            at: at.to_string(),
+            want: want.to_string(),
+            got: got.to_string(),
+        })
+    }
+}
+
+/// One thing two captures disagree about in one frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Mismatch {
-    /// `block`, `signal` or `slot`.
+    /// `block`, `signal`, `slot` or `cart`.
     pub field: &'static str,
     /// Plot-relative cell, `x,y,z`, with `#slot` for a container.
     pub at: String,
@@ -357,6 +468,8 @@ pub struct Diff {
     /// The first frame that differs, and every mismatch in it. `None` when the
     /// recordings agree on every frame.
     pub first: Option<(u64, Vec<Mismatch>)>,
+    /// Every mismatch in every frame.
+    pub spans: Vec<Span>,
     /// How many frames differ, of `frames`.
     pub differing: usize,
     /// Frames compared.
@@ -372,8 +485,12 @@ pub fn compare(want: &Capture, got: &Capture) -> Diff {
     let (a, b) = (want.frames(), got.frames());
     // A shorter recording is missing evidence, which must not read as agreement.
     let frames = a.len().max(b.len());
+    let common = a.len().min(b.len());
     let missing = Frame::default();
     let mut first = None;
+    let mut spans: Vec<Span> = Vec::new();
+    // `(field, cell)` → its latest span, to extend while nothing changes.
+    let mut open: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut differing = 0;
     for tick in 0..frames {
         let (x, y) = (
@@ -384,12 +501,44 @@ pub fn compare(want: &Capture, got: &Capture) -> Diff {
             continue;
         }
         differing += 1;
-        first.get_or_insert_with(|| (tick as u64, mismatches(want.origin, x, y)));
+        let found = mismatches(want.origin, x, y);
+        for m in found.iter().filter(|_| tick < common) {
+            let (want, got) = shorten(&m.want, &m.got);
+            let key = (m.field, m.at.clone());
+            if let Some(span) = open.get(&key).map(|&i| &mut spans[i]) {
+                if span.to + 1 == tick as u64 && (&span.want, &span.got) == (&want, &got) {
+                    span.to += 1;
+                    continue;
+                }
+            }
+            open.insert(key, spans.len());
+            spans.push(Span {
+                from: tick as u64,
+                to: tick as u64,
+                field: m.field.to_string(),
+                at: m.at.clone(),
+                want,
+                got,
+            });
+        }
+        first.get_or_insert((tick as u64, found));
+    }
+    if a.len() != b.len() {
+        let side = |len| if len > common { "recorded" } else { "missing" }.to_string();
+        spans.push(Span {
+            from: common as u64,
+            to: frames as u64 - 1,
+            field: "recording".to_string(),
+            at: "-".to_string(),
+            want: side(a.len()),
+            got: side(b.len()),
+        });
     }
     Diff {
         plot: want.structure.clone(),
         sides: [want, got].map(|capture| format!("{} {}", capture.engine, capture.mc_version)),
         first,
+        spans,
         differing,
         frames,
         converges: a.last() == b.last() && a.len() == b.len(),
@@ -402,11 +551,16 @@ fn mismatches(origin: [i32; 3], want: &Frame, got: &Frame) -> Vec<Mismatch> {
         ("block", &want.blocks, &got.blocks, "minecraft:air"),
         ("signal", &want.signals, &got.signals, "0"),
         ("slot", &want.inventories, &got.inventories, "(empty)"),
+        ("cart", &want.carts, &got.carts, "(gone)"),
     ];
     let mut out = Vec::new();
     for (field, a, b, absent) in fields {
         for (key, x, y) in changes(a, b) {
-            let cell = trace_pos(key.split('#').next().expect("split yields one part"));
+            // A cart is wherever its own text says, not at a cell.
+            let cell = match field {
+                "cart" => TracePos::new(0, 0, 0),
+                _ => trace_pos(key.split('#').next().expect("split yields one part")),
+            };
             let text = |v: Option<&String>| v.map_or(absent, String::as_str).to_string();
             out.push(Mismatch {
                 field,
@@ -422,7 +576,7 @@ fn mismatches(origin: [i32; 3], want: &Frame, got: &Frame) -> Vec<Mismatch> {
 
 /// A state pair with everything they share elided: the difference is usually
 /// one property out of six.
-fn shorten(want: &str, got: &str) -> (String, String) {
+pub(crate) fn shorten(want: &str, got: &str) -> (String, String) {
     use super::state::{render_state, split_state};
     let ((want_name, a), (got_name, b)) = (split_state(want), split_state(got));
     let strip = |name: &str| name.trim_start_matches("minecraft:").to_string();
@@ -521,6 +675,7 @@ mod tests {
             initial: Frame::default(),
             ticks: Vec::new(),
             signals: Vec::new(),
+            carts: Vec::new(),
             unrest: Vec::new(),
         };
         capture.initial.blocks.insert("1,1,1".into(), lamp(false));
@@ -558,11 +713,35 @@ mod tests {
     }
 
     #[test]
+    fn spans_cover_exactly_the_frames_that_differ_and_read_back() {
+        let diff = compare(&capture(Some(1)), &capture(Some(4)));
+        let lines: Vec<String> = diff.spans.iter().map(Span::to_string).collect();
+        assert_eq!(
+            lines,
+            ["2-4 | block | 1,1,1 | redstone_lamp[lit=true] | redstone_lamp[lit=false]"]
+        );
+        assert_eq!(lines[0].parse(), Ok(diff.spans[0].clone()));
+        assert!("2-4 | block | 1,1,1".parse::<Span>().is_err());
+    }
+
+    #[test]
+    fn positions_round_the_same_wherever_the_plot_stands() {
+        assert_eq!(thousandths(0.0625), "0.063");
+        assert_eq!(thousandths((195.0 + 0.0625) - 195.0), "0.063");
+        assert_eq!(thousandths(-1.25), "-1.250");
+        assert_eq!(thousandths(-0.0001), "0.000");
+    }
+
+    #[test]
     fn a_truncated_capture_never_passes() {
         let mut short = capture(None);
         short.horizon = 3;
         let diff = compare(&capture(None), &short);
         assert_eq!(diff.first.expect("diverges").0, 4);
+        assert_eq!(
+            diff.spans[0].to_string(),
+            "4-5 | recording | - | recorded | missing"
+        );
         assert!(!diff.converges);
     }
 

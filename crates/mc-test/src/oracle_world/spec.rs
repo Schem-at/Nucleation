@@ -46,14 +46,16 @@ pub struct WatchFields {
     pub signals: bool,
     /// Container slots.
     pub inventories: bool,
+    /// Minecarts anywhere in the plot.
+    pub carts: bool,
 }
 
 impl WatchFields {
-    const NAMES: [&'static str; 3] = ["blocks", "signals", "inventories"];
+    const NAMES: [&'static str; 4] = ["blocks", "signals", "inventories", "carts"];
 
     /// The enabled fields' names, as the book spells them.
     pub fn names(self) -> Vec<&'static str> {
-        [self.blocks, self.signals, self.inventories]
+        [self.blocks, self.signals, self.inventories, self.carts]
             .into_iter()
             .zip(Self::NAMES)
             .filter_map(|(on, name)| on.then_some(name))
@@ -166,6 +168,7 @@ pub fn parse(
             blocks: true,
             signals: true,
             inventories: true,
+            carts: true,
         },
         Some(names) => {
             if let Some(bad) = names
@@ -179,6 +182,7 @@ pub fn parse(
                 blocks: has("blocks"),
                 signals: has("signals"),
                 inventories: has("inventories"),
+                carts: has("carts"),
             }
         }
     };

@@ -428,6 +428,9 @@ fn block_entity_id(state: &str) -> Option<&'static str> {
             "lectern" => "minecraft:lectern",
             "comparator" => "minecraft:comparator",
             "oak_sign" => "minecraft:sign",
+            "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
+            "sculk_sensor" => "minecraft:sculk_sensor",
+            "calibrated_sculk_sensor" => "minecraft:calibrated_sculk_sensor",
             _ => return None,
         },
     )
@@ -444,7 +447,7 @@ fn items_nbt<'a>(stacks: impl Iterator<Item = (u8, &'a str, u8)>) -> NbtList {
 }
 
 /// Category → floor colour and heading, in row order.
-pub const CATEGORIES: [(&str, &str, &str); 8] = [
+pub const CATEGORIES: [(&str, &str, &str); 10] = [
     ("dust", "red", "Dust & power"),
     ("diodes", "orange", "Repeaters & comparators"),
     ("torches", "yellow", "Torches"),
@@ -453,6 +456,8 @@ pub const CATEGORIES: [(&str, &str, &str); 8] = [
     ("containers", "blue", "Containers & items"),
     ("misc", "purple", "Inputs, outputs & physics"),
     ("composites", "pink", "Composite machines"),
+    ("rails", "brown", "Rails & minecarts"),
+    ("sculk", "cyan", "Sculk"),
 ];
 
 /// Lay the drafts out and build the world.
@@ -480,6 +485,7 @@ pub fn generate(drafts: &[Draft]) -> Result<AnvilWorld, String> {
     if let Some((chest, why)) = scan.broken.first() {
         return Err(format!("the book at {chest:?} does not read back: {why}"));
     }
+    let mut unsettled = Vec::new();
     for (draft, origin) in placed {
         let plot = scan
             .plots
@@ -487,10 +493,16 @@ pub fn generate(drafts: &[Draft]) -> Result<AnvilWorld, String> {
             .find(|p| p.spec.id == draft.id)
             .expect("every book parsed");
         if !draft.as_authored {
-            settle(&mut world, draft, plot, origin).map_err(|e| format!("{}: {e}", draft.id))?;
+            if let Err(why) = settle(&mut world, draft, plot, origin) {
+                unsettled.push(format!("{}: {why}", draft.id));
+            }
         }
     }
-    Ok(world)
+    if unsettled.is_empty() {
+        Ok(world)
+    } else {
+        Err(unsettled.join("\n"))
+    }
 }
 
 fn place(world: &mut AnvilWorld, draft: &Draft, cell: [i32; 3]) -> Result<(), String> {

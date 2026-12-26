@@ -21,6 +21,7 @@ pub fn all() -> Vec<Draft> {
     plots.extend(containers());
     plots.extend(misc());
     plots.extend(composites());
+    plots.extend(super::edge_cases::all());
     plots
 }
 

@@ -201,7 +201,7 @@ fn ints(values: [i32; 3]) -> NbtList {
 
 /// SNBT with every string quoted, which is what mc-tick's reader wants and
 /// `quartz_nbt`'s writer does not do.
-fn snbt(tag: &NbtTag) -> String {
+pub(crate) fn snbt(tag: &NbtTag) -> String {
     let join = |items: Vec<String>| items.join(",");
     let quote = |text: &str| {
         let text = text

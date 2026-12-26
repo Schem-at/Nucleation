@@ -1,10 +1,9 @@
 //! Run plots through mc-tick, on any of its engines.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use super::capture::{compare, Capture, Diff, Recorder};
+use super::capture::{Capture, Recorder};
 use super::scan::Plot;
 use crate::eval::{run_observed, try_build_sim, Engine};
 use mc_tick::Pos;
@@ -101,44 +100,4 @@ pub fn run_plot(plot: &Plot, engine: Engine, version: (&str, i32)) -> Outcome {
             Outcome::Unsupported(format!("panicked: {}", text.unwrap_or("(no message)")))
         }
     }
-}
-
-/// Run `plot` on `engine` and compare it with the interpreter, which every
-/// other engine must reproduce frame for frame.
-pub fn cross_check(plot: &Plot, engine: Engine, version: (&str, i32)) -> Result<Diff, String> {
-    let reference = run_plot(plot, Engine::Interpreted, version);
-    let subject = run_plot(plot, engine, version);
-    match (reference.capture(), subject.capture(), &subject) {
-        (Some(want), Some(got), _) if engine.shows_dust() => Ok(compare(want, got)),
-        (Some(want), Some(got), _) => Ok(compare(
-            &want.clone().without_dust(),
-            &got.clone().without_dust(),
-        )),
-        (_, _, Outcome::Unsupported(why)) => Err(why.clone()),
-        _ => Err("the interpreter does not run this plot".to_string()),
-    }
-}
-
-/// The name of the file beside a world that lists where mc-tick is known to
-/// part from vanilla, one `plot: reason` a line, `;` for comments. `plot@jit`
-/// and `plot@compiled` list where those part from the interpreter instead.
-pub const KNOWN_FILE: &str = "known-divergences.txt";
-
-/// Read `<world>/known-divergences.txt`; a world without one knows of none.
-pub fn known_divergences(world: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
-    let path = world.join(KNOWN_FILE);
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with(';'))
-        .map(|line| {
-            let (id, why) = line
-                .split_once(':')
-                .ok_or_else(|| format!("{}: {line:?} is not `plot: reason`", path.display()))?;
-            Ok((id.trim().to_string(), why.trim().to_string()))
-        })
-        .collect()
 }

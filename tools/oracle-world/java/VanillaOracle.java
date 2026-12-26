@@ -15,6 +15,7 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -44,9 +45,11 @@ import net.minecraft.util.worldupdate.UpgradeProgress;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
@@ -54,6 +57,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelStorageSource;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -87,6 +91,7 @@ public final class VanillaOracle {
         final TreeMap<String, String> blocks = new TreeMap<>();
         final TreeMap<String, String> signals = new TreeMap<>();
         final TreeMap<String, String> inventories = new TreeMap<>();
+        final TreeMap<String, String> carts = new TreeMap<>();
     }
 
     private static final class Plot {
@@ -94,6 +99,8 @@ public final class VanillaOracle {
         BlockPos origin;
         BlockPos low;
         BlockPos high;
+        /** The whole plot, where `low` and `high` may be only the watched part. */
+        AABB box;
         List<String> fields = new ArrayList<>();
         long setup;
         long horizon;
@@ -103,6 +110,7 @@ public final class VanillaOracle {
         Frame last;
         final JsonArray ticks = new JsonArray();
         final JsonArray signals = new JsonArray();
+        final JsonArray carts = new JsonArray();
         final TreeSet<String> unrest = new TreeSet<>();
     }
 
@@ -196,6 +204,10 @@ public final class VanillaOracle {
             Plot plot = new Plot();
             plot.id = json.get("id").getAsString();
             plot.origin = pos(json.getAsJsonArray("origin"));
+            BlockPos size = pos(json.getAsJsonArray("size"));
+            plot.box = new AABB(plot.origin.getX(), plot.origin.getY(), plot.origin.getZ(),
+                    plot.origin.getX() + size.getX(), plot.origin.getY() + size.getY(),
+                    plot.origin.getZ() + size.getZ());
             JsonArray watch = json.getAsJsonArray("watch");
             plot.low = plot.origin.offset(pos(watch.get(0).getAsJsonArray()));
             plot.high = plot.origin.offset(pos(watch.get(1).getAsJsonArray()));
@@ -229,6 +241,7 @@ public final class VanillaOracle {
                 note(plot.unrest, plot.last.blocks, now.blocks);
                 note(plot.unrest, plot.last.signals, now.signals);
                 note(plot.unrest, plot.last.inventories, now.inventories);
+                note(plot.unrest, plot.last.carts, now.carts);
                 plot.last = now;
             }
         }
@@ -382,6 +395,10 @@ public final class VanillaOracle {
                 return false;
             }
         };
+        // A new entity faces a random way, and which way a fence gate swings
+        // depends on it. South, always.
+        player.setYRot(0);
+        player.setYHeadRot(0);
         BlockState state = level.getBlockState(pos);
         InteractionHand hand = InteractionHand.MAIN_HAND;
         BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(pos), Direction.NORTH, pos, true);
@@ -418,7 +435,36 @@ public final class VanillaOracle {
                 }
             }
         }
+        if (plot.fields.contains("carts")) {
+            // Around the plot too: one that leaves should be seen leaving.
+            List<AbstractMinecart> carts = level.getEntitiesOfClass(AbstractMinecart.class, plot.box.inflate(1.5));
+            carts.sort(Comparator.comparingInt(Entity::getId));
+            Map<String, Integer> seen = new TreeMap<>();
+            for (AbstractMinecart cart : carts) {
+                String kind = BuiltInRegistries.ENTITY_TYPE.getKey(cart.getType()).getPath();
+                StringBuilder text = new StringBuilder()
+                        .append(thousandths(cart.getX() - plot.origin.getX())).append(',')
+                        .append(thousandths(cart.getY() - plot.origin.getY())).append(',')
+                        .append(thousandths(cart.getZ() - plot.origin.getZ()));
+                if (cart instanceof Container container) {
+                    for (int slot = 0; slot < container.getContainerSize(); slot++) {
+                        ItemStack stack = container.getItem(slot);
+                        if (!stack.isEmpty()) {
+                            text.append(' ').append(slot).append(':').append(stack.getCount()).append('x')
+                                    .append(BuiltInRegistries.ITEM.getKey(stack.getItem()));
+                        }
+                    }
+                }
+                frame.carts.put(kind + "#" + (seen.merge(kind, 1, Integer::sum) - 1), text.toString());
+            }
+        }
         return frame;
+    }
+
+    /** Rounded exactly as `capture.rs` rounds. */
+    private static String thousandths(double value) {
+        long n = (long) Math.floor(value * 1000.0 + 0.5 + 1e-6);
+        return (n < 0 ? "-" : "") + Math.abs(n) / 1000 + "." + String.format("%03d", Math.abs(n) % 1000);
     }
 
     /** `minecraft:name[a=b,c=d]`: `BlockState.toString` without its wrapper, keys sorted. */
@@ -484,6 +530,14 @@ public final class VanillaOracle {
             change.addProperty("to", Integer.parseInt(to));
             plot.signals.add(change);
         });
+        diff(before.carts, after.carts, "", (key, from, to) -> {
+            JsonObject change = new JsonObject();
+            change.addProperty("tick", tick);
+            change.addProperty("cart", key);
+            change.addProperty("from", from);
+            change.addProperty("to", to);
+            plot.carts.add(change);
+        });
     }
 
     private static JsonObject event(String kind, String cell) {
@@ -520,6 +574,7 @@ public final class VanillaOracle {
         json.add("initial", GSON.toJsonTree(plot.first));
         json.add("ticks", plot.ticks);
         json.add("signals", plot.signals);
+        json.add("carts", plot.carts);
         if (!plot.unrest.isEmpty()) {
             json.add("unrest", GSON.toJsonTree(plot.unrest));
         }
