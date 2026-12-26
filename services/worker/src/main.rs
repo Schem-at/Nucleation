@@ -15,6 +15,22 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Parse a numeric setting, exiting on a bad value. Falling back to the default
+/// would turn a mistyped `--max-regions` into "unlimited".
+fn parse_number<T: std::str::FromStr>(name: &str, value: &str) -> T {
+    value.parse().unwrap_or_else(|_| {
+        eprintln!("{name} must be a non-negative integer, got {value:?}");
+        std::process::exit(2);
+    })
+}
+
+fn env_number<T: std::str::FromStr>(name: &str, default: T) -> T {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => parse_number(name, &value),
+        _ => default,
+    }
+}
+
 fn main() {
     let mut bind_addr = std::env::var("NUCLEATION_BIND")
         .ok()
@@ -27,14 +43,8 @@ fn main() {
     let mut token: Option<String> = std::env::var("NUCLEATION_WORKER_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
-    let mut max_regions: usize = std::env::var("NUCLEATION_MAX_REGIONS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let mut drain_timeout_secs: u64 = std::env::var("NUCLEATION_DRAIN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(15);
+    let mut max_regions: usize = env_number("NUCLEATION_MAX_REGIONS", 0);
+    let mut drain_timeout_secs: u64 = env_number("NUCLEATION_DRAIN_TIMEOUT_SECS", 15);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -49,15 +59,20 @@ fn main() {
                 i += 2;
             }
             "--token" | "-t" if i + 1 < args.len() => {
+                if args[i + 1].is_empty() {
+                    // Typically an unset variable: `--token "$TOKEN"`.
+                    eprintln!("--token must not be empty; omit it to run without authentication");
+                    std::process::exit(2);
+                }
                 token = Some(args[i + 1].clone());
                 i += 2;
             }
             "--max-regions" if i + 1 < args.len() => {
-                max_regions = args[i + 1].parse().unwrap_or(0);
+                max_regions = parse_number("--max-regions", &args[i + 1]);
                 i += 2;
             }
             "--drain-timeout" if i + 1 < args.len() => {
-                drain_timeout_secs = args[i + 1].parse().unwrap_or(15);
+                drain_timeout_secs = parse_number("--drain-timeout", &args[i + 1]);
                 i += 2;
             }
             "--help" | "-h" => {
@@ -260,6 +275,53 @@ mod tests {
         assert_eq!(Reader::new(&payload).read_i64().unwrap(), 0);
 
         assert_eq!(rpc(&mut stream, protocol::OP_DESTROY, handle, &[]).0, protocol::STATUS_OK);
+        state.shutdown();
+    }
+
+    #[test]
+    fn hostile_requests_get_errors_and_the_worker_survives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = WorkerState::new(Some("secret123".into()), 0);
+        let st_bg = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = server::serve(listener, st_bg);
+        });
+
+        // A large frame before authenticating ends the connection.
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&(100_000_000u32).to_le_bytes()).unwrap();
+        assert_eq!(s.read(&mut [0u8; 1]).unwrap_or(0), 0);
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut w = Writer::with_capacity(32);
+        w.write_string("secret12X");
+        assert_eq!(rpc(&mut s, protocol::OP_AUTH, 0, w.as_bytes()).0, protocol::STATUS_ERR);
+        w.clear();
+        w.write_string("secret123");
+        assert_eq!(rpc(&mut s, protocol::OP_AUTH, 0, w.as_bytes()).0, protocol::STATUS_OK);
+
+        // A palette claiming four billion strings.
+        w.clear();
+        w.write_i32_slice(&[0, 0, 0, 3, 1, 1, 4671]);
+        w.write_u32(u32::MAX);
+        assert_eq!(rpc(&mut s, protocol::OP_CREATE, 0, w.as_bytes()).0, protocol::STATUS_ERR);
+
+        // A thin region whose simulated margin would need tens of gigabytes.
+        w.clear();
+        w.write_i32_slice(&[0, 0, 0, 1, 1, 100_000_000, 4671]);
+        w.write_string_slice(&["minecraft:air".into()]);
+        for _ in 0..4 {
+            w.write_i32_slice(&[]);
+        }
+        for _ in 0..5 {
+            w.write_u32(0);
+        }
+        assert_eq!(rpc(&mut s, protocol::OP_CREATE, 0, w.as_bytes()).0, protocol::STATUS_ERR);
+
+        // Same connection, still serving.
+        let (st, _) = rpc(&mut s, protocol::OP_CREATE, 0, &tiny_region_payload());
+        assert_eq!(st, protocol::STATUS_OK);
         state.shutdown();
     }
 

@@ -13,8 +13,10 @@ use mc_tick_jni::engine::{
 };
 use mc_tick_jni::evolve_jni::{EvolveRequest, EvolveSnapshot};
 use mc_tick_jni::fuzz::{FuzzRequest, FuzzSnapshot};
+use mc_tick_jni::panic_message;
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -136,6 +138,22 @@ impl WorkerState {
         Ok(())
     }
 
+    /// Register an engine, re-checking capacity under the lock: several clients
+    /// can pass [`Self::check_accept_new_region`] while their regions load.
+    fn insert_region(&self, engine: FabricRegionEngine) -> Result<u64, String> {
+        let mut regions = self.regions.lock().unwrap();
+        if self.max_regions > 0 && regions.len() >= self.max_regions {
+            return Err(format!(
+                "worker at capacity ({}/{})",
+                regions.len(),
+                self.max_regions
+            ));
+        }
+        let id = self.alloc_id();
+        regions.insert(id, Arc::new(Mutex::new(engine)));
+        Ok(id)
+    }
+
     fn get_region(&self, id: u64) -> Result<Arc<Mutex<FabricRegionEngine>>, String> {
         self.regions
             .lock()
@@ -173,18 +191,32 @@ pub fn serve(listener: TcpListener, state: Arc<WorkerState>) -> std::io::Result<
     Ok(())
 }
 
+/// Everything a connection created, released when it closes.
+#[derive(Default)]
+struct Owned {
+    regions: Vec<u64>,
+    fuzz_snaps: Vec<u64>,
+    evolve_snaps: Vec<u64>,
+}
+
 struct ConnectionGuard {
     state: Arc<WorkerState>,
-    owned_regions: Vec<u64>,
+    owned: Owned,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.state.active_connections.fetch_sub(1, Ordering::Relaxed);
-        if !self.owned_regions.is_empty() {
+        for id in &self.owned.fuzz_snaps {
+            self.state.fuzz_snaps.lock().unwrap().remove(id);
+        }
+        for id in &self.owned.evolve_snaps {
+            self.state.evolve_snaps.lock().unwrap().remove(id);
+        }
+        if !self.owned.regions.is_empty() {
             let mut map = self.state.regions.lock().unwrap();
             let mut reaped = 0usize;
-            for id in &self.owned_regions {
+            for id in &self.owned.regions {
                 if map.remove(id).is_some() {
                     reaped += 1;
                 }
@@ -198,11 +230,30 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// How long a client may take to authenticate before it is dropped.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Most ticks one step request may run. A step cannot be interrupted, so an
+/// unbounded count would pin a core until the worker is killed. Clients already
+/// loop on the reported `ticks_run`.
+const MAX_TICKS_PER_STEP: i64 = 10_000_000;
+
+/// Compare without stopping at the first wrong byte, so response time does not
+/// reveal how much of a guessed token is right.
+fn token_matches(provided: &str, expected: &str) -> bool {
+    provided.len() == expected.len()
+        && provided
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, state: Arc<WorkerState>) {
     state.active_connections.fetch_add(1, Ordering::Relaxed);
     let mut guard = ConnectionGuard {
         state: Arc::clone(&state),
-        owned_regions: Vec::new(),
+        owned: Owned::default(),
     };
 
     let _ = stream.set_nodelay(true);
@@ -217,12 +268,20 @@ fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Wor
     let mut writer = BufWriter::with_capacity(64 * 1024, stream);
 
     let mut authed = state.token.is_none();
+    if !authed {
+        let _ = reader.get_ref().set_read_timeout(Some(AUTH_TIMEOUT));
+    }
     let mut req_buf = Vec::with_capacity(64 * 1024);
     let mut resp = Writer::with_capacity(64 * 1024);
     let mut step_buf = vec![0u8; 256 * 1024];
 
     loop {
-        let (opcode, handle) = match protocol::read_frame(&mut reader, &mut req_buf) {
+        let max_frame = if authed {
+            protocol::MAX_FRAME_BYTES
+        } else {
+            protocol::MAX_UNAUTHED_FRAME_BYTES
+        };
+        let (opcode, handle) = match protocol::read_frame(&mut reader, &mut req_buf, max_frame) {
             Ok(Some(v)) => v,
             Ok(None) => break,
             Err(e) => {
@@ -235,16 +294,19 @@ fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Wor
         };
 
         resp.clear();
-        let result: Result<(), String> = (|| {
+        // A panicking region must cost its owner one error, not the connection
+        // and every other region on it.
+        let result: Result<(), String> = catch_unwind(AssertUnwindSafe(|| {
             if opcode == protocol::OP_AUTH {
                 let mut r = Reader::new(&req_buf);
                 let provided = r.read_string()?;
                 if let Some(expected) = &state.token {
-                    if &provided != expected {
+                    if !token_matches(&provided, expected) {
                         return Err("invalid worker auth token".into());
                     }
                 }
                 authed = true;
+                let _ = reader.get_ref().set_read_timeout(None);
                 resp.write_u32(protocol::PROTOCOL_VERSION);
                 return Ok(());
             }
@@ -261,9 +323,12 @@ fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Wor
                 &mut resp,
                 &mut step_buf,
                 &state,
-                &mut guard.owned_regions,
+                &mut guard.owned,
             )
-        })();
+        }))
+        .unwrap_or_else(|panic| {
+            Err(format!("worker panic: {}", panic_message(panic.as_ref())))
+        });
 
         let write_res = match result {
             Ok(()) => protocol::write_response(&mut writer, protocol::STATUS_OK, resp.as_bytes()),
@@ -290,7 +355,7 @@ fn dispatch(
     w: &mut Writer,
     step_buf: &mut Vec<u8>,
     state: &Arc<WorkerState>,
-    owned_regions: &mut Vec<u64>,
+    owned: &mut Owned,
 ) -> Result<(), String> {
     match opcode {
         protocol::OP_PING => {
@@ -331,17 +396,17 @@ fn dispatch(
             let palette = r.read_string_vec()?;
             let raw_blocks = r.read_i32_vec()?;
             let mut parsed_blocks = Vec::with_capacity(raw_blocks.len() / 4);
-            for c in raw_blocks.chunks_exact(4) {
+            for c in raw_blocks.as_chunks::<4>().0 {
                 parsed_blocks.push((Pos::new(c[0], c[1], c[2]), c[3] as usize));
             }
             let raw_bes = r.read_i32_vec()?;
             let mut parsed_bes = Vec::with_capacity(raw_bes.len() / 3);
-            for c in raw_bes.chunks_exact(3) {
+            for c in raw_bes.as_chunks::<3>().0 {
                 parsed_bes.push(Pos::new(c[0], c[1], c[2]));
             }
             let raw_comps = r.read_i32_vec()?;
             let mut parsed_comps = Vec::with_capacity(raw_comps.len() / 4);
-            for c in raw_comps.chunks_exact(4) {
+            for c in raw_comps.as_chunks::<4>().0 {
                 parsed_comps.push((Pos::new(c[0], c[1], c[2]), c[3].clamp(0, 15) as u8));
             }
             let c_headers = r.read_i32_vec()?;
@@ -350,7 +415,7 @@ fn dispatch(
             let i_names = r.read_string_vec()?;
             let mut containers = Vec::with_capacity(c_headers.len() / 6);
             let mut slot_cursor = 0usize;
-            for h in c_headers.chunks_exact(6) {
+            for h in c_headers.as_chunks::<6>().0 {
                 let pos = Pos::new(h[0], h[1], h[2]);
                 let block_name = c_names
                     .get(h[3] as usize)
@@ -358,11 +423,11 @@ fn dispatch(
                     .ok_or_else(|| format!("invalid container name index {}", h[3]))?;
                 let blocked_slots = h[4] as u16;
                 let stack_count = h[5].max(0) as usize;
+                if stack_count > (c_slots.len() - slot_cursor) / 3 {
+                    return Err("container_slots truncated".into());
+                }
                 let mut stacks = Vec::with_capacity(stack_count);
                 for _ in 0..stack_count {
-                    if slot_cursor + 3 > c_slots.len() {
-                        return Err("container_slots truncated".into());
-                    }
                     let slot = c_slots[slot_cursor] as u8;
                     let count = c_slots[slot_cursor + 1] as u8;
                     let raw_item = i_names
@@ -386,7 +451,7 @@ fn dispatch(
             }
             let raw_ticks = r.read_i32_vec()?;
             let mut parsed_ticks = Vec::with_capacity(raw_ticks.len() / 5);
-            for c in raw_ticks.chunks_exact(5) {
+            for c in raw_ticks.as_chunks::<5>().0 {
                 parsed_ticks.push(ScheduledTickSnapshot {
                     pos: Pos::new(c[0], c[1], c[2]),
                     delay: c[3].max(1) as u64,
@@ -406,13 +471,8 @@ fn dispatch(
                 pending_ticks: parsed_ticks,
                 entities: Vec::new(),
             })?;
-            let id = state.alloc_id();
-            state
-                .regions
-                .lock()
-                .unwrap()
-                .insert(id, Arc::new(Mutex::new(eng)));
-            owned_regions.push(id);
+            let id = state.insert_region(eng)?;
+            owned.regions.push(id);
             w.write_u64(id);
             Ok(())
         }
@@ -424,25 +484,20 @@ fn dispatch(
             let oz = r.read_i32()?;
             let (eng, dv) = FabricRegionEngine::from_snbt(&snbt, Pos::new(ox, oy, oz))?;
             let (sx, sy, sz) = eng.size();
-            let id = state.alloc_id();
-            state
-                .regions
-                .lock()
-                .unwrap()
-                .insert(id, Arc::new(Mutex::new(eng)));
-            owned_regions.push(id);
+            let id = state.insert_region(eng)?;
+            owned.regions.push(id);
             w.write_i64_slice(&[id as i64, sx as i64, sy as i64, sz as i64, dv as i64]);
             Ok(())
         }
         protocol::OP_DESTROY => {
             state.regions.lock().unwrap().remove(&handle);
-            owned_regions.retain(|&id| id != handle);
+            owned.regions.retain(|&id| id != handle);
             Ok(())
         }
 
         // ---- Hot Stepping & Zero-Overhead Binary Delta Frame ----
         protocol::OP_STEP_INTO_BUFFER => {
-            let ticks = r.read_i64()?.max(0) as u64;
+            let ticks = r.read_i64()?.clamp(0, MAX_TICKS_PER_STEP) as u64;
             let stop_on_quiescent = r.read_bool()?;
             let drain_deltas = r.read_bool()?;
             let force_full_sync = r.read_bool()?;
@@ -475,7 +530,7 @@ fn dispatch(
             Ok(())
         }
         protocol::OP_STEP => {
-            let ticks = r.read_i64()?.max(0) as u64;
+            let ticks = r.read_i64()?.clamp(0, MAX_TICKS_PER_STEP) as u64;
             let stop_on_quiescent = r.read_bool()?;
             let reg = state.get_region(handle)?;
             let mut eng = reg.lock().unwrap();
@@ -552,7 +607,7 @@ fn dispatch(
             let slots_counts = r.read_i32_vec()?;
             let item_ids = r.read_string_vec()?;
             let mut stacks = Vec::with_capacity(item_ids.len());
-            for (pair, raw_id) in slots_counts.chunks_exact(2).zip(item_ids.iter()) {
+            for (pair, raw_id) in slots_counts.as_chunks::<2>().0.iter().zip(item_ids.iter()) {
                 let (id, contents) = engine::decode_item_spec(raw_id);
                 stacks.push(ItemStack {
                     slot: pair[0] as u8,
@@ -808,7 +863,7 @@ fn dispatch(
             let item_ids = r.read_string_vec()?;
             let passenger_kinds = r.read_string_vec()?;
             let mut stacks = Vec::with_capacity(item_ids.len());
-            for (pair, raw_id) in slots_counts.chunks_exact(2).zip(item_ids.iter()) {
+            for (pair, raw_id) in slots_counts.as_chunks::<2>().0.iter().zip(item_ids.iter()) {
                 let (id, contents) = engine::decode_item_spec(raw_id);
                 stacks.push(ItemStack {
                     slot: pair[0] as u8,
@@ -1152,11 +1207,13 @@ fn dispatch(
                 .export_fuzz_snapshot();
             let id = state.alloc_id();
             state.fuzz_snaps.lock().unwrap().insert(id, Arc::new(snap));
+            owned.fuzz_snaps.push(id);
             w.write_u64(id);
             Ok(())
         }
         protocol::OP_FREE_FUZZ_SNAPSHOT => {
             state.fuzz_snaps.lock().unwrap().remove(&handle);
+            owned.fuzz_snaps.retain(|&id| id != handle);
             Ok(())
         }
         protocol::OP_RUN_FUZZ_SNAPSHOT => {
@@ -1214,11 +1271,13 @@ fn dispatch(
                 .lock()
                 .unwrap()
                 .insert(id, Arc::new(snap));
+            owned.evolve_snaps.push(id);
             w.write_u64(id);
             Ok(())
         }
         protocol::OP_FREE_EVOLVE_SNAPSHOT => {
             state.evolve_snaps.lock().unwrap().remove(&handle);
+            owned.evolve_snaps.retain(|&id| id != handle);
             Ok(())
         }
         protocol::OP_RUN_EVOLVE_SNAPSHOT => {
