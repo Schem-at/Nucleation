@@ -30,14 +30,15 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
-use mc_tick::{Pos, Simulation};
+use mc_tick::components::{MAX_RECENT_TOGGLES, TORCH_BURNOUT_WINDOW};
+use mc_tick::{Pos, Simulation, TickPriority};
 
 use crate::tick_graph::{
     simd_or_16, simd_unlock_and_diff_16_buf, simd_unlock_and_diff_16_contiguous, DelayChainState,
-    GateRef, SyncStateCache, TickEdge, TickGraph, TickNode, TickNodeKind, EXT_COPPER_BULB,
+    GateRef, SyncStateCache, TickEdge, TickGraph, TickNode, TickNodeKind, TorchLog, EXT_COPPER_BULB,
     EXT_NOTE_BLOCK, EXT_OBSERVER, EXT_TRAPDOOR, EXT_WALL, EXT_WIRE_PROBE, KIND_BUTTON,
     KIND_COMPARATOR, KIND_DELAY_CHAIN, KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH,
-    META_CHAIN_INVERT_BIT, META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK,
+    LAMP_REQUEUED, META_CHAIN_INVERT_BIT, META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK,
     PRIO_EXTREMELY_HIGH, PRIO_HIGH, PRIO_NORMAL, PRIO_VERY_HIGH, TAG_ANALOG_RC_EDGE,
     TAG_BCAST_BANK, TAG_LOCK_BANK, TAG_REAR_BANK_GROUP, TAG_SHIFT, WHEEL_MASK, WHEEL_SIZE,
 };
@@ -90,6 +91,8 @@ struct JitCtx {
     outport_nodes: *const u32,
     outport_last: *const u8,
     outport_count: u32,
+    torch_log: *mut TorchLog,
+    burnout_until: *mut u64,
 }
 
 /// Heap-pinned runtime storage owned by [`NativeTickGraph`] and accessed by
@@ -138,6 +141,23 @@ impl NativeHost {
         self.wheel_len[bucket] = (len + 1) as u32;
         self.prio_mask[slot] |= 1u8 << prio;
         ctx.wheel_mask |= 1u32 << slot;
+    }
+
+    /// [`TickGraph::torch_held_back`] on this wheel.
+    fn torch_held_back(&mut self, ctx: &mut JitCtx, id: u32) -> bool {
+        let again = self.graph.torch_held_back(id as usize, ctx.tick);
+        if let Some(ticks @ 1..) = again {
+            self.schedule_flat(ctx, id, ticks, PRIO_NORMAL);
+        }
+        again.is_some()
+    }
+
+    /// [`TickGraph::torch_burns_out`] on this wheel.
+    fn torch_burns_out(&mut self, ctx: &mut JitCtx, id: u32) {
+        let ticks = self.graph.torch_burns_out(id as usize, ctx.tick);
+        if ticks > 0 {
+            self.schedule_flat(ctx, id, ticks, PRIO_NORMAL);
+        }
     }
 
     #[cold]
@@ -469,7 +489,7 @@ impl NativeHost {
                     }
                     ctx.total_updates += 1;
                     self.notify_fanout_generic(ctx, id, true);
-                } else if !sig && lit && !self.graph.is_scheduled(idx) {
+                } else if !sig && lit && self.graph.lamp_requeue(idx, ctx.tick) {
                     self.schedule_flat(ctx, id, 4, PRIO_NORMAL);
                 }
             }
@@ -653,13 +673,17 @@ impl NativeHost {
                 }
             }
             KIND_TORCH => {
-                let lit = (unsafe { *self.graph.state.get_unchecked(idx) } & 15) != 0;
+                let lit = self.graph.state[idx] != 0;
+                if !lit && ctx.tick <= self.graph.burnout_until && self.torch_held_back(ctx, id) {
+                    return;
+                }
                 let powered = self.graph.eval_rear(idx, &hn) > 0;
                 if lit == powered {
-                    unsafe {
-                        *self.graph.state.get_unchecked_mut(idx) = if powered { 0 } else { 15 };
-                    }
+                    self.graph.state[idx] = if powered { 0 } else { 15 };
                     ctx.total_updates += 1;
+                    if powered && self.graph.torch_went_dark(idx, ctx.tick) {
+                        self.torch_burns_out(ctx, id);
+                    }
                     self.notify_fanout_generic(ctx, id, !powered);
                 }
             }
@@ -676,12 +700,7 @@ impl NativeHost {
                 }
             }
             KIND_LAMP => {
-                if (unsafe { *self.graph.state.get_unchecked(idx) } & 15) != 0
-                    && self.graph.eval_rear(idx, &hn) == 0
-                {
-                    unsafe {
-                        *self.graph.state.get_unchecked_mut(idx) = 0;
-                    }
+                if self.graph.fire_lamp(idx, &hn) {
                     ctx.total_updates += 1;
                     self.notify_fanout_generic(ctx, id, false);
                 }
@@ -783,6 +802,18 @@ unsafe extern "C" fn host_cold_notify(ctx: *mut JitCtx, dst: u32) {
     host.notify_one_generic(ctx_ref, dst);
 }
 
+unsafe extern "C" fn host_torch_held_back(ctx: *mut JitCtx, id: u32) -> u32 {
+    let ctx_ref = &mut *ctx;
+    let host = &mut *ctx_ref.host;
+    u32::from(host.torch_held_back(ctx_ref, id))
+}
+
+unsafe extern "C" fn host_torch_burns_out(ctx: *mut JitCtx, id: u32) {
+    let ctx_ref = &mut *ctx;
+    let host = &mut *ctx_ref.host;
+    host.torch_burns_out(ctx_ref, id);
+}
+
 unsafe extern "C" fn host_cold_fanout(ctx: *mut JitCtx, src: u32, src_on: u32) {
     let ctx_ref = &mut *ctx;
     let host = &mut *ctx_ref.host;
@@ -870,6 +901,8 @@ fn new_arena_jit_module() -> Result<JITModule, CompileError> {
     }
     jit_builder.symbol("host_cold_fire", host_cold_fire as *const u8);
     jit_builder.symbol("host_cold_notify", host_cold_notify as *const u8);
+    jit_builder.symbol("host_torch_held_back", host_torch_held_back as *const u8);
+    jit_builder.symbol("host_torch_burns_out", host_torch_burns_out as *const u8);
     jit_builder.symbol("host_cold_fanout", host_cold_fanout as *const u8);
     jit_builder.symbol("host_lock_bank", host_lock_bank as *const u8);
     jit_builder.symbol("host_push_overflow", host_push_overflow as *const u8);
@@ -900,6 +933,17 @@ fn build_module_imports(
         .map_err(|e| CompileError::Other(e.to_string()))?;
     let cold_notify_id = module
         .declare_function("host_cold_notify", Linkage::Import, &sig_void_ptr_u32)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    let sig_torch = {
+        let mut s = sig_void_ptr_u32.clone();
+        s.returns.push(AbiParam::new(types::I32));
+        s
+    };
+    let torch_held_back_id = module
+        .declare_function("host_torch_held_back", Linkage::Import, &sig_torch)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    let torch_burns_out_id = module
+        .declare_function("host_torch_burns_out", Linkage::Import, &sig_void_ptr_u32)
         .map_err(|e| CompileError::Other(e.to_string()))?;
     let cold_fanout_id = module
         .declare_function("host_cold_fanout", Linkage::Import, &sig_void_ptr_u32_u32)
@@ -957,6 +1001,8 @@ fn build_module_imports(
     let imports = Imports {
         cold_fire: cold_fire_id,
         cold_notify: cold_notify_id,
+        torch_held_back: torch_held_back_id,
+        torch_burns_out: torch_burns_out_id,
         cold_fanout: cold_fanout_id,
         lock_bank: lock_bank_id,
         sched_d2: sched_d2_ids,
@@ -1254,6 +1300,24 @@ impl NativeTickGraph {
         self.host.graph.output_of(id)
     }
 
+    /// Every scheduled tick as `(ticks from now, position, priority)`, in firing order.
+    pub fn pending_ticks(&self) -> Vec<(u64, Pos, TickPriority)> {
+        let host = &self.host;
+        let mut ids = Vec::new();
+        for bucket in 0..NUM_BUCKETS {
+            if host.prio_mask[bucket >> 2] & (1 << (bucket & 3)) != 0 {
+                let due = &host.wheel_data[bucket * host.bucket_cap..];
+                let due = &due[..host.wheel_len[bucket] as usize];
+                ids.extend(due.iter().map(|&entry| (bucket, entry & NODE_ID_MASK)));
+            }
+        }
+        host.graph.locate_pending(self.tick, &ids)
+    }
+
+    pub(crate) fn torch_history(&self) -> Vec<(u64, Pos)> {
+        self.host.graph.torch_history(self.tick)
+    }
+
     #[inline]
     pub(crate) fn is_chain_active(&self, chain_node: u32) -> bool {
         let c_idx = self.host.graph.topo.hot_nodes[chain_node as usize].side_ref as usize;
@@ -1435,6 +1499,8 @@ impl NativeTickGraph {
             outport_nodes: self.host.outport_nodes.as_ptr(),
             outport_last: self.host.outport_last.as_ptr(),
             outport_count: self.host.outport_nodes.len() as u32,
+            torch_log: self.host.graph.torch_log.as_mut_ptr(),
+            burnout_until: &mut self.host.graph.burnout_until,
         }
     }
 
@@ -2178,6 +2244,8 @@ fn compile_run_ticks_fn(
 struct Imports {
     cold_fire: FuncId,
     cold_notify: FuncId,
+    torch_held_back: FuncId,
+    torch_burns_out: FuncId,
     cold_fanout: FuncId,
     lock_bank: FuncId,
     sched_d2: [FuncId; 4],
@@ -2188,6 +2256,8 @@ struct Imports {
 struct FuncRefs {
     cold_fire: cranelift_codegen::ir::FuncRef,
     cold_notify: cranelift_codegen::ir::FuncRef,
+    torch_held_back: cranelift_codegen::ir::FuncRef,
+    torch_burns_out: cranelift_codegen::ir::FuncRef,
     cold_fanout: cranelift_codegen::ir::FuncRef,
     lock_bank: cranelift_codegen::ir::FuncRef,
     sched_d2: [cranelift_codegen::ir::FuncRef; 4],
@@ -2221,6 +2291,10 @@ impl Regs {
         }
     }
 
+    fn load_ctx(&self, b: &mut FunctionBuilder, ty: types::Type, offset: usize) -> Value {
+        b.ins().load(ty, MemFlags::trusted(), self.ctx, offset as i32)
+    }
+
     #[inline]
     fn inc_updates(&self, b: &mut FunctionBuilder) {
         let flags = MemFlags::trusted();
@@ -2241,6 +2315,8 @@ fn declare_refs(
     FuncRefs {
         cold_fire: module.declare_func_in_func(imports.cold_fire, func),
         cold_notify: module.declare_func_in_func(imports.cold_notify, func),
+        torch_held_back: module.declare_func_in_func(imports.torch_held_back, func),
+        torch_burns_out: module.declare_func_in_func(imports.torch_burns_out, func),
         cold_fanout: module.declare_func_in_func(imports.cold_fanout, func),
         lock_bank: module.declare_func_in_func(imports.lock_bank, func),
         sched_d2: [
@@ -2621,6 +2697,41 @@ fn emit_eval_comparator(
         let s_gt_r = b.ins().icmp(IntCC::UnsignedGreaterThan, side, rear);
         b.ins().select(s_gt_r, zero, rear)
     }
+}
+
+/// Inline [`TickGraph::torch_went_dark`], after the torch's state was stored.
+fn emit_torch_went_dark(b: &mut FunctionBuilder, regs: &Regs, refs: &FuncRefs, id: u32) {
+    let flags = MemFlags::trusted();
+    let tick = regs.load_ctx(b, types::I64, offset_of!(JitCtx, tick));
+    let log = regs.load_ctx(b, regs.ptr_ty, offset_of!(JitCtx, torch_log));
+    let entry = id as usize * size_of::<TorchLog>();
+    let offs_at = (entry + offset_of!(TorchLog, offs)) as i32;
+    let last_at = (entry + offset_of!(TorchLog, last)) as i32;
+    let offs = b.ins().load(types::I64, flags, log, offs_at);
+    let last = b.ins().load(types::I64, flags, log, last_at);
+    let age = b.ins().isub(tick, last);
+    let shifted = b.ins().ishl(offs, age);
+    let kept = b.ins().band_imm(shifted, TorchLog::WINDOW_BITS as i64);
+    let in_window =
+        b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, age, TORCH_BURNOUT_WINDOW as i64);
+    let zero = b.ins().iconst(types::I64, 0);
+    let kept = b.ins().select(in_window, kept, zero);
+    let offs = b.ins().bor_imm(kept, 1);
+    b.ins().store(flags, offs, log, offs_at);
+    b.ins().store(flags, tick, log, last_at);
+    let count = b.ins().popcnt(offs);
+    let hot =
+        b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, count, MAX_RECENT_TOGGLES as i64);
+    let hot_blk = b.create_block();
+    let next_blk = b.create_block();
+    b.ins().brif(hot, hot_blk, &[], next_blk, &[]);
+    b.switch_to_block(hot_blk);
+    b.seal_block(hot_blk);
+    let id_v = b.ins().iconst(types::I32, i64::from(id));
+    b.ins().call(refs.torch_burns_out, &[regs.ctx, id_v]);
+    b.ins().jump(next_blk, &[]);
+    b.switch_to_block(next_blk);
+    b.seal_block(next_blk);
 }
 
 fn emit_if_not_scheduled(
@@ -3411,7 +3522,8 @@ fn emit_notify_fanout(
                         b.ins().brif(is_on, s_blk, &[], next_blk, &[]);
                         b.switch_to_block(s_blk);
                         b.seal_block(s_blk);
-                        emit_schedule_call(b, regs, refs, dst, 4, PRIO_NORMAL);
+                        let dst_v = b.ins().iconst(types::I32, i64::from(dst));
+                        b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
                         b.ins().jump(next_blk, &[]);
                         b.switch_to_block(next_blk);
                         b.seal_block(next_blk);
@@ -3956,26 +4068,46 @@ fn emit_gate_fire(
                 &graph.topo.rear_edges[rs..re],
             );
             let powered = b.ins().icmp_imm(IntCC::NotEqual, r_val, 0);
-            let toggle = b.ins().icmp(IntCC::Equal, lit, powered);
-            let do_toggle = b.create_block();
-            b.ins().brif(toggle, do_toggle, &[], done_blk, &[]);
-            b.switch_to_block(do_toggle);
-            b.seal_block(do_toggle);
-            regs.inc_updates(b);
+            let lit_blk = b.create_block();
+            let dark_blk = b.create_block();
+            b.ins().brif(lit, lit_blk, &[], dark_blk, &[]);
 
+            b.switch_to_block(lit_blk);
+            b.seal_block(lit_blk);
             let turn_off = b.create_block();
-            let turn_on = b.create_block();
-            b.ins().brif(powered, turn_off, &[], turn_on, &[]);
-
+            b.ins().brif(powered, turn_off, &[], done_blk, &[]);
             b.switch_to_block(turn_off);
             b.seal_block(turn_off);
+            regs.inc_updates(b);
             let v0 = b.ins().iconst(types::I32, 0);
             store_state_byte(b, regs, id, v0);
+            emit_torch_went_dark(b, regs, refs, id);
             emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
 
-            b.switch_to_block(turn_on);
-            b.seal_block(turn_on);
+            b.switch_to_block(dark_blk);
+            b.seal_block(dark_blk);
+            let flags = MemFlags::trusted();
+            let tick = regs.load_ctx(b, types::I64, offset_of!(JitCtx, tick));
+            let until_ptr = regs.load_ctx(b, regs.ptr_ty, offset_of!(JitCtx, burnout_until));
+            let until = b.ins().load(types::I64, flags, until_ptr, 0);
+            let maybe = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, tick, until);
+            let check_blk = b.create_block();
+            let free_blk = b.create_block();
+            b.ins().brif(maybe, check_blk, &[], free_blk, &[]);
+            b.switch_to_block(check_blk);
+            b.seal_block(check_blk);
+            let id_v = b.ins().iconst(types::I32, i64::from(id));
+            let call = b.ins().call(refs.torch_held_back, &[regs.ctx, id_v]);
+            let held_back = b.inst_results(call)[0];
+            b.ins().brif(held_back, done_blk, &[], free_blk, &[]);
+            b.switch_to_block(free_blk);
+            b.seal_block(free_blk);
+            let light_blk = b.create_block();
+            b.ins().brif(powered, done_blk, &[], light_blk, &[]);
+            b.switch_to_block(light_blk);
+            b.seal_block(light_blk);
+            regs.inc_updates(b);
             let v15 = b.ins().iconst(types::I32, 15);
             store_state_byte(b, regs, id, v15);
             emit_notify_fanout(b, regs, refs, graph, id, true, FanoutFilter::All, 0);
@@ -4104,7 +4236,26 @@ fn emit_gate_fire(
             }
         }
         TickNodeKind::Lamp => {
-            let st = load_state_byte(b, regs, id);
+            let raw = load_state_byte(b, regs, id);
+            let requeued = b.ins().band_imm(raw, i64::from(LAMP_REQUEUED));
+            let requeued_blk = b.create_block();
+            let fire_blk = b.create_block();
+            b.ins().brif(requeued, requeued_blk, &[], fire_blk, &[]);
+            b.switch_to_block(requeued_blk);
+            b.seal_block(requeued_blk);
+            // The later check is still queued: undo the caller's clear.
+            let lit = b.ins().band_imm(raw, 15);
+            store_state_byte(b, regs, id, lit);
+            let flags = MemFlags::trusted();
+            let word_off = ((id >> 6) * 8) as i32;
+            let word = b.ins().load(types::I64, flags, regs.sched, word_off);
+            let bit = b.ins().iconst(types::I64, (1u64 << (id & 63)) as i64);
+            let word = b.ins().bor(word, bit);
+            b.ins().store(flags, word, regs.sched, word_off);
+            b.ins().jump(fire_blk, &[]);
+            b.switch_to_block(fire_blk);
+            b.seal_block(fire_blk);
+            let st = b.ins().band_imm(raw, 15);
             let is_on = b.ins().icmp_imm(IntCC::NotEqual, st, 0);
             let check_r = b.create_block();
             b.ins().brif(is_on, check_r, &[], done_blk, &[]);

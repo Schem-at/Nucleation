@@ -555,10 +555,11 @@ fn delay_chain_pipelined_pulses_and_taps_exact() {
     }
 }
 
-/// Polarity-aware `DelayChain` collapsing mixed `Torch -> Torch -> Torch -> Repeater -> Repeater`
-/// chains with alternating inversions, rapid pulses, intermediate tap reads, and GPU expansion.
+/// `Torch -> Torch -> Torch -> Repeater -> Repeater` with alternating inversions, rapid pulses,
+/// intermediate reads, and GPU. Torches stay separate gates: each can burn out on its own, which
+/// a `DelayChain` cannot express.
 #[test]
-fn polarity_delay_chain_torch_and_repeater_exact() {
+fn torch_and_repeater_chain_exact() {
     let lever = Pos::new(2, 2, 2);
     // Lever -> R0(d=4) -> blk1 -> T0 -> blk2 -> T1 -> blk3 -> T2 -> R1(d=2) -> R2(d=2)
     // Because R0 has delay=4 >= 4, R0 safely feeds T0 -> T1 -> T2 -> R1 -> R2!
@@ -591,11 +592,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
 
     let mut sim = build_sim(&blocks);
     let tg_base = TickGraph::compile(&sim).unwrap();
-    assert!(
-        tg_base.folded_chain_count() >= 3,
-        "expected >= 3 collapsed stages in Torch+Repeater chain, got {}",
-        tg_base.folded_chain_count()
-    );
+    assert_eq!(tg_base.folded_chain_count(), 0);
     let mut tg = tg_base.clone();
     let probes = [r0, t0, t1, t2, r1, r2];
     let toggle_ticks = [0u64, 4, 8, 10, 16, 20, 26];
@@ -611,7 +608,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
             assert_eq!(
                 tg.read_pos(p).unwrap(),
                 sim_gate_output(&sim, p),
-                "polarity DelayChain mismatch at tick {t} pos {p:?}"
+                "torch chain mismatch at tick {t} pos {p:?}"
             );
         }
         if t == 22 {
@@ -621,7 +618,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
                 assert_eq!(
                     sim_gate_output(&synced, p),
                     sim_gate_output(&sim, p),
-                    "sync_to_sim polarity tap mismatch at tick {t} pos {p:?}"
+                    "sync_to_sim torch chain mismatch at tick {t} pos {p:?}"
                 );
             }
         }
@@ -650,7 +647,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
                     assert_eq!(
                         gpu_out[inst * n + id],
                         cpu.output_of(id as u32),
-                        "GPU polarity DelayChain ({mode:?}) mismatch inst={inst} t={ticks}"
+                        "GPU torch chain ({mode:?}) mismatch inst={inst} t={ticks}"
                     );
                 }
             }

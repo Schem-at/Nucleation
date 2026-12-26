@@ -26,8 +26,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use mc_tick::behaviour::ComparatorOutputs;
+use mc_tick::components::{MAX_RECENT_TOGGLES, TORCH_BURNOUT_WINDOW, TORCH_RESTART_DELAY};
 use mc_tick::{
-    Descriptor, Dir, PowerSource, Simulation, StateId, StateRegistry, VanillaRules, World, ALL_DIRS,
+    Descriptor, Dir, PowerSource, Simulation, StateId, TickPriority, StateRegistry, VanillaRules, World, ALL_DIRS,
 };
 use Dir::*;
 
@@ -56,6 +57,9 @@ pub(crate) const EXT_COPPER_BULB: u32 = 0;
 pub(crate) const EXT_NOTE_BLOCK: u32 = 1;
 pub(crate) const EXT_TRAPDOOR: u32 = 2;
 pub(crate) const EXT_OBSERVER: u32 = 3;
+/// State bit of a lamp queued again in the tick its pending check is due.
+/// Only ever set between that notification and the check itself.
+pub(crate) const LAMP_REQUEUED: u8 = 16;
 pub(crate) const EXT_WIRE_PROBE: u32 = 4;
 pub(crate) const EXT_WALL: u32 = 5;
 
@@ -494,6 +498,9 @@ pub(crate) struct TickTopology {
     pub(crate) folded_constants: usize,
     pub(crate) folded_cse: usize,
     pub(crate) folded_chains: usize,
+    pub(crate) shared_net_comparators: usize,
+    /// Turn-offs already in the snapshot when the graph was compiled.
+    pub(crate) initial_torch_log: Vec<TorchLog>,
 }
 
 /// How a dynamic boundary cell (`DynInPort`) couples into a static consumer.
@@ -964,6 +971,39 @@ impl TickWheel {
     }
 }
 
+/// Turn-offs of one torch within the burnout window.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct TorchLog {
+    /// Bit `k` set: went dark at tick `last - k`. Plus [`Self::RESTARTING`].
+    pub(crate) offs: u64,
+    pub(crate) last: u64,
+}
+
+impl TorchLog {
+    /// Ages `0..=TORCH_BURNOUT_WINDOW`.
+    pub(crate) const WINDOW_BITS: u64 = (2u64 << TORCH_BURNOUT_WINDOW) - 1;
+    /// Burnt out, with the check at `last + TORCH_RESTART_DELAY` still pending. That is further
+    /// away than the wheel reaches, so the tick is carried there in hops.
+    const RESTARTING: u64 = 1 << 63;
+
+    /// Ticks until the restart check, `None` when there is none.
+    fn restart_in(self, now: u64) -> Option<u64> {
+        (self.offs & Self::RESTARTING != 0)
+            .then(|| (self.last + TORCH_RESTART_DELAY).saturating_sub(now))
+    }
+
+    #[inline(always)]
+    fn offs_at(self, now: u64) -> u64 {
+        let age = now - self.last;
+        if age > TORCH_BURNOUT_WINDOW {
+            0
+        } else {
+            (self.offs << age) & Self::WINDOW_BITS
+        }
+    }
+}
+
 /// Compiled static redstone tick-graph with an L1-hot event-driven timing-wheel
 /// CPU runtime and `Arc`-shared topology for zero-copy multi-core cloning.
 pub struct TickGraph {
@@ -977,6 +1017,13 @@ pub struct TickGraph {
     pub(crate) or_count: Vec<u8>,
     /// 1-bit-per-node scheduled bitset (`ceil(N / 64)` words; fits in L1 cache).
     pub(crate) scheduled: Vec<u64>,
+    /// Low byte of the tick each lamp's latest turn-off check is due (see
+    /// [`TickGraph::lamp_requeue`]). Unused for every other kind.
+    pub(crate) lamp_due: Vec<u8>,
+    /// Recent turn-offs, indexed by node and only used by torches.
+    pub(crate) torch_log: Vec<TorchLog>,
+    /// No torch can be burnt out after this tick.
+    pub(crate) burnout_until: u64,
     wheel: TickWheel,
     /// Live FIFO transition buffers for collapsed `DelayChain` nodes.
     pub(crate) chains: Vec<DelayChainState>,
@@ -1000,6 +1047,9 @@ impl Clone for TickGraph {
             state: self.state.clone(),
             or_count: self.or_count.clone(),
             scheduled: self.scheduled.clone(),
+            lamp_due: self.lamp_due.clone(),
+            torch_log: self.torch_log.clone(),
+            burnout_until: self.burnout_until,
             wheel,
             chains: self.chains.clone(),
             bank_unlocked_bits: self.bank_unlocked_bits.clone(),
@@ -1062,6 +1112,18 @@ impl TickGraph {
     /// Number of intermediate repeaters collapsed into [`TickNodeKind::DelayChain`]s.
     pub fn folded_chain_count(&self) -> usize {
         self.topo.folded_chains
+    }
+
+    /// Comparators the graph may answer up to one comparator delay late.
+    ///
+    /// Two shapes qualify, both caused by the graph seeing only settled dust:
+    /// - One gate feeds both the rear and a side. Vanilla walks a dust network
+    ///   cell by cell and wakes the comparator at every step, so it can be
+    ///   scheduled by a rear/side pair that only exists halfway through.
+    /// - The comparator reads its own output. It ignores the change it causes
+    ///   and rests out of balance until any block update nearby wakes it.
+    pub fn shared_net_comparator_count(&self) -> usize {
+        self.topo.shared_net_comparators
     }
 
     /// Stage descriptors `[(delay, is_torch), ...]` for a [`TickNodeKind::DelayChain`] node.
@@ -1576,6 +1638,8 @@ impl TickGraph {
         let bank_unlocked_bits = init_bank_unlocked_bits(&lock_banks, &state);
         let chains = initial_chains.clone();
         let scheduled = vec![0u64; n.div_ceil(64).max(1)];
+        let torch_log: Vec<TorchLog> =
+            new_to_old.iter().map(|&old| self.topo.initial_torch_log[old as usize]).collect();
         let topo = Arc::new(TickTopology {
             hot_nodes,
             fast_nodes,
@@ -1616,6 +1680,8 @@ impl TickGraph {
             folded_constants: self.topo.folded_constants,
             folded_cse: self.topo.folded_cse,
             folded_chains: self.topo.folded_chains,
+            shared_net_comparators: self.topo.shared_net_comparators,
+            initial_torch_log: torch_log.clone(),
         });
 
         Self {
@@ -1624,6 +1690,9 @@ impl TickGraph {
             state,
             or_count,
             scheduled,
+            lamp_due: vec![0; n],
+            torch_log,
+            burnout_until: TORCH_BURNOUT_WINDOW,
             wheel: TickWheel::new(),
             chains,
             bank_unlocked_bits,
@@ -2258,6 +2327,8 @@ impl TickGraph {
         self.or_count.copy_from_slice(&self.topo.initial_or_count);
         self.chains.copy_from_slice(&self.topo.initial_chains);
         self.scheduled.fill(0);
+        self.torch_log.copy_from_slice(&self.topo.initial_torch_log);
+        self.burnout_until = TORCH_BURNOUT_WINDOW;
         let mut wm = self.wheel.mask;
         while wm != 0 {
             let s = wm.trailing_zeros() as usize;
@@ -3556,6 +3627,111 @@ impl TickGraph {
         }
     }
 
+    /// Log a torch that just went dark; returns whether [`Self::torch_burns_out`] is due.
+    #[inline(always)]
+    pub(crate) fn torch_went_dark(&mut self, idx: usize, now: u64) -> bool {
+        let log = unsafe { self.torch_log.get_unchecked_mut(idx) };
+        let offs = log.offs_at(now) | 1;
+        *log = TorchLog { offs, last: now };
+        offs.count_ones() as usize >= MAX_RECENT_TOGGLES
+    }
+
+    /// The torch at `idx` went dark for the [`MAX_RECENT_TOGGLES`]th time within the window.
+    /// Returns the ticks until it has to be looked at again, 0 for never.
+    #[cold]
+    pub(crate) fn torch_burns_out(&mut self, idx: usize, now: u64) -> u64 {
+        self.burnout_until = now + TORCH_RESTART_DELAY;
+        let hn = self.topo.hot_nodes[idx];
+        if !self.eval_rear_bool(idx, &hn) {
+            // It cut its own power: the ordinary update that queues takes the restart's place.
+            return 0;
+        }
+        self.torch_log[idx].offs |= TorchLog::RESTARTING;
+        WHEEL_MASK as u64
+    }
+
+    /// Whether the dark torch at `idx` must ignore its scheduled tick: it went dark
+    /// [`MAX_RECENT_TOGGLES`] times within the window, or its restart is not due yet. `Some(n)`
+    /// holds it back and, unless 0, asks for another look in `n` ticks.
+    #[cold]
+    pub(crate) fn torch_held_back(&mut self, idx: usize, now: u64) -> Option<u64> {
+        let log = &mut self.torch_log[idx];
+        if let Some(left) = log.restart_in(now) {
+            if left > 0 {
+                return Some(left.min(WHEEL_MASK as u64));
+            }
+            log.offs &= !TorchLog::RESTARTING;
+        }
+        (log.offs_at(now).count_ones() as usize >= MAX_RECENT_TOGGLES).then_some(0)
+    }
+
+    fn look_at_torch_in(&mut self, idx: usize, ticks: u64) {
+        if ticks > 0 {
+            self.schedule_tagged(idx as u32, ticks, PRIO_NORMAL);
+        }
+    }
+
+    /// Run a torch's scheduled tick; returns the `notify` code of the fire loop.
+    #[inline(always)]
+    fn fire_torch(&mut self, idx: usize, powered: bool, now: u64) -> u8 {
+        let lit = unsafe { *self.state.get_unchecked(idx) } != 0;
+        if !lit && now <= self.burnout_until {
+            if let Some(again) = self.torch_held_back(idx, now) {
+                self.look_at_torch_in(idx, again);
+                return 0;
+            }
+        }
+        if lit != powered {
+            return 0;
+        }
+        unsafe {
+            *self.state.get_unchecked_mut(idx) = if powered { 0 } else { 15 };
+        }
+        if !powered {
+            return 2;
+        }
+        if self.torch_went_dark(idx, now) {
+            let again = self.torch_burns_out(idx, now);
+            self.look_at_torch_in(idx, again);
+        }
+        1
+    }
+
+    /// Whether an unpowered lit lamp may queue a turn-off check at `tick + 4`.
+    ///
+    /// Vanilla forgets a scheduled tick when the tick it is due in starts, not
+    /// when it runs. A lamp notified between the two is queued a second time,
+    /// and that second check outlives the first: a lamp relit in the meantime
+    /// goes dark after less than four unpowered ticks. `LAMP_REQUEUED` tells
+    /// the first check to leave the lamp marked as scheduled.
+    #[inline]
+    pub(crate) fn lamp_requeue(&mut self, idx: usize, tick: u64) -> bool {
+        if self.is_scheduled(idx) {
+            if self.lamp_due[idx] != tick as u8 {
+                return false;
+            }
+            self.clear_scheduled(idx);
+            self.state[idx] |= LAMP_REQUEUED;
+        }
+        self.lamp_due[idx] = (tick as u8).wrapping_add(4);
+        true
+    }
+
+    /// Run a lamp's turn-off check; true when it went dark.
+    #[inline]
+    pub(crate) fn fire_lamp(&mut self, idx: usize, hn: &HotNode) -> bool {
+        let st = self.state[idx];
+        if (st & LAMP_REQUEUED) != 0 {
+            self.state[idx] = st & !LAMP_REQUEUED;
+            self.scheduled[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        if (st & 15) == 0 || self.eval_rear_bool(idx, hn) {
+            return false;
+        }
+        self.state[idx] = 0;
+        true
+    }
+
     #[cold]
     #[inline(never)]
     fn on_neighbor_changed_cold<const SHAPE_CHANGED: bool>(&mut self, id: u32, hn: HotNode) {
@@ -3571,7 +3747,7 @@ impl TickGraph {
                     }
                     self.total_updates += 1;
                     self.notify_fanout_const::<true>(id);
-                } else if !sig && lit && !self.is_scheduled(idx) {
+                } else if !sig && lit && self.lamp_requeue(idx, self.tick) {
                     self.schedule_tagged(id, 4, PRIO_NORMAL);
                 }
             }
@@ -3811,40 +3987,16 @@ impl TickGraph {
                     TAG_FAST_TORCH => {
                         let src = (fast_rec.rear_ref >> 4) as usize;
                         let powered = (unsafe { *self.state.get_unchecked(src) } & 15) != 0;
-                        let st = unsafe { self.state.get_unchecked_mut(idx) };
-                        let lit = *st != 0;
-                        if lit == powered {
-                            if powered {
-                                *st = 0;
-                                updates += 1;
-                                1
-                            } else {
-                                *st = 15;
-                                updates += 1;
-                                2
-                            }
-                        } else {
-                            0
-                        }
+                        let notify = self.fire_torch(idx, powered, self.tick);
+                        updates += u64::from(notify != 0);
+                        notify
                     }
                     TAG_FAST_TORCH_ANALOG => {
                         let hn = unsafe { *hot_ptr.add(idx) };
                         let powered = self.eval_rear_bool(idx, &hn);
-                        let st = unsafe { self.state.get_unchecked_mut(idx) };
-                        let lit = *st != 0;
-                        if lit == powered {
-                            if powered {
-                                *st = 0;
-                                updates += 1;
-                                1
-                            } else {
-                                *st = 15;
-                                updates += 1;
-                                2
-                            }
-                        } else {
-                            0
-                        }
+                        let notify = self.fire_torch(idx, powered, self.tick);
+                        updates += u64::from(notify != 0);
+                        notify
                     }
                     TAG_FAST_REP_ANALOG_D2 => {
                         let st_val = unsafe { *self.state.get_unchecked(idx) };
@@ -3915,21 +4067,9 @@ impl TickGraph {
                     }
                     TAG_FAST_NOR_TORCH_RC => {
                         let powered = unsafe { *self.or_count.get_unchecked(idx) } != 0;
-                        let st = unsafe { self.state.get_unchecked_mut(idx) };
-                        let lit = *st != 0;
-                        if lit == powered {
-                            if powered {
-                                *st = 0;
-                                updates += 1;
-                                1
-                            } else {
-                                *st = 15;
-                                updates += 1;
-                                2
-                            }
-                        } else {
-                            0
-                        }
+                        let notify = self.fire_torch(idx, powered, self.tick);
+                        updates += u64::from(notify != 0);
+                        notify
                     }
                     TAG_FAST_OR2_REP => {
                         let start = fast_rec.rear_ref as usize;
@@ -3970,21 +4110,9 @@ impl TickGraph {
                             | unsafe { *self.state.get_unchecked(e1) })
                             & 15)
                             != 0;
-                        let st = unsafe { self.state.get_unchecked_mut(idx) };
-                        let lit = *st != 0;
-                        if lit == powered {
-                            if powered {
-                                *st = 0;
-                                updates += 1;
-                                1
-                            } else {
-                                *st = 15;
-                                updates += 1;
-                                2
-                            }
-                        } else {
-                            0
-                        }
+                        let notify = self.fire_torch(idx, powered, self.tick);
+                        updates += u64::from(notify != 0);
+                        notify
                     }
                     TAG_FAST_OR_N_REP => {
                         let hn = unsafe { *hot_ptr.add(idx) };
@@ -4015,21 +4143,9 @@ impl TickGraph {
                     TAG_FAST_NOR_N_TORCH => {
                         let hn = unsafe { *hot_ptr.add(idx) };
                         let powered = self.eval_rear_digital_any(idx, &hn);
-                        let st = unsafe { self.state.get_unchecked_mut(idx) };
-                        let lit = *st != 0;
-                        if lit == powered {
-                            if powered {
-                                *st = 0;
-                                updates += 1;
-                                1
-                            } else {
-                                *st = 15;
-                                updates += 1;
-                                2
-                            }
-                        } else {
-                            0
-                        }
+                        let notify = self.fire_torch(idx, powered, self.tick);
+                        updates += u64::from(notify != 0);
+                        notify
                     }
                     TAG_FAST_COMP_1R => {
                         let hn = unsafe { *hot_ptr.add(idx) };
@@ -4295,12 +4411,18 @@ impl TickGraph {
 
         let (rising, falling, resched): (u16, u16, u16) =
             if kind == VB_TORCH1 || kind == VB_TORCH2 {
-                let want_on = !in_mask & bank.len_mask;
-                (
-                    lane_mask & !cur_mask & want_on,
-                    lane_mask & cur_mask & !want_on,
-                    0,
-                )
+                let mut rising = lane_mask & !cur_mask & !in_mask;
+                let falling = lane_mask & cur_mask & in_mask;
+                if self.tick <= self.burnout_until {
+                    let dark = lane_mask & !cur_mask;
+                    for k in (0..len).filter(|k| dark >> k & 1 != 0) {
+                        if let Some(again) = self.torch_held_back(base + k, self.tick) {
+                            self.look_at_torch_in(base + k, again);
+                            rising &= !(1 << k);
+                        }
+                    }
+                }
+                (rising, falling, 0)
             } else {
                 let was_off = lane_mask & !cur_mask;
                 (
@@ -4330,6 +4452,18 @@ impl TickGraph {
                 unsafe {
                     *self.state.get_unchecked_mut(base + k) =
                         if ((rising >> k) & 1) != 0 { 15 } else { 0 };
+                }
+            }
+        }
+
+        if kind == VB_TORCH1 || kind == VB_TORCH2 {
+            let mut m = falling;
+            while m != 0 {
+                let idx = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.torch_went_dark(idx, self.tick) {
+                    let again = self.torch_burns_out(idx, self.tick);
+                    self.look_at_torch_in(idx, again);
                 }
             }
         }
@@ -4420,25 +4554,10 @@ impl TickGraph {
                 }
             }
             KIND_TORCH => {
-                let lit = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
                 let powered = self.eval_rear_bool(idx, &hn);
-                if lit == powered {
-                    if powered {
-                        unsafe {
-                            *self.state.get_unchecked_mut(idx) = 0;
-                        }
-                        *updates += 1;
-                        1
-                    } else {
-                        unsafe {
-                            *self.state.get_unchecked_mut(idx) = 15;
-                        }
-                        *updates += 1;
-                        2
-                    }
-                } else {
-                    0
-                }
+                let notify = self.fire_torch(idx, powered, self.tick);
+                *updates += u64::from(notify != 0);
+                notify
             }
             KIND_COMPARATOR => {
                 let want = self.comparator_target(idx, &hn);
@@ -4460,12 +4579,7 @@ impl TickGraph {
                 }
             }
             KIND_LAMP => {
-                if (unsafe { *self.state.get_unchecked(idx) } & 15) != 0
-                    && !self.eval_rear_bool(idx, &hn)
-                {
-                    unsafe {
-                        *self.state.get_unchecked_mut(idx) = 0;
-                    }
+                if self.fire_lamp(idx, &hn) {
                     *updates += 1;
                     1
                 } else {
@@ -4517,6 +4631,105 @@ impl TickGraph {
     #[inline]
     pub(crate) fn raw_state(&self, id: u32) -> u8 {
         self.state[id as usize]
+    }
+
+    /// Every scheduled tick as `(ticks from now, position, priority)`, in firing order.
+    pub fn pending_ticks(&self) -> Vec<(u64, Pos, TickPriority)> {
+        let mut ids = Vec::new();
+        for bucket in 0..NUM_WHEEL_BUCKETS {
+            if self.wheel.prio_mask[bucket >> 2] & (1 << (bucket & 3)) == 0 {
+                continue;
+            }
+            let base = bucket << self.wheel.bucket_cap_shift;
+            let mut due = self.wheel.data[base..][..self.wheel.len[bucket] as usize].iter();
+            while let Some(&entry) = due.next() {
+                let id = entry & NODE_ID_MASK;
+                if entry >> TAG_SHIFT != TAG_VEC_BANK {
+                    ids.push((bucket, id));
+                    continue;
+                }
+                let lanes = *due.next().expect("a bank entry is followed by its lane mask");
+                let first = self.topo.vec_banks[id as usize].base;
+                ids.extend((0..16).filter(|k| lanes >> k & 1 != 0).map(|k| (bucket, first + k)));
+            }
+        }
+        self.locate_pending(self.tick, &ids)
+    }
+
+    /// Resolve `(wheel bucket, node)` pairs to block ticks, for a wheel standing at `now`.
+    pub(crate) fn locate_pending(
+        &self,
+        now: u64,
+        ids: &[(usize, u32)],
+    ) -> Vec<(u64, Pos, TickPriority)> {
+        let mut out = Vec::new();
+        for &(bucket, id) in ids {
+            let node = &self.topo.nodes[id as usize];
+            if !matches!(node.kind, TickNodeKind::DelayChain { .. }) {
+                // The current slot has been drained, so what it holds is a whole turn away.
+                let ahead = ((bucket >> 2).wrapping_sub(now as usize + 1) & WHEEL_MASK) as u64 + 1;
+                let ahead = self.torch_log[id as usize].restart_in(now).unwrap_or(ahead);
+                let priority = match bucket & 3 {
+                    PRIO_EXTREMELY_HIGH => TickPriority::ExtremelyHigh,
+                    PRIO_VERY_HIGH => TickPriority::VeryHigh,
+                    PRIO_HIGH => TickPriority::High,
+                    _ => TickPriority::Normal,
+                };
+                let twins = self.topo.cse_aliases.iter().filter(|a| a.2 == id).map(|a| a.0);
+                out.extend(
+                    std::iter::once(node.pos).chain(twins).map(|p| (ahead, p, priority)),
+                );
+                continue;
+            }
+            // Each transition inside a chain is waiting in exactly one of its repeaters.
+            let TickNodeKind::DelayChain { prioritize, .. } = node.kind else { unreachable!() };
+            let stages = &self.topo.chain_stages[&id];
+            let chain = &self.chains[self.topo.hot_nodes[id as usize].side_ref as usize];
+            let mut head = chain.head;
+            while head != chain.tail {
+                let item = chain.ring[(head & 15) as usize];
+                head = head.wrapping_add(1);
+                let leaves_tail = u64::from((item >> 1).wrapping_sub(now as u16) & 0x7FFF);
+                let (mut after, mut stage) = (0u64, stages.len() - 1);
+                while leaves_tail > after + u64::from(stages[stage].0) && stage > 0 {
+                    after += u64::from(stages[stage].0);
+                    stage -= 1;
+                }
+                let is_tail = stage == stages.len() - 1;
+                let priority = match item & 1 {
+                    _ if is_tail && prioritize => TickPriority::ExtremelyHigh,
+                    0 => TickPriority::VeryHigh,
+                    _ => TickPriority::High,
+                };
+                let at = leaves_tail - after;
+                if is_tail {
+                    let twins = self.topo.cse_aliases.iter().filter(|a| a.2 == id).map(|a| a.0);
+                    out.extend(std::iter::once(node.pos).chain(twins).map(|p| (at, p, priority)));
+                } else {
+                    let taps = self.topo.chain_taps.iter();
+                    let here = taps.filter(|t| t.2 == id && u64::from(t.3) == after);
+                    out.extend(here.map(|t| (at, t.0, priority)));
+                }
+            }
+        }
+        out.sort_by_key(|&(at, _, priority)| (at, priority));
+        out
+    }
+
+    /// Torch turn-offs still inside the burnout window, as `(ticks ago, position)`.
+    pub(crate) fn torch_history(&self, now: u64) -> Vec<(u64, Pos)> {
+        let mut out = Vec::new();
+        for (id, log) in self.torch_log.iter().enumerate() {
+            let mut offs = log.offs_at(now);
+            while offs != 0 {
+                let age = u64::from(offs.trailing_zeros());
+                offs &= offs - 1;
+                let twins = self.topo.cse_aliases.iter().filter(|a| a.2 as usize == id);
+                out.push((age, self.topo.nodes[id].pos));
+                out.extend(twins.map(|a| (age, a.0)));
+            }
+        }
+        out
     }
 
     #[inline]
@@ -5462,6 +5675,14 @@ impl RawNode {
             }
             TickNodeKind::Wall { .. } => None,
         }
+    }
+
+    /// A repeater held on by a constant input still shows `locked` changes, so
+    /// only its output may be folded.
+    fn lock_outlives_constant_output(&self) -> bool {
+        matches!(self.kind, TickNodeKind::Repeater { .. })
+            && !self.side_edges.is_empty()
+            && !(self.side_const > 0 && self.init_locked != 0)
     }
 
     /// True when `rear_const` (or `side_const`) alone would already drive this
@@ -6521,7 +6742,7 @@ fn extract_tick_graph_with_exclusions(
         let targets = std::mem::take(&mut raw_fanout[u as usize]);
         for dst in targets {
             let d_idx = dst as usize;
-            if const_val[d_idx].is_some() {
+            if const_val[d_idx].is_some() && !raw_nodes[d_idx].lock_outlives_constant_output() {
                 continue;
             }
             if let TickNodeKind::Wall { wall_idx } = raw_nodes[d_idx].kind {
@@ -6595,12 +6816,33 @@ fn extract_tick_graph_with_exclusions(
                         .retain(|&(_, loss)| 15u8.saturating_sub(loss) > sc);
                 }
             }
-            if let Some(dv) = dn.constant_value() {
-                const_val[d_idx] = Some(dv);
-                fold_q.push_back(dst);
+            if const_val[d_idx].is_none() {
+                if let Some(dv) = dn.constant_value() {
+                    const_val[d_idx] = Some(dv);
+                    fold_q.push_back(dst);
+                }
             }
         }
     }
+    // Consumers have absorbed the constant; the gate itself stays so that its
+    // `locked` state keeps following the lock line.
+    for (rn, cv) in raw_nodes.iter().zip(&mut const_val) {
+        if cv.is_some() && rn.lock_outlives_constant_output() {
+            *cv = None;
+        }
+    }
+
+    let shared_net_comparators = raw_nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, rn)| {
+            let shared = |r: &(u32, u8)| rn.side_edges.iter().any(|s| r.0 == s.0);
+            let mut inputs = rn.rear_edges.iter().chain(&rn.side_edges);
+            const_val[i].is_none()
+                && matches!(rn.kind, TickNodeKind::Comparator { .. })
+                && (rn.rear_edges.iter().any(shared) || inputs.any(|e| e.0 == i as u32))
+        })
+        .count();
 
     // 3b. Fixed-point structural gate CSE (equivalence-class merging)!
     // 100% circuit-agnostic: automatically collapses duplicate clock-distribution
@@ -6775,7 +7017,10 @@ fn extract_tick_graph_with_exclusions(
                 *src = r;
             }
         } else {
-            let bool_rear = !matches!(raw_nodes[i].kind, TickNodeKind::Comparator { .. });
+            let bool_rear = !matches!(
+                raw_nodes[i].kind,
+                TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
+            );
             let bool_side = matches!(raw_nodes[i].kind, TickNodeKind::Repeater { .. });
             normalize_edges(&mut rear, &rep_of, &raw_nodes, bool_rear);
             normalize_edges(&mut side, &rep_of, &raw_nodes, bool_side);
@@ -6824,7 +7069,7 @@ fn extract_tick_graph_with_exclusions(
                 let rn = &raw_nodes[i];
                 let (delay, prioritize, is_torch) = match rn.kind {
                     TickNodeKind::Repeater { delay, prioritize } => (delay, prioritize, false),
-                    TickNodeKind::Torch => (2u8, false, true),
+                    // A torch may burn out, which a pure delay cannot express.
                     _ => return None,
                 };
                 if rn.rear_const != 0
@@ -7532,6 +7777,15 @@ fn extract_tick_graph_with_exclusions(
     let bank_unlocked_bits = init_bank_unlocked_bits(&lock_banks, &state);
     let chains = initial_chains.clone();
     let scheduled = vec![0u64; n_active.div_ceil(64).max(1)];
+    // The first step is tick 1 here and `tick_count()` in the simulation.
+    let mut initial_torch_log = vec![TorchLog::default(); n_active];
+    for &(pos, at) in sim.recent_torch_toggles() {
+        let age = sim.tick_count().saturating_sub(1 + at);
+        if let (Some(GateRef::Active(id)), 0..=TORCH_BURNOUT_WINDOW) = (pos_to_gate.get(&pos), age)
+        {
+            initial_torch_log[*id as usize].offs |= 1 << age;
+        }
+    }
     let topo = Arc::new(TickTopology {
         hot_nodes,
         fast_nodes,
@@ -7572,6 +7826,8 @@ fn extract_tick_graph_with_exclusions(
         folded_constants,
         folded_cse,
         folded_chains,
+        shared_net_comparators,
+        initial_torch_log: initial_torch_log.clone(),
     });
 
     let mut tg = TickGraph {
@@ -7580,6 +7836,9 @@ fn extract_tick_graph_with_exclusions(
         state,
         or_count,
         scheduled,
+        lamp_due: vec![0; n_active],
+        torch_log: initial_torch_log,
+        burnout_until: TORCH_BURNOUT_WINDOW,
         wheel: TickWheel::new(),
         chains,
         bank_unlocked_bits,
