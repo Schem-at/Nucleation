@@ -1,10 +1,13 @@
 package io.schemat.nucleation.tick;
 
+import io.schemat.nucleation.tick.NucleationWandState.WandMode;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import net.md_5.bungee.api.ChatColor;
 import net.md_5.bungee.api.ChatMessageType;
@@ -55,7 +58,20 @@ public final class SpigotHudManager {
         BossBar bossBar = null;
     }
 
+    private static final String HUD_FONT = "nucleation:hud";
+    private static final String DEFAULT_FONT = "minecraft:default";
+    private static final java.awt.Color NO_SHADOW = new java.awt.Color(0, 0, 0, 0);
+    private static final java.awt.Color TEXT_SHADOW = new java.awt.Color(0x04, 0x08, 0x10, 0xB0);
+    private static final int PILL_PAD_LEFT = 5;
+    private static final int PILL_PAD_RIGHT = 5;
+    private static final int PILL_GAP = 4;
+    private static final int RGB_SLATE = 0x4A637D;
+    private static final int RGB_DIM_DOT = 0x3B4C5E;
+    private static final int RGB_INACTIVE_MODE = 0x64748B;
+    private static final int RGB_SUMMARY_TEXT = 0xCBD5E1;
+
     private static final Map<UUID, PlayerHudState> STATES = new HashMap<>();
+    private static final Set<UUID> WAND_BAR_ACTIVE = new HashSet<>();
     private static long tickCounter = 0L;
 
     private SpigotHudManager() {}
@@ -137,12 +153,33 @@ public final class SpigotHudManager {
         player.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(text));
     }
 
+    public static void deferActionBar(UUID id, int ticks) {
+        if (id == null || ticks <= 0) return;
+        PlayerHudState st = STATES.computeIfAbsent(id, k -> new PlayerHudState());
+        st.deferUntilTick = Math.max(st.deferUntilTick, tickCounter + ticks);
+    }
+
+    /** Immediately displays the Omni-Wand toolbar above the player's hotbar (clearing transient defer). */
+    public static void pushWandToolbar(Player player) {
+        if (player == null || !player.isOnline()) return;
+        UUID id = player.getUniqueId();
+        if (SpigotPlacementManager.hasGhost(id)) return;
+        PlayerHudState st = STATES.get(id);
+        if (st != null) {
+            st.deferUntilTick = 0L;
+        }
+        player.spigot().sendMessage(ChatMessageType.ACTION_BAR, buildWandToolbar(player));
+        WAND_BAR_ACTIVE.add(id);
+    }
+
     public static void onPlayerDisconnect(UUID id) {
+        WAND_BAR_ACTIVE.remove(id);
         PlayerHudState st = STATES.remove(id);
         if (st != null) hideBossBar(st);
     }
 
     public static void clearAll() {
+        WAND_BAR_ACTIVE.clear();
         for (PlayerHudState st : STATES.values()) {
             hideBossBar(st);
         }
@@ -151,7 +188,32 @@ public final class SpigotHudManager {
 
     public static void onServerTick() {
         tickCounter++;
-        if (STATES.isEmpty() || (tickCounter & 3L) != 0L) return;
+        if ((tickCounter & 3L) != 0L) return;
+
+        // 1. Live Omni-Wand toolbar (works even when persistent /nuc hud is OFF).
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            UUID id = p.getUniqueId();
+            if (SpigotWandManager.isHoldingWand(p)) {
+                PlayerHudState st = STATES.get(id);
+                if (st != null && st.mode.usesBossBar()) {
+                    SpigotRegionEngine r = SpigotRegionManager.resolveTarget(null, p);
+                    if (r != null) renderBossBar(p, st, r);
+                    else hideBossBar(st);
+                }
+                if (!SpigotPlacementManager.hasGhost(id) && (st == null || tickCounter >= st.deferUntilTick)) {
+                    p.spigot().sendMessage(ChatMessageType.ACTION_BAR, buildWandToolbar(p));
+                    WAND_BAR_ACTIVE.add(id);
+                }
+            } else if (WAND_BAR_ACTIVE.remove(id)) {
+                PlayerHudState st = STATES.get(id);
+                if (st == null || !st.mode.usesActionBar()) {
+                    p.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(""));
+                }
+            }
+        }
+
+        // 2. Normal region HUD for players NOT currently holding the Omni-Wand.
+        if (STATES.isEmpty()) return;
         List<UUID> stale = null;
         for (Map.Entry<UUID, PlayerHudState> e : STATES.entrySet()) {
             PlayerHudState st = e.getValue();
@@ -160,6 +222,9 @@ public final class SpigotHudManager {
             if (p == null || !p.isOnline()) {
                 if (stale == null) stale = new ArrayList<>();
                 stale.add(e.getKey());
+                continue;
+            }
+            if (SpigotWandManager.isHoldingWand(p)) {
                 continue;
             }
             SpigotRegionEngine r = SpigotRegionManager.resolveTarget(null, p);
@@ -173,6 +238,166 @@ public final class SpigotHudManager {
             for (UUID u : stale) onPlayerDisconnect(u);
         }
     }
+
+    /**
+     * Builds the sleek two-pill ActionBar toolbar for the Nucleation Omni-Wand using
+     * {@code nucleation:hud} 9-slice glass pills when the pack is loaded, or a clean
+     * colored plain-text fallback otherwise.
+     */
+    public static TextComponent buildWandToolbar(Player player) {
+        WandMode active = SpigotWandManager.getMode(player);
+        String summary = SpigotWandManager.getContextSummary(player, active);
+        boolean hasPack = SpigotPackServer.isReady() && SpigotPackServer.hasPackLoaded(player.getUniqueId());
+        if (!hasPack) {
+            return buildWandToolbarPlain(active, summary);
+        }
+
+        String truncatedSummary = HudSpriteAssets.truncateToPx(summary, 185, false);
+        GlassPill modePill = new GlassPill(active.color())
+                .icon(active.icon(), active.color())
+                .gap(3);
+        WandMode[] modes = WandMode.values();
+        for (int i = 0; i < modes.length; i++) {
+            if (i > 0) {
+                modePill.gap(3).text("·", RGB_DIM_DOT, false).gap(3);
+            }
+            WandMode m = modes[i];
+            if (m == active) {
+                modePill.text(m.shortLabel(), m.color(), true);
+            } else {
+                modePill.text(m.shortLabel(), RGB_INACTIVE_MODE, false);
+            }
+        }
+
+        TextComponent root = new TextComponent("");
+        modePill.appendTo(root);
+        if (!truncatedSummary.isEmpty()) {
+            root.addExtra(hudSpan(HudSpriteAssets.shift(PILL_GAP), 0xFFFFFF));
+            int rightRim = (active == WandMode.PATH) ? active.color() : RGB_SLATE;
+            new GlassPill(rightRim)
+                    .text(truncatedSummary, RGB_SUMMARY_TEXT, false)
+                    .appendTo(root);
+        }
+        return root;
+    }
+
+    private static TextComponent buildWandToolbarPlain(WandMode active, String summary) {
+        TextComponent root = new TextComponent("");
+        TextComponent bolt = new TextComponent("⚡ ");
+        bolt.setColor(chatColor(active.color()));
+        bolt.setBold(true);
+        root.addExtra(bolt);
+
+        WandMode[] modes = WandMode.values();
+        for (int i = 0; i < modes.length; i++) {
+            if (i > 0) {
+                TextComponent sp = new TextComponent(" ");
+                root.addExtra(sp);
+            }
+            WandMode m = modes[i];
+            if (m == active) {
+                TextComponent tok = new TextComponent("[" + m.shortLabel() + "]");
+                tok.setColor(chatColor(m.color()));
+                tok.setBold(true);
+                root.addExtra(tok);
+            } else {
+                TextComponent tok = new TextComponent(m.shortLabel());
+                tok.setColor(ChatColor.DARK_GRAY);
+                root.addExtra(tok);
+            }
+        }
+        if (summary != null && !summary.isEmpty()) {
+            TextComponent sep = new TextComponent(" │ ");
+            sep.setColor(ChatColor.DARK_GRAY);
+            root.addExtra(sep);
+            TextComponent sum = new TextComponent(summary);
+            sum.setColor(ChatColor.GRAY);
+            root.addExtra(sum);
+        }
+        return root;
+    }
+
+    private static TextComponent hudSpan(String text, int rgb) {
+        TextComponent c = new TextComponent(text);
+        c.setFont(HUD_FONT);
+        c.setColor(chatColor(rgb));
+        c.setBold(false);
+        c.setShadowColor(NO_SHADOW);
+        return c;
+    }
+
+    private static TextComponent defaultSpan(String text, int rgb, boolean bold) {
+        TextComponent c = new TextComponent(text);
+        c.setFont(DEFAULT_FONT);
+        c.setColor(chatColor(rgb));
+        c.setBold(bold);
+        c.setShadowColor(TEXT_SHADOW);
+        return c;
+    }
+
+    private static ChatColor chatColor(int rgb) {
+        return ChatColor.of(String.format(Locale.ROOT, "#%06X", rgb & 0xFFFFFF));
+    }
+
+    private static final class GlassPill {
+        private final int rimRgb;
+        private final List<PillPart> parts = new ArrayList<>(12);
+        private int innerWidthPx = 0;
+
+        GlassPill(int rimRgb) {
+            this.rimRgb = rimRgb;
+        }
+
+        GlassPill icon(String glyph, int rgb) {
+            parts.add(new PillPart(PillKind.ICON, glyph, rgb, false, HudSpriteAssets.ICON_ADVANCE));
+            innerWidthPx += HudSpriteAssets.ICON_ADVANCE;
+            return this;
+        }
+
+        GlassPill text(String text, int rgb, boolean bold) {
+            if (text != null && !text.isEmpty()) {
+                int w = HudSpriteAssets.measureText(text, bold);
+                parts.add(new PillPart(PillKind.TEXT, text, rgb, bold, w));
+                innerWidthPx += w;
+            }
+            return this;
+        }
+
+        GlassPill gap(int px) {
+            if (px != 0) {
+                parts.add(new PillPart(PillKind.GAP, HudSpriteAssets.shift(px), 0xFFFFFF, false, px));
+                innerWidthPx += px;
+            }
+            return this;
+        }
+
+        void appendTo(TextComponent out) {
+            int totalW = Math.max(HudSpriteAssets.PILL_CAP_WIDTH * 2, PILL_PAD_LEFT + innerWidthPx + PILL_PAD_RIGHT);
+            // 1. Dark obsidian-glass 9-slice backdrop
+            out.addExtra(hudSpan(HudSpriteAssets.composePillSlices(totalW, false), 0xFFFFFF));
+            out.addExtra(hudSpan(HudSpriteAssets.shift(-totalW), 0xFFFFFF));
+            // 2. Dynamically tinted neon rim
+            out.addExtra(hudSpan(HudSpriteAssets.composePillSlices(totalW, true), rimRgb));
+            out.addExtra(hudSpan(HudSpriteAssets.shift(-totalW + PILL_PAD_LEFT), 0xFFFFFF));
+            // 3. Inner widgets
+            for (PillPart p : parts) {
+                if (p.kind == PillKind.TEXT) {
+                    out.addExtra(defaultSpan(p.value, p.rgb, p.bold));
+                } else {
+                    out.addExtra(hudSpan(p.value, p.rgb));
+                }
+            }
+            // 4. Right padding to align cursor cleanly at exact pill right edge
+            int trailing = totalW - PILL_PAD_LEFT - innerWidthPx;
+            if (trailing != 0) {
+                out.addExtra(hudSpan(HudSpriteAssets.shift(trailing), 0xFFFFFF));
+            }
+        }
+    }
+
+    private enum PillKind { ICON, TEXT, GAP }
+
+    private record PillPart(PillKind kind, String value, int rgb, boolean bold, int widthPx) {}
 
     private static void renderPlayer(Player player, PlayerHudState st, SpigotRegionEngine r) {
         if (st.mode.usesBossBar()) {

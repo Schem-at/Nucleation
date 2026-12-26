@@ -2226,6 +2226,343 @@ fn delta_grid_from_workspaces(
     )
 }
 
+const LANE_COLORS: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "light_gray",
+    "gray",
+    "black",
+];
+
+enum SupportBlockSpec {
+    Single(String),
+    Cycle {
+        label: &'static str,
+        suffix: &'static str,
+    },
+}
+
+impl SupportBlockSpec {
+    fn label(&self) -> String {
+        match self {
+            SupportBlockSpec::Single(id) => id.clone(),
+            SupportBlockSpec::Cycle { label, .. } => (*label).to_string(),
+        }
+    }
+
+    fn block_for_lane(&self, lane: usize) -> String {
+        match self {
+            SupportBlockSpec::Single(id) => id.clone(),
+            SupportBlockSpec::Cycle { suffix, .. } => {
+                format!("minecraft:{}_{suffix}", LANE_COLORS[lane % LANE_COLORS.len()])
+            }
+        }
+    }
+}
+
+fn parse_support_block(opts: &Value) -> Result<SupportBlockSpec, String> {
+    let raw = opts
+        .get("supportBlock")
+        .or_else(|| opts.get("support_block"))
+        .or_else(|| opts.get("block"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return Ok(SupportBlockSpec::Single(rblocks::STONE.to_string()));
+    }
+    let lower = raw.to_ascii_lowercase();
+    let key = lower.strip_prefix("minecraft:").unwrap_or(&lower);
+    match key {
+        "wool" | "rainbow" => Ok(SupportBlockSpec::Cycle {
+            label: "wool",
+            suffix: "wool",
+        }),
+        "concrete" => Ok(SupportBlockSpec::Cycle {
+            label: "concrete",
+            suffix: "concrete",
+        }),
+        "terracotta" => Ok(SupportBlockSpec::Cycle {
+            label: "terracotta",
+            suffix: "terracotta",
+        }),
+        _ => {
+            let id = normalize_block_id(raw);
+            let bare = id.split_once('[').map_or(id.as_str(), |(name, _)| name);
+            if is_air_name(bare) {
+                return Err("supportBlock cannot be air".into());
+            }
+            Ok(SupportBlockSpec::Single(id))
+        }
+    }
+}
+
+fn parse_waypoints(opts: &Value) -> Result<Vec<RPos>, String> {
+    let Some(val) = opts.get("waypoints") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "waypoints must be an array of [x,y,z] coordinates".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let (x, y, z) = parse_p3_i32(item, &format!("waypoints[{i}]"))?;
+        out.push(RPos::new(x, y, z));
+    }
+    Ok(out)
+}
+
+#[inline]
+fn is_route_support_block(block: &str) -> bool {
+    block == rblocks::role_block("route") || block == rblocks::STONE
+}
+
+fn nudge_waypoint_cell(
+    base_cells: &BTreeMap<RPos, String>,
+    target: RPos,
+    claimed: &HashSet<RPos>,
+) -> RPos {
+    let mut fallback = None;
+    for dy in [0, 1, -1] {
+        let cand = target.offset(0, dy, 0);
+        if !base_cells.contains_key(&cand) {
+            if !claimed.contains(&cand) {
+                return cand;
+            }
+            if fallback.is_none() {
+                fallback = Some(cand);
+            }
+        }
+    }
+    fallback.unwrap_or(target)
+}
+
+fn record_path_support_ownership(
+    ws: &Workspace,
+    base_cells: &BTreeMap<RPos, String>,
+    path: &[RPos],
+    lane: usize,
+    owners: &mut HashMap<RPos, usize>,
+) {
+    let mut claim = |pos: RPos| {
+        if !base_cells.contains_key(&pos) && ws.get(pos).is_some_and(is_route_support_block) {
+            owners.entry(pos).or_insert(lane);
+        }
+    };
+    for (j, &p) in path.iter().enumerate() {
+        claim(p.offset(0, -1, 0));
+        if j > 0 {
+            let prev = path[j - 1];
+            if p.y > prev.y + 1 || (p.x - prev.x).abs() + (p.z - prev.z).abs() > 1 {
+                let dx = (p.x - prev.x).signum();
+                let dz = (p.z - prev.z).signum();
+                let entry = prev.offset(dx, 0, dz);
+                claim(entry.offset(0, -1, 0));
+                for y in prev.y..=p.y {
+                    claim(RPos::new(p.x, y, p.z));
+                }
+            }
+        }
+    }
+}
+
+fn assign_unclaimed_leg_supports(
+    ws: &Workspace,
+    base_cells: &BTreeMap<RPos, String>,
+    routed: &[(usize, Vec<RPos>)],
+    owners: &mut HashMap<RPos, usize>,
+) {
+    if routed.is_empty() {
+        return;
+    }
+    for (&pos, block) in ws.cells() {
+        if base_cells.contains_key(&pos)
+            || !is_route_support_block(block)
+            || owners.contains_key(&pos)
+        {
+            continue;
+        }
+        let mut best_lane = routed[0].0;
+        let mut best_dist = i64::MAX;
+        for (lane, path) in routed {
+            for &p in path {
+                let dist = (pos.x as i64 - p.x as i64).abs()
+                    + (pos.y as i64 - p.y as i64).abs()
+                    + (pos.z as i64 - p.z as i64).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_lane = *lane;
+                }
+            }
+        }
+        owners.insert(pos, best_lane);
+    }
+}
+
+fn apply_support_blocks(
+    ws: &mut Workspace,
+    base_cells: &BTreeMap<RPos, String>,
+    spec: &SupportBlockSpec,
+    owners: &HashMap<RPos, usize>,
+) {
+    let updates: Vec<(RPos, String)> = ws
+        .cells()
+        .iter()
+        .filter(|(pos, block)| !base_cells.contains_key(pos) && is_route_support_block(block))
+        .filter_map(|(&pos, block)| {
+            let lane = owners.get(&pos).copied().unwrap_or(0);
+            let target = spec.block_for_lane(lane);
+            (block.as_str() != target.as_str()).then_some((pos, target))
+        })
+        .collect();
+    for (pos, target) in updates {
+        ws.force(pos, &target);
+    }
+}
+
+fn stitch_path(full: &mut Vec<RPos>, leg: &[RPos]) {
+    if leg.is_empty() {
+        return;
+    }
+    if full.last() == Some(&leg[0]) {
+        full.extend_from_slice(&leg[1..]);
+    } else {
+        full.extend_from_slice(leg);
+    }
+}
+
+fn compute_bus_waypoints(
+    src_pins: &[RPos],
+    dst_pins: &[RPos],
+    waypoints: &[RPos],
+    base_cells: &BTreeMap<RPos, String>,
+) -> Vec<Vec<RPos>> {
+    let bits = src_pins.len();
+    if waypoints.is_empty() || bits == 0 {
+        return Vec::new();
+    }
+    let denom = bits as f64;
+    let s_avg = (
+        src_pins.iter().map(|p| p.x as f64).sum::<f64>() / denom,
+        src_pins.iter().map(|p| p.y as f64).sum::<f64>() / denom,
+        src_pins.iter().map(|p| p.z as f64).sum::<f64>() / denom,
+    );
+    let d_avg = (
+        dst_pins.iter().map(|p| p.x as f64).sum::<f64>() / denom,
+        dst_pins.iter().map(|p| p.y as f64).sum::<f64>() / denom,
+        dst_pins.iter().map(|p| p.z as f64).sum::<f64>() / denom,
+    );
+    let offs: Vec<(i32, i32, i32)> = src_pins
+        .iter()
+        .map(|p| {
+            (
+                (p.x as f64 - s_avg.0).round() as i32,
+                (p.y as f64 - s_avg.1).round() as i32,
+                (p.z as f64 - s_avg.2).round() as i32,
+            )
+        })
+        .collect();
+    let mut prev_spread = offs;
+    let mut out = Vec::with_capacity(waypoints.len());
+    for (k, &wk) in waypoints.iter().enumerate() {
+        let prev_center = if k == 0 {
+            s_avg
+        } else {
+            let p = waypoints[k - 1];
+            (p.x as f64, p.y as f64, p.z as f64)
+        };
+        let next_center = if k + 1 == waypoints.len() {
+            d_avg
+        } else {
+            let p = waypoints[k + 1];
+            (p.x as f64, p.y as f64, p.z as f64)
+        };
+        let spread_xz = if bits >= 2 {
+            let end_span = (
+                prev_spread[bits - 1].0 - prev_spread[0].0,
+                prev_spread[bits - 1].2 - prev_spread[0].2,
+            );
+            if end_span != (0, 0) {
+                end_span
+            } else {
+                (
+                    prev_spread[1].0 - prev_spread[0].0,
+                    prev_spread[1].2 - prev_spread[0].2,
+                )
+            }
+        } else {
+            (0, 0)
+        };
+        let axis_len = ((spread_xz.0 as f64).powi(2) + (spread_xz.1 as f64).powi(2)).sqrt();
+        let in_xz = (wk.x as f64 - prev_center.0, wk.z as f64 - prev_center.2);
+        let out_xz = (next_center.0 - wk.x as f64, next_center.2 - wk.z as f64);
+        let out_len = (out_xz.0 * out_xz.0 + out_xz.1 * out_xz.1).sqrt();
+        let dir_xz = (next_center.0 - prev_center.0, next_center.2 - prev_center.2);
+        let dir_len = (dir_xz.0 * dir_xz.0 + dir_xz.1 * dir_xz.1).sqrt();
+        // Rotate the ribbon perpendicular to the outgoing segment when a bend
+        // turns into the current spread axis (falling back to chord dir if out_xz == 0).
+        let (check_xz, check_len) = if out_len > 0.0 {
+            (out_xz, out_len)
+        } else {
+            (dir_xz, dir_len)
+        };
+        let rotate = axis_len > 0.0
+            && check_len > 0.0
+            && (spread_xz.0 as f64 * check_xz.0 + spread_xz.1 as f64 * check_xz.1).abs()
+                > 0.75 * axis_len * check_len;
+        let cross = in_xz.0 * out_xz.1 - in_xz.1 * out_xz.0;
+
+        let next_spread: Vec<(i32, i32, i32)> = prev_spread
+            .iter()
+            .map(|&(ox, oy, oz)| {
+                if rotate {
+                    if cross < 0.0 {
+                        (oz, oy, -ox)
+                    } else {
+                        (-oz, oy, ox)
+                    }
+                } else {
+                    (ox, oy, oz)
+                }
+            })
+            .collect();
+
+        // At a 90° bend, sum incoming and outgoing offsets to form a mitered
+        // corner so every lane stays aligned with both adjacent straight runs.
+        let mut layer = Vec::with_capacity(bits);
+        let mut claimed = HashSet::with_capacity(bits);
+        for i in 0..bits {
+            let (px, py, pz) = prev_spread[i];
+            let (nx, _, nz) = next_spread[i];
+            let raw = if rotate {
+                RPos::new(wk.x + px + nx, wk.y + py, wk.z + pz + nz)
+            } else {
+                RPos::new(wk.x + px, wk.y + py, wk.z + pz)
+            };
+            let pos = nudge_waypoint_cell(base_cells, raw, &claimed);
+            claimed.insert(pos);
+            layer.push(pos);
+        }
+        prev_spread = next_spread;
+        out.push(layer);
+    }
+    out
+}
+
 pub fn route_net(
     obstacles_grid: &[u8],
     src: &[i32],
@@ -2242,17 +2579,56 @@ pub fn route_net(
     } else {
         serde_json::from_str(opts_json).map_err(|e| format!("Invalid route opts JSON: {e}"))?
     };
+    let support_spec = parse_support_block(&opts)?;
+    let support_label = support_spec.label();
+    let raw_waypoints = parse_waypoints(&opts)?;
     let grid = decode_nbg1(obstacles_grid)?;
     let mut ws = workspace_from_grid(&grid);
     let base_cells = ws.cells().clone();
     let src_pos = RPos::new(src[0], src[1], src[2]);
     let dst_pos = RPos::new(dst[0], dst[1], dst[2]);
-    let router = configure_router(&[src_pos, dst_pos], &opts);
-    let net_label = if label.trim().is_empty() { "net" } else { label.trim() };
+    let empty_claimed = HashSet::new();
+    let waypoints: Vec<RPos> = raw_waypoints
+        .into_iter()
+        .map(|w| nudge_waypoint_cell(&base_cells, w, &empty_claimed))
+        .collect();
 
-    match router.route(&mut ws, src_pos, dst_pos, net_label, &[]) {
-        Ok(res) => {
-            let (delay_rt, repeaters, _) = measure_lane_timing(&ws, &res.path, &base_cells);
+    let mut anchors = Vec::with_capacity(waypoints.len() + 2);
+    anchors.push(src_pos);
+    anchors.extend_from_slice(&waypoints);
+    anchors.push(dst_pos);
+
+    let router = configure_router(&anchors, &opts);
+    let net_label = if label.trim().is_empty() {
+        "net"
+    } else {
+        label.trim()
+    };
+    let friendly = [net_label.to_string()];
+
+    let mut full_path: Vec<RPos> = Vec::new();
+    let mut route_err: Option<RouteError> = None;
+    for pair in anchors.windows(2) {
+        let (leg_src, leg_dst) = (pair[0], pair[1]);
+        if leg_src == leg_dst {
+            stitch_path(&mut full_path, &[leg_src]);
+            continue;
+        }
+        match router.route(&mut ws, leg_src, leg_dst, net_label, &friendly) {
+            Ok(res) => stitch_path(&mut full_path, &res.path),
+            Err(err) => {
+                route_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    match route_err {
+        None => {
+            let mut owners = HashMap::new();
+            record_path_support_ownership(&ws, &base_cells, &full_path, 0, &mut owners);
+            apply_support_blocks(&mut ws, &base_cells, &support_spec, &owners);
+            let (delay_rt, repeaters, _) = measure_lane_timing(&ws, &full_path, &base_cells);
             let violations = drc(&ws, &DrcOptions::default());
             let vs_json: Value = serde_json::from_str(&violations_json(&violations))
                 .unwrap_or_else(|_| json!([]));
@@ -2260,8 +2636,10 @@ pub fn route_net(
             delta.meta_json = json!({
                 "routed": true,
                 "label": net_label,
+                "supportBlock": support_label,
+                "waypointsUsed": waypoints.len(),
                 "blocksPlaced": blocks_placed,
-                "wireLength": res.cells,
+                "wireLength": full_path.len(),
                 "repeaters": repeaters,
                 "delayTicks": delay_rt,
                 "drcViolations": vs_json,
@@ -2270,7 +2648,7 @@ pub fn route_net(
             .to_string();
             encode_nbg1(&delta)
         }
-        Err(err) => {
+        Some(err) => {
             let delta = Nbg1Grid {
                 origin: [0, 0, 0],
                 size: [0, 0, 0],
@@ -2279,6 +2657,8 @@ pub fn route_net(
                 meta_json: json!({
                     "routed": false,
                     "label": net_label,
+                    "supportBlock": support_label,
+                    "waypointsUsed": waypoints.len(),
                     "error": format!("{err:?}"),
                     "blocksPlaced": 0,
                     "wireLength": 0,
@@ -2315,59 +2695,115 @@ pub fn route_bus(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("bus");
+    let support_spec = parse_support_block(&opts)?;
+    let support_label = support_spec.label();
+    let raw_waypoints = parse_waypoints(&opts)?;
 
     let bits = src_pins.len() / 3;
-    let mut all_pins = Vec::with_capacity(bits * 2);
-    let mut nets = Vec::with_capacity(bits);
-    for i in 0..bits {
-        let sp = RPos::new(src_pins[i * 3], src_pins[i * 3 + 1], src_pins[i * 3 + 2]);
-        let dp = RPos::new(dst_pins[i * 3], dst_pins[i * 3 + 1], dst_pins[i * 3 + 2]);
-        all_pins.push(sp);
-        all_pins.push(dp);
-        nets.push(NetRoute {
-            src: sp,
-            dsts: vec![dp],
-            label: format!("{prefix}_{i}"),
-            friendly: Vec::new(),
-        });
-    }
+    let src_positions: Vec<RPos> = (0..bits)
+        .map(|i| RPos::new(src_pins[i * 3], src_pins[i * 3 + 1], src_pins[i * 3 + 2]))
+        .collect();
+    let dst_positions: Vec<RPos> = (0..bits)
+        .map(|i| RPos::new(dst_pins[i * 3], dst_pins[i * 3 + 1], dst_pins[i * 3 + 2]))
+        .collect();
+    let labels: Vec<String> = (0..bits).map(|i| format!("{prefix}_{i}")).collect();
 
     let grid = decode_nbg1(obstacles_grid)?;
     let mut ws = workspace_from_grid(&grid);
     let base_cells = ws.cells().clone();
+
+    let bus_waypoints = compute_bus_waypoints(&src_positions, &dst_positions, &raw_waypoints, &base_cells);
+    let mut all_pins = Vec::with_capacity(bits * (2 + bus_waypoints.len()) + raw_waypoints.len());
+    all_pins.extend_from_slice(&src_positions);
+    all_pins.extend_from_slice(&dst_positions);
+    all_pins.extend_from_slice(&raw_waypoints);
+    for layer in &bus_waypoints {
+        all_pins.extend_from_slice(layer);
+    }
     let router = configure_router(&all_pins, &opts);
 
-    // Primary path: simultaneous negotiated-congestion routing for zero-crosstalk clearance.
-    let mut lane_paths: Vec<Option<Vec<RPos>>> = vec![None; bits];
+    let mut anchors: Vec<Vec<RPos>> = Vec::with_capacity(bus_waypoints.len() + 2);
+    anchors.push(src_positions);
+    anchors.extend(bus_waypoints);
+    anchors.push(dst_positions);
+
+    let mut lane_paths: Vec<Vec<RPos>> = vec![Vec::new(); bits];
+    let mut lane_ok: Vec<bool> = vec![true; bits];
     let mut lane_errors: Vec<Option<String>> = vec![None; bits];
-    match router.route_all(&mut ws, &nets) {
-        Ok(results) => {
-            for (i, res) in results.into_iter().enumerate() {
-                lane_paths[i] = Some(res.path);
+    let mut support_owners: HashMap<RPos, usize> = HashMap::new();
+
+    for pair in anchors.windows(2) {
+        let mut active_indices = Vec::new();
+        let mut leg_nets = Vec::new();
+        for i in 0..bits {
+            if !lane_ok[i] {
+                continue;
             }
+            let leg_src = pair[0][i];
+            let leg_dst = pair[1][i];
+            if leg_src == leg_dst {
+                stitch_path(&mut lane_paths[i], &[leg_src]);
+                continue;
+            }
+            active_indices.push(i);
+            leg_nets.push(NetRoute {
+                src: leg_src,
+                dsts: vec![leg_dst],
+                label: labels[i].clone(),
+                friendly: vec![labels[i].clone()],
+            });
         }
-        Err(batch_err) => {
-            let batch_msg = match batch_err {
-                RouteError::Congestion {
-                    unrouted,
-                    contested,
-                } => format!(
-                    "congestion: unrouted {unrouted:?}, contested {} cells",
-                    contested.len()
-                ),
-                other => format!("{other:?}"),
-            };
-            // Fallback: route sequentially keeping committed lanes to report exact per-bit status.
-            for (i, net) in nets.iter().enumerate() {
-                match router.route(&mut ws, net.src, net.dsts[0], &net.label, &[]) {
-                    Ok(res) => lane_paths[i] = Some(res.path),
-                    Err(e) => lane_errors[i] = Some(format!("{e:?} (after {batch_msg})")),
+        if leg_nets.is_empty() {
+            continue;
+        }
+
+        // Primary path: simultaneous negotiated-congestion routing for zero-crosstalk clearance.
+        let mut leg_routed: Vec<(usize, Vec<RPos>)> = Vec::new();
+        match router.route_all(&mut ws, &leg_nets) {
+            Ok(results) => {
+                for (&i, res) in active_indices.iter().zip(results.into_iter()) {
+                    record_path_support_ownership(&ws, &base_cells, &res.path, i, &mut support_owners);
+                    stitch_path(&mut lane_paths[i], &res.path);
+                    leg_routed.push((i, res.path));
+                }
+            }
+            Err(batch_err) => {
+                let batch_msg = match batch_err {
+                    RouteError::Congestion {
+                        unrouted,
+                        contested,
+                    } => format!(
+                        "congestion: unrouted {unrouted:?}, contested {} cells",
+                        contested.len()
+                    ),
+                    other => format!("{other:?}"),
+                };
+                // Fallback: route sequentially keeping committed lanes to report exact per-bit status.
+                for (&i, net) in active_indices.iter().zip(leg_nets.iter()) {
+                    match router.route(&mut ws, net.src, net.dsts[0], &net.label, &net.friendly) {
+                        Ok(res) => {
+                            record_path_support_ownership(
+                                &ws,
+                                &base_cells,
+                                &res.path,
+                                i,
+                                &mut support_owners,
+                            );
+                            stitch_path(&mut lane_paths[i], &res.path);
+                            leg_routed.push((i, res.path));
+                        }
+                        Err(e) => {
+                            lane_ok[i] = false;
+                            lane_errors[i] = Some(format!("{e:?} (after {batch_msg})"));
+                        }
+                    }
                 }
             }
         }
+        assign_unclaimed_leg_supports(&ws, &base_cells, &leg_routed, &mut support_owners);
     }
 
-    // Measure per-lane delays and tunable repeaters.
+    // Measure per-lane delays and tunable repeaters across the full stitched path.
     struct LaneStat {
         bit: usize,
         label: String,
@@ -2380,15 +2816,16 @@ pub fn route_bus(
     }
 
     let mut stats: Vec<LaneStat> = Vec::with_capacity(bits);
-    for (i, net) in nets.iter().enumerate() {
-        if let Some(path) = &lane_paths[i] {
-            let (delay_rt, repeaters, tunable) = measure_lane_timing(&ws, path, &base_cells);
+    for (i, label) in labels.iter().enumerate() {
+        if lane_ok[i] && !lane_paths[i].is_empty() {
+            let (delay_rt, repeaters, tunable) =
+                measure_lane_timing(&ws, &lane_paths[i], &base_cells);
             stats.push(LaneStat {
                 bit: i,
-                label: net.label.clone(),
+                label: label.clone(),
                 delay_rt,
                 repeaters,
-                length: path.len(),
+                length: lane_paths[i].len(),
                 ok: true,
                 error: None,
                 tunable,
@@ -2396,7 +2833,7 @@ pub fn route_bus(
         } else {
             stats.push(LaneStat {
                 bit: i,
-                label: net.label.clone(),
+                label: label.clone(),
                 delay_rt: 0,
                 repeaters: 0,
                 length: 0,
@@ -2442,6 +2879,8 @@ pub fn route_bus(
         }
     }
 
+    apply_support_blocks(&mut ws, &base_cells, &support_spec, &support_owners);
+
     let ok_delays: Vec<u32> = stats.iter().filter(|s| s.ok).map(|s| s.delay_rt).collect();
     let min_delay_rt = ok_delays.iter().copied().min().unwrap_or(0);
     let max_delay_rt = ok_delays.iter().copied().max().unwrap_or(0);
@@ -2477,6 +2916,8 @@ pub fn route_bus(
         "bits": bits,
         "routedBits": routed_bits,
         "failedBits": failed_bits,
+        "supportBlock": support_label,
+        "waypointsUsed": raw_waypoints.len(),
         "blocksPlaced": blocks_placed,
         "minDelayRt": min_delay_rt,
         "maxDelayRt": max_delay_rt,
@@ -3102,5 +3543,75 @@ f 4 7 8\n";
         let nmeta: Value = serde_json::from_str(&net.meta_json).unwrap();
         assert_eq!(nmeta["routed"], true, "nmeta={nmeta}");
         assert!(nmeta["blocksPlaced"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn route_net_with_waypoints_and_custom_support_block() {
+        let obs = empty_grid_bytes();
+        // L-bend forced far outside the direct [0..8, 0..0] corridor via waypoint (0, 1, 10).
+        let opts = r#"{"waypoints":[[0,1,10]],"supportBlock":"minecraft:white_concrete","margin":6}"#;
+        let net_bytes = route_net(&obs, &[0, 1, 0], &[8, 1, 10], "lnet", opts).unwrap();
+        let net = decode_nbg1(&net_bytes).unwrap();
+        let meta: Value = serde_json::from_str(&net.meta_json).unwrap();
+        assert_eq!(meta["routed"], true, "meta={meta}");
+        assert_eq!(meta["supportBlock"], "minecraft:white_concrete", "meta={meta}");
+        assert_eq!(meta["waypointsUsed"], 1, "meta={meta}");
+        assert!(
+            meta["drcViolations"].as_array().unwrap().is_empty(),
+            "unexpected DRC violations: {meta}"
+        );
+
+        let mut cells: HashMap<(i32, i32, i32), &str> = HashMap::new();
+        for b in &net.blocks {
+            let pos = (net.origin[0] + b[0], net.origin[1] + b[1], net.origin[2] + b[2]);
+            cells.insert(pos, net.palette[b[3] as usize].as_str());
+        }
+        assert!(
+            cells.values().any(|&id| id == "minecraft:white_concrete"),
+            "expected white_concrete support blocks, palette={:?}",
+            net.palette
+        );
+        assert!(
+            cells.get(&(0, 1, 10)).is_some_and(|id| rblocks::is_dust(id)),
+            "expected route to pass through waypoint (0,1,10)"
+        );
+        assert_eq!(cells.get(&(0, 0, 10)).copied(), Some("minecraft:white_concrete"));
+    }
+
+    #[test]
+    fn route_bus_with_waypoints_and_wool_lanes() {
+        let obs = empty_grid_bytes();
+        // 4-bit bus routed around a U-bend (two waypoints) with wool lane coloring and equalization.
+        let src_pins = [0, 1, 0, 0, 1, 2, 0, 1, 4, 0, 1, 6];
+        let dst_pins = [0, 1, 22, 0, 1, 20, 0, 1, 18, 0, 1, 16];
+        let opts = r#"{"waypoints":[[14,1,3],[14,1,19]],"supportBlock":"wool","equalize":true,"margin":8,"prefix":"u"}"#;
+        let bus_bytes = route_bus(&obs, &src_pins, &dst_pins, opts).unwrap();
+        let bus = decode_nbg1(&bus_bytes).unwrap();
+        let meta: Value = serde_json::from_str(&bus.meta_json).unwrap();
+        assert_eq!(meta["bits"], 4, "meta={meta}");
+        assert_eq!(meta["routedBits"], 4, "meta={meta}");
+        assert_eq!(meta["failedBits"], 0, "meta={meta}");
+        assert_eq!(meta["supportBlock"], "wool", "meta={meta}");
+        assert_eq!(meta["waypointsUsed"], 2, "meta={meta}");
+        assert_eq!(meta["skewRt"], 0, "expected 0 skew around U-bend, meta={meta}");
+        assert!(
+            meta["drcViolations"].as_array().unwrap().is_empty(),
+            "unexpected DRC violations: {meta}"
+        );
+
+        let wool_colors: HashSet<&str> = bus
+            .palette
+            .iter()
+            .map(String::as_str)
+            .filter(|id| id.ends_with("_wool"))
+            .collect();
+        assert_eq!(
+            wool_colors.len(),
+            4,
+            "expected 4 distinct wool lane colors, palette={:?}",
+            bus.palette
+        );
+        let drc_res: Value = serde_json::from_str(&run_drc(&bus_bytes).unwrap()).unwrap();
+        assert_eq!(drc_res["count"], 0, "drc={drc_res}");
     }
 }

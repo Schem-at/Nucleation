@@ -1009,7 +1009,13 @@ public final class NucleationCommand {
                                         .executes(ctx -> outline(ctx, IntegerArgumentType.getInteger(ctx, "seconds"), null))
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
-                                                .executes(ctx -> outline(ctx, IntegerArgumentType.getInteger(ctx, "seconds"), StringArgumentType.getString(ctx, "name")))))));
+                                                .executes(ctx -> outline(ctx, IntegerArgumentType.getInteger(ctx, "seconds"), StringArgumentType.getString(ctx, "name")))))))
+                .then(Commands.literal("wand")
+                        .executes(ctx -> giveOmniWand(ctx, null))
+                        .then(Commands.argument("mode", StringArgumentType.word())
+                                .suggests((c, b) -> SharedSuggestionProvider.suggest(
+                                        List.of("bus", "path", "wp", "probe", "stack", "inspect"), b))
+                                .executes(ctx -> giveOmniWand(ctx, StringArgumentType.getString(ctx, "mode")))));
         NucleationCoreCommands.attach(root);
         return root;
     }
@@ -1552,21 +1558,31 @@ public final class NucleationCommand {
         return 1;
     }
 
+    private static int giveOmniWand(CommandContext<CommandSourceStack> ctx, String rawMode) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            NucleationUi.fail(ctx.getSource(), "Only players can receive the Nucleation Wand.");
+            return 0;
+        }
+        NucleationWandState.WandMode mode = null;
+        if (rawMode != null && !rawMode.isBlank()) {
+            mode = NucleationWandState.WandMode.fromString(rawMode);
+            if (mode == null) {
+                NucleationUi.fail(ctx.getSource(), "Unknown wand mode '" + rawMode + "'. Choose: bus, path, wp, probe, stack, inspect.");
+                return 0;
+            }
+        }
+        NucleationWandManager.giveOrSwitch(ctx.getSource(), player, mode);
+        return 1;
+    }
+
     private static int giveProbeWand(CommandContext<CommandSourceStack> ctx) {
         ServerPlayer player = ctx.getSource().getPlayer();
         if (player == null) {
             NucleationUi.fail(ctx.getSource(), "Only players can receive the Probe Wand.");
             return 0;
         }
-        ItemStack wand = new ItemStack(Items.BLAZE_ROD);
-        CompoundTag tag = new CompoundTag();
-        tag.putBoolean(NucleationTickMod.PROBE_WAND_TAG, true);
-        wand.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
-        wand.set(DataComponents.CUSTOM_NAME, Component.literal("⚡ Nucleation Probe Wand")
-                .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD));
-        wand.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
-        player.getInventory().add(wand);
-        NucleationUi.ok(ctx.getSource(), "Probe Wand ready — Right-click: attach/detach probe · Sneak+Right-click: arm breakpoint");
+        NucleationWandManager.giveOrSwitch(ctx.getSource(), player, NucleationWandState.WandMode.PROBE);
         return 1;
     }
 

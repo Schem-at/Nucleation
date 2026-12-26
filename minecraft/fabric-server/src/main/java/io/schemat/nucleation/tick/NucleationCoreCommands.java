@@ -106,6 +106,33 @@ final class NucleationCoreCommands {
     private static final SuggestionProvider<CommandSourceStack> EXPORT_FORMAT_SUGGESTIONS =
             (ctx, builder) -> SharedSuggestionProvider.suggest(NucleationPresets.listExportFormats(), builder);
 
+    private static final SuggestionProvider<CommandSourceStack> BUS_OPTION_SUGGESTIONS =
+            (ctx, builder) -> SharedSuggestionProvider.suggest(
+                    List.of("block", "equalize", "margin", "refresh", "staircap"), builder);
+
+    private static final SuggestionProvider<CommandSourceStack> BUS_VALUE_SUGGESTIONS =
+            (ctx, builder) -> {
+                String key;
+                try {
+                    key = StringArgumentType.getString(ctx, "key").toLowerCase(Locale.ROOT);
+                } catch (IllegalArgumentException e) {
+                    return builder.buildFuture();
+                }
+                List<String> options = switch (key) {
+                    case "block", "support", "supportblock", "support_block", "support-block" -> {
+                        List<String> list = new ArrayList<>(NucleationWandState.BusSettings.BLOCK_PRESETS);
+                        list.add("rainbow");
+                        yield list;
+                    }
+                    case "equalize", "eq" -> List.of("true", "false", "on", "off");
+                    case "margin" -> List.of("4", "8", "12", "16");
+                    case "refresh" -> List.of("11", "13", "14");
+                    case "staircap", "stair_cap", "stair-cap", "stairs" -> List.of("2", "4", "6");
+                    default -> List.of();
+                };
+                return SharedSuggestionProvider.suggest(options, builder);
+            };
+
     private static final SuggestionProvider<CommandSourceStack> NORMALIZE_PRESET_SUGGESTIONS =
             (ctx, builder) -> SharedSuggestionProvider.suggest(List.of("canonical", "registry_safe"), builder);
 
@@ -415,19 +442,104 @@ final class NucleationCoreCommands {
                             if (sp == null) return 0;
                             AutoBusWandManager.swapDest(ctx.getSource(), sp);
                             return 1;
-                        }));
+                        }))
+                .then(Commands.literal("config")
+                        .executes(ctx -> {
+                            ServerPlayer sp = ctx.getSource().getPlayer();
+                            if (sp == null) return 0;
+                            AutoBusWandManager.sendSettingsCard(sp);
+                            return 1;
+                        }))
+                .then(Commands.literal("settings")
+                        .executes(ctx -> {
+                            ServerPlayer sp = ctx.getSource().getPlayer();
+                            if (sp == null) return 0;
+                            AutoBusWandManager.sendSettingsCard(sp);
+                            return 1;
+                        }))
+                .then(Commands.literal("set")
+                        .then(Commands.argument("key", StringArgumentType.word())
+                                .suggests(BUS_OPTION_SUGGESTIONS)
+                                .then(Commands.argument("value", StringArgumentType.greedyString())
+                                        .suggests(BUS_VALUE_SUGGESTIONS)
+                                        .executes(ctx -> {
+                                            ServerPlayer sp = ctx.getSource().getPlayer();
+                                            if (sp == null) return 0;
+                                            AutoBusWandManager.setSetting(
+                                                    ctx.getSource(),
+                                                    sp,
+                                                    StringArgumentType.getString(ctx, "key"),
+                                                    StringArgumentType.getString(ctx, "value"));
+                                            return 1;
+                                        }))))
+                .then(Commands.literal("wp")
+                        .executes(ctx -> {
+                            ServerPlayer sp = ctx.getSource().getPlayer();
+                            if (sp == null) return 0;
+                            AutoBusWandManager.listWaypoints(ctx.getSource(), sp);
+                            return 1;
+                        })
+                        .then(Commands.literal("list")
+                                .executes(ctx -> {
+                                    ServerPlayer sp = ctx.getSource().getPlayer();
+                                    if (sp == null) return 0;
+                                    AutoBusWandManager.listWaypoints(ctx.getSource(), sp);
+                                    return 1;
+                                }))
+                        .then(Commands.literal("add")
+                                .executes(ctx -> {
+                                    ServerPlayer sp = ctx.getSource().getPlayer();
+                                    if (sp == null) return 0;
+                                    AutoBusWandManager.addWaypointFromCommand(ctx.getSource(), sp, sp.blockPosition());
+                                    return 1;
+                                })
+                                .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                        .executes(ctx -> {
+                                            ServerPlayer sp = ctx.getSource().getPlayer();
+                                            if (sp == null) return 0;
+                                            AutoBusWandManager.addWaypointFromCommand(
+                                                    ctx.getSource(), sp, BlockPosArgument.getBlockPos(ctx, "pos"));
+                                            return 1;
+                                        })))
+                        .then(Commands.literal("pop")
+                                .executes(ctx -> {
+                                    ServerPlayer sp = ctx.getSource().getPlayer();
+                                    if (sp == null) return 0;
+                                    AutoBusWandManager.popWaypoint(ctx.getSource(), sp);
+                                    return 1;
+                                }))
+                        .then(Commands.literal("clear")
+                                .executes(ctx -> {
+                                    ServerPlayer sp = ctx.getSource().getPlayer();
+                                    if (sp == null) return 0;
+                                    AutoBusWandManager.clearWaypoints(ctx.getSource(), sp);
+                                    return 1;
+                                })));
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildRouteGoSubcommand(String literal) {
         return Commands.literal(literal)
-                .executes(ctx -> routeGoCommand(ctx, 8, true))
+                .executes(ctx -> {
+                    ServerPlayer sp = requirePlayer(ctx.getSource());
+                    if (sp == null) return 0;
+                    return runRoute(ctx.getSource(), sp, null, null);
+                })
                 .then(Commands.argument("margin", IntegerArgumentType.integer(2, 32))
-                        .executes(ctx -> routeGoCommand(ctx, IntegerArgumentType.getInteger(ctx, "margin"), true))
+                        .executes(ctx -> {
+                            ServerPlayer sp = requirePlayer(ctx.getSource());
+                            if (sp == null) return 0;
+                            return runRoute(ctx.getSource(), sp, IntegerArgumentType.getInteger(ctx, "margin"), null);
+                        })
                         .then(Commands.argument("equalize", BoolArgumentType.bool())
-                                .executes(ctx -> routeGoCommand(
-                                        ctx,
-                                        IntegerArgumentType.getInteger(ctx, "margin"),
-                                        BoolArgumentType.getBool(ctx, "equalize")))));
+                                .executes(ctx -> {
+                                    ServerPlayer sp = requirePlayer(ctx.getSource());
+                                    if (sp == null) return 0;
+                                    return runRoute(
+                                            ctx.getSource(),
+                                            sp,
+                                            IntegerArgumentType.getInteger(ctx, "margin"),
+                                            BoolArgumentType.getBool(ctx, "equalize"));
+                                })));
     }
 
     // -------------------------------------------------------------------------
@@ -1026,7 +1138,17 @@ final class NucleationCoreCommands {
             blockId = BuiltInRegistries.BLOCK.getKey(player.level().getBlockState(hit.getBlockPos()).getBlock()).toString();
         }
         final String query = blockId.trim();
-        MinecraftServer server = ctx.getSource().getServer();
+        return runBlockInfo(ctx.getSource(), player, query);
+    }
+
+    static void inspectBlockAt(ServerPlayer player, ServerLevel level, BlockPos pos) {
+        if (player == null || !ensureCoreAvailable(player.createCommandSourceStack())) return;
+        String blockId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).toString();
+        runBlockInfo(player.createCommandSourceStack(), player, blockId);
+    }
+
+    private static int runBlockInfo(CommandSourceStack src, ServerPlayer player, String query) {
+        MinecraftServer server = src.getServer();
         CORE_EXECUTOR.execute(() -> {
             try {
                 String json = NucleationCoreBridge.nativeBlockInfo(query);
@@ -1050,20 +1172,20 @@ final class NucleationCoreCommands {
                     if (hex != null) {
                         head.append(Component.literal("  " + hex).withStyle(ChatFormatting.GRAY));
                     }
-                    sendToCaller(ctx.getSource(), head);
-                    sendToCaller(ctx.getSource(), Component.literal(String.format(
+                    sendToCaller(src, head);
+                    sendToCaller(src, Component.literal(String.format(
                             Locale.ROOT, "  kind=%s · cube=%s · transparent=%s · conductor=%s · support=%s · light=%d",
                             kind, fullCube, transparent, conductor, support, light))
                             .withStyle(ChatFormatting.GRAY));
                     if (m.get("properties") instanceof Map<?, ?> props && !props.isEmpty()) {
-                        sendToCaller(ctx.getSource(), Component.literal("  props: " + String.join(", ",
+                        sendToCaller(src, Component.literal("  props: " + String.join(", ",
                                 props.keySet().stream().map(String::valueOf).toList()))
                                 .withStyle(ChatFormatting.DARK_GRAY));
                     }
                     playSuccess(player);
                 });
             } catch (Throwable t) {
-                server.execute(() -> failWithSound(ctx.getSource(), player, "Block info failed: " + errMsg(t)));
+                server.execute(() -> failWithSound(src, player, "Block info failed: " + errMsg(t)));
             }
         });
         return 1;
@@ -1078,14 +1200,28 @@ final class NucleationCoreCommands {
         if (player == null || !ensureCoreAvailable(ctx.getSource())) return 0;
         CaptureTarget target = resolveCaptureTarget(ctx.getSource(), regionName);
         if (target == null) return 0;
-        MinecraftServer server = ctx.getSource().getServer();
+        return runAutoStackDetect(ctx.getSource(), player, target);
+    }
+
+    static void triggerAutoStackFromWand(ServerPlayer player, BoundingBox quickBox) {
+        CommandSourceStack src = player.createCommandSourceStack();
+        if (!ensureCoreAvailable(src)) return;
+        CaptureTarget target = quickBox != null
+                ? new CaptureTarget(player.level(), quickBox, "wand-selection")
+                : resolveCaptureTarget(src, null);
+        if (target == null) return;
+        runAutoStackDetect(src, player, target);
+    }
+
+    private static int runAutoStackDetect(CommandSourceStack src, ServerPlayer player, CaptureTarget target) {
+        MinecraftServer server = src.getServer();
         sendWorking(player, "Scanning " + target.label() + " for repeating cells…");
 
         final NucleationBlockGrid grid;
         try {
             grid = captureBox(target.level(), target.box());
         } catch (RuntimeException e) {
-            failWithSound(ctx.getSource(), player, "Capture failed: " + e.getMessage());
+            failWithSound(src, player, "Capture failed: " + e.getMessage());
             return 0;
         }
         BlockPos origin = new BlockPos(target.box().minX(), target.box().minY(), target.box().minZ());
@@ -1098,17 +1234,17 @@ final class NucleationCoreCommands {
                 AUTOSTACK_CACHE.put(player.getUUID(), new CachedAutoStack(grid, origin, target.label(), summary));
                 server.execute(() -> {
                     if (!summary.ok()) {
-                        failWithSound(ctx.getSource(), player, summary.error());
+                        failWithSound(src, player, summary.error());
                         return;
                     }
                     playSuccess(player);
                     sendActionBar(player, summary.actionBar(),
                             summary.candidates().isEmpty() ? ChatFormatting.YELLOW : ChatFormatting.AQUA);
                     if (summary.candidates().isEmpty()) {
-                        okToCaller(ctx.getSource(), "Auto-Stack found no repeating lattice structures in " + target.label() + ".");
+                        okToCaller(src, "Auto-Stack found no repeating lattice structures in " + target.label() + ".");
                         return;
                     }
-                    sendToCaller(ctx.getSource(), NucleationUi.brand()
+                    sendToCaller(src, NucleationUi.brand()
                             .append(Component.literal("Auto-Stack ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(summary.candidates().size() + " match"
                                     + (summary.candidates().size() == 1 ? "" : "es")
@@ -1120,7 +1256,7 @@ final class NucleationCoreCommands {
                         String cur = (c.currentUnits() != null && c.currentUnits().length > 0)
                                 ? NucleationPresets.formatUnits(c.currentUnits()) + "u"
                                 : "?";
-                        sendToCaller(ctx.getSource(), Component.literal("  #" + c.index() + " ")
+                        sendToCaller(src, Component.literal("  #" + c.index() + " ")
                                 .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
                                 .append(Component.literal("[" + c.mode().toUpperCase(Locale.ROOT) + "] ")
                                         .withStyle(ChatFormatting.GOLD))
@@ -1144,11 +1280,11 @@ final class NucleationCoreCommands {
                                     "Preview " + c.label() + " resized to " + t + " units",
                                     ChatFormatting.GREEN));
                         }
-                        sendToCaller(ctx.getSource(), pills);
+                        sendToCaller(src, pills);
                     }
                 });
             } catch (Throwable t) {
-                server.execute(() -> failWithSound(ctx.getSource(), player, "Auto-Stack failed: " + errMsg(t)));
+                server.execute(() -> failWithSound(src, player, "Auto-Stack failed: " + errMsg(t)));
             }
         });
         return 1;
@@ -1352,15 +1488,27 @@ final class NucleationCoreCommands {
         if (!ensureCoreAvailable(ctx.getSource())) return 0;
         CaptureTarget target = resolveCaptureTarget(ctx.getSource(), regionName);
         if (target == null) return 0;
-        ServerPlayer player = ctx.getSource().getPlayer();
-        MinecraftServer server = ctx.getSource().getServer();
+        return runInspect(ctx.getSource(), ctx.getSource().getPlayer(), target);
+    }
+
+    static void inspectAndDrcForWand(ServerPlayer player) {
+        CommandSourceStack src = player.createCommandSourceStack();
+        if (!ensureCoreAvailable(src)) return;
+        CaptureTarget target = resolveCaptureTarget(src, null);
+        if (target == null) return;
+        runInspect(src, player, target);
+        runDrc(src, player, target);
+    }
+
+    private static int runInspect(CommandSourceStack src, ServerPlayer player, CaptureTarget target) {
+        MinecraftServer server = src.getServer();
         sendWorking(player, "Inspecting " + target.label() + "…");
 
         final NucleationBlockGrid grid;
         try {
             grid = captureBox(target.level(), target.box());
         } catch (RuntimeException e) {
-            failWithSound(ctx.getSource(), player, "Capture failed: " + e.getMessage());
+            failWithSound(src, player, "Capture failed: " + e.getMessage());
             return 0;
         }
         byte[] gridBytes = grid.encode();
@@ -1381,17 +1529,17 @@ final class NucleationCoreCommands {
                             Locale.ROOT, "Inspect %dx%dx%d · %,d blks · %d types · %d comp",
                             grid.sizeX(), grid.sizeY(), grid.sizeZ(), blocks, palCount, components),
                             ChatFormatting.AQUA);
-                    sendToCaller(ctx.getSource(), NucleationUi.brand()
+                    sendToCaller(src, NucleationUi.brand()
                             .append(Component.literal("Inspect '" + target.label() + "' ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(String.format(
                                     Locale.ROOT, "%dx%dx%d · %,d non-air blks · %d types · %d comp · %.0fms",
                                     grid.sizeX(), grid.sizeY(), grid.sizeZ(), blocks, palCount, components, elapsedMs))
                                     .withStyle(ChatFormatting.GRAY)));
-                    sendToCaller(ctx.getSource(), Component.literal("  fp=" + fpShort)
+                    sendToCaller(src, Component.literal("  fp=" + fpShort)
                             .withStyle(ChatFormatting.DARK_GRAY));
 
                     if (m.get("redstone") instanceof Map<?, ?> rs) {
-                        sendToCaller(ctx.getSource(), Component.literal(String.format(
+                        sendToCaller(src, Component.literal(String.format(
                                 Locale.ROOT, "  redstone: %d wire · %d rep · %d cmp · %d torch · %d piston · %d obs · %d lamp",
                                 getInt(rs, 0, "wires"),
                                 getInt(rs, 0, "repeaters"),
@@ -1408,12 +1556,12 @@ final class NucleationCoreCommands {
                             Map<String, Object> tm = asMap(top.get(i));
                             parts.add(NucleationCoreUi.shortBlock(getString(tm, "?", "id")) + "(" + getInt(tm, 0, "count") + ")");
                         }
-                        sendToCaller(ctx.getSource(), Component.literal("  top: " + String.join(", ", parts))
+                        sendToCaller(src, Component.literal("  top: " + String.join(", ", parts))
                                 .withStyle(ChatFormatting.GRAY));
                     }
                 });
             } catch (Throwable t) {
-                server.execute(() -> failWithSound(ctx.getSource(), player, "Inspect failed: " + errMsg(t)));
+                server.execute(() -> failWithSound(src, player, "Inspect failed: " + errMsg(t)));
             }
         });
         return 1;
@@ -1429,40 +1577,61 @@ final class NucleationCoreCommands {
         return AutoBusWandManager.addPinAt(ctx.getSource(), player, isSource, pos) ? 1 : 0;
     }
 
-    private static int routeGoCommand(CommandContext<CommandSourceStack> ctx, int margin, boolean equalize) {
-        ServerPlayer player = requirePlayer(ctx.getSource());
-        if (player == null || !ensureCoreAvailable(ctx.getSource())) return 0;
+    static int triggerRouteFromWand(ServerPlayer player) {
+        return runRoute(player.createCommandSourceStack(), player, null, null);
+    }
+
+    private static int runRoute(
+            CommandSourceStack src,
+            ServerPlayer player,
+            Integer marginOverride,
+            Boolean equalizeOverride
+    ) {
+        if (player == null || !ensureCoreAvailable(src)) return 0;
 
         List<BlockPos> srcPins = AutoBusWandManager.getSrcPins(player.getUUID());
         List<BlockPos> dstPins = AutoBusWandManager.getDstPins(player.getUUID());
         if (srcPins.isEmpty() || dstPins.isEmpty()) {
-            NucleationUi.fail(ctx.getSource(), "Place source (Left) & dest (Right) pins first with /nuc route wand.");
+            NucleationUi.fail(src, "Place source (Left) & dest (Right) pins first with /nuc wand bus.");
             return 0;
         }
         if (srcPins.size() != dstPins.size()) {
-            NucleationUi.fail(ctx.getSource(), String.format(
-                    Locale.ROOT, "Pin count mismatch: %d source vs %d dest. Use /nuc route undo or add matching pins.",
+            NucleationUi.fail(src, String.format(
+                    Locale.ROOT, "Pin count mismatch: %d source vs %d dest. Use /nuc bus undo or add matching pins.",
                     srcPins.size(), dstPins.size()));
             return 0;
         }
 
+        NucleationWandState.BusSettings settings = AutoBusWandManager.getSettings(player.getUUID()).copy();
+        if (marginOverride != null) {
+            settings.margin = Math.max(
+                    NucleationWandState.BusSettings.MIN_MARGIN,
+                    Math.min(NucleationWandState.BusSettings.MAX_MARGIN, marginOverride));
+        }
+        if (equalizeOverride != null) {
+            settings.equalize = equalizeOverride;
+        }
+        List<BlockPos> waypoints = AutoBusWandManager.getWaypoints(player.getUUID());
+        List<int[]> wpArrays = AutoBusWandManager.getWaypointArrays(player.getUUID());
+
         int bits = srcPins.size();
         int[] srcArr = flattenPins(srcPins);
         int[] dstArr = flattenPins(dstPins);
-        BoundingBox obsBox = expandPinsBox(srcPins, dstPins, margin);
+        BoundingBox obsBox = expandPinsBox(srcPins, dstPins, waypoints, settings.margin);
         ServerLevel level = player.level();
-        MinecraftServer server = ctx.getSource().getServer();
-        sendWorking(player, "Auto-Bus routing " + bits + " bit" + (bits == 1 ? "" : "s") + "…");
+        MinecraftServer server = src.getServer();
+        sendWorking(player, "Auto-Bus routing " + bits + " bit" + (bits == 1 ? "" : "s")
+                + (waypoints.isEmpty() ? "" : " via " + waypoints.size() + " WP") + "…");
 
         final NucleationBlockGrid obstacles;
         try {
             obstacles = captureBox(level, obsBox);
         } catch (RuntimeException e) {
-            failWithSound(ctx.getSource(), player, "Obstacle capture failed: " + e.getMessage());
+            failWithSound(src, player, "Obstacle capture failed: " + e.getMessage());
             return 0;
         }
         byte[] obsBytes = obstacles.encode();
-        String optsJson = "{\"margin\":" + margin + ",\"equalize\":" + equalize + ",\"prefix\":\"bus\"}";
+        String optsJson = settings.toRouteOptsJson("bus", wpArrays);
 
         CORE_EXECUTOR.execute(() -> {
             try {
@@ -1487,34 +1656,39 @@ final class NucleationCoreCommands {
                         playError(player);
                         sendActionBar(player, report.actionBar(), ChatFormatting.RED);
                         for (String line : report.chatLines()) {
-                            sendToCaller(ctx.getSource(), Component.literal("  " + line).withStyle(ChatFormatting.RED));
+                            sendToCaller(src, Component.literal("  " + line).withStyle(ChatFormatting.RED));
                         }
-                        sendToCaller(ctx.getSource(), Component.literal("  ")
-                                .append(NucleationUi.pill("⇄ Swap D", "/nuc route swap", "Try untwisting pin order", ChatFormatting.YELLOW))
+                        sendToCaller(src, Component.literal("  ")
+                                .append(NucleationUi.pill("⇄ Swap D", "/nuc bus swap", "Try untwisting pin order", ChatFormatting.YELLOW))
                                 .append(NucleationUi.sp())
-                                .append(NucleationUi.pill("Clear Pins", "/nuc route clear", "Clear all pins", ChatFormatting.RED)));
+                                .append(NucleationUi.pill("⚙ Config", "/nuc bus config", "Tune margin, carrier block, or waypoints", ChatFormatting.GOLD))
+                                .append(NucleationUi.sp())
+                                .append(NucleationUi.pill("Clear Pins", "/nuc bus clear", "Clear all pins", ChatFormatting.RED)));
                         return;
                     }
                     playSuccess(player);
                     sendActionBar(player, report.actionBar(),
                             report.failedBits() > 0 || report.drcCount() > 0 ? ChatFormatting.GOLD : ChatFormatting.GREEN);
                     for (String line : report.chatLines()) {
-                        sendToCaller(ctx.getSource(), NucleationUi.brand()
+                        sendToCaller(src, NucleationUi.brand()
                                 .append(Component.literal(line).withStyle(ChatFormatting.GRAY)));
                     }
                     PlacementGhostManager.startGhostAt(player, schem, "autobus_" + bits + "b", pinnedOrigin, true, false);
-                    sendToCaller(ctx.getSource(), Component.literal("  ")
+                    sendToCaller(src, Component.literal("  ")
                             .append(NucleationUi.primaryPill("✓ Confirm", "/nuc confirm",
                                     "Place routed bus (keeps existing blocks & supports /nuc undo)", ChatFormatting.GREEN))
                             .append(NucleationUi.sp())
                             .append(NucleationUi.pill("✕ Cancel", "/nuc cancel",
                                     "Dismiss preview", ChatFormatting.RED))
                             .append(NucleationUi.sp())
-                            .append(NucleationUi.pill("Clear Pins", "/nuc route clear",
-                                    "Remove floating S/D pin markers", ChatFormatting.GRAY)));
+                            .append(NucleationUi.pill("⚙ Config", "/nuc bus config",
+                                    "Auto-Bus settings & waypoints", ChatFormatting.GOLD))
+                            .append(NucleationUi.sp())
+                            .append(NucleationUi.pill("Clear Pins", "/nuc bus clear",
+                                    "Remove floating S/W/D pin markers", ChatFormatting.GRAY)));
                 });
             } catch (Throwable t) {
-                server.execute(() -> failWithSound(ctx.getSource(), player, "Auto-Bus failed: " + formatRouteError(errMsg(t))));
+                server.execute(() -> failWithSound(src, player, "Auto-Bus failed: " + formatRouteError(errMsg(t))));
             }
         });
         return 1;
@@ -1524,15 +1698,18 @@ final class NucleationCoreCommands {
         if (!ensureCoreAvailable(ctx.getSource())) return 0;
         CaptureTarget target = resolveCaptureTarget(ctx.getSource(), regionName);
         if (target == null) return 0;
-        ServerPlayer player = ctx.getSource().getPlayer();
-        MinecraftServer server = ctx.getSource().getServer();
+        return runDrc(ctx.getSource(), ctx.getSource().getPlayer(), target);
+    }
+
+    private static int runDrc(CommandSourceStack src, ServerPlayer player, CaptureTarget target) {
+        MinecraftServer server = src.getServer();
         sendWorking(player, "Running redstone DRC on " + target.label() + "…");
 
         final NucleationBlockGrid grid;
         try {
             grid = captureBox(target.level(), target.box());
         } catch (RuntimeException e) {
-            failWithSound(ctx.getSource(), player, "Capture failed: " + e.getMessage());
+            failWithSound(src, player, "Capture failed: " + e.getMessage());
             return 0;
         }
         byte[] gridBytes = grid.encode();
@@ -1542,19 +1719,19 @@ final class NucleationCoreCommands {
                 NucleationCoreUi.DrcReport report = NucleationCoreUi.parseDrc(json);
                 server.execute(() -> {
                     if (!report.ok()) {
-                        failWithSound(ctx.getSource(), player, report.error());
+                        failWithSound(src, player, report.error());
                         return;
                     }
                     if (report.clean()) {
                         playSuccess(player);
                         sendActionBar(player, report.actionBar(), ChatFormatting.GREEN);
-                        okToCaller(ctx.getSource(), "DRC clean on '" + target.label() + "' — 0 violations ("
+                        okToCaller(src, "DRC clean on '" + target.label() + "' — 0 violations ("
                                 + report.elapsedMs() + "ms).");
                         return;
                     }
                     playError(player);
                     sendActionBar(player, report.actionBar(), ChatFormatting.GOLD);
-                    sendToCaller(ctx.getSource(), NucleationUi.brand()
+                    sendToCaller(src, NucleationUi.brand()
                             .append(Component.literal("DRC '" + target.label() + "' ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(report.count() + " violation" + (report.count() == 1 ? "" : "s")
                                     + (report.elapsedMs() > 0 ? " (" + report.elapsedMs() + "ms)" : ""))
@@ -1563,7 +1740,7 @@ final class NucleationCoreCommands {
                     int limit = Math.min(report.issues().size(), 15);
                     for (int i = 0; i < limit; i++) {
                         NucleationCoreUi.DrcIssue iss = report.issues().get(i);
-                        sendToCaller(ctx.getSource(), Component.literal("  ")
+                        sendToCaller(src, Component.literal("  ")
                                 .append(NucleationUi.pill("TP", iss.tpCommand(),
                                         "Teleport to (" + iss.x() + ", " + iss.y() + ", " + iss.z() + ")", ChatFormatting.AQUA))
                                 .append(Component.literal(" [" + iss.kind() + "] ").withStyle(ChatFormatting.RED))
@@ -1571,13 +1748,13 @@ final class NucleationCoreCommands {
                                 .append(Component.literal(iss.detail()).withStyle(ChatFormatting.GRAY)));
                     }
                     if (report.issues().size() > limit) {
-                        sendToCaller(ctx.getSource(), Component.literal(
+                        sendToCaller(src, Component.literal(
                                 "  … and " + (report.issues().size() - limit) + " more.")
                                 .withStyle(ChatFormatting.DARK_GRAY));
                     }
                 });
             } catch (Throwable t) {
-                server.execute(() -> failWithSound(ctx.getSource(), player, "DRC failed: " + errMsg(t)));
+                server.execute(() -> failWithSound(src, player, "DRC failed: " + errMsg(t)));
             }
         });
         return 1;
@@ -1882,7 +2059,7 @@ final class NucleationCoreCommands {
         return out;
     }
 
-    private static BoundingBox expandPinsBox(List<BlockPos> a, List<BlockPos> b, int margin) {
+    private static BoundingBox expandPinsBox(List<BlockPos> a, List<BlockPos> b, List<BlockPos> waypoints, int margin) {
         int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
         int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
         for (BlockPos p : a) {
@@ -1892,6 +2069,12 @@ final class NucleationCoreCommands {
         for (BlockPos p : b) {
             minX = Math.min(minX, p.getX()); minY = Math.min(minY, p.getY()); minZ = Math.min(minZ, p.getZ());
             maxX = Math.max(maxX, p.getX()); maxY = Math.max(maxY, p.getY()); maxZ = Math.max(maxZ, p.getZ());
+        }
+        if (waypoints != null) {
+            for (BlockPos p : waypoints) {
+                minX = Math.min(minX, p.getX()); minY = Math.min(minY, p.getY()); minZ = Math.min(minZ, p.getZ());
+                maxX = Math.max(maxX, p.getX()); maxY = Math.max(maxY, p.getY()); maxZ = Math.max(maxZ, p.getZ());
+            }
         }
         return new BoundingBox(
                 minX - margin, minY - 2, minZ - margin,

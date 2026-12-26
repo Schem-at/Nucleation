@@ -40,7 +40,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             "hud", "update", "jit", "fastwire", "stretch", "autocompile", "keeploaded",
             "load", "paste", "normalize", "sdf", "shape", "voxelize", "export",
             "palette", "recolor", "blockinfo", "autostack", "stack", "diff", "inspect",
-            "drc", "route", "autobus", "bus",
+            "drc", "route", "autobus", "bus", "wand",
             "rotate", "nudge", "lock", "confirm", "cancel", "undo",
             "help"
     );
@@ -120,6 +120,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "inspect" -> SpigotCoreCommands.cmdInspect(plugin, sender, args);
                 case "drc" -> SpigotCoreCommands.cmdDrc(plugin, sender, args);
                 case "route", "autobus", "bus" -> SpigotCoreCommands.cmdRoute(plugin, sender, args);
+                case "wand" -> SpigotWandManager.cmdWand(sender, args);
                 case "rotate" -> SpigotCoreCommands.cmdRotate(sender, args);
                 case "nudge" -> SpigotCoreCommands.cmdNudge(sender, args);
                 case "lock" -> SpigotCoreCommands.cmdLock(sender);
@@ -147,7 +148,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
 
     private static String requiredPermissionFor(String sub) {
         return switch (sub) {
-            case "help", "status", "list", "regions", "hud", "blockinfo", "palette" -> NucleationPermissions.USE;
+            case "help", "status", "list", "regions", "hud", "blockinfo", "palette", "wand" -> NucleationPermissions.USE;
             case "bind", "rebind", "unbind" -> NucleationPermissions.BIND;
             case "tps", "rate", "step", "warp", "stop", "pause", "resume", "use" -> NucleationPermissions.SPEED;
             case "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub",
@@ -230,14 +231,16 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 s.sendMessage(ChatColor.GRAY + "  /nuc rotate|nudge|lock|confirm|cancel|undo - Ghost ctrl");
             }
             case "route" -> {
-                s.sendMessage(ChatColor.GRAY + "  /nuc route wand                 - Get Auto-Bus wand");
-                s.sendMessage(ChatColor.GRAY + "  /nuc route pin <src|dst> x y z  - Add pin by coords");
-                s.sendMessage(ChatColor.GRAY + "  /nuc route go [margin] [eq:t|f] - Route & equalize bus");
+                s.sendMessage(ChatColor.GRAY + "  /nuc wand [bus|path|probe|stack|inspect] - Omni-Wand");
+                s.sendMessage(ChatColor.GRAY + "  /nuc bus config | set <opt> <val> - Settings card");
+                s.sendMessage(ChatColor.GRAY + "  /nuc bus wp <add|pop|clear|list>  - Control points");
+                s.sendMessage(ChatColor.GRAY + "  /nuc route pin <src|dst> x y z    - Add pin by coords");
+                s.sendMessage(ChatColor.GRAY + "  /nuc route go [margin] [eq:t|f]   - Route & equalize");
                 s.sendMessage(ChatColor.GRAY + "  /nuc route list | undo | swap | clear - Manage pins");
-                s.sendMessage(ChatColor.GRAY + "  /nuc drc [region]               - Design-rule check");
-                s.sendMessage(ChatColor.GRAY + "  /nuc diff <A> [B] [preset]      - Stained-glass diff");
-                s.sendMessage(ChatColor.GRAY + "  /nuc inspect [region]           - Stats & redstone count");
-                s.sendMessage(ChatColor.GRAY + "  /nuc blockinfo [blockId]        - Blockpedia lookup");
+                s.sendMessage(ChatColor.GRAY + "  /nuc drc [region]                 - Design-rule check");
+                s.sendMessage(ChatColor.GRAY + "  /nuc diff <A> [B] [preset]        - Stained-glass diff");
+                s.sendMessage(ChatColor.GRAY + "  /nuc inspect [region]             - Stats & redstone");
+                s.sendMessage(ChatColor.GRAY + "  /nuc blockinfo [blockId]          - Blockpedia lookup");
             }
             case "debug" -> {
                 s.sendMessage(ChatColor.GRAY + "  /nuc shader <style> [region]    - Visual overlay / off");
@@ -1054,16 +1057,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         if ("wand".equals(sub)) {
             Player p = asPlayer(s);
             if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
-            ItemStack wand = new ItemStack(Material.BLAZE_ROD);
-            ItemMeta meta = wand.getItemMeta();
-            if (meta != null) {
-                meta.setDisplayName(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Probe Wand");
-                meta.setEnchantmentGlintOverride(true);
-                meta.getPersistentDataContainer().set(plugin.getProbeWandKey(), PersistentDataType.BYTE, (byte) 1);
-                wand.setItemMeta(meta);
-            }
-            p.getInventory().addItem(wand);
-            s.sendMessage(ChatColor.AQUA + "⚡ Probe Wand ready — Right-click: attach/detach probe · Sneak+Right-click: arm breakpoint");
+            SpigotWandManager.giveWand(p, NucleationWandState.WandMode.PROBE);
             return true;
         }
         if ("rename".equals(sub)) {
@@ -2009,6 +2003,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return prefixFilter(ROOT_SUBS, args[0]);
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
+        if ("wand".equals(sub)) {
+            return prefixFilter(SpigotWandManager.tabComplete(args), args[args.length - 1]);
+        }
         List<String> coreTabs = SpigotCoreCommands.tabComplete(plugin, sub, args);
         if (!coreTabs.isEmpty()) {
             return prefixFilter(coreTabs, args[args.length - 1]);

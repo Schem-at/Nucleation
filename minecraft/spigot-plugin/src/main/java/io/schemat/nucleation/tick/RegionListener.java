@@ -1,17 +1,10 @@
 package io.schemat.nucleation.tick;
 
-import net.md_5.bungee.api.ChatColor;
-import net.md_5.bungee.api.ChatMessageType;
-import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.Sound;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
-import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -41,6 +34,7 @@ import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerResourcePackStatusEvent;
+import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.EquipmentSlot;
 
 /**
@@ -362,74 +356,20 @@ final class RegionListener implements Listener {
 
     // ---- Forward live player interactions, building, and container edits ----
 
-    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onSwapHand(PlayerSwapHandItemsEvent e) {
+        SpigotWandManager.handleSwapHand(e);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH)
     public void onPlayerInteract(PlayerInteractEvent e) {
-        if (SpigotAutoBusWand.handleInteract(e)) return;
+        // Dispatch Omni-Wand / legacy wands BEFORE checking block cancellation so RIGHT_CLICK_AIR always fires!
+        if (SpigotWandManager.handleInteract(e)) return;
+        if (e.useInteractedBlock() == org.bukkit.event.Event.Result.DENY) return;
         if (e.getAction() != Action.RIGHT_CLICK_BLOCK || e.getHand() != EquipmentSlot.HAND) return;
         Block b = e.getClickedBlock();
         if (b == null) return;
         Player p = e.getPlayer();
-
-        // Check Nucleation Probe Wand first (toggles probes on any block inside a region!).
-        ItemStack hand = p.getInventory().getItemInMainHand();
-        ItemMeta meta = hand.getItemMeta();
-        if (meta != null && meta.getPersistentDataContainer().has(plugin.getProbeWandKey(), PersistentDataType.BYTE)) {
-            e.setCancelled(true);
-            if (!p.hasPermission(NucleationPermissions.DEBUG) && !p.hasPermission(NucleationPermissions.ADMIN)) {
-                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
-                        new TextComponent(ChatColor.RED + "✖ Missing permission: " + NucleationPermissions.DEBUG));
-                return;
-            }
-            SpigotRegionEngine r = SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ());
-            if (r == null) {
-                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
-                        new TextComponent(ChatColor.YELLOW + "⚡ Block is outside any bound Nucleation region"));
-                return;
-            }
-            String plotDeny = PlotSquaredHook.checkRegionControl(p, r, plugin.getPluginConfig());
-            if (plotDeny != null) {
-                p.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(ChatColor.RED + "✖ " + plotDeny));
-                return;
-            }
-            int existing = r.findProbeChannelAt(b.getX(), b.getY(), b.getZ());
-            if (p.isSneaking()) {
-                int ch = existing;
-                if (ch <= 0) {
-                    String label = ProbeScopeModel.abbreviateBlockName(b.getType().getKey().getKey());
-                    ch = r.addProbe(b.getWorld(), b.getX(), b.getY(), b.getZ(), label);
-                }
-                if (r.isBreakpointArmed() && r.getBreakpointChannel() == ch) {
-                    r.clearBreakpoint(b.getWorld());
-                    p.playSound(b.getLocation(), Sound.UI_BUTTON_CLICK, 0.5f, 0.75f);
-                    p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
-                            new TextComponent(ChatColor.YELLOW + "🎯 Breakpoint disarmed on CH" + ch));
-                } else {
-                    String sum = r.armBreakpoint(b.getWorld(), ch, ProbeScopeModel.MODE_RISING, 0);
-                    SpigotRegionManager.saveRegions(plugin);
-                    p.playSound(b.getLocation(), Sound.BLOCK_AMETHYST_BLOCK_CHIME, 0.7f, 1.35f);
-                    p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
-                            new TextComponent(ChatColor.GOLD + "" + ChatColor.BOLD + "🎯 Breakpoint ARMED · "
-                                    + sum + " (" + r.getProbeLabel(ch) + ")"));
-                }
-                return;
-            }
-            if (existing > 0) {
-                r.removeProbe(b.getWorld(), existing);
-                SpigotRegionManager.saveRegions(plugin);
-                p.playSound(b.getLocation(), Sound.UI_BUTTON_CLICK, 0.5f, 0.7f);
-                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
-                        new TextComponent(ChatColor.RED + "⚡ Detached probe CH" + existing));
-            } else {
-                String label = ProbeScopeModel.abbreviateBlockName(b.getType().getKey().getKey());
-                int ch = r.addProbe(b.getWorld(), b.getX(), b.getY(), b.getZ(), label);
-                SpigotRegionManager.saveRegions(plugin);
-                p.playSound(b.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.5f, 1.4f);
-                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
-                        new TextComponent(ChatColor.AQUA + "⚡ Attached "
-                                + SpigotProbeScopeOverlay.channelChatColor(ch) + ChatColor.BOLD + "CH" + ch + " " + label));
-            }
-            return;
-        }
 
         SpigotRegionEngine r = SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ());
         if (r == null) return;
@@ -503,6 +443,7 @@ final class RegionListener implements Listener {
         SpigotPackServer.onPlayerDisconnect(pid);
         SpigotHudManager.onPlayerDisconnect(pid);
         SpigotAutoBusWand.onPlayerQuit(pid);
+        SpigotWandManager.onPlayerQuit(pid);
         SpigotCoreCommands.onPlayerQuit(pid);
         SpigotPlacementManager.onPlayerQuit(pid);
     }

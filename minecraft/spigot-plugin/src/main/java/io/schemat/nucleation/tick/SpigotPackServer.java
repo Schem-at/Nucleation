@@ -264,6 +264,7 @@ public final class SpigotPackServer {
                 NucleationShaderSource.buildScopeLaneItemJson().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/textures/item/region_field.png",
                 NucleationShaderSource.buildTranslucentWhitePng16());
+        HudSpriteAssets.addPackEntries(files);
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
         try (ZipOutputStream zos = new ZipOutputStream(baos)) {

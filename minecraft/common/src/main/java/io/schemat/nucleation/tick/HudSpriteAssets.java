@@ -27,7 +27,7 @@ public final class HudSpriteAssets {
     public static final int PILL_CAP_WIDTH = 4;
     public static final int PILL_BODY_BITS = 7; // 1..64 px
 
-    // 10 crisp 2x HiDPI status icons (18x18 each -> height 9, ascent 8, exact advance 9px)
+    // 11 crisp 2x HiDPI status icons (18x18 each -> height 9, ascent 8, exact advance 9px)
     public static final String ICON_BOLT = "\uE010";
     public static final String ICON_PAUSE = "\uE011";
     public static final String ICON_WARP = "\uE012";
@@ -38,6 +38,7 @@ public final class HudSpriteAssets {
     public static final String ICON_SAVE = "\uE017";
     public static final String ICON_PROBE = "\uE018";
     public static final String ICON_COMPASS = "\uE019";
+    public static final String ICON_WAYPOINT = "\uE01A";
     public static final int ICON_ADVANCE = 9;
 
     // 11 micro-bar levels 0..10 (4x16 @ 2x HiDPI -> height 8, ascent 7, exact advance 3px)
@@ -198,7 +199,7 @@ public final class HudSpriteAssets {
                       "file": "nucleation:font/hud_icons.png",
                       "height": 9,
                       "ascent": 8,
-                      "chars": ["\\ue010\\ue011\\ue012\\ue013\\ue014\\ue015\\ue016\\ue017\\ue018\\ue019"]
+                      "chars": ["\\ue010\\ue011\\ue012\\ue013\\ue014\\ue015\\ue016\\ue017\\ue018\\ue019\\ue01a"]
                     },
                     {
                       "type": "bitmap",
@@ -300,12 +301,12 @@ public final class HudSpriteAssets {
     }
 
     // -------------------------------------------------------------------------
-    // 10 Crisp 18x18 2x HiDPI Status Icons (height 9 -> exact advance 9px)
+    // 11 Crisp 18x18 2x HiDPI Status Icons (height 9 -> exact advance 9px)
     // -------------------------------------------------------------------------
 
     private static byte[] buildIconsPng() throws IOException {
         final int cell = 18;
-        final int count = 10;
+        final int count = 11;
         final int w = cell * count;
         final int h = cell;
         byte[] rgba = new byte[w * h * 4];
@@ -407,6 +408,23 @@ public final class HudSpriteAssets {
             }
         }
         drawPolygon(rgba, w, ox9, cell, new int[][]{{12, 2}, {16, 7}, {10, 7}}, 255, 255, 255, 255);
+
+        // 10: Waypoint Target Diamond with Center Dot (\uE01A)
+        int ox10 = cell * 10;
+        for (int y = 0; y < cell; y++) {
+            for (int x = 0; x < cell; x++) {
+                float dx = Math.abs((x + 0.5f) - 8.5f);
+                float dy = Math.abs((y + 0.5f) - 9.0f);
+                float manhattan = dx + dy;
+                float ring = clamp01(1.3f - Math.abs(manhattan - 6.2f)) * 245.0f;
+                float r = (float) Math.hypot(dx, dy);
+                float dot = clamp01(2.2f - r) * 255.0f;
+                float alpha = Math.max(ring, dot);
+                if (alpha >= 2.0f) {
+                    setPixel(rgba, w, ox10 + x, y, 255, 255, 255, clampByte(alpha));
+                }
+            }
+        }
 
         // Anchor column x=15 in every cell (actualGlyphWidth=16, scale=0.5 -> exact advance = 9px!)
         for (int i = 0; i < count; i++) {

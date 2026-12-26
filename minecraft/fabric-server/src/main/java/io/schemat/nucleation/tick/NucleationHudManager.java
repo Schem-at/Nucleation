@@ -27,10 +27,12 @@ import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -102,6 +104,7 @@ public final class NucleationHudManager {
     }
 
     private static final Map<UUID, PlayerHudState> STATES = new HashMap<>();
+    private static final Set<UUID> WAND_BAR_ACTIVE = new HashSet<>();
     private static long tickCounter = 0L;
 
     private NucleationHudManager() {}
@@ -365,7 +368,73 @@ public final class NucleationHudManager {
         return dock.build(NucleationPackServer.hasPackLoaded(player.getUUID()));
     }
 
+    /** Immediately pushes the Glass-Pill Wand Toolbar (clearing short prior actionbar deferrals). */
+    public static void refreshWandToolbar(ServerPlayer player) {
+        if (player == null || PlacementGhostManager.hasActiveGhost(player.getUUID())) {
+            return;
+        }
+        if (!NucleationWandManager.isNucleationWand(player.getMainHandItem())) {
+            return;
+        }
+        PlayerHudState st = STATES.get(player.getUUID());
+        if (st != null) {
+            st.actionBarDeferUntilTick = 0L;
+        }
+        WAND_BAR_ACTIVE.add(player.getUUID());
+        player.sendOverlayMessage(formatWandToolbarDock(player)
+                .build(NucleationPackServer.hasPackLoaded(player.getUUID())));
+    }
+
+    /**
+     * Builds the compact 9-slice Glass-Pill Omni-Wand toolbar (&lt;= 310px total width):
+     * left pill = mode switcher strip; right pill = live context for active mode.
+     */
+    public static HudKit.Dock formatWandToolbarDock(ServerPlayer player) {
+        NucleationWandState.WandMode active = NucleationWandManager.getMode(player.getMainHandItem());
+        int dimRgb = 0x64748B;
+
+        HudKit.Dock dock = HudKit.dock();
+        HudKit.Pill modePill = dock.pill(active.color()).padding(5, 5);
+        NucleationWandState.WandMode[] modes = NucleationWandState.WandMode.values();
+        for (int i = 0; i < modes.length; i++) {
+            if (i > 0) {
+                modePill.gap(2).text("·", 0x475569, false).gap(2);
+            }
+            NucleationWandState.WandMode m = modes[i];
+            if (m == active) {
+                modePill.icon(m.icon(), m.color(), "")
+                        .gap(2)
+                        .text(m.shortLabel(), m.color(), true);
+            } else {
+                modePill.text(m.shortLabel(), dimRgb, false);
+            }
+        }
+        modePill.done();
+
+        UUID uuid = player.getUUID();
+        String ctxText = switch (active) {
+            case BUS, PATH -> AutoBusWandManager.getSettings(uuid).formatToolbarSummary(
+                    AutoBusWandManager.getSrcPins(uuid).size(),
+                    AutoBusWandManager.getWaypoints(uuid).size(),
+                    AutoBusWandManager.getDstPins(uuid).size());
+            case PROBE -> {
+                RegionEngine r = resolveHudRegion(player);
+                yield (r != null && r.getProbeCount() > 0)
+                        ? r.getProbeCount() + " probes · Shift:Break"
+                        : "Click · Shift:Break";
+            }
+            case STACK -> NucleationWandManager.formatStackToolbarSummary(player);
+            case INSPECT -> "L:BlockInfo · R:Inspect+DRC";
+        };
+        dock.pill(active.color())
+                .padding(5, 5)
+                .truncatedText(ctxText, 168, HudKit.WHITE, false)
+            .done();
+        return dock;
+    }
+
     public static void onPlayerDisconnect(UUID playerUuid) {
+        WAND_BAR_ACTIVE.remove(playerUuid);
         PlayerHudState st = STATES.remove(playerUuid);
         if (st != null) {
             hideBossBar(st);
@@ -373,6 +442,7 @@ public final class NucleationHudManager {
     }
 
     public static void clearAll() {
+        WAND_BAR_ACTIVE.clear();
         for (PlayerHudState st : STATES.values()) {
             hideBossBar(st);
         }
@@ -381,7 +451,38 @@ public final class NucleationHudManager {
 
     public static void onServerTick(MinecraftServer server) {
         tickCounter++;
-        if (STATES.isEmpty() || (tickCounter & 3L) != 0L) {
+        if ((tickCounter & 3L) != 0L) {
+            return;
+        }
+        // Live Omni-Wand Glass-Pill Toolbar (works even when persistent region HUD is OFF!)
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            UUID uuid = player.getUUID();
+            boolean holdingWand = NucleationWandManager.isNucleationWand(player.getMainHandItem());
+            if (holdingWand) {
+                WAND_BAR_ACTIVE.add(uuid);
+                PlayerHudState st = STATES.get(uuid);
+                if (!PlacementGhostManager.hasActiveGhost(uuid)
+                        && (st == null || tickCounter >= st.actionBarDeferUntilTick)) {
+                    player.sendOverlayMessage(formatWandToolbarDock(player)
+                            .build(NucleationPackServer.hasPackLoaded(uuid)));
+                }
+            } else if (WAND_BAR_ACTIVE.remove(uuid)) {
+                PlayerHudState st = STATES.get(uuid);
+                if (!PlacementGhostManager.hasActiveGhost(uuid)
+                        && (st == null || tickCounter >= st.actionBarDeferUntilTick)) {
+                    RegionEngine restoreTarget = (st != null && st.mode.usesActionBar())
+                            ? resolveHudRegion(player) : null;
+                    if (restoreTarget != null) {
+                        Component bar = formatCockpitDock(restoreTarget, tickCounter, st.widgetMask)
+                                .build(NucleationPackServer.hasPackLoaded(uuid));
+                        player.sendOverlayMessage(bar);
+                    } else {
+                        player.sendOverlayMessage(Component.empty());
+                    }
+                }
+            }
+        }
+        if (STATES.isEmpty()) {
             return;
         }
         List<UUID> stale = null;
@@ -478,6 +579,9 @@ public final class NucleationHudManager {
             renderBossBar(player, st, r);
         }
         if (st.mode.usesActionBar()) {
+            if (WAND_BAR_ACTIVE.contains(player.getUUID())) {
+                return;
+            }
             if (PlacementGhostManager.hasActiveGhost(player.getUUID())) {
                 return;
             }

@@ -27,6 +27,7 @@ public final class NucleationHudAssets {
     public static final String ICON_SAVE = HudSpriteAssets.ICON_SAVE;
     public static final String ICON_PROBE = HudSpriteAssets.ICON_PROBE;
     public static final String ICON_COMPASS = HudSpriteAssets.ICON_COMPASS;
+    public static final String ICON_WAYPOINT = HudSpriteAssets.ICON_WAYPOINT;
     public static final int ICON_ADVANCE = HudSpriteAssets.ICON_ADVANCE;
     public static final int BAR_ADVANCE = HudSpriteAssets.BAR_ADVANCE;
     public static final int SCOPE_BAR_COUNT = HudSpriteAssets.SCOPE_BAR_COUNT;

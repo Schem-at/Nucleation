@@ -48,6 +48,7 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
         }
 
         SpigotPlacementManager.init(this);
+        SpigotWandManager.init(this);
         SpigotAutoBusWand.init(this);
         SpigotPackServer.start(this, pluginConfig);
         getServer().getPluginManager().registerEvents(new RegionListener(this), this);
@@ -82,6 +83,7 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
         }
         SpigotHudManager.clearAll();
         SpigotAutoBusWand.shutdownAll();
+        SpigotWandManager.shutdownAll();
         SpigotCoreCommands.shutdownAll();
         SpigotPlacementManager.shutdownAll();
         SpigotRegionManager.shutdownAll();

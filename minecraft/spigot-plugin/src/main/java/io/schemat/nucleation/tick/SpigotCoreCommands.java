@@ -765,6 +765,23 @@ final class SpigotCoreCommands {
             p.sendMessage(ChatColor.RED + "[Nucleation] " + e.getMessage());
             return true;
         }
+        runAutoStackCaptured(p, cap);
+        return true;
+    }
+
+    static void runAutoStackOnBox(Player p, World world, IntBox box, String sourceLabel) {
+        if (!requireCore(p)) return;
+        SpigotPlacementManager.CapturedGrid cap;
+        try {
+            cap = SpigotPlacementManager.captureBox(world, box, sourceLabel);
+        } catch (IllegalArgumentException e) {
+            p.sendMessage(ChatColor.RED + "[Nucleation] " + e.getMessage());
+            return;
+        }
+        runAutoStackCaptured(p, cap);
+    }
+
+    private static void runAutoStackCaptured(Player p, SpigotPlacementManager.CapturedGrid cap) {
         byte[] gridBytes = cap.grid().encode();
         SpigotPlacementManager.sendActionBar(p, ChatColor.AQUA + "Scanning '" + cap.sourceLabel() + "' for repeats…");
         SpigotPlacementManager.runAsync(() -> {
@@ -813,7 +830,18 @@ final class SpigotCoreCommands {
                 reportError(p, "Auto-Stack detect failed", t);
             }
         });
-        return true;
+    }
+
+    static void runInspectAndDrc(NucleationSpigotPlugin plugin, Player p) {
+        if (!requireCore(p)) return;
+        try {
+            SpigotPlacementManager.captureSelectionOrRegion(p, null);
+        } catch (IllegalArgumentException e) {
+            p.sendMessage(ChatColor.RED + "[Nucleation] " + e.getMessage());
+            return;
+        }
+        cmdInspect(plugin, p, new String[]{"inspect"});
+        cmdDrc(plugin, p, new String[]{"drc"});
     }
 
     static boolean cmdDiff(NucleationSpigotPlugin plugin, CommandSender s, String[] args) {
@@ -1032,9 +1060,41 @@ final class SpigotCoreCommands {
             case "undo" -> SpigotAutoBusWand.cmdUndo(p);
             case "list" -> SpigotAutoBusWand.cmdList(p);
             case "swap" -> SpigotAutoBusWand.cmdSwap(p);
+            case "config", "settings" -> SpigotAutoBusWand.sendSettingsCard(p);
+            case "set" -> {
+                if (args.length < 4) {
+                    p.sendMessage(ChatColor.RED + "Usage: /nuc bus set <block|equalize|margin|refresh|staircap> <value>");
+                    return true;
+                }
+                SpigotAutoBusWand.cmdSet(p, args[2], args[3]);
+            }
+            case "wp", "waypoint", "waypoints", "path" -> {
+                String wpAction = args.length >= 3 ? args[2].toLowerCase(Locale.ROOT) : "list";
+                switch (wpAction) {
+                    case "add" -> {
+                        if (args.length >= 6) {
+                            try {
+                                int x = Integer.parseInt(args[3]);
+                                int y = Integer.parseInt(args[4]);
+                                int z = Integer.parseInt(args[5]);
+                                SpigotAutoBusWand.cmdWpAdd(p, x, y, z);
+                            } catch (NumberFormatException e) {
+                                p.sendMessage(ChatColor.RED + "[Nucleation] Waypoint coordinates must be integers: /nuc bus wp add <x> <y> <z>");
+                            }
+                        } else {
+                            org.bukkit.Location loc = p.getLocation();
+                            SpigotAutoBusWand.cmdWpAdd(p, loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+                        }
+                    }
+                    case "pop", "undo" -> SpigotAutoBusWand.cmdWpPop(p);
+                    case "clear" -> SpigotAutoBusWand.cmdWpClear(p);
+                    case "list" -> SpigotAutoBusWand.cmdWpList(p);
+                    default -> p.sendMessage(ChatColor.RED + "Usage: /nuc bus wp <add [x y z]|pop|clear|list>");
+                }
+            }
             case "go" -> {
-                int margin = 8;
-                boolean equalize = true;
+                int margin = -1;
+                Boolean equalize = null;
                 for (int i = 2; i < args.length; i++) {
                     String tok = args[i].toLowerCase(Locale.ROOT);
                     if (tok.startsWith("equalize:")) {
@@ -1050,7 +1110,7 @@ final class SpigotCoreCommands {
                 }
                 SpigotAutoBusWand.cmdGo(p, margin, equalize);
             }
-            default -> p.sendMessage(ChatColor.RED + "Usage: /nuc route <wand|pin <src|dst> <x> <y> <z>|go [margin] [equalize:true|false]|clear|undo|list|swap>");
+            default -> p.sendMessage(ChatColor.RED + "Usage: /nuc bus <wand|pin|wp|config|set|go|clear|undo|list|swap>");
         }
         return true;
     }
