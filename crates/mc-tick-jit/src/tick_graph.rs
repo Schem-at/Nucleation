@@ -34,6 +34,8 @@ use Dir::*;
 
 use crate::{CompileError, FxBuildHasher, FxHashMap, FxHashSet, Pos};
 
+mod steady;
+
 const FLAT: [Dir; 4] = [North, South, West, East];
 pub(crate) const WHEEL_SIZE: usize = 32;
 pub(crate) const WHEEL_MASK: usize = WHEEL_SIZE - 1;
@@ -1035,6 +1037,7 @@ pub struct TickGraph {
     last_src_old: u8,
     last_src_new: u8,
     pub(crate) total_updates: u64,
+    repeated_ticks: u64,
 }
 
 impl Clone for TickGraph {
@@ -1056,6 +1059,7 @@ impl Clone for TickGraph {
             last_src_old: self.last_src_old,
             last_src_new: self.last_src_new,
             total_updates: self.total_updates,
+            repeated_ticks: self.repeated_ticks,
         }
     }
 }
@@ -1697,6 +1701,7 @@ impl TickGraph {
             last_src_old: 0,
             last_src_new: 0,
             total_updates: 0,
+            repeated_ticks: 0,
         }
     }
 
@@ -4797,6 +4802,29 @@ impl TickGraph {
     ) -> u64 {
         let start = self.tick;
         let target = start + max_ticks;
+        if max_ticks >= steady::MIN_RUN {
+            let mut watch = steady::Watch::new(start);
+            while self.wheel.mask != 0 && watch.next < target {
+                if self.run_events_until_outport(watch.next, outport_nodes, outport_last) {
+                    return self.tick - start;
+                }
+                if self.wheel.mask != 0 {
+                    // A whole period without a change at any port: there will never be one.
+                    watch.look(self, target);
+                }
+            }
+        }
+        self.run_events_until_outport(target, outport_nodes, outport_last);
+        self.tick - start
+    }
+
+    /// Run to `target` or until nothing is scheduled; true when a port changed and stopped it.
+    fn run_events_until_outport(
+        &mut self,
+        target: u64,
+        outport_nodes: &[u32],
+        outport_last: &[u8],
+    ) -> bool {
         let n_ports = outport_nodes.len();
         while self.tick < target && self.wheel.mask != 0 {
             let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
@@ -4813,7 +4841,7 @@ impl TickGraph {
                 if unsafe { *self.state.get_unchecked(nid) }
                     != unsafe { *outport_last.get_unchecked(0) }
                 {
-                    break;
+                    return true;
                 }
             } else if n_ports > 1 {
                 let mut changed = false;
@@ -4827,11 +4855,11 @@ impl TickGraph {
                     }
                 }
                 if changed {
-                    break;
+                    return true;
                 }
             }
         }
-        self.tick - start
+        false
     }
 
     /// Advance the compiled circuit by exactly one Minecraft game tick.
@@ -4846,29 +4874,42 @@ impl TickGraph {
 
     /// Advance `ticks` Minecraft game ticks, jumping directly over empty wheel
     /// slots (e.g. odd ticks when all gates have even delays) in O(1) via `trailing_zeros`.
+    ///
+    /// A run of 256 ticks or more also skips ahead once the circuit repeats itself exactly, as
+    /// running clocks do, so it costs no more than the lead-in and a few periods.
     pub fn run(&mut self, ticks: u64) {
         let target = self.tick + ticks;
-        while self.tick < target {
-            if self.wheel.mask == 0 {
-                self.tick = target;
-                break;
-            }
-            let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
-            let skip = self.wheel.mask.rotate_right(next_slot).trailing_zeros() as u64;
-            let due_tick = self.tick + 1 + skip;
-            if due_tick > target {
-                self.tick = target;
-                break;
-            }
-            self.tick = due_tick;
-            self.fire_current_slot((due_tick as usize) & WHEEL_MASK);
-        }
+        self.run_while_busy(target);
+        self.tick = target;
     }
 
     /// Run until quiescent or `max_ticks` elapsed. Returns ticks actually executed.
     pub fn run_until_quiescent(&mut self, max_ticks: u64) -> u64 {
         let start = self.tick;
-        let target = start + max_ticks;
+        self.run_while_busy(start + max_ticks);
+        self.tick - start
+    }
+
+    /// Of all ticks run so far, how many were skipped as exact repeats.
+    pub fn repeated_ticks(&self) -> u64 {
+        self.repeated_ticks
+    }
+
+    /// Run to `target`, or until nothing is scheduled.
+    fn run_while_busy(&mut self, target: u64) {
+        if target - self.tick >= steady::MIN_RUN {
+            let mut watch = steady::Watch::new(self.tick);
+            while self.wheel.mask != 0 && watch.next < target {
+                self.run_events(watch.next);
+                if self.wheel.mask != 0 {
+                    watch.look(self, target);
+                }
+            }
+        }
+        self.run_events(target);
+    }
+
+    fn run_events(&mut self, target: u64) {
         while self.tick < target && self.wheel.mask != 0 {
             let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
             let skip = self.wheel.mask.rotate_right(next_slot).trailing_zeros() as u64;
@@ -4880,7 +4921,6 @@ impl TickGraph {
             self.tick = due_tick;
             self.fire_current_slot((due_tick as usize) & WHEEL_MASK);
         }
-        self.tick - start
     }
 }
 
@@ -7828,6 +7868,7 @@ fn extract_tick_graph_with_exclusions(
         last_src_old: 0,
         last_src_new: 0,
         total_updates: 0,
+        repeated_ticks: 0,
     };
 
     // Automatically pack >=4-wide shared-lock repeater banks and 4..=16-wide pure-digital

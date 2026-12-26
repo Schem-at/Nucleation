@@ -590,9 +590,7 @@ fn clocks(seed: u64) -> Board {
             format!("repeater[delay={delay},facing={facing},locked=false,powered=false]")
         };
         rows.push((0, z, LEVER.into()));
-        for x in 6..=8 {
-            rows.push((x, z, repeater("west")));
-        }
+        let tail = [repeater("west"), repeater("west"), repeater("west")];
         for (x, z) in [(2, z), (2, z + 1), (5, z)] {
             rows.push((x, z, WIRE.into()));
         }
@@ -600,7 +598,8 @@ fn clocks(seed: u64) -> Board {
         let back = [repeater("east"), repeater("east")];
         let start = rng.next(40) as usize;
         presses.push((start, 0, z));
-        if rng.next(3) == 0 {
+        let comparator_clock = rng.next(2) == 0;
+        if comparator_clock {
             let comparator = "comparator[facing=west,mode=subtract,powered=false]";
             rows.push((1, z, comparator.into()));
             rows.push((1, z + 1, WIRE.into()));
@@ -615,8 +614,22 @@ fn clocks(seed: u64) -> Board {
             rows.push((5, z + 1, WIRE.into()));
             presses.push((start + 2 + rng.next(6) as usize, 0, z));
         }
+        if comparator_clock && rng.next(2) == 0 {
+            // Off for 2 ticks at a time: the lamp is told to check again on the tick its last
+            // check is due, just before that runs.
+            let fast = "repeater[delay=1,facing=west,locked=false,powered=false]";
+            rows.push((6, z, fast.into()));
+            rows.push((7, z, "redstone_lamp[lit=false]".into()));
+            continue;
+        }
+        for (x, d) in (6..).zip(tail) {
+            rows.push((x, z, d));
+        }
         if rng.next(2) == 0 {
-            rows.push((9, z, "redstone_lamp[lit=false]".into()));
+            // The dust keeps the lamp out of reach of the second last repeater, whose updates
+            // the static engines do not pass on to it.
+            rows.push((9, z, WIRE.into()));
+            rows.push((10, z, "redstone_lamp[lit=false]".into()));
         } else {
             rows.push((9, z, "stone".into()));
             rows.push((10, z, "redstone_wall_torch[facing=east,lit=true]".into()));
@@ -630,7 +643,8 @@ fn clocks(seed: u64) -> Board {
             let line = format!("repeater[delay={delay},facing=north,locked=false,powered=false]");
             rows.push((5, z, line));
         }
-        rows.push((5, 9, "redstone_lamp[lit=false]".into()));
+        rows.push((5, 9, WIRE.into()));
+        rows.push((5, 10, "redstone_lamp[lit=false]".into()));
     }
     let rows: Vec<_> = rows.iter().map(|(x, z, d)| (*x, *z, d.as_str())).collect();
     fixed(&rows, presses)
@@ -853,6 +867,89 @@ fn ice_melts_beside_a_compiled_clock() {
         "only {} blocks of ice melted",
         melted.len()
     );
+}
+
+/// A long `run` skips the repeats of a circuit that has settled into a loop. Everything after
+/// it must go on as if each tick had been run, whatever was in flight.
+#[test]
+fn long_runs_match_single_steps() {
+    let repeated = AtomicU64::new(0);
+    let check = |b: &Board| {
+        let (Some(mut stepped_sim), Some(mut ran_sim)) = (settled(b), settled(b)) else {
+            return Ok(false);
+        };
+        let Ok(mut stepped) = TickGraph::compile(&stepped_sim) else {
+            return Ok(false);
+        };
+        let mut ran = stepped.clone();
+        // The last is long enough to wrap the 15-bit due ticks of delay chains.
+        for ticks in [0, 300, 2_951, 40_009] {
+            for _ in 0..ticks {
+                stepped.step();
+            }
+            ran.run(ticks);
+            for (t, presses) in b.script.iter().enumerate() {
+                stepped.sync_to_sim(&mut stepped_sim);
+                ran.sync_to_sim(&mut ran_sim);
+                if let Some(d) = first_difference(&stepped_sim, &ran_sim, false) {
+                    return Err(format!("{t} ticks after run({ticks}): {d}"));
+                }
+                if stepped.pending_ticks() != ran.pending_ticks()
+                    || stepped.total_updates() != ran.total_updates()
+                {
+                    return Err(format!(
+                        "{t} ticks after run({ticks}): pending ticks or counts"
+                    ));
+                }
+                for &p in presses {
+                    stepped.use_block(p).map_err(|e| e.to_string())?;
+                    ran.use_block(p).map_err(|e| e.to_string())?;
+                }
+                stepped.step();
+                ran.step();
+            }
+        }
+        assert_eq!(stepped.repeated_ticks(), 0);
+        repeated.fetch_add(ran.repeated_ticks(), Relaxed);
+        Ok(true)
+    };
+    sweep(40, Mix::Logic, check);
+    sweep(40, Mix::Clocks, check);
+    let repeated = repeated.into_inner();
+    eprintln!("{repeated} ticks skipped");
+    assert!(repeated > 200_000, "only {repeated} ticks skipped");
+}
+
+/// The same for a hybrid whose pistons are at rest while its static side keeps going.
+#[test]
+fn long_hybrid_runs_match_interpreter() {
+    sweep(150, Mix::Machines, |b| {
+        if shares_a_net(b) || !hybrid(b, HybridTickGraph::compile)? {
+            return Ok(false);
+        }
+        let (mut want, mut got) = (settled(b).unwrap(), settled(b).unwrap());
+        let Ok(mut engine) = HybridTickGraph::compile(&got, 4096) else {
+            return Ok(false);
+        };
+        for (t, presses) in b.script.iter().enumerate().take(130) {
+            for &p in presses {
+                want.use_block(p);
+                engine.use_block(&mut got, p);
+            }
+            let ticks = if t % 40 == 39 { 1_500 } else { 1 };
+            for _ in 0..ticks {
+                want.step();
+            }
+            if let HybridStepOutcome::Bailed(_) = engine.run_sim(&mut got, ticks, false) {
+                return Ok(true);
+            }
+            engine.sync_to_sim(&mut got);
+            if let Some(d) = first_difference(&want, &got, true) {
+                return Err(format!("press {t}, run({ticks}): {d}"));
+            }
+        }
+        Ok(true)
+    });
 }
 
 #[test]
