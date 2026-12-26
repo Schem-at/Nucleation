@@ -96,6 +96,8 @@ pub struct ArrowState {
     pub id: u32,
     /// Position in structure-local coordinates.
     pub pos: [f64; 3],
+    /// Position at the start of the current tick (for swept `entityInside` checks).
+    pub prev_pos: [f64; 3],
     /// Velocity in blocks/tick.
     pub vel: [f64; 3],
     /// Optional 4-int UUID of the shooter (`Owner` NBT tag).
@@ -126,13 +128,55 @@ pub struct ArrowState {
 impl ArrowState {
     /// `EntityType.ARROW`: `0.5f × 0.5f`.
     pub fn aabb(&self) -> ([f64; 3], [f64; 3]) {
-        let half = f64::from(0.5_f32) * 0.5;
-        let h = f64::from(0.5_f32);
-        (
-            [self.pos[0] - half, self.pos[1], self.pos[2] - half],
-            [self.pos[0] + half, self.pos[1] + h, self.pos[2] + half],
-        )
+        arrow_aabb_at(self.pos)
     }
+}
+
+/// `EntityType.ARROW` (`0.5f × 0.5f`) AABB at a given position.
+#[inline]
+pub fn arrow_aabb_at(pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let half = f64::from(0.5_f32) * 0.5;
+    let h = f64::from(0.5_f32);
+    (
+        [pos[0] - half, pos[1], pos[2] - half],
+        [pos[0] + half, pos[1] + h, pos[2] + half],
+    )
+}
+
+/// Whether an arrow AABB (`0.5f × 0.5f`) swept along `[start, end]` intersects `[bmin, bmax]`.
+///
+/// Exact Minkowski-sum check: `arrow_aabb_at(p)` overlaps `[bmin, bmax]` iff `p` lies inside
+/// `[bmin.x - 0.25, bmin.y - 0.5, bmin.z - 0.25] .. [bmax.x + 0.25, bmax.y, bmax.z + 0.25]`.
+#[inline]
+pub fn arrow_segment_intersects_box(
+    start: [f64; 3],
+    end: [f64; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+) -> bool {
+    let half = f64::from(0.5_f32) * 0.5;
+    let h = f64::from(0.5_f32);
+    let mmin = [bmin[0] - half, bmin[1] - h, bmin[2] - half];
+    let mmax = [bmax[0] + half, bmax[1], bmax[2] + half];
+    if start[0] > mmin[0]
+        && start[0] < mmax[0]
+        && start[1] > mmin[1]
+        && start[1] < mmax[1]
+        && start[2] > mmin[2]
+        && start[2] < mmax[2]
+    {
+        return true;
+    }
+    if end[0] > mmin[0]
+        && end[0] < mmax[0]
+        && end[1] > mmin[1]
+        && end[1] < mmax[1]
+        && end[2] > mmin[2]
+        && end[2] < mmax[2]
+    {
+        return true;
+    }
+    aabb_clip(mmin, mmax, start, end).is_some()
 }
 
 /// Live `minecraft:breeze_wind_charge` or `minecraft:wind_charge` projectile state.
@@ -478,10 +522,13 @@ pub fn build_collider_table(
         if matches!(name, "minecraft:barrier" | "minecraft:bedrock") {
             flags |= PROJ_FLAG_BLOCKS_WIND_EXPLOSION;
         }
-        // `onExplosionHit`: levers always, buttons unless pressed, and doors,
-        // trapdoors and gates only while unpowered (doors by their lower half).
+        // `onExplosionHit`: levers always, lit candles (extinguished), buttons
+        // unless pressed, and doors, trapdoors and gates only while unpowered
+        // (doors by their lower half).
         let unpowered = !desc.contains("powered=true");
         if name == "minecraft:lever"
+            || ((name == "minecraft:candle" || name.ends_with("_candle"))
+                && desc.contains("lit=true"))
             || (unpowered
                 && (name.ends_with("_button")
                     || name.ends_with("_fence_gate")
@@ -900,6 +947,69 @@ pub fn block_collider_boxes(
         return out;
     }
 
+    // Doors (`DoorBlock.getShape`: exact vanilla 3/16 hinged slab).
+    if name.ends_with("_door") {
+        const SOUTH_AABB: ([f64; 3], [f64; 3]) = ([0.0, 0.0, 0.0], [1.0, 1.0, 3.0 / 16.0]);
+        const NORTH_AABB: ([f64; 3], [f64; 3]) = ([0.0, 0.0, 13.0 / 16.0], [1.0, 1.0, 1.0]);
+        const WEST_AABB: ([f64; 3], [f64; 3]) = ([13.0 / 16.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        const EAST_AABB: ([f64; 3], [f64; 3]) = ([0.0, 0.0, 0.0], [3.0 / 16.0, 1.0, 1.0]);
+        let closed = d.get("open") != Some("true");
+        let hinge_right = d.get("hinge") == Some("right");
+        let bx = match d.get("facing") {
+            Some("south") => {
+                if closed {
+                    SOUTH_AABB
+                } else if hinge_right {
+                    EAST_AABB
+                } else {
+                    WEST_AABB
+                }
+            }
+            Some("west") => {
+                if closed {
+                    WEST_AABB
+                } else if hinge_right {
+                    SOUTH_AABB
+                } else {
+                    NORTH_AABB
+                }
+            }
+            Some("east") => {
+                if closed {
+                    EAST_AABB
+                } else if hinge_right {
+                    NORTH_AABB
+                } else {
+                    SOUTH_AABB
+                }
+            }
+            _ => {
+                if closed {
+                    NORTH_AABB
+                } else if hinge_right {
+                    WEST_AABB
+                } else {
+                    EAST_AABB
+                }
+            }
+        };
+        out.push(bx);
+        return out;
+    }
+
+    // Candles (`CandleBlock`: exact vanilla 6/16-tall cluster shapes).
+    if name == "minecraft:candle" || name.ends_with("_candle") {
+        let candles = d.get("candles").and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
+        let bx = match candles {
+            1 => ([7.0 / 16.0, 0.0, 7.0 / 16.0], [9.0 / 16.0, 6.0 / 16.0, 9.0 / 16.0]),
+            2 => ([5.0 / 16.0, 0.0, 6.0 / 16.0], [11.0 / 16.0, 6.0 / 16.0, 9.0 / 16.0]),
+            3 => ([5.0 / 16.0, 0.0, 6.0 / 16.0], [10.0 / 16.0, 6.0 / 16.0, 11.0 / 16.0]),
+            _ => ([5.0 / 16.0, 0.0, 5.0 / 16.0], [11.0 / 16.0, 6.0 / 16.0, 10.0 / 16.0]),
+        };
+        out.push(bx);
+        return out;
+    }
+
     // Diodes (2/16 slab).
     if matches!(name, "minecraft:repeater" | "minecraft:comparator") {
         out.push(([0.0, 0.0, 0.0], [1.0, 0.125, 1.0]));
@@ -994,6 +1104,15 @@ pub fn block_collider_boxes(
     // Soul sand (14/16).
     if name == "minecraft:soul_sand" {
         out.push(([0.0, 0.0, 0.0], [1.0, 14.0 / 16.0, 1.0]));
+        return out;
+    }
+
+    // Honey block (14/16 horizontal inset, 15/16 tall).
+    if name == "minecraft:honey_block" {
+        out.push((
+            [1.0 / 16.0, 0.0, 1.0 / 16.0],
+            [15.0 / 16.0, 15.0 / 16.0, 15.0 / 16.0],
+        ));
         return out;
     }
 
@@ -1237,5 +1356,68 @@ mod tests {
         assert_eq!(min[1], 5.0 - f64::from(0.15_f32));
         assert_eq!(max[1], 5.0 - f64::from(0.15_f32) + f64::from(0.3125_f32));
         assert_eq!(max[0] - min[0], f64::from(0.3125_f32));
+    }
+
+    #[test]
+    fn door_honey_and_candle_colliders_and_wind_flags() {
+        let mut reg = StateRegistry::new();
+        let door_closed = reg
+            .intern("minecraft:oak_door[facing=east,half=upper,hinge=left,open=false,powered=false]")
+            .unwrap();
+        let door_open = reg
+            .intern("minecraft:oak_door[facing=east,half=upper,hinge=left,open=true,powered=true]")
+            .unwrap();
+        let honey = reg.intern("minecraft:honey_block").unwrap();
+        let candle_lit = reg
+            .intern("minecraft:candle[candles=4,lit=true,waterlogged=false]")
+            .unwrap();
+        let candle_unlit = reg
+            .intern("minecraft:candle[candles=4,lit=false,waterlogged=false]")
+            .unwrap();
+        let solidity = vec![false; reg.len()];
+        let table = build_collider_table(&reg, &solidity);
+
+        assert_eq!(
+            table[door_closed.raw() as usize].collider,
+            BlockCollider::One(([0.0, 0.0, 0.0], [3.0 / 16.0, 1.0, 1.0]))
+        );
+        assert_eq!(
+            table[door_open.raw() as usize].collider,
+            BlockCollider::One(([0.0, 0.0, 0.0], [1.0, 1.0, 3.0 / 16.0]))
+        );
+        assert_eq!(
+            table[honey.raw() as usize].collider,
+            BlockCollider::One((
+                [1.0 / 16.0, 0.0, 1.0 / 16.0],
+                [15.0 / 16.0, 15.0 / 16.0, 15.0 / 16.0],
+            ))
+        );
+        assert_eq!(
+            table[candle_lit.raw() as usize].collider,
+            BlockCollider::One((
+                [5.0 / 16.0, 0.0, 5.0 / 16.0],
+                [11.0 / 16.0, 6.0 / 16.0, 10.0 / 16.0],
+            ))
+        );
+        assert_ne!(table[candle_lit.raw() as usize].flags & PROJ_FLAG_WIND_TRIGGER, 0);
+        assert_eq!(table[candle_unlit.raw() as usize].flags & PROJ_FLAG_WIND_TRIGGER, 0);
+    }
+
+    #[test]
+    fn swept_arrow_segment_intersects_intermediate_tripwire() {
+        let wire_min = [7.0, 1.0 + 1.0 / 16.0, 3.0];
+        let wire_max = [8.0, 1.0 + 2.5 / 16.0, 4.0];
+        assert!(arrow_segment_intersects_box(
+            [6.378, 1.09, 3.5],
+            [8.534, 1.039, 3.5],
+            wire_min,
+            wire_max,
+        ));
+        assert!(!arrow_segment_intersects_box(
+            [6.378, 2.5, 3.5],
+            [8.534, 2.5, 3.5],
+            wire_min,
+            wire_max,
+        ));
     }
 }

@@ -522,6 +522,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     descriptor.with("lit", "true"),
                 ]
             }
+            n if n == "minecraft:candle" || n.ends_with("_candle") => {
+                vec![
+                    descriptor.with("lit", "false"),
+                    descriptor.with("lit", "true"),
+                ]
+            }
             "minecraft:redstone_wire" => {
                 // Every member of one wire family reaches the same 1,296
                 // `(power, north, south, east, west)` states. Preserve any

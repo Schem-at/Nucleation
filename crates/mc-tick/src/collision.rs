@@ -264,6 +264,29 @@ impl Shape {
                     [0, 0, 0, 16, 3, 16]
                 });
             }
+            _ if physics.is_some_and(|p| p.has_tag("minecraft:doors")) => {
+                let closed = !d.flag("open");
+                let hinge_right = d.get("hinge") == Some("right");
+                let south = [0, 0, 0, 16, 16, 3];
+                let north = [0, 0, 13, 16, 16, 16];
+                let west = [13, 0, 0, 16, 16, 16];
+                let east = [0, 0, 0, 3, 16, 16];
+                s.add(match facing {
+                    Dir::South => if closed { south } else if hinge_right { east } else { west },
+                    Dir::West => if closed { west } else if hinge_right { south } else { north },
+                    Dir::East => if closed { east } else if hinge_right { north } else { south },
+                    _ => if closed { north } else if hinge_right { west } else { east },
+                });
+            }
+            _ if d.name == "minecraft:candle" || d.name.ends_with("_candle") => {
+                let candles = d.get("candles").and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
+                s.add(match candles {
+                    1 => [7, 0, 7, 9, 6, 9],
+                    2 => [5, 0, 6, 11, 6, 9],
+                    3 => [5, 0, 6, 10, 6, 11],
+                    _ => [5, 0, 5, 11, 6, 10],
+                });
+            }
             _ if physics.is_some_and(|p| {
                 matches!(
                     p.kind(),

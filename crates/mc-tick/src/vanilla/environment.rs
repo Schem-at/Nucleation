@@ -883,6 +883,8 @@ pub fn is_simulation_component(descriptor: &str) -> bool {
         || d.cross_kind().is_some()
         || d.kind() == "minecraft:wall"
         || d.bulb()
+        || name == "minecraft:candle"
+        || name.ends_with("_candle")
     {
         return true;
     }

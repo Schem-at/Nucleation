@@ -815,6 +815,10 @@ pub struct ItemEntities {
     /// wooden buttons, pressure plates, and tripwires can detect overlapping
     /// arrows during both `on_entity_inside` and scheduled recheck ticks.
     pub arrow_aabbs: Vec<([f64; 3], [f64; 3])>,
+    /// Live `minecraft:arrow` `(prev_pos, pos)` movement segments for the
+    /// current tick, used for swept `entityInside` checks (e.g. fast arrows
+    /// crossing tripwire lines within a single tick).
+    pub arrow_swept_segments: Vec<([f64; 3], [f64; 3])>,
     /// The next id to assign.
     pub next_id: u32,
     /// Every id ever spawned with its item, surviving removal — a renderer

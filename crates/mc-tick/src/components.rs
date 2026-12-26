@@ -1840,11 +1840,25 @@ impl TripWire {
             .others
             .iter()
             .map(|body| (body.min, body.max));
-        let arrows = ctx.item_entities.arrow_aabbs.iter().copied();
-        items
+        let hit_non_arrow = items
             .chain(others)
-            .chain(arrows)
-            .any(|(emin, emax)| (0..3).all(|axis| emin[axis] < max[axis] && emax[axis] > min[axis]))
+            .any(|(emin, emax)| (0..3).all(|axis| emin[axis] < max[axis] && emax[axis] > min[axis]));
+        if hit_non_arrow {
+            return true;
+        }
+        if swept {
+            ctx.item_entities
+                .arrow_swept_segments
+                .iter()
+                .any(|&(start, end)| {
+                    crate::projectiles::arrow_segment_intersects_box(start, end, min, max)
+                })
+        } else {
+            ctx.item_entities
+                .arrow_aabbs
+                .iter()
+                .any(|&(emin, emax)| (0..3).all(|axis| emin[axis] < max[axis] && emax[axis] > min[axis]))
+        }
     }
 }
 
@@ -2080,17 +2094,17 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                 vz /= norm;
             }
             if let Some(rng) = ctx.item_entities.rng.as_mut() {
-                const SPREAD: f64 = 0.007_499_999_832_361_937 * 6.0;
-                vx += rng.next_gaussian() * SPREAD;
-                vy += rng.next_gaussian() * SPREAD;
-                vz += rng.next_gaussian() * SPREAD;
+                const DEV: f64 = 0.0172275 * 6.0;
+                vx += rng.triangle(0.0, DEV);
+                vy += rng.triangle(0.0, DEV);
+                vz += rng.triangle(0.0, DEV);
             }
-            const ARROW_POWER: f64 = 1.1;
+            let arrow_power = f64::from(1.1_f32);
             ctx.item_entities
                 .pending_spawns
                 .push(crate::entity::PendingSpawn::Arrow {
                     pos: [sx, sy, sz],
-                    vel: [vx * ARROW_POWER, vy * ARROW_POWER, vz * ARROW_POWER],
+                    vel: [vx * arrow_power, vy * arrow_power, vz * arrow_power],
                     pickup: 1,
                     damage: 2.0,
                 });
@@ -3523,9 +3537,10 @@ pub struct Door<P: PowerSource> {
     /// `None` for a door no hand opens.
     pub by_hand: Option<[StateId; 2]>,
     /// Every state that counts as this door's other half — the same door block
-    /// in the opposite `half`. Precomputed so the check is a lookup rather than
-    /// descriptor-string parsing on a hot path.
-    pub partner: std::sync::Arc<[StateId]>,
+    /// in the opposite `half` — paired with the corresponding mirrored state of
+    /// *this* half (`DoorBlock.updateShape` copies `open`/`powered`/`facing`/
+    /// `hinge` from the partner half).
+    pub partner: std::sync::Arc<[(StateId, StateId)]>,
 }
 
 impl<P: PowerSource> Door<P> {
@@ -3549,29 +3564,56 @@ impl<P: PowerSource> BlockBehaviour for Door<P> {
         if let Some([own, other]) = self.by_hand {
             swing(ctx, pos, own);
             let partner = pos.offset(self.other_half);
-            if self.partner.contains(&ctx.world.get(partner)) {
+            let partner_state = ctx.world.get(partner);
+            if self.partner.iter().any(|&(p, _)| p == partner_state) {
                 ctx.set_shape_only(partner, other);
             }
         }
     }
 
     /// `DoorBlock.updateShape`: an update arriving from where the other half
-    /// should be, finding anything that is not the other half, returns AIR.
-    ///
-    /// This is what makes a piston destroy a *whole* door when it only reaches
-    /// one half — the surviving half hears its partner vanish and goes too.
+    /// should be, finding anything that is not the other half, returns AIR;
+    /// otherwise mirrors the partner half's properties (`open`, `powered`,
+    /// `facing`, `hinge`) onto this half.
     fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
         if from != self.other_half {
             return;
         }
         let neighbour = ctx.world.get(pos.offset(self.other_half));
-        if !self.partner.contains(&neighbour) {
-            ctx.set(pos, StateId::AIR);
+        match self.partner.iter().find(|&&(p, _)| p == neighbour) {
+            None => ctx.set(pos, StateId::AIR),
+            Some(&(_, mirrored)) => {
+                if mirrored != ctx.world.get(pos) {
+                    ctx.set_shape_only(pos, mirrored);
+                }
+            }
         }
     }
 
     fn name(&self) -> &'static str {
         "door"
+    }
+}
+
+/// A candle (`minecraft:candle` and the 16 dyed variants).
+///
+/// Extinguished (`lit=true -> lit=false`) by wind-charge bursts
+/// (`AbstractCandleBlock.onExplosionHit`) and empty-hand clicks
+/// (`CandleBlock.useWithoutItem`).
+pub struct Candle {
+    /// Target `lit=false` state when currently lit, or `None` if already unlit.
+    pub extinguish: Option<StateId>,
+}
+
+impl BlockBehaviour for Candle {
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if let Some(unlit) = self.extinguish {
+            ctx.set(pos, unlit);
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "candle"
     }
 }
 

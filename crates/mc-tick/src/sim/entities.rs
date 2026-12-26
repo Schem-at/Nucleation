@@ -839,6 +839,7 @@ impl Simulation {
                     self.arrows.push(crate::projectiles::ArrowState {
                         id,
                         pos,
+                        prev_pos: pos,
                         vel,
                         owner: None,
                         in_ground: false,
@@ -4033,6 +4034,7 @@ impl Simulation {
         self.arrows.push(crate::projectiles::ArrowState {
             id,
             pos: arrow.pos,
+            prev_pos: arrow.pos,
             vel: motion,
             owner: arrow.owner,
             in_ground: arrow.in_ground,
@@ -4064,6 +4066,7 @@ impl Simulation {
         self.arrows.push(crate::projectiles::ArrowState {
             id,
             pos,
+            prev_pos: pos,
             vel,
             owner,
             in_ground: false,
@@ -4081,12 +4084,17 @@ impl Simulation {
         id
     }
 
-    /// Refresh the mirrored live-arrow AABB table read by block behaviours.
+    /// Refresh the mirrored live-arrow AABB and swept-segment tables read by
+    /// block behaviours.
     pub(super) fn sync_arrow_aabbs(&mut self) {
         self.item_entities.arrow_aabbs.clear();
+        self.item_entities.arrow_swept_segments.clear();
         for arrow in &self.arrows {
             if !arrow.removed {
                 self.item_entities.arrow_aabbs.push(arrow.aabb());
+                self.item_entities
+                    .arrow_swept_segments
+                    .push((arrow.prev_pos, arrow.pos));
             }
         }
     }
@@ -4148,6 +4156,9 @@ impl Simulation {
         if self.breeze_ai.is_empty() && self.arrows.is_empty() && self.wind_charges.is_empty() {
             if !self.item_entities.arrow_aabbs.is_empty() {
                 self.item_entities.arrow_aabbs.clear();
+            }
+            if !self.item_entities.arrow_swept_segments.is_empty() {
+                self.item_entities.arrow_swept_segments.clear();
             }
             return;
         }
@@ -4298,6 +4309,46 @@ impl Simulation {
             }
             self.arrows[ai].tick_count += 1;
             let pos = self.arrows[ai].pos;
+            self.arrows[ai].prev_pos = pos;
+            // `Entity.baseTick` -> `updateInWaterStateAndDoFluidPushing` runs
+            // before `AbstractArrow.tick` moves the arrow, testing the deflated
+            // pre-move AABB against each overlapping cell's `FluidState.getHeight`.
+            let in_water = {
+                let (bmin, bmax) = self.arrows[ai].aabb();
+                let min = [bmin[0] + 0.001, bmin[1] + 0.001, bmin[2] + 0.001];
+                let max = [bmax[0] - 0.001, bmax[1] - 0.001, bmax[2] - 0.001];
+                let mut wet = false;
+                if min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite()) {
+                    'water: for x in (min[0].floor() as i32)..=(max[0].ceil() as i32).saturating_sub(1) {
+                        for y in (min[1].floor() as i32)..=(max[1].ceil() as i32).saturating_sub(1) {
+                            for z in (min[2].floor() as i32)..=(max[2].ceil() as i32).saturating_sub(1) {
+                                let cell = Pos::new(x, y, z);
+                                let Some(kind) = self
+                                    .water_kinds
+                                    .get(self.world.get(cell).raw() as usize)
+                                    .copied()
+                                    .flatten()
+                                else {
+                                    continue;
+                                };
+                                let above = self
+                                    .water_kinds
+                                    .get(self.world.get(cell.offset(Dir::Up)).raw() as usize)
+                                    .copied()
+                                    .flatten()
+                                    .is_some();
+                                let surface = f64::from(y)
+                                    + f64::from(crate::fluid::surface_height(kind, above));
+                                if surface >= min[1] {
+                                    wet = true;
+                                    break 'water;
+                                }
+                            }
+                        }
+                    }
+                }
+                wet
+            };
             let block_pos = Pos::new(
                 pos[0].floor() as i32,
                 pos[1].floor() as i32,
@@ -4538,16 +4589,6 @@ impl Simulation {
                 self.arrows[ai].pos = end;
             }
 
-            let cur_pos = self.arrows[ai].pos;
-            let cur_cell = Pos::new(
-                cur_pos[0].floor() as i32,
-                cur_pos[1].floor() as i32,
-                cur_pos[2].floor() as i32,
-            );
-            let in_water = self
-                .water_kinds
-                .get(self.world.get(cur_cell).raw() as usize)
-                .is_some_and(Option::is_some);
             let drag = if in_water {
                 f64::from(0.6_f32)
             } else {
