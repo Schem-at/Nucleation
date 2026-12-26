@@ -388,7 +388,7 @@ The first all-air frame is one tick early on this door.
 `has_block_collision` checks the inclusive box between two local block
 positions against the simulation's physics tables, including neighbouring
 piston motion. It excludes entity collisions. Both corners must be inside
-the simulation. The [capture instructions](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/README.md#saved-door-captures)
+the simulation. The [capture instructions](https://github.com/Schem-at/Nucleation/blob/master/minecraft/gametest/README.md#saved-door-captures)
 explain how to compare every frame. A successful crop only proves that the
 world can be read. Inspect `TickSimulation.last_error_detail()` when a
 mechanic or an entity prevents simulation.
@@ -667,7 +667,7 @@ embedded descriptor, and `cargo test --test litematic_cases` picks it up with
 no code naming the build. A scenario can pin a build at rest, assert the fill
 of a cell box after a press, or require the world to return bit-identical
 after a full cycle. The vocabulary and workflow are in
-[`tests/scenarios/README.md`](https://github.com/Schem-at/Nucleation/blob/master/tests/scenarios/README.md); the engine's
+[`tests/scenarios/README.md`](https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/tests/scenarios/README.md); the engine's
 own conformance suite runs the same way, diffed tick-for-tick against
 captures of real Minecraft.
 

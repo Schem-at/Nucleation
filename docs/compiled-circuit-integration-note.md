@@ -8,7 +8,7 @@
 ## Measured verdict: DO NOT integrate a compiled-blob cache yet
 The container caches the *front end* (schematic parse + insign extraction + IO layout).
 Measured on release builds (`bench_compiled_vs_schematic_start[_large]` in
-`src/simulation/typed_executor/compiled.rs`):
+`crates/nucleation/src/simulation/typed_executor/compiled.rs`):
 
 | circuit | full start | schem parse | insign+layout+redpiler | compiled-path start |
 |---|---|---|---|---|

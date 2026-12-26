@@ -193,7 +193,7 @@ minimum construction calls are:
 The release workflow compiles and runs C, C++, PHP, JavaScript, and Python smoke
 programs against generated output. It separately assembles the JVM JAR, loads
 its bundled native library, and runs a Kotlin smoke program. The runnable
-sources live in [`examples/bridge_smoke`](https://github.com/Schem-at/Nucleation/tree/master/examples/bridge_smoke).
+sources live in [`examples/bridge_smoke`](https://github.com/Schem-at/Nucleation/tree/master/crates/nucleation/examples/bridge_smoke).
 
 ## Type information and lifecycle
 

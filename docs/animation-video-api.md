@@ -359,7 +359,7 @@ interior blocks when only an opaque surface is required.
 The complete rotating Earth example is in:
 
 ```text
-examples/gallery/globe/generate.py
+crates/nucleation/examples/gallery/globe/generate.py
 ```
 
 It keeps only Earth-specific responsibilities in Python: downloading Blue

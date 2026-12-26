@@ -1,5 +1,7 @@
 # Voxelize performance: design (0.10.17)
 
+> **Paths:** written before the monorepo move. `src/`, `tests/`, `benches/` and `examples/` below are now under `crates/nucleation/`.
+
 Mesh voxelization (GLB and OBJ to blocks) is slow at useful sizes and
 grows as N^6 in the target size N. This pass makes it N^3, fixes the same
 pattern in the neighbouring code paths, and adds the bridge calls the

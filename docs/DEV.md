@@ -174,7 +174,7 @@ environmental, and both are worth recognising before you go bug-hunting:
   It fails under parallel load and passes 3/3 in isolation. This is the same
   effect as the known-unreliable bench gate: if this is the only red test, check
   whether something else was building at the time before believing it. A timing
-  assertion like this belongs in `benches/`, not in the `--lib` suite.
+  assertion like this belongs in `crates/nucleation/benches/`, not in the `--lib` suite.
 - **`studio: headless verify` dying with `page.goto ... ERR_CONNECTION_REFUSED`**
   usually means a stray `vite preview` from an earlier session still holds the
   preview port, so `npm run verify` could not start its own server (the real

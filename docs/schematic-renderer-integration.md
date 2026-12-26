@@ -189,7 +189,7 @@ v1 chunks do NOT have `atlas_mode` — they always have a per-chunk atlas after 
 
 ### JavaScript Parser Update
 
-The `nucm-parser.js` in `examples/nucm-viewer/` already handles v1 and v2:
+The `nucm-parser.js` in `crates/nucleation/examples/nucm-viewer/` already handles v1 and v2:
 
 ```javascript
 import { parseNUCM } from './nucm-parser.js';

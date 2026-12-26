@@ -66,7 +66,7 @@ camera.set_repeat_forever()
 animation.animate_camera(camera, 0)
 ```
 
-[Complete Python generator](https://github.com/Schem-at/Nucleation/blob/master/examples/gallery/trefoil/generate.py) ·
+[Complete Python generator](https://github.com/Schem-at/Nucleation/blob/master/crates/nucleation/examples/gallery/trefoil/generate.py) ·
 [Download the generated schematic](downloads/gallery/trefoil.schem)
 
 ## Menger sponge

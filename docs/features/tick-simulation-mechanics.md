@@ -313,7 +313,7 @@ sorted(b["pos"][1] for b in ents["frozen"] if b["kind"] == "minecraft:blaze")
 ```
 
 **Seats depend on the vehicle, rider and save version.** The
-[headless passenger probe](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/PASSENGER-PROBE.md) records
+[headless passenger probe](https://github.com/Schem-at/Nucleation/blob/master/minecraft/gametest/PASSENGER-PROBE.md) records
 the registry dimensions, calls `positionRider` and tests collisions with the
 carrier and an unrelated cart. It includes a reproduction recipe and all
 measured offsets. Here are examples of the vertical offset in blocks on a
@@ -508,7 +508,7 @@ disc on break remain outside this model.
 
 **Dispenser eggs.** For the measured adjacent-target setup the engine
 launches an egg, resolves the hit, samples hatching and tracks the resulting
-chicks during piston strokes. The [seeded comparisons](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/README.md)
+chicks during piston strokes. The [seeded comparisons](https://github.com/Schem-at/Nucleation/blob/master/minecraft/gametest/README.md)
 cover two cycles each on 1.20.1, 1.20.2 and 24w33a. They control mechanical
 random draws. A seed cannot recover the random state of a running world.
 Seated chicken AI can shift a freshly laid egg by a small fraction of a
