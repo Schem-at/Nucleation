@@ -60,7 +60,8 @@ pub(crate) const FLUID_CODE_FALLING: u8 = 9;
 pub(crate) const FLUID_SOLID: u8 = 1 << 4;
 pub(crate) const FLUID_FLOOR: u8 = 1 << 5;
 pub(crate) const FLUID_WATERLOGGABLE: u8 = 1 << 6;
-pub(crate) const FLUID_AIR: u8 = 1 << 7;
+/// Air, or a block water washes away.
+pub(crate) const FLUID_OPEN: u8 = 1 << 7;
 
 // `Direction.Plane.HORIZONTAL` order — clockwise, not `values()` order.
 const HORIZONTALS: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
@@ -120,8 +121,8 @@ pub trait FluidWorld: Send + Sync {
     /// The water at `pos`, if any — plain water blocks, waterlogged blocks and
     /// bubble columns all answer (vanilla `getFluidState`).
     fn water(&self, world: &World, pos: Pos) -> Option<WaterKind>;
-    /// Whether flow can enter `pos` by replacing what is there. Air only, for
-    /// now — vanilla also floods replaceable plants.
+    /// Whether flow can enter `pos` by replacing what is there: air, or a block
+    /// it washes away.
     fn can_flow_into(&self, world: &World, pos: Pos) -> bool;
     /// Whether `pos` is a full collision cube (`blocksMotion` / sturdy faces).
     fn is_solid(&self, world: &World, pos: Pos) -> bool;
@@ -289,6 +290,14 @@ fn spread_to<R: FluidWorld + ?Sized>(
     let Some(state) = rules.water_state(kind.legacy_level()) else {
         return;
     };
+    let washed = ctx.world.get(pos);
+    if washed != StateId::AIR && rules.water_of_state(ctx.world, pos, washed).is_none() {
+        // `WaterFluid.beforeDestroyingBlock`: it drops what a hand would get.
+        let descriptor = ctx.states.descriptor(washed).unwrap_or_default();
+        if let Some(item) = crate::vanilla::washed_item(crate::state::block_name(descriptor)) {
+            ctx.pop_item(pos, &item);
+        }
+    }
     ctx.set(pos, state);
     schedule_fluid(ctx, pos);
 }
@@ -422,14 +431,14 @@ fn spread_directions_fast(
         if t_code == FLUID_CODE_SOURCE {
             continue;
         }
-        let can_replace = (tf & FLUID_AIR != 0) || t_code != 0;
+        let can_replace = (tf & FLUID_OPEN != 0) || t_code != 0;
         let can_waterlog = !can_replace && (tf & FLUID_WATERLOGGABLE != 0);
         if !can_replace && !can_waterlog {
             continue;
         }
         let bf = f_at(t_idx.wrapping_add_signed(-layer));
         let target_is_hole =
-            (bf & FLUID_SOLID == 0) && ((bf & FLUID_AIR != 0) || (bf & FLUID_CODE_MASK != 0));
+            (bf & FLUID_SOLID == 0) && ((bf & FLUID_OPEN != 0) || (bf & FLUID_CODE_MASK != 0));
         if target_is_hole {
             let Some(landing) = new_liquid_fast(states, finfo, t_idx, sx, layer) else {
                 continue;
@@ -523,7 +532,7 @@ fn spread_directions_fast(
                         let nidx = cur_idx.wrapping_add_signed(steps[s]);
                         let nf = f_at(nidx);
                         let passable = (nf & FLUID_SOLID == 0)
-                            && ((nf & FLUID_AIR != 0)
+                            && ((nf & FLUID_OPEN != 0)
                                 || ((nf & FLUID_CODE_MASK) != 0
                                     && (nf & FLUID_CODE_MASK) != FLUID_CODE_SOURCE));
                         cv = if !passable {
@@ -531,7 +540,7 @@ fn spread_directions_fast(
                         } else {
                             let nbf = f_at(nidx.wrapping_add_signed(-layer));
                             let hole = (nbf & FLUID_SOLID == 0)
-                                && ((nbf & FLUID_AIR != 0) || (nbf & FLUID_CODE_MASK != 0));
+                                && ((nbf & FLUID_OPEN != 0) || (nbf & FLUID_CODE_MASK != 0));
                             if hole { 3 } else { 2 }
                         };
                         cache[nslot as usize] = cv;
@@ -663,8 +672,14 @@ fn spread_to_sides<R: FluidWorld + ?Sized>(
         return;
     }
     for (dir, landing) in spread_directions(rules, ctx.world, pos) {
-        // A target already holding exactly this is a no-op; ctx.set guards it.
-        spread_to(rules, ctx, pos.offset(dir), landing);
+        let target = pos.offset(dir);
+        // Water never replaces water (`WaterFluid.canBeReplacedWith`): a cell
+        // that already flows finds its new level on its own tick. It still
+        // counted as a way down when the directions were chosen.
+        if rules.water(ctx.world, target).is_some() {
+            continue;
+        }
+        spread_to(rules, ctx, target, landing);
     }
 }
 
@@ -697,7 +712,7 @@ pub fn spread<R: FluidWorld + ?Sized>(
                 let below_solid = bf & FLUID_SOLID != 0;
                 let below_water = bf & FLUID_CODE_MASK != 0;
                 if !below_solid && !below_water {
-                    if bf & FLUID_AIR != 0 {
+                    if bf & FLUID_OPEN != 0 {
                         let mut srcs = 0u32;
                         for step in [-sx, 1isize, sx, -1isize] {
                             if f_at(base.wrapping_add_signed(step)) & FLUID_CODE_MASK
@@ -732,7 +747,7 @@ pub fn spread<R: FluidWorld + ?Sized>(
                 }
                 if !kind.is_source() {
                     // Below is a hole iff not solid and (water or air).
-                    let below_is_hole = !below_solid && (below_water || (bf & FLUID_AIR != 0));
+                    let below_is_hole = !below_solid && (below_water || (bf & FLUID_OPEN != 0));
                     if below_is_hole {
                         return;
                     }
@@ -743,7 +758,7 @@ pub fn spread<R: FluidWorld + ?Sized>(
                         let f = f_at(base.wrapping_add_signed(step));
                         (f & FLUID_SOLID != 0)
                             || (f & FLUID_CODE_MASK == FLUID_CODE_SOURCE)
-                            || (f & (FLUID_AIR | FLUID_WATERLOGGABLE | FLUID_CODE_MASK) == 0)
+                            || (f & (FLUID_OPEN | FLUID_WATERLOGGABLE | FLUID_CODE_MASK) == 0)
                     };
                     if blocked_h(-sx) && blocked_h(1) && blocked_h(sx) && blocked_h(-1) {
                         return;
@@ -776,6 +791,38 @@ pub fn spread<R: FluidWorld + ?Sized>(
     if kind.is_source() || !is_hole(rules, ctx.world, below) {
         spread_to_sides(rules, ctx, pos, kind);
     }
+}
+
+/// Every cell water could still enter from where it stands now, with nothing
+/// else moving. Errs on the side of too many: it ignores that a stream only
+/// runs towards the nearest drop.
+pub(crate) fn reach<R: FluidWorld + ?Sized>(rules: &R, world: &World) -> Vec<Pos> {
+    let mut amounts: std::collections::HashMap<Pos, u8, crate::pos::PosBuildHasher> =
+        Default::default();
+    let mut queue: std::collections::VecDeque<(Pos, u8)> = world
+        .iter_non_air()
+        .filter_map(|(pos, _)| Some((pos, rules.water(world, pos)?.amount())))
+        .collect();
+    let dry = |pos: Pos| {
+        world.contains(pos)
+            && rules.can_flow_into(world, pos)
+            && rules.water(world, pos).is_none()
+    };
+    while let Some((from, amount)) = queue.pop_front() {
+        let sides = HORIZONTALS.map(|dir| (from.offset(dir), amount.saturating_sub(WATER_DROP_OFF)));
+        for (pos, amount) in [(from.offset(Dir::Down), 8)].into_iter().chain(sides) {
+            if amount == 0 || !dry(pos) {
+                continue;
+            }
+            // Two sources make a third.
+            let amount = if source_neighbour_count(rules, world, pos) >= 2 { 8 } else { amount };
+            if amounts.get(&pos).is_none_or(|&known| known < amount) {
+                amounts.insert(pos, amount);
+                queue.push_back((pos, amount));
+            }
+        }
+    }
+    amounts.into_keys().collect()
 }
 
 /// A water block state. One instance per `level`; the fluid tick recomputes and

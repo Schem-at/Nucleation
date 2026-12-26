@@ -24,6 +24,7 @@
 mod companions;
 mod descriptor;
 mod environment;
+pub(crate) mod recipes;
 mod register;
 mod rules;
 #[cfg(test)]
@@ -41,7 +42,7 @@ pub use environment::{
     has_dynamic_shape, instrument_below, is_collision_full_cube, is_simulation_component,
     lava_table, max_stack, physics_tables, rail_tables,
 };
-pub(crate) use environment::legacy_minecart_seat;
+pub(crate) use environment::{legacy_minecart_seat, washed_item};
 pub use register::{register_all, register_all_at};
 
 use crate::blockpedia::physics::Physics;
@@ -144,6 +145,8 @@ pub struct VanillaRules {
     analog_emission: StateTable<u8>,
     /// Detector rails, for the comparator's container-cart read.
     detector_rails: StateSet,
+    /// Every rail's shape, and whether it is a kind that cannot curve.
+    rail_shapes: StateTable<(crate::minecart::RailShape, bool)>,
     /// Double-chest halves: `(is_first, direction of the partner half)`.
     ///
     /// From `ChestBlock`: the partner sits at `getConnectedDirection` (a LEFT
@@ -199,6 +202,16 @@ pub struct VanillaRules {
     redstone_blocks: StateSet,
     /// Blocks dust can climb, including trapdoors and dynamic piston support.
     sturdy_up: StateSet,
+    /// Blocks dust can lie on (`RedStoneWireBlock.canSurviveOn`).
+    wire_floors: StateSet,
+    /// Wool, which no vibration passes.
+    muffling: StateSet,
+    /// Amethyst, which passes on what a sensor beside it hears.
+    resonators: StateSet,
+    /// Sculk sensors.
+    sensors: StateSet,
+    /// Blocks flowing water destroys.
+    washable: StateSet,
     /// `PushReaction.DESTROY`: broken by a push rather than carried.
     destroyed_by_push: StateSet,
     /// A leaf state's `distance`, and the log states that count as distance 0.
@@ -238,7 +251,7 @@ pub struct VanillaRules {
     /// Compact 1-byte packed fluid metadata indexed by `StateId::raw()`:
     /// bits 0..=3 = water code (0=none, 1..=7=Flowing(1..=7), 8=Source, 9=Falling),
     /// bit 4 = `FLUID_SOLID`, bit 5 = `FLUID_FLOOR`, bit 6 = `FLUID_WATERLOGGABLE`,
-    /// bit 7 = `FLUID_AIR`.
+    /// bit 7 = `FLUID_OPEN`.
     fluid_info: Vec<u8>,
     /// The plain `minecraft:water` state for each legacy `level` value (0..16).
     water_levels: [Option<StateId>; 16],
@@ -259,6 +272,9 @@ pub struct VanillaRules {
     /// States whose comparator read comes from the block state itself —
     /// a composter's `level` (0-8).
     state_analog: StateTable<u8>,
+    /// Lecterns holding a book, and chiseled bookshelves: their inventory
+    /// carries the signal ([`crate::inventory::Inventory::kept_signal`]).
+    kept_signals: StateSet,
     /// Powered and activator rail metadata `(is_activator, shape, powered)` for
     /// O(1) chain traversal without parsing block descriptors.
     powered_rails: StateTable<(bool, crate::minecart::RailShape, bool)>,
@@ -269,7 +285,8 @@ pub struct VanillaRules {
     /// Dense per-state analog comparator source classification indexed by `StateId::raw()`:
     /// `0` = none, `1..=16` = static state analog (`kind - 1`), `17` = plain single-block
     /// container (slot count in `container_slots_table`), `18` = chest (lidded/double),
-    /// `19` = crafter, `20` = jukebox, `21` = detector rail.
+    /// `19` = crafter, `20` = jukebox, `21` = detector rail, `22` = lectern or chiseled
+    /// bookshelf (signal kept with the inventory).
     analog_kind: Vec<u8>,
     /// Dense per-state container slot count indexed by `StateId::raw()` (0 = non-container).
     container_slots_table: Vec<u16>,

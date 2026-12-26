@@ -434,10 +434,8 @@ pub(super) fn slots_for(name: &str, shulker: bool) -> Option<u32> {
         "minecraft:hopper" => Some(5),
         "minecraft:jukebox" => Some(1),
         "minecraft:dropper" | "minecraft:dispenser" | "minecraft:crafter" => Some(9),
-        // A furnace is comparator-readable, so it needs its slot count even
-        // though its smelting is not modelled — registering it inert without
-        // this would silently read every furnace as empty.
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => Some(3),
+        "minecraft:chiseled_bookshelf" => Some(6),
         _ => None,
     }
 }
@@ -904,6 +902,45 @@ pub fn instrument_below(name: &str) -> &'static str {
     }
 }
 
+/// Whether flowing water destroys this block: one that neither blocks motion
+/// nor holds water itself (`FlowingFluid.canHoldAnyFluid`).
+pub(super) fn washes_away(d: &DescriptorRef<'_>) -> bool {
+    if d.get("waterlogged").is_some() {
+        return false;
+    }
+    let name = d.name.strip_prefix("minecraft:").unwrap_or(d.name);
+    matches!(
+        name,
+        "redstone_wire" | "repeater" | "comparator" | "lever" | "tripwire" | "tripwire_hook"
+            | "cobweb" | "fire" | "soul_fire" | "snow" | "vine" | "flower_pot"
+            | "short_grass" | "tall_grass" | "fern" | "large_fern" | "bush" | "dead_bush"
+            | "short_dry_grass" | "tall_dry_grass" | "leaf_litter" | "nether_sprouts"
+            | "warped_roots" | "crimson_roots" | "wheat" | "carrots" | "potatoes" | "beetroots"
+            | "nether_wart" | "sweet_berry_bush" | "brown_mushroom" | "red_mushroom"
+    ) || ["torch", "_button", "_carpet", "_sapling"].iter().any(|end| name.ends_with(end))
+        || name.starts_with("potted_")
+        || matches!(d.kind(), "minecraft:flower" | "minecraft:tall_flower" | "minecraft:stem")
+}
+
+/// The item a block leaves when water takes it, for the blocks that always
+/// leave themselves. Plants with a loot table of their own drop nothing here.
+pub(crate) fn washed_item(name: &str) -> Option<String> {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    match bare {
+        "redstone_wire" => Some("minecraft:redstone".into()),
+        "tripwire" | "cobweb" => Some("minecraft:string".into()),
+        "repeater" | "comparator" | "lever" | "tripwire_hook" | "flower_pot"
+        | "brown_mushroom" | "red_mushroom" => Some(name.to_string()),
+        _ if bare.ends_with("torch") => {
+            Some(name.replace("wall_torch", "torch"))
+        }
+        _ if ["_button", "_carpet", "_sapling"].iter().any(|end| bare.ends_with(end)) => {
+            Some(name.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// Rail and conductor tables for cart physics, indexed by `StateId`.
 pub fn rail_tables(registry: &StateRegistry) -> (Vec<Option<crate::minecart::Rail>>, Vec<bool>) {
     let descriptors = parsed_descriptors(registry);
@@ -929,6 +966,7 @@ fn rail_tables_from(
                         .map(|shape| crate::minecart::Rail {
                             shape,
                             powered_rail: d.name == "minecraft:powered_rail",
+                            activator: d.name == "minecraft:activator_rail",
                             powered: d.flag("powered"),
                         }),
                     _ => None,

@@ -2240,6 +2240,32 @@ impl<'a> TickCtx<'a> {
         self.updates.push(UpdateEntry::own_shapes(pos));
     }
 
+    /// `Block.popResource`: throw `item` out of the middle of `pos`, returning
+    /// the entity. Without a seeded random, at the mean of the scatter.
+    pub(crate) fn pop_item(&mut self, pos: Pos, item: &str) -> u32 {
+        let (offset, velocity) = match self.item_entities.rng.as_mut() {
+            Some(rng) => (
+                [
+                    rng.next_double_between(-0.25, 0.25),
+                    rng.next_double_between(-0.25, 0.25) - 0.125,
+                    rng.next_double_between(-0.25, 0.25),
+                ],
+                [
+                    rng.next_double() * 0.2 - 0.1,
+                    0.2,
+                    rng.next_double() * 0.2 - 0.1,
+                ],
+            ),
+            None => ([0.0, -0.125, 0.0], [0.0, 0.2, 0.0]),
+        };
+        let at = [
+            f64::from(pos.x) + 0.5 + offset[0],
+            f64::from(pos.y) + 0.5 + offset[1],
+            f64::from(pos.z) + 0.5 + offset[2],
+        ];
+        self.item_entities.spawn((item.to_string(), 1), at, velocity, 10)
+    }
+
     /// Queue a single notification (`level.neighborChanged` directly).
     pub fn notify(&mut self, pos: Pos, from: Dir) {
         trace_update("neighbor", pos);
@@ -2706,6 +2732,13 @@ impl<'a> TickCtx<'a> {
         }
     }
 
+    /// Have the block entity at `pos` tick, after those that already do.
+    pub(crate) fn start_ticker(&mut self, pos: Pos) {
+        if !self.tickers.contains(&pos) {
+            self.tickers.push(pos);
+        }
+    }
+
     /// The output strength a comparator at `pos` last emitted.
     pub fn stored_comparator_output(&self, pos: Pos) -> u8 {
         self.comparator_out.get(&pos).copied().unwrap_or(0)
@@ -2725,10 +2758,12 @@ impl<'a> TickCtx<'a> {
     }
 
     /// How many times a torch at `pos` toggled within the last `window` ticks.
+    /// One exactly `window` ticks old still counts: the game drops entries with
+    /// `now - when > 60`.
     pub fn recent_toggles(&self, pos: Pos, window: u64) -> usize {
         self.toggles
             .iter()
-            .filter(|(p, t)| *p == pos && self.tick.saturating_sub(*t) < window)
+            .filter(|(p, t)| *p == pos && self.tick.saturating_sub(*t) <= window)
             .count()
     }
 
@@ -2826,12 +2861,14 @@ impl<'a> TickCtx<'a> {
             .expect("set_cart_slot on a cart with no container");
         inv.stacks.retain(|stack| stack.slot != slot);
         if let Some((id, count)) = &to {
-            inv.stacks.push(crate::inventory::ItemStack {
+            let stack = crate::inventory::ItemStack {
                 slot,
                 id: id.clone(),
                 count: *count,
                 contents: None,
-            });
+            };
+            let at = inv.stacks.iter().position(|s| s.slot > slot).unwrap_or(inv.stacks.len());
+            inv.stacks.insert(at, stack);
         }
         self.world.bump_inv_gen();
         if let Some(log) = self.inv_log.as_deref_mut() {
@@ -3168,6 +3205,15 @@ pub trait BlockBehaviour: Send + Sync {
         false
     }
 
+    /// Whether this block listens for vibrations. It must tick as a block
+    /// entity too.
+    fn hears_vibrations(&self) -> bool {
+        false
+    }
+
+    /// Something at `origin` made a vibration of `frequency`.
+    fn on_vibration(&self, _ctx: &mut TickCtx<'_>, _pos: Pos, _origin: [f64; 3], _frequency: u8) {}
+
     /// An entity is inside this block's cell — vanilla's `entityInside`,
     /// dispatched after entity movement for every cell an item overlaps.
     fn on_entity_inside(&self, _ctx: &mut TickCtx<'_>, _pos: Pos) {}
@@ -3184,6 +3230,14 @@ pub trait BlockBehaviour: Send + Sync {
     /// two blocks out, and without it the piston standing on the block above a
     /// torch never hears that the torch came on.
     fn on_state_changed(&self, _ctx: &mut TickCtx<'_>, _pos: Pos) {}
+
+    /// Whether this block, falling, can come to rest at `pos` (`canSurvive`).
+    fn can_land(&self, _ctx: &TickCtx<'_>, _pos: Pos) -> bool {
+        true
+    }
+
+    /// `Fallable.onLand`: this block fell to `pos`, where `replaced` was.
+    fn on_landed(&self, _ctx: &mut TickCtx<'_>, _pos: Pos, _replaced: StateId) {}
 
     /// This block was just replaced by a *different* block — vanilla's
     /// `onRemove`, which `LevelChunk.setBlockState` only calls when the
@@ -3211,6 +3265,13 @@ pub trait BlockBehaviour: Send + Sync {
     /// only when [`randomTickSpeed`](crate::Simulation::set_random_ticks) is
     /// nonzero.
     fn on_random_tick(&self, _ctx: &mut TickCtx<'_>, _pos: Pos) {}
+
+    /// Whether [`on_random_tick`](Self::on_random_tick) does anything. The pass
+    /// is skipped while no registered built-in block says so; a behaviour added
+    /// through [`BehaviourTable::register`] is always asked.
+    fn ticks_randomly(&self) -> bool {
+        false
+    }
 
     /// Output facing of a topology-mutating dispenser (places shulkers/buckets),
     /// if this behaviour is a dispenser.
@@ -3480,6 +3541,12 @@ pub struct BehaviourTable {
     power_emit_mask: Vec<u32>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
+    /// The rules `register_all` read off this build.
+    pub(crate) installed_rules: Option<std::sync::Arc<crate::vanilla::VanillaRules>>,
+    /// Whether any registered state implements `hears_vibrations`.
+    pub(crate) any_listeners: bool,
+    /// States that react to random ticks: ice, and anything custom.
+    random_tickers: Vec<StateId>,
     /// Whether any registered state implements `on_entity_inside`.
     pub(crate) any_entity_inside: bool,
     /// States seen with no behaviour, in a deterministic order.
@@ -3503,6 +3570,9 @@ impl BehaviourTable {
             chunk_meta_version: 1,
             power_emit_mask: Vec::new(),
             any_tickers: false,
+            installed_rules: None,
+            any_listeners: false,
+            random_tickers: Vec::new(),
             any_entity_inside: false,
             unknown: BTreeSet::new(),
         };
@@ -3523,6 +3593,9 @@ impl BehaviourTable {
             flags |= FLAG_TICKER;
         }
         self.register_entry(state, RegisteredBehaviour::Dynamic(behaviour), flags);
+        if !self.ticks_randomly(state) {
+            self.random_tickers.push(state);
+        }
     }
 
     /// Register an inert vanilla behaviour without heap boxing.
@@ -3592,6 +3665,13 @@ impl BehaviourTable {
                 _ => SHAPE_ACT_OTHER,
             }
         };
+        if matches!(&behaviour, RegisteredBehaviour::Dynamic(b) if b.hears_vibrations()) {
+            self.any_listeners = true;
+        }
+        self.random_tickers.retain(|&s| s != state);
+        if matches!(&behaviour, RegisteredBehaviour::Dynamic(b) if b.ticks_randomly()) {
+            self.random_tickers.push(state);
+        }
         let is_comp = matches!(behaviour, RegisteredBehaviour::VanillaComparator(_));
         self.entries[index] = Some(behaviour);
         self.flags[index] = flags;
@@ -3665,7 +3745,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaRepeater(repeater),
-            FLAG_REGISTERED | FLAG_SIMPLE_WIRE_LISTENER,
+            FLAG_REGISTERED | FLAG_SIMPLE_WIRE_LISTENER | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3677,7 +3757,10 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaComparator(comparator),
-            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE | FLAG_SIMPLE_WIRE_LISTENER,
+            FLAG_REGISTERED
+                | FLAG_NO_SHAPE_UPDATE
+                | FLAG_SIMPLE_WIRE_LISTENER
+                | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3692,6 +3775,7 @@ impl BehaviourTable {
             FLAG_REGISTERED
                 | FLAG_NO_SHAPE_UPDATE
                 | FLAG_HAS_ON_STATE_CHANGED
+                | FLAG_HAS_ON_REMOVED
                 | FLAG_SIMPLE_WIRE_LISTENER,
         );
     }
@@ -3731,7 +3815,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaLever(lever),
-            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3743,7 +3827,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaButton(button),
-            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3770,7 +3854,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaPistonHead(head),
-            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE,
+            FLAG_REGISTERED | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -3850,7 +3934,6 @@ impl BehaviourTable {
         )
     }
 
-    #[cfg(feature = "live-wire-plans")]
     pub(crate) fn vanilla_rules(&self) -> Option<std::sync::Arc<crate::vanilla::VanillaRules>> {
         for entry in self.entries.iter().flatten() {
             match entry {
@@ -3864,7 +3947,7 @@ impl BehaviourTable {
                 _ => {}
             }
         }
-        None
+        self.installed_rules.clone()
     }
 
     #[cfg(feature = "live-wire-plans")]
@@ -3988,6 +4071,25 @@ impl BehaviourTable {
     }
 
     #[inline]
+    pub(crate) fn comparator_at(
+        &self,
+        state: StateId,
+    ) -> Option<&crate::components::Comparator<std::sync::Arc<crate::vanilla::VanillaRules>>> {
+        match self.entries.get(state.raw() as usize)?.as_ref()? {
+            RegisteredBehaviour::VanillaComparator(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_random_tickers(&self) -> bool {
+        !self.random_tickers.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn ticks_randomly(&self, state: StateId) -> bool {
+        self.random_tickers.contains(&state)
+    }
+
     pub(crate) fn has_any_tickers(&self) -> bool {
         self.any_tickers
     }
@@ -4101,6 +4203,9 @@ impl BehaviourTable {
             }
             RegisteredBehaviour::VanillaRepeater(repeater) => {
                 repeater.on_shape_update(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaPistonHead(head) => {
+                head.on_shape_update(ctx, pos, from);
             }
             RegisteredBehaviour::Dynamic(behaviour) => {
                 behaviour.on_shape_update(ctx, pos, from);

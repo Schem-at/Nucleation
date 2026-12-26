@@ -110,6 +110,9 @@ struct SimCollision<'a> {
 }
 
 impl crate::entity::CollisionWorld for SimCollision<'_> {
+    fn solid_bounds(&self) -> Option<crate::pos::Bounds> {
+        Some(self.world.bounds())
+    }
     fn is_solid(&self, pos: Pos) -> bool {
         let state = self.world.get(pos);
         self.solidity
@@ -576,6 +579,11 @@ pub struct Simulation {
     /// The random source feeding random-tick position picks. Reset by
     /// [`Simulation::set_rng_seed`] so a seeded run replays exactly.
     random_rng: crate::rng::JavaRandom,
+    /// Cells drawn this tick whose block reacts to random ticks.
+    random_hits: Vec<Pos>,
+    /// The compiled engine has not got to this tick's random ticks yet.
+    #[cfg(feature = "live-wire-plans")]
+    random_ticks_owed: bool,
     /// The world's item entities.
     item_entities: crate::entity::ItemEntities,
     /// Full-cube collision, indexed by `StateId`; see [`Simulation::set_physics_tables`].
@@ -591,7 +599,7 @@ pub struct Simulation {
     webs: Vec<bool>,
     /// Precomputed projectile collider shapes & flags, indexed by `StateId`.
     colliders: Vec<crate::projectiles::ProjectileStateMeta>,
-    /// True whenever `bodies`, `minecarts`, or `powder` changed since the last `refresh_bodies`.
+    /// True whenever `bodies`, `minecarts`, or falling blocks changed since the last `refresh_bodies`.
     bodies_dirty: bool,
     /// Monotonic counter bumped whenever an entity is spawned, displaced, or
     /// restored, paired with `world.state_gen()` (for cart/body physics) and
@@ -856,6 +864,9 @@ impl Simulation {
             command_powered: std::collections::HashMap::new(),
             random_tick_speed: 0,
             random_rng: crate::rng::JavaRandom::new(0),
+            random_hits: Vec::new(),
+            #[cfg(feature = "live-wire-plans")]
+            random_ticks_owed: false,
             item_entities: crate::entity::ItemEntities::default(),
             solidity: Vec::new(),
             frictions: Vec::new(),
@@ -1065,7 +1076,8 @@ impl Simulation {
     /// section with one packed `nextInt`, this draws three bounded ints
     /// uniformly over the world box. The *rate* matches; the exact cells and
     /// draw order do not, so a seeded run is reproducible against itself but
-    /// not against a vanilla capture.
+    /// not against a vanilla capture. Cells are drawn only once a block that
+    /// reacts to random ticks (ice) is registered.
     pub fn set_random_ticks(&mut self, speed: u8) {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
@@ -1148,7 +1160,21 @@ impl Simulation {
     ///
     /// Order matters and is preserved: it is vanilla's `tickBlockEntities`
     /// insertion order, which decides which of two hoppers moves first.
+    ///
+    /// A furnace only counts when it has something to smelt or a hopper beside
+    /// it that could change that; others join when their contents call for it.
     pub fn add_block_entity_ticker(&mut self, pos: Pos) {
+        let state = self.world.get(pos);
+        if self.behaviours.get(state).is_some_and(|b| b.name() == "furnace") {
+            self.at_boundary(|_, ctx| crate::components::Furnace::wake(ctx, pos));
+            let beside_hopper = crate::pos::UPDATE_ORDER.iter().any(|&dir| {
+                let beside = self.world.get(pos.offset(dir));
+                self.behaviours.get(beside).is_some_and(|b| b.name() == "hopper")
+            });
+            if !beside_hopper {
+                return;
+            }
+        }
         if !self.tickers.contains(&pos) {
             self.tickers.push(pos);
             self.hot_tickers_key = None;
@@ -1473,14 +1499,35 @@ impl Simulation {
             .map_or(true, |eng| eng.is_quiescent());
         #[cfg(not(feature = "live-wire-plans"))]
         let compiled_quiet = true;
-        compiled_quiet
-            && self.ticks.is_empty()
-            && self.fluids.is_empty()
+        compiled_quiet && self.ticks.is_empty() && self.only_block_ticks_left()
+    }
+
+    /// Whether no gate is about to switch: [quiescent](Self::is_quiescent), or
+    /// all that is scheduled are comparators that change strength and stay on.
+    ///
+    /// A comparator subtracting its own output does that for ever, so a build
+    /// containing one never becomes quiescent.
+    pub fn is_settled(&self) -> bool {
+        self.is_quiescent()
+            || self.only_block_ticks_left()
+                && self.pending_ticks().iter().all(|&(_, pos)| {
+                    self.comparator_out.get(&pos).is_some_and(|&v| v > 0)
+                        && self.behaviours.comparator_at(self.world.get(pos)).is_some_and(|c| {
+                            let (world, outs) = (&self.world, &self.comparator_out);
+                            c.output_strength(world, outs, &self.inventories, &self.minecarts, pos)
+                                > 0
+                        })
+                })
+    }
+
+    fn only_block_ticks_left(&self) -> bool {
+        self.fluids.is_empty()
             && self.events.is_empty()
             && self.moves.is_empty()
             && self.world.jukebox_ticks.is_empty()
             && self.item_entities.eggs.is_empty()
-            && self.item_entities.powder.is_empty()
+            && self.item_entities.falling.is_empty()
+            && self.world.working.is_empty()
             && self.refusal().is_none()
             && !self.bodies.iter().any(|body| matches!(
                 body.physics,
@@ -1509,11 +1556,34 @@ impl Simulation {
         self.commands.insert(pos, program);
     }
 
+    /// Recent redstone-torch turn-offs as `(position, tick)`: the history a
+    /// torch burns out on. May include entries already outside the window.
+    pub fn recent_torch_toggles(&self) -> &[(Pos, u64)] {
+        &self.toggles
+    }
+
+    /// Add a torch turn-off that happened `age` ticks before the last completed
+    /// tick, for an engine handing its torches back.
+    pub fn record_torch_toggle(&mut self, pos: Pos, age: u64) {
+        if let Some(at) = self.tick.checked_sub(age + 1) {
+            let place = self.toggles.partition_point(|&(_, t)| t <= at);
+            self.toggles.insert(place, (pos, at));
+        }
+    }
+
     /// Set the stored output signal of the comparator at `pos` (its
-    /// `OutputSignal` block-entity value).
+    /// `OutputSignal` block-entity value), or what the lectern there reads as.
     pub fn set_comparator_output(&mut self, pos: Pos, strength: u8) {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
+        let block = self.registry.descriptor(self.world.get(pos)).unwrap_or("");
+        if crate::state::block_name(block) == "minecraft:lectern" {
+            let mut book = crate::inventory::Inventory::empty(0);
+            book.blocked_slots = strength.into();
+            self.inventories.insert(pos, book);
+            self.world.bump_inv_gen();
+            return;
+        }
         self.comparator_out.insert(pos, strength);
         self.world.mark_dirty_comparator(pos);
         self.world.bump_gen();
@@ -1538,8 +1608,14 @@ impl Simulation {
             self.item_entities.egg_rng();
         }
         self.block_entities.insert(pos);
-        self.inventories.insert(pos, inventory);
+        let slots = inventory.slots;
+        let before = self.inventories.insert(pos, inventory);
         self.world.bump_inv_gen();
+        if matches!(slots, 3 | crate::inventory::SHELF_SLOTS) {
+            let before = before.unwrap_or_else(|| crate::inventory::Inventory::empty(slots));
+            self.at_boundary(|_, ctx| crate::components::contents_replaced(ctx, pos, &before));
+            self.propagate();
+        }
     }
 
     /// The container contents at `pos`, if any.
@@ -1550,6 +1626,49 @@ impl Simulation {
     /// All container inventories in the simulation.
     pub fn inventories(&self) -> &crate::inventory::InventoryMap {
         &self.inventories
+    }
+
+    /// What a comparator facing `pos` reads there (`getAnalogOutputSignal`), or
+    /// `None` for a block it reads as ordinary power.
+    pub fn analog_signal(&self, pos: Pos) -> Option<u8> {
+        use crate::components::PowerSource;
+        let rules = self.behaviours.vanilla_rules()?;
+        rules.analog_signal(&self.world, &self.inventories, &self.minecarts, pos)
+    }
+
+    /// Whether the build has a sculk sensor, which hears what blocks do.
+    pub fn has_sculk_sensor(&self) -> bool {
+        self.behaviours.any_listeners
+            && self.world.iter_non_air().any(|(_, state)| {
+                self.behaviours.get(state).is_some_and(|b| b.hears_vibrations())
+            })
+    }
+
+    /// The plain rails that turn with their power: those with three others
+    /// around them.
+    pub fn rail_switches(&self) -> Vec<Pos> {
+        let Some(rules) = self.behaviours.vanilla_rules() else {
+            return Vec::new();
+        };
+        let rails = self.world.iter_non_air().filter(|&(_, state)| {
+            self.behaviours.get(state).is_some_and(|b| b.name() == "rail")
+        });
+        rails
+            .map(|(pos, _)| pos)
+            .filter(|&pos| crate::rail_shape::is_switch(&rules, &self.world, pos))
+            .collect()
+    }
+
+    /// Every cell water could still run into, blocks it washes away included.
+    pub fn water_reach(&self) -> Vec<Pos> {
+        let rules = self.behaviours.vanilla_rules();
+        rules.map_or_else(Vec::new, |rules| crate::fluid::reach(rules.as_ref(), &self.world))
+    }
+
+    /// Whether the container at `pos` changes by itself: a furnace with
+    /// something to do, or a crafter still showing its last craft.
+    pub fn container_is_working(&self, pos: Pos) -> bool {
+        self.world.working.contains_key(&pos)
     }
 
     /// Return to the state at construction, or at the last [`Simulation::mark_initial`].

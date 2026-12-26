@@ -555,10 +555,11 @@ fn delay_chain_pipelined_pulses_and_taps_exact() {
     }
 }
 
-/// Polarity-aware `DelayChain` collapsing mixed `Torch -> Torch -> Torch -> Repeater -> Repeater`
-/// chains with alternating inversions, rapid pulses, intermediate tap reads, and GPU expansion.
+/// `Torch -> Torch -> Torch -> Repeater -> Repeater` with alternating inversions, rapid pulses,
+/// intermediate reads, and GPU. Torches stay separate gates: each can burn out on its own, which
+/// a `DelayChain` cannot express.
 #[test]
-fn polarity_delay_chain_torch_and_repeater_exact() {
+fn torch_and_repeater_chain_exact() {
     let lever = Pos::new(2, 2, 2);
     // Lever -> R0(d=4) -> blk1 -> T0 -> blk2 -> T1 -> blk3 -> T2 -> R1(d=2) -> R2(d=2)
     // Because R0 has delay=4 >= 4, R0 safely feeds T0 -> T1 -> T2 -> R1 -> R2!
@@ -591,11 +592,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
 
     let mut sim = build_sim(&blocks);
     let tg_base = TickGraph::compile(&sim).unwrap();
-    assert!(
-        tg_base.folded_chain_count() >= 3,
-        "expected >= 3 collapsed stages in Torch+Repeater chain, got {}",
-        tg_base.folded_chain_count()
-    );
+    assert_eq!(tg_base.folded_chain_count(), 0);
     let mut tg = tg_base.clone();
     let probes = [r0, t0, t1, t2, r1, r2];
     let toggle_ticks = [0u64, 4, 8, 10, 16, 20, 26];
@@ -611,7 +608,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
             assert_eq!(
                 tg.read_pos(p).unwrap(),
                 sim_gate_output(&sim, p),
-                "polarity DelayChain mismatch at tick {t} pos {p:?}"
+                "torch chain mismatch at tick {t} pos {p:?}"
             );
         }
         if t == 22 {
@@ -621,7 +618,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
                 assert_eq!(
                     sim_gate_output(&synced, p),
                     sim_gate_output(&sim, p),
-                    "sync_to_sim polarity tap mismatch at tick {t} pos {p:?}"
+                    "sync_to_sim torch chain mismatch at tick {t} pos {p:?}"
                 );
             }
         }
@@ -650,7 +647,7 @@ fn polarity_delay_chain_torch_and_repeater_exact() {
                     assert_eq!(
                         gpu_out[inst * n + id],
                         cpu.output_of(id as u32),
-                        "GPU polarity DelayChain ({mode:?}) mismatch inst={inst} t={ticks}"
+                        "GPU torch chain ({mode:?}) mismatch inst={inst} t={ticks}"
                     );
                 }
             }
@@ -2417,13 +2414,12 @@ fn stale_unsettled_torch_wakes_on_dominated_const_and_floor_edges() {
     }
 }
 
-/// Regression test for Bycl's t=2996..10060 self-looping torch at `(107, 139, 165)`:
-/// in vanilla Minecraft (`is_pending_or_running(pos)`), a redstone torch that powers
-/// its own support block through an overhead block + wire does NOT self-schedule
-/// during its own `on_scheduled_tick`, so it stays steadily `lit=true` instead of
-/// oscillating `true/true/false/false`.
+/// A torch that powers its own support block, through the block above it and a wire, is a
+/// short circuit: its own tick already queues the next (`LevelTicks` forgets a tick before
+/// running it), so it flickers until it burns out. Having cut its own power, it gets an ordinary
+/// look 2 ticks later instead of the restart after 160, and stays dark until something updates it.
 #[test]
-fn self_loop_torch_suppresses_self_schedule_matching_vanilla() {
+fn self_loop_torch_flickers_and_burns_out() {
     let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(12, 8, 12));
     let mut sim = Simulation::new(bounds);
     let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
@@ -2484,16 +2480,22 @@ fn self_loop_torch_suppresses_self_schedule_matching_vanilla() {
         mc_tick_jit::NativeTickGraph::compile(TickGraph::compile(&sim).unwrap(), 4096)
             .expect("compile self-loop torch native");
 
-    // Turn external lever OFF: torch lights at t=2 and MUST stay steadily lit (never oscillate!).
+    // The lever held the support powered; without it only the torch does.
     sim.use_block(lever);
     tg.use_block(lever).unwrap();
     #[cfg(feature = "native")]
     nj.use_block(lever).unwrap();
 
-    for t in 1..=40 {
+    let mut went_dark = Vec::new();
+    let mut last = 0;
+    for t in 1..=400 {
         sim.step();
         tg.step();
         let want = sim_gate_output(&sim, torch);
+        if want < last {
+            went_dark.push(t);
+        }
+        last = want;
         assert_eq!(
             tg.read_pos(torch).unwrap(),
             want,
@@ -2509,5 +2511,144 @@ fn self_loop_torch_suppresses_self_schedule_matching_vanilla() {
             );
         }
     }
-    assert_eq!(sim_gate_output(&sim, torch), 15, "torch should remain steadily lit");
+    assert_eq!(went_dark.len(), 8, "{went_dark:?}");
+    assert!(went_dark.windows(2).all(|w| w[1] - w[0] == 4), "{went_dark:?}");
+    assert_eq!(last, 0, "burnt out");
+}
+
+/// Dust that goes from one non-zero power to another fires the observer
+/// watching it, just as going on or off does (oracle plot `observer_dust`).
+#[test]
+fn an_observer_sees_dust_change_strength() {
+    let watched = Pos::new(4, 2, 2);
+    let levers = [Pos::new(1, 2, 2), Pos::new(4, 2, 3)];
+    let observer = Pos::new(5, 2, 2);
+    let scene = [
+        (levers[0], "minecraft:lever[face=floor,facing=north,powered=false]"),
+        (Pos::new(2, 2, 2), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (Pos::new(3, 2, 2), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (watched, "minecraft:redstone_wire[east=none,north=none,power=0,south=side,west=side]"),
+        (levers[1], "minecraft:lever[face=floor,facing=north,powered=false]"),
+        (observer, "minecraft:observer[facing=west,powered=false]"),
+        (Pos::new(6, 2, 2), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+    ];
+    let (mut van, mut fresh) = (build_sim(&scene), build_sim(&scene));
+    let mut graph = TickGraph::compile(&van).expect("compile");
+    #[cfg(feature = "native")]
+    let mut native = graph.compile_native(64).expect("compile native");
+    let mut pulses = Vec::new();
+    for tick in 0..32 {
+        // 13 from the far lever, 15 while the near one is down, 13 again.
+        if let Some(&lever) = [(4, 0), (14, 1), (24, 1)]
+            .iter()
+            .find(|(at, _)| *at == tick)
+            .map(|(_, which)| &levers[*which])
+        {
+            van.use_block(lever);
+            graph.use_block(lever).unwrap();
+            #[cfg(feature = "native")]
+            native.use_block(lever).unwrap();
+        }
+        van.step();
+        graph.step();
+        let on = sim_gate_output(&van, observer) > 0;
+        graph.sync_to_sim(&mut fresh);
+        assert_eq!(sim_gate_output(&fresh, observer) > 0, on, "graph, tick {tick}");
+        #[cfg(feature = "native")]
+        {
+            native.step();
+            native.sync_to_sim(&mut fresh);
+            assert_eq!(sim_gate_output(&fresh, observer) > 0, on, "native, tick {tick}");
+        }
+        if on {
+            pulses.push(tick + 1);
+        }
+    }
+    assert_eq!(pulses, [6, 7, 16, 17, 26, 27]);
+}
+
+/// Comparators in the graph read every block level the interpreter knows, not
+/// only containers and composters.
+#[test]
+fn comparators_read_the_same_block_levels() {
+    let sources = [
+        ("minecraft:cake[bites=3]", 8),
+        ("minecraft:respawn_anchor[charges=2]", 7),
+        ("minecraft:beehive[facing=north,honey_level=3]", 3),
+        ("minecraft:end_portal_frame[eye=true,facing=north]", 15),
+        ("minecraft:water_cauldron[level=2]", 2),
+        ("minecraft:composter[level=5]", 5),
+    ];
+    let mut scene = Vec::new();
+    for (i, (source, _)) in sources.iter().enumerate() {
+        let x = 2 + 3 * i as i32;
+        scene.extend([
+            (Pos::new(x, 2, 2), *source),
+            (Pos::new(x, 2, 3), "minecraft:comparator[facing=north,mode=subtract,powered=false]"),
+            (Pos::new(x - 1, 2, 3), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"),
+            (Pos::new(x - 2, 2, 3), "minecraft:lever[face=floor,facing=north,powered=false]"),
+        ]);
+    }
+    let mut van = build_sim(&scene);
+    let mut graph = TickGraph::compile(&van).expect("compile");
+    let mut fresh = build_sim(&scene);
+    for (i, (source, level)) in sources.iter().enumerate() {
+        let x = 2 + 3 * i as i32;
+        let comparator = Pos::new(x, 2, 3);
+        assert_eq!(sim_gate_output(&van, comparator), *level, "{source}");
+        // The lever turns the comparator off and on again.
+        for _ in 0..2 {
+            van.use_block(Pos::new(x - 2, 2, 3));
+            graph.use_block(Pos::new(x - 2, 2, 3)).unwrap();
+            for tick in 0..8 {
+                van.step();
+                graph.step();
+                graph.sync_to_sim(&mut fresh);
+                let (want, got) = (sim_gate_output(&van, comparator), sim_gate_output(&fresh, comparator));
+                assert_eq!(got, want, "{source}, tick {tick}");
+            }
+        }
+        assert_eq!(sim_gate_output(&van, comparator), *level, "{source}, back on");
+    }
+}
+
+/// Water that can reach a circuit washes it away, so no graph may own it.
+#[test]
+fn water_that_can_reach_a_circuit_is_left_to_the_interpreter() {
+    let scene = |wall: &'static str| {
+        build_sim(&[
+            (Pos::new(2, 2, 2), "minecraft:lever[face=floor,facing=north,powered=false]"),
+            (Pos::new(3, 2, 2), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"),
+            (Pos::new(3, 2, 3), wall),
+            (Pos::new(2, 2, 3), "minecraft:stone"),
+            (Pos::new(3, 0, 4), "minecraft:stone"),
+            (Pos::new(3, 1, 4), "minecraft:water[level=0]"),
+            (Pos::new(3, 2, 4), "minecraft:stone"),
+        ])
+    };
+    // Sunk into the floor and covered, it stays where it is.
+    assert!(TickGraph::compile(&scene("minecraft:stone")).is_ok());
+    let mut open = scene("minecraft:stone");
+    let water = open.registry().get("minecraft:water[level=0]").unwrap();
+    open.place_block(Pos::new(3, 2, 3), StateId::AIR);
+    open.place_block(Pos::new(3, 2, 4), water);
+    assert!(TickGraph::compile(&open).is_err());
+}
+
+#[test]
+fn sculk_sensors_and_rail_switches_are_left_to_the_interpreter() {
+    let scene = |extra: &[(Pos, &'static str)]| {
+        let mut blocks =
+            vec![(Pos::new(2, 2, 2), "minecraft:lever[face=floor,facing=north,powered=false]")];
+        blocks.extend_from_slice(extra);
+        TickGraph::compile(&build_sim(&blocks))
+    };
+    let along = "minecraft:rail[shape=east_west,waterlogged=false]";
+    let across = "minecraft:rail[shape=north_south,waterlogged=false]";
+    let track = [(Pos::new(8, 2, 8), along), (Pos::new(9, 2, 8), along), (Pos::new(10, 2, 8), along)];
+    assert!(scene(&track).is_ok(), "a plain line of rails never turns");
+    let junction = [track[0], track[1], track[2], (Pos::new(9, 2, 9), across)];
+    assert!(scene(&junction).is_err());
+    let sensor = "minecraft:sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]";
+    assert!(scene(&[(Pos::new(8, 2, 8), sensor)]).is_err());
 }

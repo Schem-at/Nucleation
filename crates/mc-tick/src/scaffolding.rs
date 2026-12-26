@@ -19,6 +19,8 @@ pub(crate) struct Scaffolding<R: ScaffoldingWorld> {
     pub waterlogged: bool,
     /// Index = distance * 2 + bottom; waterlogging is preserved.
     pub family: [Option<StateId>; 16],
+    /// The unsupported state without its water, by `bottom`: what falls.
+    pub dry: [Option<StateId>; 2],
     pub rules: R,
 }
 
@@ -73,52 +75,33 @@ impl<R: ScaffoldingWorld> BlockBehaviour for Scaffolding<R> {
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         let (distance, bottom) = self.derived(ctx, pos);
         if distance == 7 {
-            // An already-unsupported state enters vanilla's falling-block
-            // entity path. General falling blocks are not simulated yet; do
-            // not disguise that case as an immediate item drop.
-            if self.distance == 7 {
-                // Surface the unsupported runtime path in the existing report;
-                // supported distance-7 states can still recover when anchored.
-                if let Some(pump) = ctx.drain.as_mut() {
-                    pump.unknown_seen.push(ctx.world.get(pos));
-                }
-                return;
-            }
-            let (offset, velocity) = if let Some(rng) = ctx.item_entities.rng.as_mut() {
-                (
-                    [
-                        rng.next_double_between(-0.25, 0.25),
-                        rng.next_double_between(-0.25, 0.25) - 0.125,
-                        rng.next_double_between(-0.25, 0.25),
-                    ],
-                    [
-                        rng.next_double() * 0.2 - 0.1,
-                        0.2,
-                        rng.next_double() * 0.2 - 0.1,
-                    ],
-                )
-            } else {
-                ([0.0, -0.125, 0.0], [0.0, 0.2, 0.0])
-            };
-            ctx.item_entities.spawn(
-                ("minecraft:scaffolding".into(), 1),
-                [
-                    f64::from(pos.x) + 0.5 + offset[0],
-                    f64::from(pos.y) + 0.5 + offset[1],
-                    f64::from(pos.z) + 0.5 + offset[2],
-                ],
-                velocity,
-                10,
-            );
-            let replacement = if self.waterlogged {
+            let behind = if self.waterlogged {
                 self.rules.water_state(0).unwrap_or(StateId::AIR)
             } else {
                 StateId::AIR
             };
-            ctx.set(pos, replacement);
+            if self.distance != 7 {
+                ctx.pop_item(pos, "minecraft:scaffolding");
+                ctx.set(pos, behind);
+                return;
+            }
+            // Never supported in the first place: it falls instead of breaking.
+            let state = self.dry[usize::from(bottom)];
+            match state.filter(|_| crate::sim::falling::has_ground(ctx.world, ctx.states, pos)) {
+                Some(state) => crate::sim::falling::fall(ctx, pos, state, behind),
+                None => {
+                    if let Some(pump) = ctx.drain.as_mut() {
+                        pump.unknown_seen.push(ctx.world.get(pos));
+                    }
+                }
+            }
         } else if let Some(state) = self.family[usize::from(distance) * 2 + usize::from(bottom)] {
             ctx.set(pos, state);
         }
+    }
+
+    fn can_land(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
+        self.derived(ctx, pos).0 < 7
     }
 
     fn name(&self) -> &'static str {

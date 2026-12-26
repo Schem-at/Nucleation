@@ -20,8 +20,8 @@ impl Simulation {
         for cart in &self.minecarts {
             self.entity_snapshot.insert(cart.id, (cart.pos, false));
         }
-        for powder in &self.item_entities.powder {
-            self.entity_snapshot.insert(powder.id, (powder.pos, false));
+        for block in &self.item_entities.falling {
+            self.entity_snapshot.insert(block.id, (block.pos, false));
         }
         for arrow in &self.arrows {
             self.entity_snapshot.insert(arrow.id, (arrow.pos, false));
@@ -229,7 +229,7 @@ impl Simulation {
     pub(super) fn emit_entity_events(&mut self) {
         if self.item_entities.items.is_empty()
             && self.minecarts.is_empty()
-            && self.item_entities.powder.is_empty()
+            && self.item_entities.falling.is_empty()
             && self.arrows.is_empty()
             && self.wind_charges.is_empty()
             && self.entity_snapshot.is_empty()
@@ -256,7 +256,7 @@ impl Simulation {
             .map(|cart| (cart.id, cart.kind.as_str(), cart.pos, cart.vel));
         // Keep the last *emitted* position for sub-threshold movements.
         // Marking it in place avoids building a second set of live ids.
-        let powder = self.item_entities.powder.iter().map(|p| {
+        let falling = self.item_entities.falling.iter().map(|p| {
             (p.id, "minecraft:falling_block", p.pos, [0.0, p.vy, 0.0])
         });
         let arrows = self
@@ -269,7 +269,7 @@ impl Simulation {
             .map(|wc| (wc.id, wc.kind.as_str(), wc.pos, wc.vel));
         for (id, kind, pos, velocity) in items
             .chain(carts)
-            .chain(powder)
+            .chain(falling)
             .chain(arrows)
             .chain(wind_charges)
         {
@@ -433,8 +433,8 @@ impl Simulation {
         for cart in &self.minecarts {
             self.entity_snapshot.insert(cart.id, (cart.pos, false));
         }
-        for powder in &self.item_entities.powder {
-            self.entity_snapshot.insert(powder.id, (powder.pos, false));
+        for block in &self.item_entities.falling {
+            self.entity_snapshot.insert(block.id, (block.pos, false));
         }
         for arrow in &self.arrows {
             self.entity_snapshot.insert(arrow.id, (arrow.pos, false));

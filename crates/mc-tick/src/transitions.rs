@@ -439,7 +439,7 @@ impl TransitionCache {
             && s.timeline.is_none()
             && !s.record_block_events
             && !crate::diagnostics::tracing()
-            && s.random_tick_speed == 0
+            && !s.random_ticks_matter()
             && s.unknown_seen.is_empty()
             && s.updates.is_empty()
             && s.pending.is_empty()
@@ -454,12 +454,13 @@ impl TransitionCache {
             && s.pending_exited_minecarts.is_empty()
             && s.pending_exited_arrows.is_empty()
             && s.world.creaking_hearts.is_empty()
+            && s.world.working.is_empty()
             && s.world.jukebox_ticks.is_empty()
             && e.items.is_empty()
             && e.contents.is_empty()
             && e.others.is_empty()
             && e.eggs.is_empty()
-            && e.powder.is_empty()
+            && e.falling.is_empty()
             && e.pending_spawns.is_empty()
             && e.wire_orientation.is_none()
             && e.refusal.is_none()

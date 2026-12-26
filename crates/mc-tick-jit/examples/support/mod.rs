@@ -68,7 +68,7 @@ pub fn load(path: &Path, harness: &[(Pos, &str)]) -> Result<Simulation, Error> {
     sim.discard_recording();
     sim.settle();
     sim.run_until_quiescent(2000);
-    if !sim.is_quiescent() {
+    if !sim.is_settled() {
         return Err("board did not settle".into());
     }
     Ok(sim)

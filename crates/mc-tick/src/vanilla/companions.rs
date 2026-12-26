@@ -475,14 +475,48 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             }
             "minecraft:comparator"
             | "minecraft:observer"
-            | "minecraft:lever"
-            | "minecraft:tripwire" => {
+            | "minecraft:lever" => {
                 vec![
                     descriptor.with("powered", "false"),
                     descriptor.with("powered", "true"),
                 ]
             }
-            "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => {
+            // String loses and gains its sides, and shows whether hooks hold it.
+            "minecraft:tripwire" => (0..64u8)
+                .map(|bits| {
+                    let on = |bit: u8| if bits & (1 << bit) != 0 { "true" } else { "false" };
+                    descriptor.with_values([
+                        ("attached", on(0)),
+                        ("powered", on(1)),
+                        ("north", on(2)),
+                        ("south", on(3)),
+                        ("east", on(4)),
+                        ("west", on(5)),
+                    ])
+                })
+                .collect(),
+            "minecraft:tripwire_hook" => [("false", "false"), ("false", "true"), ("true", "false"), ("true", "true")]
+                .map(|(attached, powered)| {
+                    descriptor.with_values([("attached", attached), ("powered", powered)])
+                })
+                .to_vec(),
+            "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor" => {
+                let state = |phase: &str, power: &str| {
+                    descriptor.with_values([("sculk_sensor_phase", phase), ("power", power)])
+                };
+                [state("inactive", "0"), state("cooldown", "0")]
+                    .into_iter()
+                    .chain(POWER_STRS.iter().map(|power| state("active", power)))
+                    .collect()
+            }
+            "minecraft:chiseled_bookshelf" => (0..1u8 << crate::inventory::SHELF_SLOTS)
+                .map(|books| crate::components::bookshelf_with(text, books))
+                .collect(),
+            "minecraft:furnace"
+            | "minecraft:blast_furnace"
+            | "minecraft:smoker"
+            | "minecraft:redstone_torch"
+            | "minecraft:redstone_wall_torch" => {
                 vec![
                     descriptor.with("lit", "false"),
                     descriptor.with("lit", "true"),
@@ -577,6 +611,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }}
                 all
             }
+            "minecraft:rail" => [
+                "north_south", "east_west", "ascending_east", "ascending_west", "ascending_north",
+                "ascending_south", "south_east", "south_west", "north_west", "north_east",
+            ]
+            .map(|shape| descriptor.with("shape", shape))
+            .to_vec(),
             "minecraft:scaffolding" => {
                 let mut all: Vec<String> = (0..=8).map(|l| format!("minecraft:water[level={l}]")).collect();
                 for distance in 0..=7 {
@@ -589,6 +629,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }
                 all
             }
+            _ if descriptor.kind() == "minecraft:concrete_powder" => descriptor
+                .name
+                .strip_suffix("_powder")
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
             _ if descriptor.leaves() => (1u8..=7)
                 .map(|d| descriptor.with("distance", &d.to_string()))
                 .collect(),

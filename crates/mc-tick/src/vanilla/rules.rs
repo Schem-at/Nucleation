@@ -210,12 +210,16 @@ impl VanillaRules {
             }
             analog_kind[raw] = if let Some(&lvl) = self.state_analog.get(&id) {
                 lvl.min(15) + 1
+            } else if self.kept_signals.contains(&id) {
+                22
             } else if self.jukeboxes.contains(&id) {
                 20
             } else if self.crafters.contains(&id) {
                 19
             } else if self.detector_rails.contains(&id) {
                 21
+            } else if self.sensors.contains(&id) {
+                23
             } else if self.lidded_chests.contains(&id) || self.chest_halves.contains_key(&id) {
                 18
             } else if container_slots_table[raw] > 0 {
@@ -250,8 +254,8 @@ impl VanillaRules {
                 b |= crate::fluid::FLUID_WATERLOGGABLE;
                 wet_table[raw] = wet;
             }
-            if id == StateId::AIR {
-                b |= crate::fluid::FLUID_AIR;
+            if id == StateId::AIR || self.washable.contains(&id) {
+                b |= crate::fluid::FLUID_OPEN;
             }
             *slot = b;
         }
@@ -1331,6 +1335,17 @@ impl crate::wire::WireWorld for VanillaRules {
         }
     }
 
+    fn wire_floor(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
+        let state = ctx.world.get(pos);
+        self.wire_floors.contains(&state)
+            || (self.moving_pistons.contains(&state) && self.carried_floor(ctx, pos))
+            || ctx
+                .world
+                .floating_dust
+                .as_ref()
+                .is_some_and(|floating| floating.contains(&pos.offset(Dir::Up)))
+    }
+
     fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
         self.sturdy_face(world.get(pos), face)
     }
@@ -1501,6 +1516,10 @@ impl crate::wire::WireWorld for Arc<VanillaRules> {
         <VanillaRules as crate::wire::WireWorld>::should_connect_to(self.as_ref(), world, pos, from)
     }
 
+    fn wire_floor(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
+        self.as_ref().wire_floor(ctx, pos)
+    }
+
     fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
         self.sturdy_face(world.get(pos), face)
     }
@@ -1524,9 +1543,7 @@ impl crate::fluid::FluidWorld for VanillaRules {
     }
 
     fn can_flow_into(&self, world: &World, pos: Pos) -> bool {
-        // Air only; vanilla also floods replaceable plants, which this engine
-        // does not model yet.
-        world.get(pos) == StateId::AIR
+        self.can_flow_into_state(world, pos, world.get(pos))
     }
 
     fn is_solid(&self, world: &World, pos: Pos) -> bool {
@@ -1571,7 +1588,7 @@ impl crate::fluid::FluidWorld for VanillaRules {
 
     #[inline]
     fn can_flow_into_state(&self, _world: &World, _pos: Pos, state: StateId) -> bool {
-        state == StateId::AIR
+        state == StateId::AIR || self.washable.contains(&state)
     }
 
     #[inline]
@@ -1693,6 +1710,43 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
         if !self.moving_pistons.contains(&state) {
             return self.scaffold_supports.contains(&state);
         }
+        self.carried_floor(ctx, pos)
+    }
+}
+
+impl VanillaRules {
+    /// Whether vibrations stop at `state` (`occludes_vibration_signals`).
+    pub(crate) fn muffles(&self, state: StateId) -> bool {
+        self.muffling.contains(&state)
+    }
+
+    /// Whether `state` is in the `vibration_resonators` tag.
+    pub(crate) fn resonates(&self, state: StateId) -> bool {
+        self.resonators.contains(&state)
+    }
+
+    /// Every dust in `world` that has no floor.
+    pub(crate) fn floating_dust(
+        &self,
+        world: &World,
+    ) -> std::collections::HashSet<Pos, crate::pos::PosBuildHasher> {
+        if self.wire_shapes.is_empty() {
+            return Default::default();
+        }
+        world
+            .iter_non_air()
+            .filter(|(pos, state)| {
+                let floor = world.get(pos.offset(Dir::Down));
+                self.wires.contains_key(state)
+                    && !self.wire_floors.contains(&floor)
+                    && !self.moving_pistons.contains(&floor)
+            })
+            .map(|(pos, _)| pos)
+            .collect()
+    }
+
+    /// Whether a block in flight through `pos` has a whole top face there now.
+    fn carried_floor(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
         let Some(movement) = ctx.moves.iter().find(|m| m.resolve_on != u64::MAX && m.pos == pos) else { return false; };
         let Some(sweep) = movement.sweep else { return false; };
         let progress = (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
@@ -1988,6 +2042,16 @@ impl VanillaRules {
     }
 }
 
+/// `SculkSensorBlock.getAnalogOutputSignal`: the frequency of the vibration
+/// that set it off.
+fn sensor_signal(world: &World, pos: Pos) -> u8 {
+    use crate::{sculk::Listening, world::Working};
+    match world.working.get(&pos) {
+        Some(Working::Sculk(Listening::Active { frequency })) => *frequency,
+        _ => 0,
+    }
+}
+
 impl PowerSource for VanillaRules {
     fn analog_signal(
         &self,
@@ -2048,12 +2112,30 @@ impl PowerSource for VanillaRules {
                             .map_or(0, |(strength, _)| strength),
                     );
                 }
+                22 => {
+                    return Some(
+                        inventories
+                            .get(&pos)
+                            .map_or(0, crate::inventory::Inventory::kept_signal),
+                    );
+                }
+                23 => return Some(sensor_signal(world, pos)),
                 _ => {} // 18 (chest) and 21 (detector rail) fall through below.
             }
         }
         // State-derived reads first: a composter's level is its signal.
         if let Some(level) = self.state_analog.get(&state) {
             return Some(*level);
+        }
+        if self.kept_signals.contains(&state) {
+            return Some(
+                inventories
+                    .get(&pos)
+                    .map_or(0, crate::inventory::Inventory::kept_signal),
+            );
+        }
+        if self.sensors.contains(&state) {
+            return Some(sensor_signal(world, pos));
         }
         // JukeboxBlock.getAnalogOutputSignal depends on the disc, even
         // after playback ends. Ordinary container fullness does not apply.
@@ -2199,6 +2281,14 @@ impl PowerSource for VanillaRules {
     }
 
     #[inline]
+    fn rail_shape(&self, world: &World, pos: Pos) -> Option<(crate::minecart::RailShape, bool)> {
+        self.rail_shapes.get(&world.get(pos)).copied()
+    }
+
+    fn is_detector_rail(&self, world: &World, pos: Pos) -> bool {
+        self.detector_rails.contains(&world.get(pos))
+    }
+
     fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
         // The activator rail in the 6x6 door remains supported while its
         // lower neighbour is itself in motion (tick 12).
@@ -2917,6 +3007,14 @@ impl PowerSource for Arc<VanillaRules> {
     }
 
     #[inline]
+    fn rail_shape(&self, world: &World, pos: Pos) -> Option<(crate::minecart::RailShape, bool)> {
+        self.as_ref().rail_shape(world, pos)
+    }
+
+    fn is_detector_rail(&self, world: &World, pos: Pos) -> bool {
+        self.as_ref().is_detector_rail(world, pos)
+    }
+
     fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::rail_support_at(self.as_ref(), world, pos)
     }

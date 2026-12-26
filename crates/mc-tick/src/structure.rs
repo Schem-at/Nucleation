@@ -69,7 +69,8 @@ pub struct Structure {
     /// as a bit mask so an empty disabled slot survives parsing without being
     /// forged into an item stack.
     pub inventory_blocked_slots: Vec<(Pos, u16)>,
-    /// Comparator block-entity output strengths, from `nbt` `OutputSignal`.
+    /// Comparator block-entity output strengths, from `nbt` `OutputSignal`,
+    /// and what each lectern holding a book gives a comparator.
     ///
     /// What a comparator *emits* until it next re-evaluates. A door saved with
     /// its comparators mid-cycle starts from these, not from zero.
@@ -398,6 +399,16 @@ pub enum StructureError {
         /// Where in the text it appeared.
         offset: usize,
     },
+}
+
+/// `LecternBlockEntity.getRedstoneSignal`, with a book on it.
+fn lectern_signal(page: i32, pages: i32) -> u8 {
+    let progress = if pages > 1 {
+        page.clamp(0, pages - 1) as f32 / (pages as f32 - 1.0)
+    } else {
+        1.0
+    };
+    (progress * 14.0).floor() as u8 + 1
 }
 
 impl Structure {
@@ -1572,7 +1583,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Read `Items`, jukebox `RecordItem`, crafter `disabled_slots`, comparator
+    /// Read `Items`, jukebox `RecordItem`, crafter `disabled_slots`, lectern
+    /// `Book` and `Page`, bookshelf `last_interacted_slot`, comparator
     /// `OutputSignal` and command block `Command` from a block entity.
     ///
     /// `OutputSignal` is not decoration. A comparator emits its *stored*
@@ -1598,9 +1610,13 @@ impl<'a> Parser<'a> {
         let mut command = None;
         let mut blocked_slots = None;
         let mut creaking = None;
+        let (mut pages, mut page) = (None, 0);
         loop {
             if self.peek() == Some(b'}') {
                 self.at += 1;
+                if let Some(pages) = pages {
+                    output_signal = Some(lectern_signal(page, pages));
+                }
                 return Ok((items, output_signal, command, blocked_slots, creaking));
             }
             let key = self.key()?;
@@ -1645,6 +1661,12 @@ impl<'a> Parser<'a> {
                         offset: self.at,
                     });
                 }
+            } else if key == "Book" {
+                pages = Some(self.book_pages()?);
+            } else if key == "Page" {
+                page = self.int()? as i32;
+            } else if key == "last_interacted_slot" {
+                blocked_slots = Some((self.int()? + 1).clamp(0, 6) as u16);
             } else if key == "disabled_slots" {
                 let mut mask = 0u16;
                 for slot in self.int_array()? {
@@ -1661,6 +1683,37 @@ impl<'a> Parser<'a> {
                 self.at += 1;
             }
         }
+    }
+
+    /// How many `pages` a book has, wherever its compound keeps them:
+    /// components since 1.20.5, `tag` before.
+    fn book_pages(&mut self) -> Result<i32, StructureError> {
+        let mut pages = 0;
+        self.eat(b'{')?;
+        while self.peek() != Some(b'}') {
+            let key = self.key()?;
+            self.eat(b':')?;
+            if key == "pages" {
+                self.eat(b'[')?;
+                while self.peek() != Some(b']') {
+                    self.skip_value()?;
+                    pages += 1;
+                    if self.peek() == Some(b',') {
+                        self.at += 1;
+                    }
+                }
+                self.at += 1;
+            } else if self.peek() == Some(b'{') {
+                pages += self.book_pages()?;
+            } else {
+                self.skip_value()?;
+            }
+            if self.peek() == Some(b',') {
+                self.at += 1;
+            }
+        }
+        self.at += 1;
+        Ok(pages)
     }
 
     /// One `Items` entry: `{Slot: 0b, id: "minecraft:redstone", count: 3}`.

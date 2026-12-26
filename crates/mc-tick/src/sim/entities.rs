@@ -728,6 +728,21 @@ impl Simulation {
         Ok(id)
     }
 
+    /// Set down the carts dispensed this tick, ahead of the entity pass.
+    pub(super) fn drain_dispensed_carts(&mut self) {
+        let mut carts = Vec::new();
+        self.item_entities.pending_spawns.retain(|spawn| match spawn {
+            crate::entity::PendingSpawn::DispensedMinecart { kind, pos } => {
+                carts.push((*kind, *pos));
+                false
+            }
+            _ => true,
+        });
+        for (kind, pos) in carts {
+            self.spawn_minecart(kind.to_string(), pos, [0.0; 3]);
+        }
+    }
+
     /// Materialise everything `summon` queued this tick.
     pub(super) fn drain_pending_spawns(&mut self) {
         let pending: Vec<crate::entity::PendingSpawn> =
@@ -745,7 +760,8 @@ impl Simulation {
                         removed: false,
                     });
                 }
-                crate::entity::PendingSpawn::Minecart { kind, pos } => {
+                crate::entity::PendingSpawn::Minecart { kind, pos }
+                | crate::entity::PendingSpawn::DispensedMinecart { kind, pos } => {
                     self.spawn_minecart(kind.to_string(), pos, [0.0; 3]);
                 }
                 crate::entity::PendingSpawn::Body { kind, pos } => {
@@ -1071,6 +1087,7 @@ impl Simulation {
     /// (`BlockTags.RAILS` in both overrides). A block-drop TNT passes
     /// `false`.
     pub fn explode(&mut self, center: [f64; 3], power: f32, rail_shielded: bool) {
+        self.ctx().vibrate_from(center, crate::sculk::EXPLODES);
         // Phase A: read-only sweeps.
         let collision = SimCollision {
             world: &self.world,
@@ -1298,14 +1315,14 @@ impl Simulation {
     /// at `y + 1`).
     ///
     /// Loose eggs can be collected when there is no container above.
-    /// Other loose items and activator-rail disabling are unmeasured.
+    /// Other loose items are unmeasured.
     /// A double chest above reads as its own half only:
     /// the cart path does not walk segments.
     pub(super) fn tick_hopper_carts(&mut self) {
         for index in 0..self.minecarts.len() {
             let above = {
                 let cart = &self.minecarts[index];
-                if cart.removed || cart.kind != "minecraft:hopper_minecart" {
+                if cart.removed || cart.locked || cart.kind != "minecraft:hopper_minecart" {
                     continue;
                 }
                 // `Hopper.getLevelY` for a cart is `getY() + 0.5`, and
@@ -1357,6 +1374,10 @@ impl Simulation {
                 }
                 found
             };
+            let furnace = matches!(
+                source,
+                Some("minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker")
+            );
             // First occupied source slot, in slot order.
             let source_stacks = match source_cart {
                 Some(other) => self.minecarts[other]
@@ -1369,7 +1390,13 @@ impl Simulation {
                 stacks
                     .iter()
                     .filter(|stack| stack.count > 0)
-                    .min_by_key(|stack| stack.slot)
+                    // A furnace gives its output, then empty buckets.
+                    .filter(|stack| match (furnace, stack.slot) {
+                        (true, 0) => false,
+                        (true, 1) => stack.id.ends_with("bucket"),
+                        _ => true,
+                    })
+                    .min_by_key(|stack| if furnace { 2 - stack.slot } else { stack.slot })
                     .map(|stack| (stack.slot, stack.id.clone(), stack.count))
             }) else {
                 continue;
@@ -1445,6 +1472,9 @@ impl Simulation {
                     (remaining > 0).then(|| (id.clone(), remaining)),
                 ),
             }
+            if furnace {
+                crate::components::Furnace::wake(&mut ctx, above);
+            }
             if source == Some("minecraft:jukebox") {
                 crate::components::Jukebox::take_record(&mut ctx, above);
             }
@@ -1474,6 +1504,7 @@ impl Simulation {
             // that means to park a cart on a stale heading cannot say so yet —
             // see `push_neighbours`, which gates on this.
             inventory,
+            locked: false,
             fuse: None,
             yaw: 0.0,
         });
@@ -1880,8 +1911,8 @@ impl Simulation {
         } else {
             3.0
         };
-        let has_powder = !self.item_entities.powder.is_empty();
-        if !has_powder && !has_carts && !has_tnts && !has_bodies_in_env {
+        let has_falling = !self.item_entities.falling.is_empty();
+        if !has_falling && !has_carts && !has_tnts && !has_bodies_in_env {
             self.piston_displace_scratch = scratch;
             self.notify_piston_probes();
             return;
@@ -1909,7 +1940,7 @@ impl Simulation {
             let fx = f64::from(destination.x);
             let fy = f64::from(destination.y);
             let fz = f64::from(destination.z);
-            if !has_powder
+            if !has_falling
                 && (fx + all_xz_hi < all_min[0]
                     || fx - all_xz_lo > all_max[0]
                     || fy + all_y_hi < all_min[1]
@@ -1920,7 +1951,7 @@ impl Simulation {
                 continue;
             }
             let mut shape_built = false;
-            if !self.item_entities.powder.is_empty() {
+            if !self.item_entities.falling.is_empty() {
                 let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
                 crate::piston::shove_shape_with_parts_into(
                     destination,
@@ -1931,13 +1962,13 @@ impl Simulation {
                     &mut boxes,
                 );
                 shape_built = true;
-                for powder in &self.item_entities.powder {
-                    let (min, max) = powder.bounds();
+                for block in &self.item_entities.falling {
+                    let (min, max) = block.bounds();
                     if crate::piston::moved_shape_displacement(&boxes, sweep.travel, min, max)
                         .is_some()
                     {
                         self.item_entities.refusal.get_or_insert_with(|| {
-                            format!("piston contacts falling concrete powder at {:?}", powder.pos)
+                            format!("a piston pushes a falling block at {:?}", block.pos)
                         });
                         self.piston_displace_scratch = scratch;
                         return;
@@ -2724,7 +2755,7 @@ impl Simulation {
             && self.item_entities.items.is_empty()
             && self.item_entities.others.is_empty()
             && self.tnts.is_empty()
-            && self.item_entities.powder.is_empty()
+            && self.item_entities.falling.is_empty()
             && self.piston_probes.is_empty()
     }
 
@@ -3571,8 +3602,8 @@ impl Simulation {
             }
         }
         self.piston_displace_scratch.body_meta = body_meta;
-        for powder in &self.item_entities.powder {
-            write(powder.id, "minecraft:falling_block", powder.bounds(), false, false);
+        for block in &self.item_entities.falling {
+            write(block.id, "minecraft:falling_block", block.bounds(), false, false);
         }
         bodies.truncate(count);
         self.item_entities.others = bodies;
@@ -3991,6 +4022,10 @@ impl Simulation {
             let start = self.arrows[ai].pos;
             let vel = self.arrows[ai].vel;
             let mut end = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
+            if !end.iter().all(|v| v.is_finite()) {
+                self.arrows[ai].removed = true;
+                continue;
+            }
             let block_hit = crate::projectiles::clip_blocks_fast(&self.world, colliders, start, end);
             if let Some(bh) = block_hit {
                 end = bh.hit_loc;
@@ -4138,6 +4173,13 @@ impl Simulation {
             let start = self.wind_charges[wi].pos;
             let vel = self.wind_charges[wi].vel;
             let end = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
+            // Vanilla never holds a velocity that is not a number of blocks
+            // (`Entity.setDeltaMovement` drops it), so there is nowhere for
+            // this one to go.
+            if !end.iter().all(|v| v.is_finite()) {
+                self.wind_charges[wi].removed = true;
+                continue;
+            }
             let block_hit = crate::projectiles::clip_blocks_fast(&self.world, colliders, start, end);
             if let Some(bh) = block_hit {
                 self.wind_charges[wi].pos = bh.hit_loc;

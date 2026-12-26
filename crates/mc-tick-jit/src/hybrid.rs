@@ -16,10 +16,10 @@
 //!    around other dynamic seeds), and flood-fills any wire network touching
 //!    dynamic seeds/gates so mechanical/observer pockets stay 100% inside
 //!    vanilla `mc-tick`.
-//! 2. **Static Logic Domain (`NativeTickGraph` / Cranelift JIT):** compiles all
+//! 2. **Static Logic Domain ([`TickGraph`], or Cranelift on request):** compiles all
 //!    remaining repeaters, comparators, static ROM containers, torches, lamps,
-//!    levers, buttons, and static wire networks straight to native x86_64/ARM64
-//!    machine code, preserving full solid-block conductivity across the seam
+//!    levers, buttons, and static wire networks into an event-driven gate graph,
+//!    preserving full solid-block conductivity across the seam
 //!    and coupling to the dynamic domain across exact directional/analog seam
 //!    ports:
 //!    - `DynInPort` (Dynamic → Static): flat-indexed O(1) LUT / `VanillaRules`
@@ -38,7 +38,7 @@
 
 use std::collections::VecDeque;
 
-use mc_tick::{Descriptor, Dir, Pos, Simulation, StateId, ALL_DIRS};
+use mc_tick::{Descriptor, Dir, Pos, Simulation, StateId, TickPriority, ALL_DIRS};
 
 use crate::native_tick_graph::NativeTickGraph;
 use crate::tick_graph::{
@@ -46,13 +46,12 @@ use crate::tick_graph::{
 };
 use crate::{CompileError, FxBuildHasher, FxHashMap, FxHashSet};
 
-/// Upper static-node threshold for choosing Cranelift per-gate native JIT over the
-/// L1-I-cache-resident compact [`TickGraph`] engine. Compact circuits (`<= 2048` static
-/// nodes) fit completely inside L1 instruction cache (~100-400 KB) under Cranelift JIT,
-/// while larger circuits (e.g. 74K-83K gate CPUs/computers) run 3-4× faster with zero
-/// compile/lazy-promotion stalls on the compact L1-resident engine.
+/// Largest static circuit that [`NativeTickGraph::compile`] is recommended for: its machine code
+/// still fits the L1 instruction cache. The compact [`TickGraph`] is worth measuring below it
+/// too; it is what [`HybridTickGraph::compile`] uses at every size.
 pub const NATIVE_JIT_NODE_THRESHOLD: usize = 2_048;
 
+#[allow(clippy::large_enum_variant)] // One per engine, never moved around.
 enum StaticEngine {
     Native(NativeTickGraph),
     Compact {
@@ -169,6 +168,20 @@ impl StaticEngine {
     fn update_outport_last(&mut self, idx: usize, state: u8) {
         if let Self::Native(j) = self {
             j.update_outport_last(idx, state);
+        }
+    }
+
+    fn pending_ticks(&self) -> Vec<(u64, Pos, TickPriority)> {
+        match self {
+            Self::Native(j) => j.pending_ticks(),
+            Self::Compact { graph, .. } => graph.pending_ticks(),
+        }
+    }
+
+    fn torch_history(&self) -> Vec<(u64, Pos)> {
+        match self {
+            Self::Native(j) => j.torch_history(),
+            Self::Compact { graph, .. } => graph.torch_history(graph.tick_count()),
         }
     }
 
@@ -331,6 +344,8 @@ pub struct HybridTickGraph {
     wire_power_scratch: Vec<u8>,
     /// Last observed `sim.world().state_gen()` for O(1) idle skip.
     last_state_gen: u64,
+    /// How far `sim`'s block-tick queue has been cleared of static gates.
+    swept_ticks: u64,
     last_bounds_min: Pos,
     last_bounds_len: usize,
     tick: u64,
@@ -339,8 +354,22 @@ pub struct HybridTickGraph {
 
 impl HybridTickGraph {
     /// Analyze `sim`, partition it automatically into Dynamic Pockets + Static
-    /// Logic Islands, and compile the static islands to Cranelift native code.
-    pub fn compile(sim: &Simulation, max_jit_nodes: usize) -> Result<Self, CompileError> {
+    /// Logic Islands, and compile the static islands to a compact [`TickGraph`].
+    ///
+    /// `_max_jit_nodes` only matters to [`compile_native`](Self::compile_native).
+    pub fn compile(sim: &Simulation, _max_jit_nodes: usize) -> Result<Self, CompileError> {
+        Self::partition(sim, None)
+    }
+
+    /// [`compile`](Self::compile) with the static islands in Cranelift native code.
+    ///
+    /// This takes 12-16x longer to compile and usually runs slower: the compact engine updates
+    /// whole banks of gates with SIMD. Comparator feedback clocks are the measured exception.
+    pub fn compile_native(sim: &Simulation, max_jit_nodes: usize) -> Result<Self, CompileError> {
+        Self::partition(sim, Some(max_jit_nodes))
+    }
+
+    fn partition(sim: &Simulation, native: Option<usize>) -> Result<Self, CompileError> {
         if !sim.is_quiescent() {
             return Err(CompileError::Other(
                 "hybrid JIT requires quiescent snapshot".into(),
@@ -521,6 +550,10 @@ impl HybridTickGraph {
             )));
         }
 
+        // A sensor hears levers and buttons, which a graph would work in silence.
+        if sim.has_sculk_sensor() {
+            return Err(CompileError::Other("a sculk sensor may hear any gate".into()));
+        }
         let mut dyn_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
         let mut wide_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
         let mut mover_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
@@ -582,6 +615,10 @@ impl HybridTickGraph {
             }
         }
 
+        // Water may yet run here, and wash away what is in its path.
+        dyn_seeds.extend(sim.water_reach());
+        dyn_seeds.extend(sim.rail_switches());
+
         // Mark cells occupied by live entities as wide dynamic seeds.
         let mut mark_entity_pos = |x: f64, y: f64, z: f64| {
             let p = Pos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
@@ -628,6 +665,7 @@ impl HybridTickGraph {
         }
         for &cpos in &container_positions {
             if wide_halo.contains(&cpos)
+                || sim.container_is_working(cpos)
                 || ALL_DIRS
                     .iter()
                     .any(|&d| mover_positions.contains(&cpos.offset(d)))
@@ -721,20 +759,45 @@ impl HybridTickGraph {
             }
         }
 
+        // The seam carries power, not the 0/15 a comparator reads off a bulb behind it.
+        let pull_bulb_readers = |dyn_cells: &mut FxHashSet<Pos>| {
+            let mut changed = false;
+            for &(cpos, facing) in &comparator_candidates {
+                let rear = cpos.offset(facing);
+                let is_bulb = |d: &str| d.split('[').next().unwrap_or(d).ends_with("copper_bulb");
+                if dyn_cells.contains(&rear)
+                    && !dyn_cells.contains(&cpos)
+                    && sim.registry().descriptor(sim.world().get(rear)).is_some_and(is_bulb)
+                {
+                    dyn_cells.insert(cpos);
+                    changed = true;
+                }
+            }
+            changed
+        };
+
         // 3a. Pull any static `Observer` watching a dynamic cell/container/wire, or any
         //     0-tick immediate static block (`CopperBulb`, `NoteBlock`, `Trapdoor`,
         //     `FenceGate`) bordering `dyn_cells`, into `dyn_cells` (iterating to fixed
         //     point and re-closing touched wire networks).
         loop {
             let mut changed = false;
+            let mut watched_wires: VecDeque<Pos> = VecDeque::new();
             for &(opos, facing) in &observer_candidates {
+                let watched = opos.offset(facing);
                 if dyn_cells.contains(&opos) {
                     if dyn_seeds.insert(opos) {
                         dyn_active_set.insert(opos);
                     }
+                    // A dynamic observer only hears about changes made in `sim`.
+                    if sim.world().get(watched) != StateId::AIR && dyn_cells.insert(watched) {
+                        if wire_positions.contains(&watched) {
+                            watched_wires.push_back(watched);
+                        }
+                        changed = true;
+                    }
                     continue;
                 }
-                let watched = opos.offset(facing);
                 if dyn_cells.contains(&watched) || dyn_containers.contains(&watched) {
                     dyn_seeds.insert(opos);
                     dyn_active_set.insert(opos);
@@ -762,6 +825,7 @@ impl HybridTickGraph {
                     changed = true;
                 }
             }
+            changed |= pull_bulb_readers(&mut dyn_cells);
             // Pull any `*_wall` bordering a dynamic cell on N/E/S/W/Up — plus every
             // wall directly below it in the vertical column (`Dir::Down` flood-fill!) —
             // into `dyn_cells` so piston-driven wallstone runs 100% vanilla-exact!
@@ -794,7 +858,7 @@ impl HybridTickGraph {
                     dyn_active_set.insert(p);
                 }
             }
-            let mut wq: VecDeque<Pos> = VecDeque::new();
+            let mut wq = watched_wires;
             for &wpos in &wire_positions {
                 if dyn_cells.contains(&wpos) {
                     continue;
@@ -962,11 +1026,18 @@ impl HybridTickGraph {
             // Re-close observers & 0-tick immediate blocks against newly pulled dynamic cells.
             loop {
                 let mut changed = false;
+                let mut watched_wires: VecDeque<Pos> = VecDeque::new();
                 for &(opos, facing) in &observer_candidates {
+                    let watched = opos.offset(facing);
                     if dyn_cells.contains(&opos) {
+                        if sim.world().get(watched) != StateId::AIR && dyn_cells.insert(watched) {
+                            if wire_positions.contains(&watched) {
+                                watched_wires.push_back(watched);
+                            }
+                            changed = true;
+                        }
                         continue;
                     }
-                    let watched = opos.offset(facing);
                     if dyn_cells.contains(&watched) || dyn_containers.contains(&watched) {
                         dyn_seeds.insert(opos);
                         dyn_active_set.insert(opos);
@@ -994,6 +1065,7 @@ impl HybridTickGraph {
                         changed = true;
                     }
                 }
+                changed |= pull_bulb_readers(&mut dyn_cells);
                 if !changed {
                     break;
                 }
@@ -1002,7 +1074,7 @@ impl HybridTickGraph {
                         dyn_active_set.insert(p);
                     }
                 }
-                let mut wq3: VecDeque<Pos> = VecDeque::new();
+                let mut wq3 = watched_wires;
                 for &wpos in &wire_positions {
                     if dyn_cells.contains(&wpos) {
                         continue;
@@ -1287,18 +1359,14 @@ impl HybridTickGraph {
         let num_wire_nets = wire_sync.net_offsets.len().saturating_sub(1);
         let wire_power_scratch = vec![0u8; wire_sync.cells.len()];
 
-        // 10. Select optimal static execution backend:
-        //     - Compact circuits (`<= NATIVE_JIT_NODE_THRESHOLD` static nodes) compile to
-        //       L1-I-cache-resident Cranelift native machine code.
-        //     - Large circuits (`> NATIVE_JIT_NODE_THRESHOLD`, e.g. 74K-83K gate CPUs/computers)
-        //       run on the L1-I-cache-resident compact `TickGraph` engine with zero compile stalls.
+        // 10. Build the static execution backend.
         let mut watched_outport_nodes = Vec::new();
         for nid in 0..n_nodes {
             if node_out_offsets[nid] != node_out_offsets[nid + 1] {
                 watched_outport_nodes.push(nid as u32);
             }
         }
-        let mut jit = if n_nodes <= NATIVE_JIT_NODE_THRESHOLD && max_jit_nodes > 0 {
+        let mut jit = if let Some(max_jit_nodes) = native {
             let mut native = NativeTickGraph::compile(graph, max_jit_nodes)?;
             native.set_hybrid_outport_watch(&watched_outport_nodes);
             StaticEngine::Native(native)
@@ -1377,6 +1445,7 @@ impl HybridTickGraph {
             tap_chain_wire_nets: wire_sync.tap_chain_wire_nets,
             wire_power_scratch,
             last_state_gen: sim.world().state_gen(),
+            swept_ticks: 0,
             last_bounds_min: bounds.min,
             last_bounds_len: sim.world().states_slice().len(),
             tick: sim.tick_count(),
@@ -1427,8 +1496,7 @@ impl HybridTickGraph {
             }
         }
         sim.use_block(pos);
-        let static_owned = &self.static_owned;
-        sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
+        self.drop_static_ticks(sim);
         self.pull_dyn_in_ports(sim);
         true
     }
@@ -1452,6 +1520,7 @@ impl HybridTickGraph {
                 }
                 let rem = ticks - ran;
                 self.jit.run(rem);
+                sim.run(rem);
                 self.tick += rem;
                 ran += rem;
                 break;
@@ -1469,6 +1538,8 @@ impl HybridTickGraph {
                 );
                 self.tick += stepped;
                 ran += stepped;
+                // Keep the idle side's clock: torch burnout and random ticks count on it.
+                sim.run(stepped);
                 if stepped > 0 {
                     self.dirty_static = true;
                 }
@@ -1482,47 +1553,81 @@ impl HybridTickGraph {
             // Both domains advance to tick `T` BEFORE exchanging seam transitions so
             // newly scheduled downstream gates fire at exact tick `T + delay`.
             sim.step();
-            let static_owned = &self.static_owned;
-            sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
+            self.drop_static_ticks(sim);
 
             // Guardrail: verify no moving piston intruded into a static-owned border cell.
             let gen_now = sim.world().state_gen();
             if gen_now != self.last_state_gen {
                 self.refresh_flat_indices_if_grown(sim);
                 if self.check_static_intrusion(sim) {
-                    self.sync_to_sim(sim);
+                    self.finish_static_tick(sim);
+                    self.hand_over(sim);
                     sim.set_compiled_tick_suppressed(false);
                     return HybridStepOutcome::Bailed(ran + 1);
                 }
             }
 
-            // Split static tick `T` at vanilla's diode-vs-normal priority boundary:
-            //   1. Fire high-priority static diodes (prios 0..=2: repeaters, prioritized comparators)
-            //      against pre-tick-`T` dynamic inputs (prevents lower-prio dynamic gates from
-            //      preempting higher-prio static repeaters turning off on tick `T`).
-            //   2. Pull tick-`T` dynamic seam transitions while `jit.tick == T` (so newly scheduled
-            //      static fanout targets exact tick `T + delay`).
-            //   3. Fire normal-priority static gates (prio 3: comparators, torches, lamps, buttons)
-            //      so static comparators observe tick-`T` dynamic repeater outputs identically to vanilla.
-            self.jit.advance_tick();
-            self.tick += 1;
-            self.dirty_static = true;
+            self.finish_static_tick(sim);
             ran += 1;
-
-            self.jit.fire_current_tick_prios(0b0111);
-            if gen_now != self.last_state_gen {
-                self.pull_dyn_in_ports(sim);
-            }
-            self.jit.fire_current_tick_prios(0b1000);
-            if self.push_static_out_ports(sim) > 0 {
-                self.pull_dyn_in_ports(sim);
-            }
         }
 
         if stop_on_quiescent && self.is_dynamic_idle(sim) && self.jit.is_quiescent() {
             HybridStepOutcome::Quiescent(ran)
         } else {
             HybridStepOutcome::Completed(ran)
+        }
+    }
+
+    /// Run the static side of tick `T`, whose dynamic side `sim` has just finished.
+    ///
+    /// The tick is split at vanilla's diode-vs-normal priority boundary:
+    ///   1. High-priority static diodes (prios 0..=2: repeaters, prioritized comparators) fire
+    ///      against pre-tick-`T` dynamic inputs, so lower-priority dynamic gates never preempt a
+    ///      static repeater turning off on tick `T`.
+    ///   2. Dynamic seam transitions are pulled while `jit.tick == T`, so newly scheduled static
+    ///      fanout targets exact tick `T + delay`.
+    ///   3. Normal-priority static gates (prio 3: comparators, torches, lamps, buttons) fire, so
+    ///      static comparators observe tick-`T` dynamic repeater outputs identically to vanilla.
+    fn finish_static_tick(&mut self, sim: &mut Simulation) {
+        self.jit.advance_tick();
+        self.tick += 1;
+        self.dirty_static = true;
+        self.jit.fire_current_tick_prios(0b0111);
+        if sim.world().state_gen() != self.last_state_gen {
+            self.pull_dyn_in_ports(sim);
+        }
+        self.jit.fire_current_tick_prios(0b1000);
+        if self.push_static_out_ports(sim) > 0 {
+            self.pull_dyn_in_ports(sim);
+        }
+    }
+
+    /// Give everything the static side owns back to `sim`: block states, the block ticks still in
+    /// flight and the torches' burnout history. Drop the engine afterwards and keep stepping `sim`;
+    /// [`HybridStepOutcome::Bailed`] has already done this.
+    pub fn hand_over(&mut self, sim: &mut Simulation) {
+        // Whatever moved into a static cell stays there.
+        let mut intruders = Vec::new();
+        for guard in &self.seam_guards {
+            let now = sim.world().get(guard.pos);
+            if !sim.registry().same_block(now, guard.expected) {
+                intruders.push((guard.pos, now));
+            }
+        }
+        self.sync_to_sim(sim);
+        for &(pos, state) in &intruders {
+            if sim.world().get(pos) != state {
+                sim.world_mut().set(pos, state);
+            }
+        }
+        let gone = |pos: Pos| intruders.iter().any(|i| i.0 == pos);
+        for (ahead, pos, priority) in self.jit.pending_ticks() {
+            if !gone(pos) {
+                sim.schedule_tick(pos, ahead - 1, priority);
+            }
+        }
+        for (age, pos) in self.jit.torch_history() {
+            sim.record_torch_toggle(pos, age);
         }
     }
 
@@ -1580,6 +1685,13 @@ impl HybridTickGraph {
     }
 
     #[inline]
+    /// Forget the block ticks `sim` queued for gates the static side runs.
+    fn drop_static_ticks(&mut self, sim: &mut Simulation) {
+        let static_owned = &self.static_owned;
+        self.swept_ticks =
+            sim.cancel_pending_ticks_matching(self.swept_ticks, |p| static_owned.contains(&p));
+    }
+
     fn is_dynamic_idle(&self, sim: &Simulation) -> bool {
         sim.is_quiescent()
     }
@@ -1712,12 +1824,11 @@ impl HybridTickGraph {
                     self.seam_guards[port.guard_idx as usize].expected = sid;
                 }
                 sim.set_block_and_notify_targets(port.pos, sid, &port.dyn_targets);
-                let static_owned = &self.static_owned;
-                sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
                 pushed += 1;
             }
         }
         if pushed > 0 {
+            self.drop_static_ticks(sim);
             self.last_state_gen = sim.world().state_gen();
         }
         pushed
@@ -2362,7 +2473,7 @@ mod tests {
         let mut hybrid_sim = make_logic_chain_driving_piston();
 
         let mut hybrid =
-            HybridTickGraph::compile(&hybrid_sim, 4096).expect("compile hybrid partition");
+            HybridTickGraph::compile_native(&hybrid_sim, 4096).expect("compile hybrid partition");
         assert!(
             hybrid.stats().static_nodes >= 1 && hybrid.stats().code_bytes > 0,
             "expected compiled static JIT nodes, got {:?}",

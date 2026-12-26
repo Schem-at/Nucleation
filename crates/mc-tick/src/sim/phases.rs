@@ -8,8 +8,14 @@ use crate::schedule::BlockEvent;
 use crate::state::StateId;
 
 impl Simulation {
-    /// One random-tick pass — `randomTickSpeed` attempts per 4096 blocks.
-    fn run_random_ticks(&mut self) {
+    /// Whether the random-tick pass can change anything.
+    pub(crate) fn random_ticks_matter(&self) -> bool {
+        self.random_tick_speed != 0 && self.behaviours.has_random_tickers()
+    }
+
+    /// Draw this tick's cells — `randomTickSpeed` attempts per 4096 blocks —
+    /// and keep those whose block reacts.
+    fn draw_random_ticks(&mut self) {
         let bounds = self.world.bounds();
         let (min, max) = (bounds.min, bounds.max);
         let size = (
@@ -19,16 +25,30 @@ impl Simulation {
         );
         let volume = i64::from(size.0) * i64::from(size.1) * i64::from(size.2);
         let attempts = ((volume + 4095) / 4096) * i64::from(self.random_tick_speed);
-        let mut picks = Vec::with_capacity(attempts as usize);
         for _ in 0..attempts {
-            picks.push(Pos::new(
+            let pos = Pos::new(
                 min.x + self.random_rng.next_int(size.0),
                 min.y + self.random_rng.next_int(size.1),
                 min.z + self.random_rng.next_int(size.2),
-            ));
+            );
+            // A custom behaviour may turn a later cell into one that reacts.
+            if self.behaviours.has_custom || self.behaviours.ticks_randomly(self.world.get(pos)) {
+                self.random_hits.push(pos);
+            }
         }
-        for pos in picks {
+    }
+
+    /// One random-tick pass, over the cells already drawn this tick if any.
+    fn run_random_ticks(&mut self) {
+        if self.random_hits.is_empty() {
+            self.draw_random_ticks();
+        }
+        let mut hits = std::mem::take(&mut self.random_hits);
+        for pos in hits.drain(..) {
             let state = self.world.get(pos);
+            if !self.behaviours.ticks_randomly(state) {
+                continue;
+            }
             let Some(behaviour) = self.behaviours.get(state) else {
                 continue;
             };
@@ -65,6 +85,7 @@ impl Simulation {
             behaviour.on_random_tick(&mut ctx, pos);
             self.propagate();
         }
+        self.random_hits = hits;
     }
 
     #[cfg(feature = "live-wire-plans")]
@@ -93,6 +114,7 @@ impl Simulation {
     fn bail_compiled_to_dynamic(
         &mut self,
         mut eng: Box<crate::compiled_tick::CompiledTickEngine>,
+        in_tick: bool,
     ) {
         let large_graph = eng.node_count() > 4096;
         self.world.clear_compiled_owned();
@@ -106,7 +128,7 @@ impl Simulation {
         self.ticks.set_sequence(eng.next_seq());
         if !self.hybrid_blocked_scratch.is_empty() {
             let blocked = std::mem::take(&mut self.hybrid_blocked_scratch);
-            self.in_tick = true;
+            self.in_tick = in_tick;
             for (pos, from, kind) in blocked {
                 self.updates
                     .push(crate::behaviour::UpdateEntry::single(pos, from, kind));
@@ -127,10 +149,57 @@ impl Simulation {
         self.compiled_tick_cooldown = base_cd << self.compiled_tick_bails.min(3);
     }
 
-    /// Whether the compiled tick engine is currently active on this simulation.
+    /// Hand the current tick over to the interpreter partway through and run
+    /// whatever the compiled engine still owed it. Must run before `tick`
+    /// advances: the hand-over schedules relative to it.
     #[cfg(feature = "live-wire-plans")]
+    fn finish_bailed_tick(
+        &mut self,
+        eng: Box<crate::compiled_tick::CompiledTickEngine>,
+    ) -> Option<StopReason> {
+        self.bail_compiled_to_dynamic(eng, true);
+        let random_ticks = std::mem::take(&mut self.random_ticks_owed);
+        if !self.ticks.has_due(self.tick)
+            && self.events.is_empty()
+            && self.moves.is_empty()
+            && !random_ticks
+        {
+            return None;
+        }
+        self.in_tick = true;
+        for phase in [
+            Phase::BlockTicks,
+            Phase::ChunkManager,
+            Phase::BlockEvents,
+            Phase::Entities,
+            Phase::BlockEntities,
+        ] {
+            if phase == Phase::ChunkManager && !random_ticks {
+                continue;
+            }
+            let stop = self
+                .run_phase(phase)
+                .or_else(|| self.refusal().map(|_| StopReason::Unsupported));
+            if stop.is_some() {
+                self.in_tick = false;
+                self.phase = None;
+                return stop;
+            }
+        }
+        self.emit_entity_events();
+        self.evict_out_of_bounds_entities();
+        self.in_tick = false;
+        self.phase = None;
+        None
+    }
+
+    /// Whether the compiled tick engine is currently active on this simulation.
+    /// Never, without the `live-wire-plans` feature.
     pub fn compiled_tick_active(&self) -> bool {
-        self.compiled_tick.is_some()
+        #[cfg(feature = "live-wire-plans")]
+        return self.compiled_tick.is_some();
+        #[cfg(not(feature = "live-wire-plans"))]
+        false
     }
 
     /// Whether the compiled tick engine permanently rejected this circuit as
@@ -184,7 +253,7 @@ impl Simulation {
         if self.tickers.is_empty() {
             return true;
         }
-        if !self.minecarts.is_empty() {
+        if !self.minecarts.is_empty() || !self.world.working.is_empty() {
             return false;
         }
         let mut any_moving_item = false;
@@ -308,14 +377,13 @@ impl Simulation {
             || self.upd_log.is_some()
             || self.timeline.is_some()
             || crate::diagnostics::tracing()
-            || self.random_tick_speed != 0
             || self.ticking.is_some()
             || !self.fluids.is_empty()
             || !self.commands.is_empty()
             || !self.world.jukebox_ticks.is_empty()
             || !self.world.creaking_hearts.is_empty()
             || !self.item_entities.eggs.is_empty()
-            || !self.item_entities.powder.is_empty()
+            || !self.item_entities.falling.is_empty()
             || !self.item_entities.pending_spawns.is_empty()
             || self.item_entities.wire_orientation.is_some()
             || !self.minecarts.is_empty()
@@ -350,7 +418,7 @@ impl Simulation {
                 return true;
             }
             let eng = self.compiled_tick.take().unwrap();
-            self.bail_compiled_to_dynamic(eng);
+            self.bail_compiled_to_dynamic(eng, false);
             return false;
         }
         if self.compiled_tick_rejected
@@ -422,6 +490,7 @@ impl Simulation {
 
     #[cfg(feature = "live-wire-plans")]
     fn run_one_dynamic_tick(&mut self, entry: crate::schedule::ScheduledTick) {
+        self.ticks.starting(entry.pos);
         let state = self.world.get(entry.pos);
         let mut ctx = TickCtx {
             drain: Some(crate::behaviour::Drain {
@@ -459,7 +528,6 @@ impl Simulation {
         {
             self.unknown_seen.push(state);
         }
-        self.ticks.finished(entry.pos);
         self.propagate();
     }
 
@@ -472,6 +540,7 @@ impl Simulation {
     fn apply_hybrid_changes(
         &mut self,
         eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
+        now: u64,
     ) -> bool {
         let mut changed = std::mem::take(&mut self.hybrid_changed_scratch);
         let mut dirty_invs = std::mem::take(&mut self.hybrid_invs_scratch);
@@ -483,7 +552,7 @@ impl Simulation {
 
         let mut ok = self.fluids.is_empty()
             && self.item_entities.eggs.is_empty()
-            && self.item_entities.powder.is_empty()
+            && self.item_entities.falling.is_empty()
             && self.item_entities.pending_spawns.is_empty()
             && self.minecarts.is_empty()
             && self.refusal().is_none()
@@ -519,22 +588,30 @@ impl Simulation {
 
         if ok {
             for &(pos, prev, next) in &changed {
-                if !eng.sync_dynamic_emitter(&self.world, &self.comparator_out, pos, true, self.tick)
+                if !eng.sync_dynamic_emitter(&self.world, &self.comparator_out, pos, true, now)
                 {
-                    eng.notify_external_shape_change(pos, self.tick);
-                    if !self.registry.same_block(prev, next) {
+                    eng.notify_external_shape_change(pos, now);
+                    // A copper bulb changes its comparator reading in place.
+                    if !self.registry.same_block(prev, next)
+                        || eng.has_analog_signal(
+                            &self.world,
+                            &self.inventories,
+                            &self.minecarts,
+                            pos,
+                        )
+                    {
                         eng.refresh_analog_near(
                             &self.world,
                             &self.inventories,
                             &self.minecarts,
                             pos,
-                            self.tick,
+                            now,
                         );
                     }
                 }
             }
             for &cpos in &dirty_comps {
-                eng.sync_dynamic_emitter(&self.world, &self.comparator_out, cpos, false, self.tick);
+                eng.sync_dynamic_emitter(&self.world, &self.comparator_out, cpos, false, now);
             }
             if !dirty_invs.is_empty() {
                 self.compiled_hoppers_idle = false;
@@ -544,7 +621,7 @@ impl Simulation {
                         &self.inventories,
                         &self.minecarts,
                         cpos,
-                        self.tick,
+                        now,
                     );
                 }
             }
@@ -571,6 +648,7 @@ impl Simulation {
     fn drain_hybrid_boundary_hits(
         &mut self,
         eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
+        in_tick: bool,
     ) -> bool {
         let mut rounds = 0u8;
         while eng.has_boundary_hits() {
@@ -581,13 +659,15 @@ impl Simulation {
             eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
             let hits = eng.take_boundary_hits();
             self.ticks.set_sequence(eng.next_seq());
-            self.in_tick = true;
+            self.in_tick = in_tick;
             self.world.begin_hybrid_tracking();
             self.dispatch_boundary_hits(hits);
             self.in_tick = false;
             self.phase = None;
             self.compiled_hoppers_idle = false;
-            if !self.apply_hybrid_changes(eng) {
+            // Between ticks, delays count from the last completed tick.
+            let now = self.tick.saturating_sub(u64::from(!in_tick));
+            if !self.apply_hybrid_changes(eng, now) {
                 return false;
             }
         }
@@ -609,8 +689,10 @@ impl Simulation {
             || !self.wind_charges.is_empty()
             || !self.breeze_ai.is_empty();
         let has_moves = !self.moves.is_empty();
+        self.random_ticks_owed = self.random_ticks_matter();
 
         if !dyn_due
+            && !self.random_ticks_owed
             && self.compiled_hoppers_idle
             && !has_moves
             && !has_items
@@ -628,7 +710,7 @@ impl Simulation {
                 return (None, false);
             }
             while eng.has_boundary_hits() || ci < total_c {
-                if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                     eng.requeue_due_range(ci, total_c);
                     return (None, true);
                 }
@@ -646,7 +728,7 @@ impl Simulation {
                 let mut ci = 0usize;
                 while ci < total_c {
                     ci = eng.run_due_range(self.tick, ci, total_c);
-                    if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                    if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                         eng.requeue_due_range(ci, total_c);
                         return (None, true);
                     }
@@ -673,7 +755,7 @@ impl Simulation {
                             end_c += 1;
                         }
                         ci = eng.run_due_range(self.tick, ci, end_c);
-                        if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                        if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                             bailed = true;
                             break;
                         }
@@ -698,8 +780,8 @@ impl Simulation {
                         self.in_tick = false;
                         self.phase = None;
                         self.compiled_hoppers_idle = false;
-                        if !self.apply_hybrid_changes(eng)
-                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                        if !self.apply_hybrid_changes(eng, self.tick)
+                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                         {
                             bailed = true;
                             break;
@@ -709,7 +791,7 @@ impl Simulation {
                 if bailed {
                     eng.requeue_due_range(ci, total_c);
                     for entry in &dyn_due_vec[di..total_d] {
-                        self.ticks.finished(entry.pos);
+                        self.ticks.starting(entry.pos);
                         self.ticks.schedule(
                             entry.pos,
                             self.tick,
@@ -725,9 +807,18 @@ impl Simulation {
                 self.hybrid_due_scratch = dyn_due_vec;
             }
             eng.finish_step(self.tick);
-            if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+            if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                 return (None, true);
             }
+        }
+
+        // Random ticks. Melting ice sets water flowing, which is the interpreter's job.
+        if self.random_ticks_owed {
+            self.draw_random_ticks();
+            if !self.random_hits.is_empty() {
+                return (None, true);
+            }
+            self.random_ticks_owed = false;
         }
 
         // 2. BlockEvents (pistons, note blocks, etc.)
@@ -743,8 +834,8 @@ impl Simulation {
             self.phase = None;
             self.compiled_hoppers_idle = false;
             if stop.is_some()
-                || !self.apply_hybrid_changes(eng)
-                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                || !self.apply_hybrid_changes(eng, self.tick)
+                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
             {
                 return (stop, true);
             }
@@ -830,8 +921,8 @@ impl Simulation {
                         self.phase = None;
                         self.compiled_hoppers_idle = false;
                         if self.refusal().is_some()
-                            || !self.apply_hybrid_changes(eng)
-                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                            || !self.apply_hybrid_changes(eng, self.tick)
+                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                         {
                             return (self.refusal().map(|_| StopReason::Unsupported), true);
                         }
@@ -849,8 +940,8 @@ impl Simulation {
                 self.phase = None;
                 self.compiled_hoppers_idle = false;
                 if stop.is_some()
-                    || !self.apply_hybrid_changes(eng)
-                    || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                    || !self.apply_hybrid_changes(eng, self.tick)
+                    || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                 {
                     return (stop, true);
                 }
@@ -871,8 +962,8 @@ impl Simulation {
             self.in_tick = false;
             self.phase = None;
             if be_stop.is_some()
-                || !self.apply_hybrid_changes(eng)
-                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                || !self.apply_hybrid_changes(eng, self.tick)
+                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
             {
                 return (be_stop, true);
             }
@@ -900,35 +991,12 @@ impl Simulation {
             let mut eng = self.compiled_tick.take().unwrap();
             let (stop, bail) = self.step_compiled_hybrid(&mut eng);
             if let Some(stop) = stop {
-                self.bail_compiled_to_dynamic(eng);
+                self.bail_compiled_to_dynamic(eng, true);
                 return stop;
             }
             if bail {
-                self.bail_compiled_to_dynamic(eng);
-                // Finish any ticks/events/moves left due on `self.tick` so a
-                // mid-tick bail never shifts remaining work by 1 tick.
-                if self.ticks.has_due(self.tick) || !self.events.is_empty() || !self.moves.is_empty()
-                {
-                    self.in_tick = true;
-                    for phase in [
-                        Phase::BlockTicks,
-                        Phase::BlockEvents,
-                        Phase::Entities,
-                        Phase::BlockEntities,
-                    ] {
-                        if let Some(s) = self
-                            .run_phase(phase)
-                            .or_else(|| self.refusal().map(|_| StopReason::Unsupported))
-                        {
-                            self.in_tick = false;
-                            self.phase = None;
-                            return s;
-                        }
-                    }
-                    self.emit_entity_events();
-                    self.evict_out_of_bounds_entities();
-                    self.in_tick = false;
-                    self.phase = None;
+                if let Some(stop) = self.finish_bailed_tick(eng) {
+                    return stop;
                 }
             } else {
                 eng.sync_dirty_to_world(
@@ -1053,15 +1121,16 @@ impl Simulation {
             || !self.fluids.is_empty()
             || !self.events.is_empty()
             || !self.moves.is_empty()
-            || self.random_tick_speed != 0
+            || self.random_ticks_matter()
             || !self.world.creaking_hearts.is_empty()
+            || !self.world.working.is_empty()
             || !self.item_entities.items.is_empty()
             || !self.tnts.is_empty()
             || !self.arrows.is_empty()
             || !self.wind_charges.is_empty()
             || !self.breeze_ai.is_empty()
             || !self.item_entities.eggs.is_empty()
-            || !self.item_entities.powder.is_empty()
+            || !self.item_entities.falling.is_empty()
             || !self.item_entities.pending_spawns.is_empty()
             || self.bodies_dirty
             || self.ent_log.is_some()
@@ -1198,42 +1267,18 @@ impl Simulation {
             while remaining > 0 {
                 let (stop, bail) = self.step_compiled_hybrid(&mut eng);
                 if let Some(stop) = stop {
-                    self.bail_compiled_to_dynamic(eng);
+                    self.bail_compiled_to_dynamic(eng, true);
                     return stop;
                 }
-                self.tick += 1;
                 remaining -= 1;
                 if bail {
-                    self.bail_compiled_to_dynamic(eng);
-                    if self.ticks.has_due(self.tick - 1)
-                        || !self.events.is_empty()
-                        || !self.moves.is_empty()
-                    {
-                        self.tick -= 1;
-                        self.in_tick = true;
-                        for phase in [
-                            Phase::BlockTicks,
-                            Phase::BlockEvents,
-                            Phase::Entities,
-                            Phase::BlockEntities,
-                        ] {
-                            if let Some(s) = self
-                                .run_phase(phase)
-                                .or_else(|| self.refusal().map(|_| StopReason::Unsupported))
-                            {
-                                self.in_tick = false;
-                                self.phase = None;
-                                return s;
-                            }
-                        }
-                        self.emit_entity_events();
-                        self.evict_out_of_bounds_entities();
-                        self.in_tick = false;
-                        self.phase = None;
-                        self.tick += 1;
+                    if let Some(stop) = self.finish_bailed_tick(eng) {
+                        return stop;
                     }
+                    self.tick += 1;
                     return self.run(remaining);
                 }
+                self.tick += 1;
                 self.compiled_tick_clean_ticks = self.compiled_tick_clean_ticks.saturating_add(1);
             }
             eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
@@ -1289,15 +1334,18 @@ impl Simulation {
                 }
                 let (stop, bail) = self.step_compiled_hybrid(&mut eng);
                 if let Some(stop) = stop {
-                    self.bail_compiled_to_dynamic(eng);
+                    self.bail_compiled_to_dynamic(eng, true);
                     return stop;
                 }
-                self.tick += 1;
                 remaining -= 1;
                 if bail {
-                    self.bail_compiled_to_dynamic(eng);
+                    if let Some(stop) = self.finish_bailed_tick(eng) {
+                        return stop;
+                    }
+                    self.tick += 1;
                     return self.run_until_quiescent(remaining);
                 }
+                self.tick += 1;
                 self.compiled_tick_clean_ticks = self.compiled_tick_clean_ticks.saturating_add(1);
             }
             let quiet = eng.is_quiescent() && self.ticks.is_empty() && self.compiled_hoppers_idle;
@@ -1356,9 +1404,22 @@ impl Simulation {
         ctx.drain();
     }
 
+    /// Before the first block runs, note the dust that was saved floating: a
+    /// contraption or fixture drawn that way is taken as authored, and only
+    /// dust that loses its floor pops.
+    #[inline]
+    fn note_floating_dust(&mut self) {
+        if self.world.floating_dust.is_none() {
+            let rules = self.behaviours.vanilla_rules();
+            self.world.floating_dust =
+                Some(rules.map_or_else(Default::default, |r| r.floating_dust(&self.world)));
+        }
+    }
+
     /// A dispatch context over this simulation, with the update pump wired in
     /// so a behaviour can drain mid-handler.
     pub(super) fn ctx(&mut self) -> TickCtx<'_> {
+        self.note_floating_dust();
         TickCtx {
             drain: Some(crate::behaviour::Drain {
                 pending: &mut self.pending,
@@ -1430,6 +1491,17 @@ impl Simulation {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
         self.world.set(pos, state);
+        // A repeater locks, and an observer fires, on the shape update.
+        for &(target, from_dir) in targets {
+            if target.offset(from_dir) == pos {
+                self.updates.push(crate::behaviour::UpdateEntry::single(
+                    target,
+                    from_dir,
+                    crate::behaviour::UpdateKind::Shape,
+                ));
+                self.propagate();
+            }
+        }
         for &(target, from_dir) in targets {
             self.updates.push(crate::behaviour::UpdateEntry::single(
                 target,
@@ -1443,8 +1515,19 @@ impl Simulation {
     /// Remove any pending scheduled block ticks whose position matches `pred`
     /// (used by hybrid static/dynamic engines so `Simulation` never double-ticks
     /// gates owned by a compiled static JIT partition).
-    pub fn cancel_pending_ticks_matching(&mut self, pred: impl FnMut(Pos) -> bool) {
-        let _ = self.ticks.extract_matching(pred);
+    ///
+    /// Only looks at ticks queued since the call that returned `since`; pass 0
+    /// the first time. Returns the mark to pass next time.
+    pub fn cancel_pending_ticks_matching(
+        &mut self,
+        since: u64,
+        pred: impl FnMut(Pos) -> bool,
+    ) -> u64 {
+        let now = self.ticks.sequence();
+        if now != since {
+            self.ticks.extract_matching_since(since, pred);
+        }
+        now
     }
 
     /// Give every non-air block a chance to react, as placing a build does.
@@ -1505,6 +1588,7 @@ impl Simulation {
     /// change log, so it must not be used while a timeline is recording — see
     /// the invariant on [`Simulation::record_timeline`].
     pub fn place_on_place(&mut self, order: &[Pos]) {
+        self.note_floating_dust();
         if order.is_empty() {
             return;
         }
@@ -1663,6 +1747,44 @@ impl Simulation {
         }
     }
 
+    /// Run block hooks between ticks, with the behaviour table at hand.
+    pub(super) fn at_boundary(&mut self, hooks: impl FnOnce(&crate::behaviour::BehaviourTable, &mut TickCtx<'_>)) {
+        self.note_floating_dust();
+        // Field-disjoint borrows: `self.ctx()` would reborrow `behaviours`
+        // mutably.
+        let mut ctx = TickCtx {
+            drain: Some(crate::behaviour::Drain {
+                pending: &mut self.pending,
+                unknown_seen: &mut self.unknown_seen,
+                upd_log: self.upd_log.as_mut(),
+                phase: self.phase,
+            }),
+            behaviours: Some(&self.behaviours),
+            world: &mut self.world,
+            ticks: &mut self.ticks,
+            fluids: &mut self.fluids,
+            events: &mut self.events,
+            states: &self.registry,
+            tick: self.tick,
+            boundary: true,
+            updates: &mut self.updates,
+            moves: &mut self.moves,
+            toggles: &mut self.toggles,
+            comparator_out: &mut self.comparator_out,
+            inventories: &mut self.inventories,
+            hopper_state: &mut self.hopper_state,
+            commands: &self.commands,
+            command_powered: &mut self.command_powered,
+            tickers: &mut self.tickers,
+            item_entities: &mut self.item_entities,
+            minecarts: &mut self.minecarts,
+            conductors: &self.conductors,
+            inv_log: self.inv_log.as_mut(),
+            log: self.log.as_mut(),
+        };
+        hooks(&self.behaviours, &mut ctx);
+    }
+
     /// Place one block the way a player's hand does.
     ///
     /// Vanilla's placement derives the block's state from its surroundings
@@ -1701,6 +1823,16 @@ impl Simulation {
             });
         }
 
+        // 0. The block that was here says goodbye.
+        if self.behaviours.has_on_removed(previous) && !self.registry.same_block(previous, state) {
+            self.at_boundary(|table, ctx| {
+                if let Some(old) = table.get(previous) {
+                    old.on_removed(ctx, pos);
+                }
+            });
+            self.propagate();
+        }
+
         // 1. The placement derivation: the placed block hears a shape update
         //    from every side, in vanilla's own shape order.
         let items: Vec<(Pos, crate::pos::Dir, crate::behaviour::UpdateKind)> =
@@ -1714,38 +1846,12 @@ impl Simulation {
         // 2. `onPlace`, on whatever the derivation left in the cell.
         let state = self.world.get(pos);
         if state != StateId::AIR {
-            if let Some(behaviour) = self.behaviours.get(state) {
-                let mut ctx = TickCtx {
-                    drain: Some(crate::behaviour::Drain {
-                        pending: &mut self.pending,
-                        unknown_seen: &mut self.unknown_seen,
-                        upd_log: self.upd_log.as_mut(),
-                        phase: self.phase,
-                    }),
-                    behaviours: Some(&self.behaviours),
-                    world: &mut self.world,
-                    ticks: &mut self.ticks,
-                    fluids: &mut self.fluids,
-                    events: &mut self.events,
-                    states: &self.registry,
-                    tick: self.tick,
-                    boundary: true,
-                    updates: &mut self.updates,
-                    moves: &mut self.moves,
-                    toggles: &mut self.toggles,
-                    comparator_out: &mut self.comparator_out,
-                    inventories: &mut self.inventories,
-                    hopper_state: &mut self.hopper_state,
-                    commands: &self.commands,
-                    command_powered: &mut self.command_powered,
-                    tickers: &mut self.tickers,
-                    item_entities: &mut self.item_entities,
-                    minecarts: &mut self.minecarts,
-                    conductors: &self.conductors,
-                    inv_log: self.inv_log.as_mut(),
-                    log: self.log.as_mut(),
-                };
-                behaviour.on_placed(&mut ctx, pos);
+            if self.behaviours.get(state).is_some() {
+                self.at_boundary(|table, ctx| {
+                    if let Some(behaviour) = table.get(state) {
+                        behaviour.on_placed(ctx, pos);
+                    }
+                });
             } else {
                 self.unknown_seen.push(state);
             }
@@ -1971,6 +2077,7 @@ impl Simulation {
     /// exactly as a block placed between server ticks behaves. Breaking a block
     /// is placing air.
     pub fn place_block(&mut self, pos: Pos, state: StateId) {
+        self.note_floating_dust();
         if let Some(timeline) = self.timeline.as_mut() {
             timeline
                 .inputs
@@ -2061,47 +2168,29 @@ impl Simulation {
                 to: state,
             });
         }
-        // `LevelChunk.setBlockState` runs `onPlace` before `markAndNotifyBlock`
-        // reaches the neighbours — same as `TickCtx::set`, at the boundary.
-        // Skip `on_state_changed` for pinned external halo cells (outside
+        // `LevelChunk.setBlockState` runs the old block's
+        // `affectNeighborsAfterRemoval`, then `onPlace`, before
+        // `markAndNotifyBlock` reaches the neighbours — same as `TickCtx::set`,
+        // at the boundary. Skipped for pinned external halo cells (outside
         // `sim_bounds`) so host-owned wires/repeaters keep their exact vanilla
         // state while still notifying interior blocks via the passes below.
         if self.world.in_sim_bounds(pos) {
-            if let Some(behaviour) = self.behaviours.get(state) {
-                // Field-disjoint borrows, exactly as `use_block` builds its ctx —
-                // `self.ctx()` would reborrow `behaviours` mutably.
-                let mut ctx = TickCtx {
-                    drain: Some(crate::behaviour::Drain {
-                        pending: &mut self.pending,
-                        unknown_seen: &mut self.unknown_seen,
-                        upd_log: self.upd_log.as_mut(),
-                        phase: self.phase,
-                    }),
-                    behaviours: Some(&self.behaviours),
-                    world: &mut self.world,
-                    ticks: &mut self.ticks,
-                    fluids: &mut self.fluids,
-                    events: &mut self.events,
-                    states: &self.registry,
-                    tick: self.tick,
-                    boundary: true,
-                    updates: &mut self.updates,
-                    moves: &mut self.moves,
-                    toggles: &mut self.toggles,
-                    comparator_out: &mut self.comparator_out,
-                    inventories: &mut self.inventories,
-                    hopper_state: &mut self.hopper_state,
-                    commands: &self.commands,
-                    command_powered: &mut self.command_powered,
-                    tickers: &mut self.tickers,
-                    item_entities: &mut self.item_entities,
-                    minecarts: &mut self.minecarts,
-                    conductors: &self.conductors,
-                    inv_log: self.inv_log.as_mut(),
-                    log: self.log.as_mut(),
-                };
-                behaviour.on_state_changed(&mut ctx, pos);
-            }
+            let new_block = !self.registry.same_block(previous, state);
+            self.at_boundary(|table, ctx| {
+                if new_block && table.has_on_removed(previous) {
+                    if let Some(old) = table.get(previous) {
+                        old.on_removed(ctx, pos);
+                    }
+                }
+                let Some(new) = table.get(state) else { return };
+                // Hooks with no "is this a new block" guard in the game are
+                // `on_state_changed`; the guarded ones are `on_placed`.
+                if !new_block || table.has_on_state_changed(state) {
+                    new.on_state_changed(ctx, pos);
+                } else {
+                    new.on_placed(ctx, pos);
+                }
+            });
         }
         // markAndNotifyBlock, flag 3: the neighbour updates AND the shape pass
         // observers listen to. Sending only the neighbour half left every
@@ -2163,57 +2252,38 @@ impl Simulation {
             }
             // Clicked a non-lever/button block or triggered a boundary hit:
             // flush cleanly and let normal `use_block` handle it if not mutated.
-            let hits = eng.take_boundary_hits();
-            if !hits.is_empty() {
+            if eng.has_boundary_hits() {
                 eng.sync_dirty_to_world(
                     &mut self.world,
                     &mut self.comparator_out,
                     &mut self.toggles,
                 );
-                self.dispatch_boundary_hits(hits);
-                self.compiled_tick = Some(eng);
+                if self.drain_hybrid_boundary_hits(&mut eng, false) {
+                    eng.sync_dirty_to_world(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                    );
+                    self.compiled_tick = Some(eng);
+                } else {
+                    self.bail_compiled_to_dynamic(eng, false);
+                }
                 return;
             }
-            self.bail_compiled_to_dynamic(eng);
+            self.bail_compiled_to_dynamic(eng, false);
         }
         let state = self.world.get(pos);
-        let Some(behaviour) = self.behaviours.get(state) else {
+        if self.behaviours.get(state).is_none() {
             if state != StateId::AIR {
                 self.unknown_seen.push(state);
             }
             return;
-        };
-        let mut ctx = TickCtx {
-            drain: Some(crate::behaviour::Drain {
-                pending: &mut self.pending,
-                unknown_seen: &mut self.unknown_seen,
-                upd_log: self.upd_log.as_mut(),
-                phase: self.phase,
-            }),
-            behaviours: Some(&self.behaviours),
-            world: &mut self.world,
-            ticks: &mut self.ticks,
-            fluids: &mut self.fluids,
-            events: &mut self.events,
-            states: &self.registry,
-            tick: self.tick,
-            boundary: true,
-            updates: &mut self.updates,
-            moves: &mut self.moves,
-            toggles: &mut self.toggles,
-            comparator_out: &mut self.comparator_out,
-            inventories: &mut self.inventories,
-            hopper_state: &mut self.hopper_state,
-            commands: &self.commands,
-            command_powered: &mut self.command_powered,
-            tickers: &mut self.tickers,
-            item_entities: &mut self.item_entities,
-            minecarts: &mut self.minecarts,
-            conductors: &self.conductors,
-            inv_log: self.inv_log.as_mut(),
-            log: self.log.as_mut(),
-        };
-        behaviour.on_used(&mut ctx, pos);
+        }
+        self.at_boundary(|table, ctx| {
+            if let Some(behaviour) = table.get(state) {
+                behaviour.on_used(ctx, pos);
+            }
+        });
         self.propagate();
     }
 
@@ -2231,7 +2301,7 @@ impl Simulation {
             // Random ticks live in chunk ticking. See `set_random_ticks` for
             // what is exact (the rate) and what is approximate (the cells).
             Phase::ChunkManager => {
-                if self.random_tick_speed > 0 {
+                if self.random_ticks_matter() {
                     self.run_random_ticks();
                 }
                 None
@@ -2292,6 +2362,7 @@ impl Simulation {
                         log: self.log.as_mut(),
                     };
                     for entry in due.iter().copied() {
+                        ctx.ticks.starting(entry.pos);
                         let state = ctx.world.get(entry.pos);
                         if !self.behaviours.dispatch_scheduled_tick(state, &mut ctx, entry.pos) {
                             if let Some(d) = ctx.drain.as_mut() {
@@ -2310,9 +2381,6 @@ impl Simulation {
                         {
                             ctx.drain();
                         }
-                        // Off the "will tick this tick" set only once it has run,
-                        // so the ticks still queued behind it stay visible.
-                        ctx.ticks.finished(entry.pos);
                     }
                 }
                 due.clear();
@@ -2391,6 +2459,7 @@ impl Simulation {
                     && self.tickers_rest_gen == Some(be_gen)
                     && entities_quiet
                     && self.world.creaking_hearts.is_empty()
+                    && self.world.working.is_empty()
                     && self.item_entities.items.is_empty()
                     && self.tickers.iter().all(|p| {
                         self.hopper_state
@@ -2425,6 +2494,7 @@ impl Simulation {
                     && self.minecarts.is_empty()
                     && self.bodies.is_empty()
                     && self.world.creaking_hearts.is_empty()
+                    && self.world.working.is_empty()
                     && self.world.jukebox_ticks.is_empty();
                 let active = if use_hot_tickers {
                     let key = (self.world.inv_gen(), self.tickers.len());
@@ -2540,6 +2610,7 @@ impl Simulation {
                 }
                 if self.moves.is_empty()
                     && self.world.creaking_hearts.is_empty()
+                    && self.world.working.is_empty()
                     && self.item_entities.items.is_empty()
                     && entities_quiet
                     && (self.world.state_gen(), self.world.inv_gen(), self.entity_edit_gen)
@@ -2840,10 +2911,13 @@ impl Simulation {
                     && self.wind_charges.is_empty()
                     && self.breeze_ai.is_empty()
                     && self.item_entities.eggs.is_empty()
-                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.falling.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                 {
                     return None;
+                }
+                if !self.item_entities.pending_spawns.is_empty() {
+                    self.drain_dispensed_carts();
                 }
                 // Fixed-point sleep fast-path: cart/body physics and
                 // entityInside depend only on blocks in `entity_watch`
@@ -2877,7 +2951,7 @@ impl Simulation {
                     && self.wind_charges.is_empty()
                     && self.breeze_ai.is_empty()
                     && self.item_entities.eggs.is_empty()
-                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.falling.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                     && !self.bodies_dirty
                     && self.ent_log.is_none();
@@ -3060,7 +3134,7 @@ impl Simulation {
                 // Reseat passengers of stationary vehicles such as boats.
                 let mut any_body_moved = any_cart_pos_changed
                     || !self.tnts.is_empty()
-                    || !self.item_entities.powder.is_empty()
+                    || !self.item_entities.falling.is_empty()
                     || !self.item_entities.pending_spawns.is_empty()
                     || !self.item_entities.eggs.is_empty()
                     || !rider_contacts.is_empty();
@@ -3103,8 +3177,8 @@ impl Simulation {
                 if tnt_or_body_changed {
                     any_body_moved = true;
                 }
-                if !self.item_entities.powder.is_empty() {
-                    self.tick_powder();
+                if !self.item_entities.falling.is_empty() {
+                    self.tick_falling();
                 }
                 if self.refusal().is_some() {
                     return Some(StopReason::Unsupported);
@@ -3168,7 +3242,7 @@ impl Simulation {
                 }
                 // The carts have finished moving, so the box view behaviours
                 // read has to catch up before entityInside runs. Skip when no
-                // body/cart/powder moved or spawned since the last refresh.
+                // body/cart/falling block moved or spawned since the last refresh.
                 if any_body_moved || self.bodies_dirty {
                     self.refresh_bodies();
                 }
@@ -3307,7 +3381,7 @@ impl Simulation {
                     && self.wind_charges.is_empty()
                     && self.breeze_ai.is_empty()
                     && self.item_entities.eggs.is_empty()
-                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.falling.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                     && !self.bodies_dirty
                     && self.ent_log.is_none()

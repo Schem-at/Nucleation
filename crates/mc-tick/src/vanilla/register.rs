@@ -1,5 +1,5 @@
 use super::descriptor::{cross_state, DescriptorRef};
-use super::environment::{is_conductor, is_full_cube, is_material, slots_for};
+use super::environment::{is_conductor, is_full_cube, is_material, slots_for, washes_away};
 use super::{wire_shape_index, VanillaRules, WireFaces, WIRE_SIDE_VALUES};
 use crate::behaviour::{
     BehaviourTable, Inert, FLAG_HAS_ENTITY_INSIDE, FLAG_HAS_ON_REMOVED,
@@ -87,13 +87,6 @@ const INERT: &[&str] = &[
     "minecraft:birch_wall_sign",
     "minecraft:player_wall_head",
     "minecraft:lightning_rod",
-    "minecraft:tripwire_hook",
-    // Smelting is not modelled, but a furnace is comparator-readable and its
-    // slot count is carried in `container_slots`, so a stocked one still
-    // reads correctly.
-    "minecraft:furnace",
-    "minecraft:blast_furnace",
-    "minecraft:smoker",
 ];
 
 /// Register vanilla behaviour for every state currently in `registry`.
@@ -237,6 +230,7 @@ pub fn register_all_at(
             if wire_signal_source {
                 rules.signal_sources.push(id);
             }
+            rules.washable.push(id);
             rules.wire_faces[raw] = wire_faces_const;
             if wire_sturdy_up {
                 rules.sturdy_up.push(id);
@@ -258,6 +252,10 @@ pub fn register_all_at(
             rules.shulker_boxes.push(*id);
         }
         let slots = slots_for(descriptor.name, is_shulker);
+        let number = |key: &str| -> u8 {
+            let value = descriptor.get(key).and_then(|v| v.parse().ok());
+            value.unwrap_or(0)
+        };
         match descriptor.name {
             n if CONSTANT_SOURCES.contains(&n) => {
                 rules.powered.push(*id);
@@ -278,6 +276,9 @@ pub fn register_all_at(
                 }
                 if n == "minecraft:jukebox" {
                     rules.jukeboxes.push(*id);
+                }
+                if n == "minecraft:chiseled_bookshelf" {
+                    rules.kept_signals.push(*id);
                 }
                 if matches!(n, "minecraft:chest" | "minecraft:trapped_chest") {
                     rules.lidded_chests.push(*id);
@@ -319,6 +320,18 @@ pub fn register_all_at(
         }
         if is_full_cube(descriptor) {
             rules.full_cubes.push(*id);
+        }
+        if descriptor.name.ends_with("_wool") {
+            rules.muffling.push(*id);
+        }
+        if descriptor.name == "minecraft:amethyst_block" {
+            rules.resonators.push(*id);
+        }
+        if is_sensor(descriptor.name) {
+            rules.sensors.push(*id);
+        }
+        if washes_away(descriptor) {
+            rules.washable.push(*id);
         }
         if is_conductor(descriptor) {
             rules.conductors.push(*id);
@@ -365,6 +378,24 @@ pub fn register_all_at(
             }
             _ if descriptor.bulb() => {
                 rules.state_analog.insert(*id, 15 * u8::from(descriptor.flag("lit")));
+            }
+            "minecraft:cake" => {
+                rules.state_analog.insert(*id, (7 - number("bites").min(7)) * 2);
+            }
+            n if n == "minecraft:candle_cake" || n.ends_with("_candle_cake") => {
+                rules.state_analog.insert(*id, 14);
+            }
+            "minecraft:respawn_anchor" => {
+                rules.state_analog.insert(*id, number("charges").min(4) * 15 / 4);
+            }
+            "minecraft:beehive" | "minecraft:bee_nest" => {
+                rules.state_analog.insert(*id, number("honey_level"));
+            }
+            "minecraft:end_portal_frame" => {
+                rules.state_analog.insert(*id, 15 * u8::from(descriptor.flag("eye")));
+            }
+            "minecraft:lectern" if descriptor.flag("has_book") => {
+                rules.kept_signals.push(*id);
             }
             "minecraft:composter" => {
                 let level = descriptor
@@ -448,14 +479,17 @@ pub fn register_all_at(
             }
             // A weighted plate carries `power`, not `powered`, and emits that
             // number rather than a flat 15 — see `analog_emission`.
-            n if descriptor.kind() == "minecraft:weighted_pressure_plate" || n == "minecraft:target" => {
+            n if descriptor.kind() == "minecraft:weighted_pressure_plate"
+                || n == "minecraft:target"
+                || is_sensor(n) =>
+            {
                 analog_power(descriptor).is_some_and(|power| power > 0)
             }
             _ if matches!(descriptor.kind(), "minecraft:button" | "minecraft:pressure_plate") => {
                 descriptor.flag("powered")
             }
             // `DetectorRailBlock.getSignal` answers 15 whenever POWERED.
-            "minecraft:detector_rail" => descriptor.flag("powered"),
+            "minecraft:detector_rail" | "minecraft:tripwire_hook" => descriptor.flag("powered"),
             "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => descriptor.flag("lit"),
             "minecraft:lever" => descriptor.flag("powered"),
             "minecraft:jukebox" => descriptor.flag("has_record"),
@@ -486,6 +520,9 @@ pub fn register_all_at(
         // A full support face is distinct from a full collision cube.
         if descriptor.physics.is_some_and(|p| p.sturdy_up()) {
             rules.scaffold_supports.push(*id);
+            rules.wire_floors.push(*id);
+        } else if descriptor.name == "minecraft:hopper" {
+            rules.wire_floors.push(*id);
         }
         // MovingPistonBlock asks the block entity for its carried shape.
         // Empty-world data alone would lose a connection during travel.
@@ -538,8 +575,21 @@ pub fn register_all_at(
             // `face`, so Down is their only attachment.
             if matches!(descriptor.kind(), "minecraft:pressure_plate" | "minecraft:weighted_pressure_plate")
                 || descriptor.name == "minecraft:detector_rail"
+                || is_sensor(descriptor.name)
             {
                 rules.strong_into.insert(*id, Dir::Down);
+            }
+            // A calibrated sensor listens to its back and gives it nothing.
+            if descriptor.name == "minecraft:calibrated_sculk_sensor" {
+                if let Some(facing) = descriptor.facing() {
+                    rules.emit_except.insert(*id, facing.opposite());
+                }
+            }
+            // `TripWireHookBlock.getDirectSignal`: into the block it hangs on.
+            if descriptor.name == "minecraft:tripwire_hook" {
+                if let Some(facing) = descriptor.facing() {
+                    rules.strong_into.insert(*id, facing.opposite());
+                }
             }
             // A button strongly powers whatever it hangs on, in every one of
             // its orientations — `ButtonBlock.getDirectSignal` answers 15 for
@@ -601,6 +651,18 @@ pub fn register_all_at(
         ) {
             if let Some(facing) = descriptor.facing() {
                 rules.diodes.insert(*id, facing);
+            }
+        }
+        if matches!(
+            descriptor.name,
+            "minecraft:rail"
+                | "minecraft:powered_rail"
+                | "minecraft:detector_rail"
+                | "minecraft:activator_rail"
+        ) {
+            let shape = descriptor.get("shape").and_then(crate::minecart::RailShape::from_name);
+            if let Some(shape) = shape {
+                rules.rail_shapes.insert(*id, (shape, descriptor.name != "minecraft:rail"));
             }
         }
         if matches!(
@@ -698,6 +760,7 @@ pub fn register_all_at(
     // Behaviours only read the completed rules. Share that immutable table
     // instead of deep-cloning every map into every registered state.
     let rules = Arc::new(rules);
+    table.installed_rules = Some(rules.clone());
     // Register all canonical wire states first on the direct fast path.
     for &(id, power) in &fast_wires {
         table.register_vanilla_wire(
@@ -922,6 +985,18 @@ pub fn register_all_at(
                         powered: descriptor.flag("powered"),
                         other_half,
                         states,
+                        by_hand: opens_by_hand(descriptor)
+                            .then(|| {
+                                let open = flipped(descriptor, "open");
+                                Some([
+                                    registry.get(&descriptor.with("open", open))?,
+                                    registry.get(&descriptor.with_values([
+                                        ("open", open),
+                                        ("half", partner_half),
+                                    ]))?,
+                                ])
+                            })
+                            .flatten(),
                         power: rules.clone(),
                         partner,
                     }),
@@ -939,6 +1014,7 @@ pub fn register_all_at(
                     Box::new(Trapdoor {
                         powered: descriptor.flag("powered"),
                         states,
+                        by_hand: None,
                         power: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,
@@ -955,6 +1031,7 @@ pub fn register_all_at(
                     Box::new(Trapdoor {
                         powered: descriptor.flag("powered"),
                         states,
+                        by_hand: opened_by_hand(registry, descriptor),
                         power: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,
@@ -970,6 +1047,7 @@ pub fn register_all_at(
                         Box::new(crate::components::WaterloggedTrapdoor {
                             powered: descriptor.flag("powered"),
                             states,
+                            by_hand: opened_by_hand(registry, descriptor),
                             rules: rules.clone(),
                         }),
                         0,
@@ -980,6 +1058,7 @@ pub fn register_all_at(
                         Box::new(Trapdoor {
                             powered: descriptor.flag("powered"),
                             states,
+                            by_hand: opened_by_hand(registry, descriptor),
                             power: rules.clone(),
                         }),
                         FLAG_NO_SHAPE_UPDATE,
@@ -1004,7 +1083,10 @@ pub fn register_all_at(
                         senses_items: !descriptor.tagged("minecraft:stone_pressure_plates"),
                         power: rules.clone(),
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
+                    FLAG_NO_NEIGHBOR
+                        | FLAG_NO_SHAPE_UPDATE
+                        | FLAG_HAS_ENTITY_INSIDE
+                        | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:note_block" => {
@@ -1146,9 +1228,17 @@ pub fn register_all_at(
                                 ("bottom", if bottom { "true" } else { "false" })]));
                     }
                 }
+                let dry = ["false", "true"].map(|bottom| {
+                    registry.get(&descriptor.with_values([
+                        ("distance", "7"),
+                        ("bottom", bottom),
+                        ("waterlogged", "false"),
+                    ]))
+                });
                 table.register_vanilla(
                     *id,
                     Box::new(crate::scaffolding::Scaffolding {
+                        dry,
                         distance: descriptor.get("distance").and_then(|v| v.parse().ok()).unwrap_or(7),
                         waterlogged: descriptor.flag("waterlogged"), family, rules: rules.clone(),
                     }),
@@ -1220,7 +1310,7 @@ pub fn register_all_at(
                     table.register_vanilla(
                         *id,
                         Box::new(crate::piston::PistonHead { bases, facing }),
-                        FLAG_NO_SHAPE_UPDATE,
+                        FLAG_HAS_ON_REMOVED,
                     );
                 }
             }
@@ -1291,6 +1381,22 @@ pub fn register_all_at(
                     *id,
                     Box::new(crate::components::CreakingHeart),
                     FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
+                );
+            }
+            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
+                let lit = |value| registry.get(&descriptor.with("lit", value)).unwrap_or(*id);
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::Furnace {
+                        states: StatePair {
+                            off: lit("false"),
+                            on: lit("true"),
+                        },
+                    }),
+                    FLAG_NO_NEIGHBOR
+                        | FLAG_NO_SHAPE_UPDATE
+                        | FLAG_NON_TOPO_BOUNDARY
+                        | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:jukebox" => {
@@ -1369,7 +1475,7 @@ pub fn register_all_at(
                         states: [s0, s1, s2, s3],
                         power: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_NON_TOPO_BOUNDARY,
+                    FLAG_NO_SHAPE_UPDATE | FLAG_NON_TOPO_BOUNDARY | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:tnt" => {
@@ -1417,12 +1523,11 @@ pub fn register_all_at(
                 );
             }
             "minecraft:rail" => {
-                // Cart physics reads rails through the rail tables; the only
-                // block behaviour a plain rail has is popping off a vanished
-                // support.
+                let shape = descriptor.get("shape").and_then(crate::minecart::RailShape::from_name);
                 table.register_vanilla(
                     *id,
                     Box::new(crate::components::PlainRail {
+                        shape: shape.unwrap_or(crate::minecart::RailShape::NorthSouth),
                         power: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,
@@ -1557,14 +1662,49 @@ pub fn register_all_at(
             "minecraft:chain_command_block" | "minecraft:repeating_command_block" => {
                 table.register_inert(*id, Inert::new("command_block"));
             }
-            // Inactive sculk sensors without vibration events stay at their fixed point.
-            "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor"
-                if descriptor.get("sculk_sensor_phase") == Some("inactive") =>
-            {
-                table.register_inert(*id, Inert::new("sculk_sensor"));
+            name if is_sensor(name) => {
+                use crate::sculk::{Phase, Sensor};
+                let state = |phase: &str, power: usize| {
+                    registry.get(&descriptor.with_values([
+                        ("sculk_sensor_phase", phase),
+                        ("power", &power.to_string()),
+                    ]))
+                };
+                let (Some(inactive), Some(cooldown)) = (state("inactive", 0), state("cooldown", 0))
+                else {
+                    continue;
+                };
+                let active: Vec<StateId> = (0..16).filter_map(|p| state("active", p)).collect();
+                let Ok(active) = active.try_into() else {
+                    continue;
+                };
+                table.register_vanilla(
+                    *id,
+                    Box::new(Sensor {
+                        phase: match descriptor.get("sculk_sensor_phase") {
+                            Some("active") => Phase::Active,
+                            Some("cooldown") => Phase::Cooldown,
+                            _ => Phase::Inactive,
+                        },
+                        calibrated: descriptor
+                            .facing()
+                            .filter(|_| name == "minecraft:calibrated_sculk_sensor"),
+                        inactive,
+                        cooldown,
+                        active,
+                        rules: rules.clone(),
+                    }),
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
+                );
             }
-            // Tripwire is pressed by entities intersecting it. An unpressed
-            // string in an entity-free world stays unpressed.
+            "minecraft:tripwire_hook" => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::tripwire::Hook { state: descriptor.to_owned() }),
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
+                );
+            }
+            // Tripwire is pressed by entities intersecting it.
             "minecraft:tripwire" => {
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
@@ -1575,8 +1715,13 @@ pub fn register_all_at(
                         attached: descriptor.flag("attached"),
                         powered: descriptor.flag("powered"),
                         states,
+                        joined: crate::wall::SIDES.map(|dir| descriptor.flag(dir.name())),
+                        toggled: crate::wall::SIDES.map(|dir| {
+                            let joined = if descriptor.flag(dir.name()) { "false" } else { "true" };
+                            registry.get(&descriptor.with(dir.name(), joined))
+                        }),
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
+                    FLAG_NO_NEIGHBOR | FLAG_HAS_ENTITY_INSIDE | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:target" => {
@@ -1622,13 +1767,22 @@ pub fn register_all_at(
                         },
                         states,
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
+                    FLAG_NO_NEIGHBOR
+                        | FLAG_NO_SHAPE_UPDATE
+                        | FLAG_HAS_ENTITY_INSIDE
+                        | FLAG_HAS_ON_REMOVED,
                 );
             }
-            _ if descriptor.kind() == "minecraft:concrete_powder" => {
+            _ if descriptor.kind() == "minecraft:concrete_powder"
+                || matches!(name, "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel") =>
+            {
+                let sets_as = name.strip_suffix("_powder").and_then(|solid| registry.get(solid));
                 table.register_vanilla(
                     *id,
-                    Box::new(crate::sim::falling::ConcretePowder),
+                    Box::new(crate::sim::falling::Loose {
+                        sets_as,
+                        rules: rules.clone(),
+                    }),
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED | FLAG_SHAPE_WATCHES_WIRE_POWER,
                 );
             }
@@ -1680,8 +1834,15 @@ pub fn register_all_at(
 }
 
 /// The `power` property of an analog emitter.
+fn is_sensor(name: &str) -> bool {
+    matches!(name, "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor")
+}
+
 fn analog_power(descriptor: &DescriptorRef<'_>) -> Option<u8> {
-    if descriptor.kind() != "minecraft:weighted_pressure_plate" && descriptor.name != "minecraft:target" {
+    if descriptor.kind() != "minecraft:weighted_pressure_plate"
+        && descriptor.name != "minecraft:target"
+        && !is_sensor(descriptor.name)
+    {
         return None;
     }
     descriptor.get("power").and_then(|p| p.parse().ok())
@@ -1747,6 +1908,22 @@ fn trapdoor_pair(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Op
         off: both("false")?,
         on: both("true")?,
     })
+}
+
+/// `BlockSetType.canOpenByHand`: everything but iron. Gates have no such test,
+/// and there is no iron one.
+fn opens_by_hand(descriptor: &DescriptorRef<'_>) -> bool {
+    !matches!(descriptor.name, "minecraft:iron_door" | "minecraft:iron_trapdoor")
+}
+
+fn flipped(descriptor: &DescriptorRef<'_>, key: &str) -> &'static str {
+    if descriptor.flag(key) { "false" } else { "true" }
+}
+
+fn opened_by_hand(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Option<StateId> {
+    opens_by_hand(descriptor)
+        .then(|| registry.get(&descriptor.with("open", flipped(descriptor, "open"))))
+        .flatten()
 }
 
 fn triggered_pair(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Option<StatePair> {
