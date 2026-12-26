@@ -1068,3 +1068,117 @@ fn voxel_distance_grid_parallel_edt_matches_exact_euclidean() {
         "expected diag_out={expected_diag}, got {diag_out}"
     );
 }
+
+/// A deterministic random field over roughly [-40, 40]³ mixing every kind of
+/// combining op, transform and leaf that graph specialization has to respect.
+fn random_field(rng: &mut impl FnMut(u32) -> u32, depth: u32) -> Field {
+    use crate::sdf::Axis;
+    let mut size = |rng: &mut dyn FnMut(u32) -> u32| 2.0 + rng(120) as f32 * 0.1;
+    if depth == 0 {
+        let (a, b, c) = (size(rng), size(rng), size(rng));
+        let leaf = match rng(19) {
+            0 => Field::box_shape([a, b, c], 0.5),
+            1 => Field::ellipsoid([a, b, c]),
+            2 => Field::torus(a + b, b * 0.5),
+            3 => Field::capped_torus(a + b, b * 0.5, 1.0),
+            4 => Field::link(a, a * 0.3, b),
+            5 => Field::capsule([-a, 0.0, b], [a, c, 0.0], 2.0),
+            6 => Field::round_cone([0.0, -b, 0.0], [0.0, b, 0.0], 2.0, 1.0),
+            7 => Field::solid_angle(a, 1.0),
+            8 => Field::cut_sphere(a, a * 0.3),
+            9 => Field::cut_hollow_sphere(a, a * 0.3, 0.7),
+            10 => Field::capped_cylinder(a, b),
+            11 => Field::capped_cone(a, b, c),
+            12 => Field::plane([0.0, 1.0, 0.0], a),
+            13 => Field::octahedron(a),
+            14 => Field::hex_prism(a, b),
+            15 => Field::super_prism([a, b, c], 1.5),
+            16 => Field::box_frame([a, b, c], 0.8),
+            17 => Field::square_pyramid(a, b),
+            _ => Field::sphere(a),
+        }
+        .unwrap();
+        let mut at = || rng(60) as f32 - 30.0;
+        return leaf.translate([at(), at(), at()]).unwrap();
+    }
+    let a = random_field(rng, depth - 1);
+    let op = rng(24);
+    if op < 16 {
+        let b = random_field(rng, depth - 1);
+        return match op {
+            0..=5 => a.union(&b),
+            6 => Field::union_all(vec![a, b, random_field(rng, depth - 1)]).unwrap(),
+            7 => a.intersect(&b),
+            8 | 9 => a.subtract(&b),
+            10 => a.xor(&b),
+            11 => a.smooth_union(&b, 3.0).unwrap(),
+            12 => a.smooth_subtract(&b, 3.0).unwrap(),
+            13 => a.smooth_intersect(&b, 3.0).unwrap(),
+            14 => a.chamfer_union(&b, 2.0).unwrap(),
+            _ => a.steps_union(&b, 3.0, 3.0).unwrap(),
+        };
+    }
+    match op {
+        16 => a.rotate([20.0, 50.0, 10.0]).unwrap(),
+        17 => a.scale_xyz([1.5, 0.7, 1.0]).unwrap(),
+        18 => a.mirror(Axis::X),
+        19 => a.repeat_infinite([37.0, 41.0, 43.0]).unwrap(),
+        20 => a.repeat_points(vec![[0.0; 3], [15.0, 3.0, -9.0], [-20.0, 0.0, 12.0]]).unwrap(),
+        21 => a.displace_noise(2.0, 0.1, rng(100) as i32, 2).unwrap(),
+        22 => a.tag(1 + rng(5) as u16).unwrap(),
+        _ => a.shell(1.0).unwrap().round(0.5).unwrap(),
+    }
+}
+
+#[test]
+fn specialized_graphs_evaluate_exactly_like_the_whole() {
+    use crate::sdf::compile::{CompiledGraph, TaggedSample};
+    use crate::sdf::interval::Interval3;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rng = move |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 32) as u32) % n
+    };
+    let (mut specialized, mut smaller) = (0, 0);
+    for case in 0..200 {
+        let depth = 2 + case % 3;
+        let roots = [random_field(&mut rng, depth), random_field(&mut rng, 1)];
+        let whole = CompiledGraph::compile(&roots);
+        for _ in 0..12 {
+            let [x0, y0, z0] = [(); 3].map(|_| rng(80) as i32 - 40);
+            let min = [x0, y0, z0].map(|v| v as f32 + 0.5);
+            let Some(part) = whole.specialized(Interval3::from_box(min, min.map(|v| v + 7.0))) else {
+                continue;
+            };
+            specialized += 1;
+            smaller += (part.instruction_count() < whole.instruction_count()) as u32;
+            for step in 0..16 {
+                let (y, z) = (min[1] + (step % 4) as f32 * 2.0, min[2] + (step / 4) as f32 * 2.0);
+                let eval = |graph: &CompiledGraph| {
+                    let mut row = [0.0f32; 16];
+                    let mut tagged = [TaggedSample::plain(0.0); 8];
+                    let mut aux = [0.0f32; 8];
+                    graph.eval_row_x_f32(x0, 8, y, z, false, &mut row);
+                    graph.eval_row_x_tagged(x0, 8, y, z, &mut tagged, &mut aux);
+                    // `+ 0.0` folds the two zeros together.
+                    let samples = tagged.map(|s| {
+                        (s.distance + 0.0, s.material_id, s.blend_material_id, s.blend_weight)
+                    });
+                    format!("{:?} {samples:?} {aux:?}", row.map(|v| v + 0.0))
+                };
+                assert_eq!(eval(&part), eval(&whole), "case {case} at {x0} {y} {z}");
+                let mut signs = [0.0f32; 16];
+                let mut exact = [0.0f32; 16];
+                part.eval_row_x_f32(x0, 8, y, z, true, &mut signs);
+                whole.eval_row_x_f32(x0, 8, y, z, false, &mut exact);
+                for k in 0..8 {
+                    assert_eq!(signs[2 * k] <= 0.0, exact[2 * k] <= 0.0, "case {case} sign");
+                    assert_eq!(signs[2 * k + 1], exact[2 * k + 1], "case {case} second root");
+                }
+            }
+        }
+    }
+    assert!(specialized > 500 && smaller > 500, "{specialized} {smaller}");
+}

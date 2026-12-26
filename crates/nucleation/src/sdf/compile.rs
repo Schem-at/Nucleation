@@ -145,9 +145,9 @@ enum EvalOp {
     ElongateFinish { child: u32, half_lengths: [f32; 3] },
     ScaleDist { child: u32, factor: f32 },
     Displace { child: u32, offset: u32, amplitude: f32, offset_range: Option<[f32; 2]> },
-    RepeatPoints { child: CompiledField, offsets: Vec<[f32; 3]> },
+    RepeatPoints { child: Arc<CompiledField>, offsets: Arc<[[f32; 3]]> },
     Tag { child: u32, material_id: u16 },
-    Expr { program: Arc<ExprProgram>, inputs: Vec<CompiledField> },
+    Expr { program: Arc<ExprProgram>, inputs: Arc<[CompiledField]> },
     Grid(Arc<super::grid::VoxelDistanceGrid>),
 }
 
@@ -739,8 +739,8 @@ impl GraphCompiler {
                 self.alloc_eval(
                     coord,
                     EvalOp::RepeatPoints {
-                        child: compiled_child,
-                        offsets: offsets.clone(),
+                        child: Arc::new(compiled_child),
+                        offsets: offsets.as_slice().into(),
                     },
                 )
             }
@@ -855,15 +855,14 @@ fn detect_displace_noise_guard(
         return None;
     }
 
-    // Ensure `offset_reg` is not a root and is not read by any other instruction.
-    if roots.contains(&offset_reg) {
+    // Skipping the noise changes `offset_reg` and root 0's magnitude, so nothing
+    // else may use either.
+    if roots.contains(&offset_reg) || roots[1..].contains(&root0) {
         return None;
     }
     for (idx, instr) in instrs.iter().enumerate() {
-        if idx == displace_idx {
-            continue;
-        }
-        if instr_reads_val(instr, offset_reg) {
+        if instr_reads_val(instr, root0) || (idx != displace_idx && instr_reads_val(instr, offset_reg))
+        {
             return None;
         }
     }
@@ -882,14 +881,11 @@ fn detect_displace_noise_guard(
     })
 }
 
-fn instr_reads_val(instr: &CompiledInstr, reg: u32) -> bool {
-    match instr {
-        CompiledInstr::Coord { op, .. } => match op {
-            CoordOp::Warp { wx, wy, wz, .. } => *wx == reg || *wy == reg || *wz == reg,
-            _ => false,
-        },
-        CompiledInstr::Eval { op, .. } => match op {
-            EvalOp::Heightmap { height_reg, .. } => *height_reg == reg,
+/// Call `$f` with every value register `$op` (an `EvalOp`, by `&` or `&mut`) reads.
+macro_rules! for_each_val_operand {
+    ($op:expr, $f:expr) => {
+        match $op {
+            EvalOp::Heightmap { height_reg, .. } => $f(height_reg),
             EvalOp::Unary { child, .. }
             | EvalOp::Clamp { child, .. }
             | EvalOp::Smoothstep { child, .. }
@@ -899,7 +895,7 @@ fn instr_reads_val(instr: &CompiledInstr, reg: u32) -> bool {
             | EvalOp::Shell { child, .. }
             | EvalOp::ElongateFinish { child, .. }
             | EvalOp::ScaleDist { child, .. }
-            | EvalOp::Tag { child, .. } => *child == reg,
+            | EvalOp::Tag { child, .. } => $f(child),
             EvalOp::Binary { a, b, .. }
             | EvalOp::Subtract { a, b }
             | EvalOp::Xor { a, b }
@@ -909,18 +905,188 @@ fn instr_reads_val(instr: &CompiledInstr, reg: u32) -> bool {
             | EvalOp::ChamferUnion { a, b, .. }
             | EvalOp::ChamferSubtract { a, b, .. }
             | EvalOp::ChamferIntersect { a, b, .. }
-            | EvalOp::StepsUnion { a, b, .. } => *a == reg || *b == reg,
-            EvalOp::Displace { child, offset, .. } => *child == reg || *offset == reg,
-            EvalOp::Lerp { a, b, t } => *a == reg || *b == reg || *t == reg,
+            | EvalOp::StepsUnion { a, b, .. } => {
+                $f(a);
+                $f(b);
+            }
+            EvalOp::Displace { child, offset, .. } => {
+                $f(child);
+                $f(offset);
+            }
+            EvalOp::Lerp { a, b, t } => {
+                $f(a);
+                $f(b);
+                $f(t);
+            }
             EvalOp::Select {
                 cond,
                 then_r,
                 else_r,
-            } => *cond == reg || *then_r == reg || *else_r == reg,
-            EvalOp::Union { children } | EvalOp::Intersect { children } => children.contains(&reg),
-            _ => false,
-        },
+            } => {
+                $f(cond);
+                $f(then_r);
+                $f(else_r);
+            }
+            EvalOp::Union { children } | EvalOp::Intersect { children } => {
+                for child in children {
+                    $f(child);
+                }
+            }
+            EvalOp::Const(_)
+            | EvalOp::CoordAxis(_)
+            | EvalOp::Sphere { .. }
+            | EvalOp::Box { .. }
+            | EvalOp::Ellipsoid { .. }
+            | EvalOp::Torus { .. }
+            | EvalOp::CappedTorus { .. }
+            | EvalOp::Link { .. }
+            | EvalOp::Capsule { .. }
+            | EvalOp::RoundCone { .. }
+            | EvalOp::SolidAngle { .. }
+            | EvalOp::CutSphere { .. }
+            | EvalOp::CutHollowSphere { .. }
+            | EvalOp::CappedCylinder { .. }
+            | EvalOp::InfiniteCylinder { .. }
+            | EvalOp::CappedCone { .. }
+            | EvalOp::Plane { .. }
+            | EvalOp::Octahedron { .. }
+            | EvalOp::HexPrism { .. }
+            | EvalOp::SuperPrism { .. }
+            | EvalOp::BoxFrame { .. }
+            | EvalOp::InfiniteCone { .. }
+            | EvalOp::SquarePyramid { .. }
+            | EvalOp::Noise2 { .. }
+            | EvalOp::Noise3 { .. }
+            | EvalOp::Fbm2 { .. }
+            | EvalOp::Fbm3 { .. }
+            | EvalOp::Cells { .. }
+            | EvalOp::RepeatPoints { .. }
+            | EvalOp::Expr { .. }
+            | EvalOp::Grid(_) => {}
+        }
+    };
+}
+
+fn instr_reads_val(instr: &CompiledInstr, reg: u32) -> bool {
+    let mut reads = false;
+    let mut check = |operand: &u32| reads |= *operand == reg;
+    match instr {
+        CompiledInstr::Coord { op, .. } => {
+            if let CoordOp::Warp { wx, wy, wz, .. } = op {
+                [wx, wy, wz].into_iter().for_each(check);
+            }
+        }
+        CompiledInstr::Eval { op, .. } => for_each_val_operand!(op, check),
     }
+    reads
+}
+
+fn coord_src(op: &CoordOp) -> u32 {
+    match op {
+        CoordOp::Translate { src, .. }
+        | CoordOp::InvRotate { src, .. }
+        | CoordOp::InvScale { src, .. }
+        | CoordOp::InvScaleNonUniform { src, .. }
+        | CoordOp::Mirror { src, .. }
+        | CoordOp::MirrorPlane { src, .. }
+        | CoordOp::Repeat { src, .. }
+        | CoordOp::RepeatPolar { src, .. }
+        | CoordOp::Elongate { src, .. }
+        | CoordOp::Twist { src, .. }
+        | CoordOp::Bend { src, .. }
+        | CoordOp::ProjectXZ { src }
+        | CoordOp::Warp { src, .. } => *src,
+    }
+}
+
+/// What a combining op amounts to where some operands cannot affect it.
+enum Reduced {
+    No,
+    /// Equal to one operand.
+    To(u32),
+    /// The same op over the operands `Pruner::matters` keeps.
+    Fewer,
+}
+
+/// Decides which operands of a combining op can matter inside a box, given the
+/// interval of every register there.
+struct Pruner<'a> {
+    vals: &'a [Interval],
+    /// Bounds must differ by more than this to count, which covers `f32`
+    /// rounding in evaluation at the box's coordinates.
+    slack: f32,
+    has_tags: bool,
+}
+
+impl Pruner<'_> {
+    /// The value some child of a union never exceeds (or, for an intersection,
+    /// never falls below). Children beyond it cannot be the result.
+    fn limit(&self, op: &EvalOp) -> f32 {
+        let bounds = |children: &[u32], pick: fn(f32, Interval) -> f32, start: f32| {
+            children.iter().fold(start, |m, &c| pick(m, self.vals[c as usize]))
+        };
+        match op {
+            EvalOp::Union { children } => {
+                bounds(children, |m, v| m.min(v.hi), f32::INFINITY) + self.slack
+            }
+            EvalOp::Intersect { children } => {
+                bounds(children, |m, v| m.max(v.lo), f32::NEG_INFINITY) - self.slack
+            }
+            _ => f32::NAN,
+        }
+    }
+
+    /// Whether child `reg` of a union or intersection can be its result.
+    fn matters(&self, op: &EvalOp, limit: f32, reg: u32) -> bool {
+        let v = self.vals[reg as usize];
+        match op {
+            EvalOp::Union { .. } => !(v.lo > limit),
+            EvalOp::Intersect { .. } => !(v.hi < limit),
+            _ => true,
+        }
+    }
+
+    fn reduce(&self, op: &EvalOp) -> Reduced {
+        match op {
+            EvalOp::Union { children } | EvalOp::Intersect { children } => {
+                let limit = self.limit(op);
+                let mut kept = children.iter().filter(|&&c| self.matters(op, limit, c));
+                let (first, rest) = (kept.next(), kept.count());
+                match first {
+                    Some(&only) if rest == 0 => Reduced::To(only),
+                    Some(_) if rest + 1 < children.len() => Reduced::Fewer,
+                    _ => Reduced::No,
+                }
+            }
+            // max(a, -b) with a always above -b.
+            EvalOp::Subtract { a, b }
+                if self.vals[*a as usize].lo > self.slack - self.vals[*b as usize].lo =>
+            {
+                Reduced::To(*a)
+            }
+            // Past the blend radius a smooth union is exactly `b` where `a` is
+            // the far side. (Where `b` is, it is `b + (a - b)`, which rounds.)
+            // Tagged samples still name the far material.
+            EvalOp::SmoothUnion { a, b, k }
+                if !self.has_tags
+                    && self.vals[*a as usize].lo
+                        > self.vals[*b as usize].hi + k.max(0.0) * 1.001 + self.slack =>
+            {
+                Reduced::To(*b)
+            }
+            _ => Reduced::No,
+        }
+    }
+}
+
+/// Whether [`eval_op_interval`] bounds the op's value. For the others it is only
+/// good for the value's sign: a superprism is not a true distance, and repeated
+/// points stop looking once one copy covers the box.
+fn interval_bounds_value(op: &EvalOp) -> bool {
+    !matches!(
+        op,
+        EvalOp::SuperPrism { .. } | EvalOp::RepeatPoints { .. } | EvalOp::Grid(_)
+    )
 }
 
 impl CompiledGraph {
@@ -941,6 +1107,134 @@ impl CompiledGraph {
 
     pub fn instruction_count(&self) -> usize {
         self.instrs.len()
+    }
+
+    /// This graph without the parts that cannot affect any root for points in
+    /// `box3`: union branches farther than another branch, cuts that do not
+    /// reach the box, and everything only they used. Every point in the box
+    /// evaluates to the same values. None when nothing can be left out.
+    pub(crate) fn specialized(&self, box3: Interval3) -> Option<CompiledGraph> {
+        let can_reduce = |instr: &CompiledInstr| {
+            matches!(
+                instr,
+                CompiledInstr::Eval {
+                    op: EvalOp::Union { .. }
+                        | EvalOp::Intersect { .. }
+                        | EvalOp::Subtract { .. }
+                        | EvalOp::SmoothUnion { .. },
+                    ..
+                }
+            )
+        };
+        if !self.instrs.iter().any(can_reduce) {
+            return None;
+        }
+        let mut coords = vec![box3; self.num_coords];
+        let mut vals = vec![Interval::ENTIRE; self.num_vals];
+        // alias[r]: the register that holds r's value in the new graph.
+        let mut alias: Vec<u32> = (0..self.num_vals as u32).collect();
+        let mut reduced = false;
+        let reach = [box3.x, box3.y, box3.z]
+            .iter()
+            .fold(0.0f32, |m, axis| m.max(axis.lo.abs()).max(axis.hi.abs()));
+        let slack = 1e-2 + 1e-4 * reach;
+        for instr in &self.instrs {
+            match instr {
+                CompiledInstr::Coord { dst, op } => {
+                    coords[*dst as usize] = eval_coord_interval(op, &coords, &vals);
+                }
+                CompiledInstr::Eval { dst, coord, op } => {
+                    let pruner = Pruner {
+                        vals: &vals,
+                        slack,
+                        has_tags: self.has_tags,
+                    };
+                    match pruner.reduce(op) {
+                        Reduced::No => {}
+                        Reduced::Fewer => reduced = true,
+                        Reduced::To(reg) => {
+                            alias[*dst as usize] = alias[reg as usize];
+                            reduced = true;
+                        }
+                    }
+                    if interval_bounds_value(op) {
+                        vals[*dst as usize] = eval_op_interval(op, coords[*coord as usize], &vals);
+                    }
+                }
+            }
+        }
+        if !reduced {
+            return None;
+        }
+
+        // Walk back from the roots, keeping what they need.
+        let pruner = Pruner {
+            vals: &vals,
+            slack,
+            has_tags: self.has_tags,
+        };
+        let roots: Vec<u32> = self.roots.iter().map(|&r| alias[r as usize]).collect();
+        let mut live_vals = vec![false; self.num_vals];
+        let mut live_coords = vec![false; self.num_coords];
+        for &root in &roots {
+            live_vals[root as usize] = true;
+        }
+        let mut instrs = Vec::new();
+        for instr in self.instrs.iter().rev() {
+            let mut instr = match instr {
+                CompiledInstr::Coord { dst, .. } if !live_coords[*dst as usize] => continue,
+                CompiledInstr::Eval { dst, .. } if !live_vals[*dst as usize] => continue,
+                CompiledInstr::Eval { dst, coord, op: op @ EvalOp::Union { children } } => {
+                    let limit = pruner.limit(op);
+                    let children = children.iter().copied();
+                    CompiledInstr::Eval {
+                        dst: *dst,
+                        coord: *coord,
+                        op: EvalOp::Union {
+                            children: children.filter(|&c| pruner.matters(op, limit, c)).collect(),
+                        },
+                    }
+                }
+                CompiledInstr::Eval { dst, coord, op: op @ EvalOp::Intersect { children } } => {
+                    let limit = pruner.limit(op);
+                    let children = children.iter().copied();
+                    CompiledInstr::Eval {
+                        dst: *dst,
+                        coord: *coord,
+                        op: EvalOp::Intersect {
+                            children: children.filter(|&c| pruner.matters(op, limit, c)).collect(),
+                        },
+                    }
+                }
+                other => other.clone(),
+            };
+            let mut use_val = |operand: &mut u32| {
+                *operand = alias[*operand as usize];
+                live_vals[*operand as usize] = true;
+            };
+            match &mut instr {
+                CompiledInstr::Coord { op, .. } => {
+                    if let CoordOp::Warp { wx, wy, wz, .. } = op {
+                        [wx, wy, wz].into_iter().for_each(use_val);
+                    }
+                    live_coords[coord_src(op) as usize] = true;
+                }
+                CompiledInstr::Eval { coord, op, .. } => {
+                    for_each_val_operand!(op, use_val);
+                    live_coords[*coord as usize] = true;
+                }
+            }
+            instrs.push(instr);
+        }
+        instrs.reverse();
+        Some(CompiledGraph {
+            root0_displace_guard: detect_displace_noise_guard(&instrs, &roots),
+            instrs,
+            num_coords: self.num_coords,
+            num_vals: self.num_vals,
+            roots,
+            has_tags: self.has_tags,
+        })
     }
 
     pub fn has_tags(&self) -> bool {
@@ -3039,7 +3333,7 @@ fn eval_op_tagged(op: &EvalOp, p: [f32; 3], vals: &[TaggedSample]) -> TaggedSamp
         }
         EvalOp::RepeatPoints { child, offsets } => {
             let mut best = TaggedSample::plain(f32::INFINITY);
-            for o in offsets {
+            for o in offsets.iter() {
                 let s = child.eval_tagged(p[0] - o[0], p[1] - o[1], p[2] - o[2]);
                 if s.distance < best.distance {
                     best = s;
@@ -3504,7 +3798,7 @@ fn eval_op_interval(op: &EvalOp, p: Interval3, vals: &[Interval]) -> Interval {
         }
         EvalOp::RepeatPoints { child, offsets } => {
             let mut acc = Interval::point(f32::INFINITY);
-            for o in offsets {
+            for o in offsets.iter() {
                 let iv = child.eval_interval(p.translate(*o));
                 acc = acc.min(iv);
                 if acc.lo <= 0.0 && acc.hi <= 0.0 {
