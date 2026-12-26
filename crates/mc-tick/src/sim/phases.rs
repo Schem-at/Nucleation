@@ -863,6 +863,7 @@ impl Simulation {
                         bubble_kinds: &self.bubble_kinds,
                         rails: &self.rails,
                         conductors: &self.conductors,
+                        data_version: self.data_version,
                     };
                     let mut any_moved = false;
                     for index in 0..self.item_entities.items.len() {
@@ -3012,6 +3013,7 @@ impl Simulation {
                     bubble_kinds: &self.bubble_kinds,
                     rails: &self.rails,
                     conductors: &self.conductors,
+                    data_version: self.data_version,
                 };
                 // Carts tick before items here. Vanilla interleaves by entity
                 // list order; nothing implemented couples the two yet, so the
@@ -3232,6 +3234,7 @@ impl Simulation {
                                 bubble_kinds: &self.bubble_kinds,
                                 rails: &self.rails,
                                 conductors: &self.conductors,
+                                data_version: self.data_version,
                             };
                             let escape_rng =
                                 matches!(self.data_version, Some(3465..=3700 | 3953 | 4058)).then(

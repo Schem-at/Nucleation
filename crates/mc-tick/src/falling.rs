@@ -103,6 +103,7 @@ pub(crate) fn fall(ctx: &mut TickCtx<'_>, pos: Pos, state: StateId, behind: Stat
         ],
         vel: [0.0; 3],
         age: 0,
+        stuck: None,
     });
 }
 
@@ -113,6 +114,7 @@ pub(crate) struct FallingBlock {
     pub vel: [f64; 3],
     state: StateId,
     age: u16,
+    stuck: Option<[f64; 3]>,
 }
 
 impl FallingBlock {
@@ -161,17 +163,30 @@ impl Simulation {
                 bubble_kinds: &self.bubble_kinds,
                 rails: &self.rails,
                 conductors: &self.conductors,
+                data_version: self.data_version,
             };
             entity.age += 1;
             entity.vel[1] -= 0.04;
             let fell_from = entity.pos[1];
-            let attempted_vy = entity.vel[1];
+            let movement = match entity.stuck.take() {
+                Some(multiplier) => {
+                    let scaled = [
+                        entity.vel[0] * multiplier[0],
+                        entity.vel[1] * multiplier[1],
+                        entity.vel[2] * multiplier[2],
+                    ];
+                    entity.vel = [0.0; 3];
+                    scaled
+                }
+                None => entity.vel,
+            };
+            let attempted_vy = movement[1];
             let (min, max) = entity.bounds();
             let (delta, hit) = crate::entity::collide_move_among(
                 &collision,
                 min,
                 max,
-                entity.vel,
+                movement,
                 &supports,
             );
             for axis in 0..3 {
@@ -179,6 +194,31 @@ impl Simulation {
                 entity.pos[axis] = (entity.pos[axis] + origin + delta[axis]) - origin;
                 if hit[axis] {
                     entity.vel[axis] = 0.0;
+                }
+            }
+            // `Entity.checkInsideBlocks` -> `WebBlock.entityInside`: re-arm
+            // cobweb slow-down while overlapping any cobweb cell.
+            {
+                let (wmin, wmax) = entity.bounds();
+                const EPSILON: f64 = 1.0e-7;
+                'web: for x in
+                    ((wmin[0] + EPSILON).floor() as i32)..=((wmax[0] - EPSILON).floor() as i32)
+                {
+                    for y in
+                        ((wmin[1] + EPSILON).floor() as i32)..=((wmax[1] - EPSILON).floor() as i32)
+                    {
+                        for z in ((wmin[2] + EPSILON).floor() as i32)
+                            ..=((wmax[2] - EPSILON).floor() as i32)
+                        {
+                            if crate::entity::CollisionWorld::is_web(
+                                &collision,
+                                Pos::new(x, y, z),
+                            ) {
+                                entity.stuck = Some(crate::entity::WEB_MULTIPLIER);
+                                break 'web;
+                            }
+                        }
+                    }
                 }
             }
             let mut pos = {

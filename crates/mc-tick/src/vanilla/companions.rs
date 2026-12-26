@@ -781,8 +781,23 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             }
             "minecraft:powered_rail"
             | "minecraft:activator_rail"
-            | "minecraft:detector_rail"
-            | "minecraft:bell" => {
+            | "minecraft:detector_rail" => {
+                let mut all = Vec::with_capacity(12);
+                for shape in [
+                    "north_south",
+                    "east_west",
+                    "ascending_east",
+                    "ascending_west",
+                    "ascending_north",
+                    "ascending_south",
+                ] {
+                    for powered in ["false", "true"] {
+                        all.push(descriptor.with_values([("shape", shape), ("powered", powered)]));
+                    }
+                }
+                all
+            }
+            "minecraft:bell" => {
                 vec![
                     descriptor.with("powered", "false"),
                     descriptor.with("powered", "true"),

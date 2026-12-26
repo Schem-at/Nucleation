@@ -307,6 +307,7 @@ fn move_cart(
     cart: &mut MinecartState,
     world: &dyn CollisionWorld,
     movement: [f64; 3],
+    gravity: f64,
     obstacles: &[([f64; 3], [f64; 3])],
 ) -> bool {
     let (min, max) = cart_aabb(cart.pos);
@@ -327,10 +328,18 @@ fn move_cart(
     // is false. That is what makes a nan cart immovable by anything but a
     // piston, and it survives this change.
     let sqr = clipped[0] * clipped[0] + clipped[1] * clipped[1] + clipped[2] * clipped[2];
-    // 1.20's Entity.move compares lengthSqr() directly to 1e-7.
+    let req_sqr =
+        movement[0] * movement[0] + movement[1] * movement[1] + movement[2] * movement[2];
     let legacy = world.legacy_cart_physics();
-    let threshold = if legacy { 1e-7 } else { 1e-14 };
-    if sqr > threshold {
+    let should_move = if world.legacy_move_gate() {
+        sqr > 1e-7
+    } else {
+        // 1.21.2+ / 26.2 `Entity.move`:
+        // `if (vec32.lengthSqr() > 1.0E-7 || vec3.lengthSqr() - vec32.lengthSqr() < 1.0E-7)`.
+        // NaN fails both comparisons, keeping NaN carts frozen.
+        sqr > 1e-7 || (req_sqr - sqr) < 1e-7
+    };
+    if should_move {
         let origin = if legacy {
             world.physics_origin()
         } else {
@@ -385,6 +394,26 @@ fn move_cart(
             }
         }
     }
+    // MC 26.2 bounce restitution on `slime_block` for non-living entities
+    // (restitution 0.8): partial gravity and linear partial air drag across
+    // the fraction of the tick elapsed before landing, stopping cleanly when
+    // incoming speed is at or below gravity.
+    let slime_bounce_vy = |cart: &MinecartState| -> Option<f64> {
+        if !(cart.on_ground && cart.vel[1] < -gravity && movement[1] < 0.0) {
+            return None;
+        }
+        let below = Pos::new(
+            cart.pos[0].floor() as i32,
+            (cart.pos[1] - 0.2).floor() as i32,
+            cart.pos[2].floor() as i32,
+        );
+        if !world.is_slime(below) {
+            return None;
+        }
+        let frac = clipped[1] / movement[1];
+        let drag = f64::from(CART_AIR_DRAG);
+        Some(-(cart.vel[1] - gravity * frac) * 0.8 * (1.0 - (1.0 - drag) * frac))
+    };
     // The 1.20 server accepts non-finite velocities here and uses
     // Mth.equal only on the horizontal axes.
     if legacy {
@@ -393,7 +422,26 @@ fn move_cart(
         cart.vel[2] *= factor;
         for axis in 0..3 {
             if hit[axis] && (axis == 1 || (movement[axis] - clipped[axis]).abs() >= 1e-5) {
+                if axis == 1 {
+                    if let Some(vy) = slime_bounce_vy(cart) {
+                        cart.vel[1] = vy;
+                        continue;
+                    }
+                }
                 cart.vel[axis] *= 0.0;
+            }
+        }
+        // `SlimeBlock.stepOn`: slow horizontal speed when grounded with `|vy| < 0.1`.
+        if cart.on_ground && cart.vel[1].abs() < 0.1 {
+            let below = Pos::new(
+                cart.pos[0].floor() as i32,
+                (cart.pos[1] - 0.2).floor() as i32,
+                cart.pos[2].floor() as i32,
+            );
+            if world.is_slime(below) {
+                let e = 0.4 + cart.vel[1].abs() * 0.2;
+                cart.vel[0] *= e;
+                cart.vel[2] *= e;
             }
         }
         return hit[1]
@@ -425,10 +473,25 @@ fn move_cart(
         set_delta(cart, [cart.vel[0] * 0.0, cart.vel[1], cart.vel[2]]);
     }
     if hit[1] {
-        set_delta(cart, [cart.vel[0], cart.vel[1] * 0.0, cart.vel[2]]);
+        if let Some(vy) = slime_bounce_vy(cart) {
+            set_delta(cart, [cart.vel[0], vy, cart.vel[2]]);
+        } else {
+            set_delta(cart, [cart.vel[0], cart.vel[1] * 0.0, cart.vel[2]]);
+        }
     }
     if hit[2] {
         set_delta(cart, [cart.vel[0], cart.vel[1], cart.vel[2] * 0.0]);
+    }
+    if cart.on_ground && cart.vel[1].abs() < 0.1 {
+        let below = Pos::new(
+            cart.pos[0].floor() as i32,
+            (cart.pos[1] - 0.2).floor() as i32,
+            cart.pos[2].floor() as i32,
+        );
+        if world.is_slime(below) {
+            let e = 0.4 + cart.vel[1].abs() * 0.2;
+            set_delta(cart, [cart.vel[0] * e, cart.vel[1], cart.vel[2] * e]);
+        }
     }
     hit.into_iter().any(|h| h)
 }
@@ -484,7 +547,7 @@ pub fn tick_minecart_blocked(
     match world.rail(rail_pos) {
         Some(rail) => {
             cart.on_rails = true;
-            move_along_track(cart, world, rail_pos, rail, in_water, obstacles);
+            move_along_track(cart, world, rail_pos, rail, in_water, gravity, obstacles);
             if cart.removed {
                 return;
             }
@@ -494,14 +557,15 @@ pub fn tick_minecart_blocked(
         }
         None => {
             cart.on_rails = false;
-            come_off_track(cart, world, obstacles);
+            come_off_track(cart, world, in_water, gravity, obstacles);
             if cart.removed {
                 return;
             }
         }
     }
     // `AbstractMinecart.tick` runs `applyEffectsFromBlocks` after movement
-    // (2nd cactus contact pass: 0 -> 20 -> 39 -> 48 > 40 over 3 ticks).
+    // (2nd cactus contact pass: 0 -> 20 -> 39 -> 48 > 40 over 3 ticks, and
+    // 2nd `SlimeBlock.stepOn` horizontal damping when grounded with `|vy| < 0.1`).
     {
         let (cmin, cmax) = cart_aabb(cart.pos);
         if crate::entity::touches_cactus(cmin, cmax, world) {
@@ -509,6 +573,22 @@ pub fn tick_minecart_blocked(
             if cart.damage > 40.0 {
                 cart.removed = true;
                 return;
+            }
+        }
+        if cart.on_ground && cart.vel[1].abs() < 0.1 {
+            let below = Pos::new(
+                cart.pos[0].floor() as i32,
+                (cart.pos[1] - 0.2).floor() as i32,
+                cart.pos[2].floor() as i32,
+            );
+            if world.is_slime(below) {
+                let e = 0.4 + cart.vel[1].abs() * 0.2;
+                if world.legacy_cart_physics() {
+                    cart.vel[0] *= e;
+                    cart.vel[2] *= e;
+                } else {
+                    set_delta(cart, [cart.vel[0] * e, cart.vel[1], cart.vel[2] * e]);
+                }
             }
         }
     }
@@ -596,10 +676,14 @@ fn mth_cos(radians: f32) -> f32 {
 fn come_off_track(
     cart: &mut MinecartState,
     world: &dyn CollisionWorld,
+    in_water: bool,
+    gravity: f64,
     obstacles: &[([f64; 3], [f64; 3])],
 ) {
     let speed = if world.legacy_cart_physics() && cart.kind == "minecraft:furnace_minecart" {
         0.2
+    } else if in_water {
+        MAX_SPEED * 0.5
     } else {
         MAX_SPEED
     };
@@ -610,7 +694,7 @@ fn come_off_track(
             *axis *= 0.5;
         }
     }
-    move_cart(cart, world, cart.vel, obstacles);
+    move_cart(cart, world, cart.vel, gravity, obstacles);
     if !cart.on_ground {
         let drag = if world.legacy_cart_physics() {
             0.95
@@ -651,7 +735,7 @@ pub(crate) fn tick_experimental_off_rail(
             *v *= 0.5;
         }
     }
-    if move_cart(cart, world, cart.vel, obstacles) {
+    if move_cart(cart, world, cart.vel, CART_GRAVITY, obstacles) {
         experimental_contact(carts, index);
     }
 
@@ -691,6 +775,7 @@ fn move_along_track(
     rail_pos: Pos,
     rail: Rail,
     in_water: bool,
+    gravity: f64,
     obstacles: &[([f64; 3], [f64; 3])],
 ) {
     let x = cart.pos[0];
@@ -768,14 +853,17 @@ fn move_along_track(
     cart.pos = [fx + cx * t, y, fz + cz * t];
 
     // Riderless factor is 1.0; the 0.75 applies with a passenger.
+    // `OldMinecartBehavior.getMaxSpeed`: `(isInWater() ? 4.0 : 8.0) / 20.0`.
+    let max_speed = if in_water { MAX_SPEED * 0.5 } else { MAX_SPEED };
     move_cart(
         cart,
         world,
         [
-            cart.vel[0].clamp(-MAX_SPEED, MAX_SPEED),
+            cart.vel[0].clamp(-max_speed, max_speed),
             0.0,
-            cart.vel[2].clamp(-MAX_SPEED, MAX_SPEED),
+            cart.vel[2].clamp(-max_speed, max_speed),
         ],
+        gravity,
         obstacles,
     );
     if cart.removed {
@@ -796,10 +884,16 @@ fn move_along_track(
     }
 
     // applyNaturalSlowdown, vy zeroed on rail.
+    // `OldMinecartBehavior.applyNaturalSlowdown`: in water, scales by `0.95F`.
     let keep = rail_drag(cart);
     cart.vel[0] *= keep;
     cart.vel[1] = 0.0;
     cart.vel[2] *= keep;
+    if in_water {
+        let water_drag = f64::from(0.95_f32);
+        cart.vel[0] *= water_drag;
+        cart.vel[2] *= water_drag;
+    }
 
     // Height correction against the snapped rail line.
     let after = rail_snap(world, cart.pos[0], cart.pos[1], cart.pos[2]);
@@ -1016,6 +1110,36 @@ fn push(this: &mut MinecartState, other: &mut MinecartState, legacy: bool) {
             other.vel[2] + (mid_z + d1),
         ],
     );
+}
+
+/// `AbstractMinecart.push(Entity)` non-minecart branch (e.g. called from
+/// `ArmorStand.pushEntities()`): decelerates the cart by `0.05F` away from
+/// `other_pos` and nudges `other_vel` by `0.05F / 4.0` in the opposite direction.
+pub(crate) fn push_non_cart(
+    cart: &mut MinecartState,
+    other_pos: [f64; 3],
+    other_vel: &mut [f64; 3],
+) -> bool {
+    let raw_x = other_pos[0] - cart.pos[0];
+    let raw_z = other_pos[2] - cart.pos[2];
+    let sq = raw_x * raw_x + raw_z * raw_z;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(sq >= 1.0e-4) {
+        return false;
+    }
+    let dist = sq.sqrt();
+    let mut d0 = raw_x / dist;
+    let mut d1 = raw_z / dist;
+    let mut scale = 1.0 / dist;
+    if scale > 1.0 {
+        scale = 1.0;
+    }
+    d0 *= scale * PUSH_SCALE;
+    d1 *= scale * PUSH_SCALE;
+    set_delta(cart, [cart.vel[0] - d0, cart.vel[1], cart.vel[2] - d1]);
+    other_vel[0] += d0 / 4.0;
+    other_vel[2] += d1 / 4.0;
+    true
 }
 
 /// `Entity.setDeltaMovement`: **a non-finite vector is silently dropped.**

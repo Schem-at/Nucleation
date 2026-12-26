@@ -1614,13 +1614,24 @@ pub(crate) fn rail_pops_off<P: PowerSource>(
     pos: Pos,
     item: &'static str,
 ) -> bool {
-    let below = pos.offset(Dir::Down);
-    let supported = power.rail_support_at(ctx.world, below)
-        || ctx
-            .states
-            .descriptor(ctx.world.get(below))
-            .is_some_and(|descriptor| crate::state::block_name(descriptor) == "minecraft:hopper");
-    if supported {
+    let has_support = |at: Pos| {
+        power.rail_support_at(ctx.world, at)
+            || ctx
+                .states
+                .descriptor(ctx.world.get(at))
+                .is_some_and(|descriptor| crate::state::block_name(descriptor) == "minecraft:hopper")
+    };
+    let below_supported = has_support(pos.offset(Dir::Down));
+    // `BaseRailBlock.shouldBeRemoved`: an ascending rail also needs rigid
+    // support on the side it climbs toward.
+    let side_supported = match power.rail_shape(ctx.world, pos).map(|(shape, _)| shape) {
+        Some(crate::minecart::RailShape::AscendingEast) => has_support(pos.offset(Dir::East)),
+        Some(crate::minecart::RailShape::AscendingWest) => has_support(pos.offset(Dir::West)),
+        Some(crate::minecart::RailShape::AscendingNorth) => has_support(pos.offset(Dir::North)),
+        Some(crate::minecart::RailShape::AscendingSouth) => has_support(pos.offset(Dir::South)),
+        _ => true,
+    };
+    if below_supported && side_supported {
         return false;
     }
     ctx.item_entities.spawn(
@@ -1903,6 +1914,10 @@ pub struct PlainRail<P: PowerSource> {
 }
 
 impl<P: PowerSource + 'static> BlockBehaviour for PlainRail<P> {
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        crate::rail_shape::place_rail(&self.power, ctx, pos, self.shape);
+    }
+
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
         if rail_pops_off(&self.power, ctx, pos, "minecraft:rail") {
             return;

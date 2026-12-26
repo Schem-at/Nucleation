@@ -947,6 +947,11 @@ pub trait CollisionWorld {
     fn solid_height(&self, _pos: Pos) -> f64 {
         1.0
     }
+    /// Whether `Entity.move` uses 1.20's `lengthSqr() > 1e-7` gate instead of
+    /// 1.21.2+/26.2's `lengthSqr() > 1e-7 || reqSqr - lengthSqr < 1e-7` gate.
+    fn legacy_move_gate(&self) -> bool {
+        self.legacy_cart_physics()
+    }
     /// Use 1.20.1–1.20.4 movement and velocity rules for minecarts.
     fn legacy_cart_physics(&self) -> bool {
         false
@@ -1441,17 +1446,22 @@ fn move_with_collision(
 
     // Vanilla zeroes collided components and derives onGround from a downward
     // vertical collision of the attempted movement. Landing on a slime block
-    // runs `SlimeBlock.updateEntityMovementAfterFallOn` (`vy = -vy * 0.8`).
+    // applies MC 26.2 bounce restitution (0.8 for non-living entities, with
+    // partial gravity and linear partial air drag until landing, stopping
+    // cleanly when `|vy| <= gravity`).
     entity.on_ground = clipped_y && attempted_y < 0.0;
     if clipped_y {
-        let bounced = if entity.on_ground && entity.vel[1] < 0.0 {
+        let bounced = if entity.on_ground && entity.vel[1] < -ITEM_GRAVITY && attempted_y < 0.0 {
             let below = Pos::new(
                 entity.pos[0].floor() as i32,
                 (entity.pos[1] - 0.2).floor() as i32,
                 entity.pos[2].floor() as i32,
             );
             if world.is_slime(below) {
-                entity.vel[1] = -entity.vel[1] * 0.8;
+                let frac = movement[1] / attempted_y;
+                let drag = f64::from(AIR_DRAG);
+                entity.vel[1] =
+                    -(entity.vel[1] - ITEM_GRAVITY * frac) * 0.8 * (1.0 - (1.0 - drag) * frac);
                 true
             } else {
                 false
