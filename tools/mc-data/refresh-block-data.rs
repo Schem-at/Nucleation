@@ -58,14 +58,27 @@ use std::process::Command;
 const VERSION_MANIFEST_URL: &str =
     "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
 
-const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/prismarinejs_blocks.json.gz");
-const PHYSICS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/block_physics.json.gz");
-const PLACEMENT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/placement.json.gz");
-const SEMANTICS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/block_semantics.json.gz");
+const SNAPSHOT_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/blockpedia/prismarinejs_blocks.json.gz"
+);
+const PHYSICS_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/blockpedia/block_physics.json.gz"
+);
+const PLACEMENT_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/blockpedia/placement.json.gz"
+);
+const SEMANTICS_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/blockpedia/block_semantics.json.gz"
+);
 /// Plain-text marker of the Minecraft version the snapshots were generated
 /// from; the weekly `data-refresh` workflow compares it against the version
 /// manifest's `latest.release` to decide whether a refresh is needed.
-const DATA_VERSION_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/DATA_VERSION");
+const DATA_VERSION_PATH: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/DATA_VERSION");
 
 fn main() -> Result<()> {
     let client = reqwest::blocking::Client::builder()
@@ -803,7 +816,8 @@ fn measure_physics(dir: &Path, report: &Map<String, Value>) -> Result<Map<String
     jars(&dir.join("versions"), &mut paths)?;
     jars(&dir.join("libraries"), &mut paths)?;
     paths.sort();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mc-data/BlockPhysics.java");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/mc-data/BlockPhysics.java");
     let status = Command::new("java")
         .args(["-Djava.awt.headless=true", "--class-path"])
         .arg(std::env::join_paths(paths)?)

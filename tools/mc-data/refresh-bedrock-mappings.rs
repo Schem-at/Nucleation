@@ -56,9 +56,18 @@ use std::path::Path;
 
 const DEFAULT_SOURCE: &str =
     "https://raw.githubusercontent.com/GeyserMC/mappings/master/blocks.nbt";
-const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/prismarinejs_blocks.json.gz");
-const BEDROCK_STATES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/bedrock_block_states.json.gz");
-const OUTPUT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/geyser_mappings.json.gz");
+const SNAPSHOT_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/blockpedia/prismarinejs_blocks.json.gz"
+);
+const BEDROCK_STATES_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/blockpedia/bedrock_block_states.json.gz"
+);
+const OUTPUT_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/blockpedia/geyser_mappings.json.gz"
+);
 
 /// One Java blockstate: block name (bare, no namespace) + property map, plus
 /// its global runtime state id.

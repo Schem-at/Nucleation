@@ -358,10 +358,14 @@ fn write_deflate_blob(path: &Path, raw: &[u8]) -> Result<usize> {
     Ok(compressed.len())
 }
 
+/// Pairs of [`StringPool`] indices: property name and value.
+type InternedPairs = Vec<(u16, u16)>;
+
 /// String interner for compact binary tables.
 /// Encodes each string with a 1-byte header when `stripped_len < 128`:
 /// - bit 7 (`0x80`): prepend `"minecraft:"` on decode
 /// - bits 0..7: byte length (`0..127`)
+///
 /// If `stripped_len >= 128`, writes `0x7F` (or `0xFF` with mc prefix) followed by u16 LE length.
 struct StringPool {
     list: Vec<String>,
@@ -438,7 +442,7 @@ fn generate_block_table(
         tags: Vec<u16>,
         props: Vec<(u16, u16)>,
         defaults: Vec<(u16, u16)>,
-        bedrock: Option<(u16, Vec<(u16, u16)>, Vec<(u16, u16)>)>,
+        bedrock: Option<(u16, InternedPairs, InternedPairs)>,
     }
 
     let mut enc_blocks = Vec::with_capacity(blocks.len());
@@ -761,7 +765,10 @@ impl<'a> RsDataCursor<'a> {
             let b = self.bytes[self.pos];
             if b.is_ascii_whitespace() {
                 self.pos += 1;
-            } else if b == b'/' && self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'/' {
+            } else if b == b'/'
+                && self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos + 1] == b'/'
+            {
                 while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
                     self.pos += 1;
                 }
@@ -922,7 +929,7 @@ fn generate_flattening_data(out_dir: &str, manifest_dir: &str) -> Result<()> {
     // 1. REGISTRATIONS
     cur.seek_after("static REGISTRATIONS:")?;
     cur.seek_after("= &[")?;
-    let mut regs: Vec<(u16, u16, u16, Vec<(u16, u16)>)> = Vec::new();
+    let mut regs: Vec<(u16, u16, u16, InternedPairs)> = Vec::new();
     while cur.peek() != Some(b']') {
         cur.eat_ident("Registration")?;
         cur.expect_byte(b'{')?;
@@ -962,32 +969,31 @@ fn generate_flattening_data(out_dir: &str, manifest_dir: &str) -> Result<()> {
     }
 
     // Helper for &[(&str, &str)]
-    let parse_str_pair_table = |cur: &mut RsDataCursor,
-                                name: &str,
-                                strings: &mut StringPool|
-     -> Result<Vec<(u16, u16)>> {
-        cur.seek_after(name)?;
-        cur.seek_after("= &[")?;
-        let mut out = Vec::new();
-        while cur.peek() != Some(b']') {
-            cur.expect_byte(b'(')?;
-            let k = cur.parse_str()?;
-            cur.expect_byte(b',')?;
-            let v = cur.parse_str()?;
-            if cur.peek() == Some(b',') {
-                cur.pos += 1;
+    let parse_str_pair_table =
+        |cur: &mut RsDataCursor, name: &str, strings: &mut StringPool| -> Result<Vec<(u16, u16)>> {
+            cur.seek_after(name)?;
+            cur.seek_after("= &[")?;
+            let mut out = Vec::new();
+            while cur.peek() != Some(b']') {
+                cur.expect_byte(b'(')?;
+                let k = cur.parse_str()?;
+                cur.expect_byte(b',')?;
+                let v = cur.parse_str()?;
+                if cur.peek() == Some(b',') {
+                    cur.pos += 1;
+                }
+                cur.expect_byte(b')')?;
+                out.push((strings.intern(&k), strings.intern(&v)));
+                if cur.peek() == Some(b',') {
+                    cur.pos += 1;
+                }
             }
-            cur.expect_byte(b')')?;
-            out.push((strings.intern(&k), strings.intern(&v)));
-            if cur.peek() == Some(b',') {
-                cur.pos += 1;
-            }
-        }
-        Ok(out)
-    };
+            Ok(out)
+        };
 
     // 2. FLATTEN_ITEM_MAP
-    let flatten_item_map = parse_str_pair_table(&mut cur, "static FLATTEN_ITEM_MAP:", &mut strings)?;
+    let flatten_item_map =
+        parse_str_pair_table(&mut cur, "static FLATTEN_ITEM_MAP:", &mut strings)?;
 
     // 3. ITEMS_WITH_DAMAGE
     cur.seek_after("static ITEMS_WITH_DAMAGE:")?;
@@ -1024,29 +1030,27 @@ fn generate_flattening_data(out_dir: &str, manifest_dir: &str) -> Result<()> {
     }
 
     // Helper for &[(i32, &str)]
-    let parse_i32_str_table = |cur: &mut RsDataCursor,
-                               name: &str,
-                               strings: &mut StringPool|
-     -> Result<Vec<(i32, u16)>> {
-        cur.seek_after(name)?;
-        cur.seek_after("= &[")?;
-        let mut out = Vec::new();
-        while cur.peek() != Some(b']') {
-            cur.expect_byte(b'(')?;
-            let k = cur.parse_i32()?;
-            cur.expect_byte(b',')?;
-            let v = cur.parse_str()?;
-            if cur.peek() == Some(b',') {
-                cur.pos += 1;
+    let parse_i32_str_table =
+        |cur: &mut RsDataCursor, name: &str, strings: &mut StringPool| -> Result<Vec<(i32, u16)>> {
+            cur.seek_after(name)?;
+            cur.seek_after("= &[")?;
+            let mut out = Vec::new();
+            while cur.peek() != Some(b']') {
+                cur.expect_byte(b'(')?;
+                let k = cur.parse_i32()?;
+                cur.expect_byte(b',')?;
+                let v = cur.parse_str()?;
+                if cur.peek() == Some(b',') {
+                    cur.pos += 1;
+                }
+                cur.expect_byte(b')')?;
+                out.push((k, strings.intern(&v)));
+                if cur.peek() == Some(b',') {
+                    cur.pos += 1;
+                }
             }
-            cur.expect_byte(b')')?;
-            out.push((k, strings.intern(&v)));
-            if cur.peek() == Some(b',') {
-                cur.pos += 1;
-            }
-        }
-        Ok(out)
-    };
+            Ok(out)
+        };
 
     // 6-8. ITEM_NAMES_BY_ID, POTION_NAMES_BY_ID, SPAWN_EGG_NAME_BY_ID
     let item_names_by_id = parse_i32_str_table(&mut cur, "static ITEM_NAMES_BY_ID:", &mut strings)?;

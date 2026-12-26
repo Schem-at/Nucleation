@@ -178,7 +178,10 @@ fn main() -> Result<()> {
     }
 
     // 5. Write the cache (gzipped, as build.rs consumes it)
-    let cache_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/data/blockpedia/color_cache.json.gz"));
+    let cache_path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/data/blockpedia/color_cache.json.gz"
+    ));
     write_gz(cache_path, &serde_json::to_string_pretty(&cache)?)?;
 
     println!();
