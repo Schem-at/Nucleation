@@ -192,6 +192,10 @@ public final class NucleationWandState {
         public Boolean paintFloor = null;
         /** Auto-reverse destination pins when bus ribbon is crossed/twisted. */
         public boolean antiTwist = false;
+        /** Comparator zero-loss signal-strength (0..15) preservation mode. */
+        public boolean analog = false;
+        /** Allow 3D over/under bridges & 0-tick glass upward towers ({@code false} keeps planar). */
+        public boolean bridge = true;
 
         public BusSettings() {}
 
@@ -212,6 +216,8 @@ public final class NucleationWandState {
             copy.stairCap = this.stairCap;
             copy.paintFloor = this.paintFloor;
             copy.antiTwist = this.antiTwist;
+            copy.analog = this.analog;
+            copy.bridge = this.bridge;
             return copy;
         }
 
@@ -223,6 +229,8 @@ public final class NucleationWandState {
             this.stairCap = DEFAULT_STAIR_CAP;
             this.paintFloor = null;
             this.antiTwist = false;
+            this.analog = false;
+            this.bridge = true;
         }
 
         public String paintFloorLabel() {
@@ -348,6 +356,14 @@ public final class NucleationWandState {
                     this.antiTwist = parseBooleanOption(normVal);
                     yield "Anti-twist set to " + (this.antiTwist ? "on" : "off");
                 }
+                case "analog", "hex", "comparator", "ss" -> {
+                    this.analog = parseBooleanOption(normVal);
+                    yield "Analog signal-strength mode set to " + (this.analog ? "on (comparators)" : "off (digital repeaters)");
+                }
+                case "bridge", "bridges", "3d" -> {
+                    this.bridge = parseBooleanOption(normVal);
+                    yield "3D bridges & glass towers set to " + (this.bridge ? "on" : "off (planar)");
+                }
                 default -> throw new IllegalArgumentException(
                         "Unknown bus option '" + key.trim() + "'. " + validOptionsHint()
                 );
@@ -357,7 +373,7 @@ public final class NucleationWandState {
         /**
          * Serializes routing options matching {@code crates/mc-tick-jni/src/core_jni.rs}.
          * Omits {@code waypoints} when null or empty, and omits optional overrides
-         * ({@code paintFloor}, {@code antiTwist}) when left at their defaults.
+         * ({@code paintFloor}, {@code antiTwist}, {@code analog}, {@code bridge}) when left at their defaults.
          */
         public String toRouteOptsJson(String prefix, List<int[]> waypoints) {
             String safePrefix = (prefix == null || prefix.isBlank()) ? "bus" : prefix.trim();
@@ -366,7 +382,7 @@ public final class NucleationWandState {
             int safeRefresh = clamp(refresh, MIN_REFRESH, MAX_REFRESH);
             int safeStairCap = clamp(stairCap, MIN_STAIR_CAP, MAX_STAIR_CAP);
 
-            StringBuilder sb = new StringBuilder(192);
+            StringBuilder sb = new StringBuilder(224);
             sb.append("{\"equalize\":").append(equalize)
                     .append(",\"margin\":").append(safeMargin)
                     .append(",\"refresh\":").append(safeRefresh)
@@ -378,6 +394,12 @@ public final class NucleationWandState {
             }
             if (antiTwist) {
                 sb.append(",\"antiTwist\":true");
+            }
+            if (analog) {
+                sb.append(",\"analog\":true");
+            }
+            if (!bridge) {
+                sb.append(",\"bridge\":false");
             }
 
             if (waypoints != null && !waypoints.isEmpty()) {
@@ -435,13 +457,15 @@ public final class NucleationWandState {
                     && refresh == other.refresh
                     && stairCap == other.stairCap
                     && antiTwist == other.antiTwist
+                    && analog == other.analog
+                    && bridge == other.bridge
                     && java.util.Objects.equals(paintFloor, other.paintFloor)
                     && java.util.Objects.equals(supportBlock, other.supportBlock);
         }
 
         @Override
         public int hashCode() {
-            return java.util.Objects.hash(supportBlock, equalize, margin, refresh, stairCap, paintFloor, antiTwist);
+            return java.util.Objects.hash(supportBlock, equalize, margin, refresh, stairCap, paintFloor, antiTwist, analog, bridge);
         }
 
         @Override
@@ -452,7 +476,9 @@ public final class NucleationWandState {
                     + ", refresh=" + refresh
                     + ", stairCap=" + stairCap
                     + ", paintFloor=" + paintFloor
-                    + ", antiTwist=" + antiTwist + '}';
+                    + ", antiTwist=" + antiTwist
+                    + ", analog=" + analog
+                    + ", bridge=" + bridge + '}';
         }
 
         private static String validOptionsHint() {
@@ -461,7 +487,7 @@ public final class NucleationWandState {
                     + MIN_MARGIN + ".." + MAX_MARGIN + "), refresh ("
                     + MIN_REFRESH + ".." + MAX_REFRESH + "), stairCap ("
                     + MIN_STAIR_CAP + ".." + MAX_STAIR_CAP
-                    + "), paintFloor (auto|on|off), antiTwist (on|off).";
+                    + "), paintFloor (auto|on|off), antiTwist (on|off), analog (on|off), bridge (on|off).";
         }
 
         private static boolean isPerLaneFamily(String value) {

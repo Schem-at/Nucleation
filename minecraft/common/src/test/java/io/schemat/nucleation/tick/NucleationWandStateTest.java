@@ -183,6 +183,18 @@ public final class NucleationWandStateTest {
         s.setOption("twist", "off");
         assertEquals(false, s.antiTwist, "antiTwist false");
 
+        assertEquals(false, s.analog, "default analog");
+        assertTrue(s.setOption("analog", "on").contains("on"), "analog on");
+        assertEquals(true, s.analog, "analog true");
+        s.setOption("hex", "off");
+        assertEquals(false, s.analog, "analog off via hex");
+
+        assertEquals(true, s.bridge, "default bridge");
+        assertTrue(s.setOption("bridge", "off").contains("off"), "bridge off");
+        assertEquals(false, s.bridge, "bridge false");
+        s.setOption("3d", "on");
+        assertEquals(true, s.bridge, "bridge on via 3d");
+
         assertThrows(() -> s.setOption("bogus", "1"), "unknown key");
         assertThrows(() -> s.setOption("", "1"), "blank key");
         assertThrows(() -> s.setOption("block", "bad block!"), "invalid block id");
@@ -215,6 +227,8 @@ public final class NucleationWandStateTest {
         s.margin = 99;
         s.paintFloor = Boolean.TRUE;
         s.antiTwist = true;
+        s.analog = true;
+        s.bridge = false;
         String withWp = s.toRouteOptsJson("alu\"1", List.of(new int[]{1, 64, -2}, new int[]{10, 66, 3}));
         Map<?, ?> parsed = (Map<?, ?>) NucleationCoreUi.parseJson(withWp);
         assertEquals(Boolean.FALSE, parsed.get("equalize"), "equalize");
@@ -223,6 +237,16 @@ public final class NucleationWandStateTest {
         assertEquals("wool", parsed.get("supportBlock"), "supportBlock");
         assertEquals(Boolean.TRUE, parsed.get("paintFloor"), "paintFloor");
         assertEquals(Boolean.TRUE, parsed.get("antiTwist"), "antiTwist");
+        assertEquals(Boolean.TRUE, parsed.get("analog"), "analog");
+        assertEquals(Boolean.FALSE, parsed.get("bridge"), "bridge");
+
+        // Verify parseFailedPins DTO round-trip
+        List<NucleationCoreUi.FailedPin> fps = NucleationCoreUi.parseFailedPins(
+                "{\"failedPins\":[{\"pos\":[12,5,0],\"label\":\"D0\",\"bit\":0,\"role\":\"dst\",\"reason\":\"bottom slab\"}]}");
+        assertEquals(1, fps.size(), "failedPins count");
+        assertEquals(12, fps.get(0).x(), "failedPin x");
+        assertEquals("D0", fps.get(0).label(), "failedPin label");
+        assertTrue(fps.get(0).shortBadgeText().contains("D0"), "shortBadgeText");
         List<?> wps = (List<?>) parsed.get("waypoints");
         assertEquals(2, wps.size(), "waypoint count");
         assertEquals(List.of(1L, 64L, -2L), wps.get(0), "wp 0");

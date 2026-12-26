@@ -74,6 +74,11 @@ final class SpigotAutoBusWand {
     private static final Transformation WP_BEZEL_TRANSFORM = new Transformation(
             new Vector3f(0.0f, 0.0f, 0.0f), new Quaternionf(), new Vector3f(1.065f, 1.065f, 1.065f), new Quaternionf());
 
+    private static final int CID_FAIL = 4;
+    private static final Color FAIL_BG = Color.fromARGB(230, 61, 10, 10);
+    private static final Transformation FAIL_BEZEL_TRANSFORM = new Transformation(
+            new Vector3f(0.0f, 0.0f, 0.0f), new Quaternionf(), new Vector3f(1.105f, 1.105f, 1.105f), new Quaternionf());
+
     private static final Particle.DustOptions SRC_DUST = new Particle.DustOptions(Color.fromRGB(0x26, 0xEB, 0xFF), 1.15f);
     private static final Particle.DustOptions DST_DUST = new Particle.DustOptions(Color.fromRGB(0xFF, 0xB8, 0x29), 1.15f);
     private static final Particle.DustOptions WP_DUST = new Particle.DustOptions(Color.fromRGB(0xE0, 0x66, 0xFF), 1.15f);
@@ -130,12 +135,19 @@ final class SpigotAutoBusWand {
         final List<PinEntry> sources = new ArrayList<>();
         final List<PinEntry> dests = new ArrayList<>();
         final List<PinEntry> waypoints = new ArrayList<>();
+        final List<PinEntry> failedMarkers = new ArrayList<>();
         final Deque<PinAction> undoStack = new ArrayDeque<>();
+
+        void clearFailedMarkers() {
+            for (PinEntry p : failedMarkers) p.removeMarker();
+            failedMarkers.clear();
+        }
 
         void clearPins() {
             for (PinEntry p : sources) p.removeMarker();
             for (PinEntry p : dests) p.removeMarker();
             for (PinEntry p : waypoints) p.removeMarker();
+            clearFailedMarkers();
             sources.clear();
             dests.clear();
             waypoints.clear();
@@ -206,6 +218,16 @@ final class SpigotAutoBusWand {
     static BusSettings getSettingsCopy(UUID playerId) {
         BusSession s = SESSIONS.get(playerId);
         return s != null ? s.settings.copy() : new BusSettings();
+    }
+
+    static BusSettings getOrCreateSettings(UUID playerId) {
+        return SESSIONS.computeIfAbsent(playerId, k -> new BusSession()).settings;
+    }
+
+    static int[] getPinCounts(UUID playerId) {
+        BusSession s = SESSIONS.get(playerId);
+        if (s == null) return new int[]{0, 0, 0};
+        return new int[]{s.sources.size(), s.waypoints.size(), s.dests.size()};
     }
 
     // -------------------------------------------------------------------------
@@ -652,9 +674,53 @@ final class SpigotAutoBusWand {
         return bezel;
     }
 
+    private static void setFailedMarkers(Player owner, World world, BusSession sess,
+                                         List<NucleationCoreUi.FailedPin> failed) {
+        sess.clearFailedMarkers();
+        if (failed == null || failed.isEmpty() || owner == null || world == null) return;
+        boolean hasPack = SpigotPackServer.isReady() && SpigotPackServer.hasPackLoaded(owner.getUniqueId());
+        int failEncoded = SpigotPackServer.encodeProbePin(
+                CID_FAIL, 15, NucleationShaderSource.PIN_STATE_BREAKPOINT_HIT);
+        for (NucleationCoreUi.FailedPin fp : failed) {
+            Location tloc = new Location(world, fp.x() + 0.5, fp.y() + 1.92, fp.z() + 0.5);
+            TextDisplay td = world.spawn(tloc, TextDisplay.class, e -> {
+                e.setText(ChatColor.RED + "" + ChatColor.BOLD + fp.shortBadgeText());
+                e.setBillboard(Display.Billboard.CENTER);
+                e.setBackgroundColor(FAIL_BG);
+                e.setShadowed(true);
+                e.setSeeThrough(true);
+                e.setPersistent(false);
+                e.setInvulnerable(true);
+                e.setVisibleByDefault(false);
+                e.setBrightness(TEXT_BRIGHTNESS);
+                e.setViewRange(3.0f);
+            });
+            owner.showEntity(plugin, td);
+            ItemDisplay bezel = null;
+            if (hasPack) {
+                ItemStack shaderItem = SpigotShaderOverlay.buildShaderItem(failEncoded);
+                bezel = world.spawn(new Location(world, fp.x() + 0.5, fp.y() + 0.5, fp.z() + 0.5), ItemDisplay.class, d -> {
+                    d.setPersistent(false);
+                    d.setInvulnerable(true);
+                    d.setVisibleByDefault(false);
+                    d.setItemDisplayTransform(ItemDisplay.ItemDisplayTransform.NONE);
+                    d.setBrightness(BEZEL_BRIGHTNESS);
+                    d.setItemStack(shaderItem);
+                    d.setTransformation(FAIL_BEZEL_TRANSFORM);
+                    d.setViewRange(6.0f);
+                    d.setShadowRadius(0.0f);
+                    d.setShadowStrength(0.0f);
+                });
+                owner.showEntity(plugin, bezel);
+            }
+            sess.failedMarkers.add(new PinEntry(fp.x(), fp.y(), fp.z(), td, bezel));
+        }
+    }
+
     private static void rebuildMarkers(Player player, BusSession sess) {
         World world = sess.worldName != null ? Bukkit.getWorld(sess.worldName) : player.getWorld();
         if (world == null) return;
+        sess.clearFailedMarkers();
         rebuildList(player, world, sess.sources, PinKind.SRC);
         rebuildList(player, world, sess.dests, PinKind.DST);
         rebuildList(player, world, sess.waypoints, PinKind.WP);
@@ -966,7 +1032,19 @@ final class SpigotAutoBusWand {
                         cfg.antiTwist ? "ON" : "OFF",
                         "/nuc bus set antitwist " + (cfg.antiTwist ? "off" : "on"),
                         "Auto-untwist crossed bus endpoints",
-                        cfg.antiTwist ? ChatColor.GREEN : ChatColor.YELLOW));
+                        cfg.antiTwist ? ChatColor.GREEN : ChatColor.YELLOW))
+                .append("  Analog: ").color(ChatColor.DARK_GRAY)
+                .append(SpigotPlacementManager.clickBtn(
+                        cfg.analog ? "ON" : "OFF",
+                        "/nuc bus set analog " + (cfg.analog ? "off" : "on"),
+                        "Comparator zero-loss signal-strength (0..15) preservation",
+                        cfg.analog ? ChatColor.LIGHT_PURPLE : ChatColor.GRAY))
+                .append("  3D: ").color(ChatColor.DARK_GRAY)
+                .append(SpigotPlacementManager.clickBtn(
+                        cfg.bridge ? "ON" : "OFF",
+                        "/nuc bus set bridge " + (cfg.bridge ? "off" : "on"),
+                        "Allow 3D over/under bridges & 0-tick glass towers",
+                        cfg.bridge ? ChatColor.GREEN : ChatColor.RED));
         player.spigot().sendMessage(smartRow.create());
 
         // Row 3: Waypoint list + quick actions
@@ -1179,6 +1257,7 @@ final class SpigotAutoBusWand {
                         : NucleationCoreBridge.nativeRouteBus(obstaclesBytes, srcPins, dstPins, optsJson);
                 NucleationBlockGrid delta = NucleationBlockGrid.decode(outBytes);
                 NucleationCoreUi.AutoBusReport report = parseRouteReport(delta.metaJson(), bits, equalize);
+                List<NucleationCoreUi.FailedPin> failedPins = NucleationCoreUi.parseFailedPins(delta.metaJson());
                 boolean twisted = false;
                 boolean untwisted = false;
                 try {
@@ -1193,11 +1272,20 @@ final class SpigotAutoBusWand {
 
                 SpigotPlacementManager.runOnMain(() -> {
                     if (!player.isOnline()) return;
+                    setFailedMarkers(player, world, sess, failedPins);
                     if (!report.ok()) {
                         String friendly = formatFriendlyRouteError(report.error());
                         SpigotHudManager.deferActionBar(player.getUniqueId(), 30);
                         SpigotPlacementManager.sendActionBar(player, ChatColor.RED + "Auto-Bus could not find a path");
                         player.sendMessage(ChatColor.RED + "[Nucleation] " + friendly);
+                        for (NucleationCoreUi.FailedPin fp : failedPins) {
+                            player.spigot().sendMessage(new ComponentBuilder("  " + fp.shortBadgeText() + " ")
+                                    .color(ChatColor.RED)
+                                    .append(SpigotPlacementManager.clickBtn("TP",
+                                            "/tp @s " + fp.x() + " " + (fp.y() + 1) + " " + fp.z(),
+                                            "Teleport to failed pin", ChatColor.YELLOW))
+                                    .create());
+                        }
                         SpigotPlacementManager.playSound(player, Sound.ENTITY_VILLAGER_NO, 0.5f, 1.0f);
                         return;
                     }
@@ -1327,12 +1415,13 @@ final class SpigotAutoBusWand {
             return List.of("add", "pop", "clear", "list");
         }
         if (args.length == 3 && "set".equals(sub)) {
-            return List.of("block", "equalize", "margin", "refresh", "staircap", "paintfloor", "antitwist");
+            return List.of("block", "equalize", "margin", "refresh", "staircap", "paintfloor", "antitwist", "analog", "bridge");
         }
         if (args.length == 4 && "set".equals(sub)) {
             return switch (args[2].toLowerCase(Locale.ROOT)) {
                 case "block", "support", "supportblock" -> BusSettings.BLOCK_PRESETS;
-                case "equalize", "eq", "antitwist", "anti_twist", "twist" -> List.of("on", "off");
+                case "equalize", "eq", "antitwist", "anti_twist", "twist",
+                     "analog", "hex", "comparator", "ss", "bridge", "bridges", "3d" -> List.of("on", "off");
                 case "paintfloor", "paint_floor", "floor" -> List.of("auto", "on", "off");
                 case "margin" -> List.of("4", "8", "12", "16", "24");
                 case "refresh" -> List.of("8", "11", "13", "14");

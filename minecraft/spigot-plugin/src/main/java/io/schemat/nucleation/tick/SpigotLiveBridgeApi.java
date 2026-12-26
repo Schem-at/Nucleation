@@ -540,6 +540,63 @@ final class SpigotLiveBridgeApi {
             return;
         }
 
+        if ("POST".equals(method) && "bus/config".equals(corePath)) {
+            JsonObject req = parseJsonObject(readBody(exchange));
+            String playerName = strField(req, "player", "");
+            boolean routeNow = boolField(req, "routeNow", false);
+            JsonObject result = runOnMain(plugin, () -> {
+                Player sp = playerName.isEmpty()
+                        ? Bukkit.getOnlinePlayers().stream().findFirst().orElse(null)
+                        : Bukkit.getPlayerExact(playerName.trim());
+                if (sp == null || !sp.isOnline()) {
+                    return errorObj(playerName.isEmpty()
+                            ? "no online player found — join the server or specify `player`"
+                            : "player not online: " + playerName);
+                }
+                NucleationWandState.BusSettings cfg = SpigotAutoBusWand.getOrCreateSettings(sp.getUniqueId());
+                if (req.has("supportBlock")) cfg.setOption("block", strField(req, "supportBlock", cfg.supportBlock));
+                if (req.has("equalize")) cfg.setOption("equalize", String.valueOf(boolField(req, "equalize", cfg.equalize)));
+                if (req.has("paintFloor")) {
+                    String pf = req.get("paintFloor").isJsonNull() ? "auto" : req.get("paintFloor").getAsString();
+                    cfg.setOption("paintfloor", pf);
+                }
+                if (req.has("antiTwist")) cfg.setOption("antitwist", String.valueOf(boolField(req, "antiTwist", cfg.antiTwist)));
+                if (req.has("analog")) cfg.setOption("analog", String.valueOf(boolField(req, "analog", cfg.analog)));
+                if (req.has("bridge")) cfg.setOption("bridge", String.valueOf(boolField(req, "bridge", cfg.bridge)));
+                if (req.has("margin")) cfg.setOption("margin", String.valueOf(intField(req, "margin", cfg.margin)));
+                if (req.has("refresh")) cfg.setOption("refresh", String.valueOf(intField(req, "refresh", cfg.refresh)));
+                if (req.has("stairCap")) cfg.setOption("staircap", String.valueOf(intField(req, "stairCap", cfg.stairCap)));
+                if (routeNow) {
+                    SpigotAutoBusWand.cmdGo(sp, -1, null);
+                }
+                int[] counts = SpigotAutoBusWand.getPinCounts(sp.getUniqueId());
+                JsonObject out = new JsonObject();
+                out.addProperty("ok", true);
+                out.addProperty("player", sp.getName());
+                out.addProperty("routeTriggered", routeNow);
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("supportBlock", cfg.supportBlock);
+                sObj.addProperty("equalize", cfg.equalize);
+                sObj.addProperty("paintFloor", cfg.paintFloor == null ? "auto" : String.valueOf(cfg.paintFloor));
+                sObj.addProperty("antiTwist", cfg.antiTwist);
+                sObj.addProperty("analog", cfg.analog);
+                sObj.addProperty("bridge", cfg.bridge);
+                sObj.addProperty("margin", cfg.margin);
+                sObj.addProperty("refresh", cfg.refresh);
+                sObj.addProperty("stairCap", cfg.stairCap);
+                out.add("settings", sObj);
+                JsonObject pObj = new JsonObject();
+                pObj.addProperty("src", counts[0]);
+                pObj.addProperty("wp", counts[1]);
+                pObj.addProperty("dst", counts[2]);
+                out.add("pins", pObj);
+                return out;
+            });
+            int status = result.has("ok") && result.get("ok").getAsBoolean() ? 200 : 404;
+            sendJson(exchange, status, result);
+            return;
+        }
+
         if ("POST".equals(method) && "drc".equals(corePath)) {
             JsonObject req = parseJsonObject(readBody(exchange));
             String regionName = strField(req, "region", "");

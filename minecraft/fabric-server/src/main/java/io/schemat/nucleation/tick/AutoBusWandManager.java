@@ -80,13 +80,16 @@ public final class AutoBusWandManager {
     private static final int SRC_COLOR_RGB = 0x26EBFF;
     private static final int DST_COLOR_RGB = 0xFFB829;
     private static final int WP_COLOR_RGB = 0xE066FF;
+    private static final int FAIL_COLOR_RGB = 0xFF4B4B;
     private static final int SRC_BG_ARGB = 0xCC0A2833;
     private static final int DST_BG_ARGB = 0xCC332408;
     private static final int WP_BG_ARGB = 0xCC240B33;
+    private static final int FAIL_BG_ARGB = 0xE63D0A0A;
 
-    private static final int PIN_CID_SRC = 0; // cyan
-    private static final int PIN_CID_DST = 3; // gold
-    private static final int PIN_CID_WP = 6;  // violet/magenta
+    private static final int PIN_CID_SRC = 0;  // cyan
+    private static final int PIN_CID_DST = 3;  // gold
+    private static final int PIN_CID_WP = 6;   // violet/magenta
+    private static final int PIN_CID_FAIL = 4; // crimson/coral alert
     private static final int PIN_SIGNAL_GLOW = 12;
 
     private static final Identifier PIN_MODEL_ID =
@@ -97,6 +100,7 @@ public final class AutoBusWandManager {
     private static final Vector3f MARKER_SCALE = new Vector3f(1.0f, 1.0f, 1.0f);
     private static final Vector3f BEZEL_SCALE = new Vector3f(1.045f, 1.045f, 1.045f);
     private static final Vector3f WP_BEZEL_SCALE = new Vector3f(1.065f, 1.065f, 1.065f);
+    private static final Vector3f FAIL_BEZEL_SCALE = new Vector3f(1.105f, 1.105f, 1.105f);
 
     private static final List<String> CARD_BLOCK_PRESETS = List.of(
             "smooth_stone", "white_concrete", "wool", "concrete", "terracotta"
@@ -134,6 +138,7 @@ public final class AutoBusWandManager {
         final List<BlockPos> srcPins = new ArrayList<>();
         final List<BlockPos> dstPins = new ArrayList<>();
         final List<BlockPos> waypoints = new ArrayList<>();
+        final List<NucleationCoreUi.FailedPin> failedPins = new ArrayList<>();
         final Deque<UndoOp> history = new ArrayDeque<>();
         final List<Integer> markerIds = new ArrayList<>();
         long lastLeftClickMs = 0L;
@@ -443,6 +448,21 @@ public final class AutoBusWandManager {
                         !cfg.antiTwist ? ChatFormatting.RED : ChatFormatting.DARK_GRAY));
         player.sendSystemMessage(smartRow);
 
+        // Row 3c: Analog Signal-Strength & 3D Bridges
+        MutableComponent modeRow = Component.literal("  Analog: ").withStyle(ChatFormatting.GRAY)
+                .append(NucleationUi.pill("ON", "/nuc bus set analog on", "Comparator zero-loss signal-strength (0..15) mode",
+                        cfg.analog ? ChatFormatting.LIGHT_PURPLE : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set analog off", "Digital repeater mode (boosts to 15)",
+                        !cfg.analog ? ChatFormatting.AQUA : ChatFormatting.DARK_GRAY))
+                .append(Component.literal("  |  3D Bridges: ").withStyle(ChatFormatting.GRAY))
+                .append(NucleationUi.pill("ON", "/nuc bus set bridge on", "Allow 3D over/under bridges & 0-tick glass towers",
+                        cfg.bridge ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("OFF", "/nuc bus set bridge off", "Keep routing flat/planar when possible",
+                        !cfg.bridge ? ChatFormatting.RED : ChatFormatting.DARK_GRAY));
+        player.sendSystemMessage(modeRow);
+
         // Row 4: Waypoints + actions
         MutableComponent wpRow = Component.literal("  Waypoints: ").withStyle(ChatFormatting.GRAY)
                 .append(formatWaypointChain(wps));
@@ -558,6 +578,7 @@ public final class AutoBusWandManager {
 
         BlockPos immutable = pos.immutable();
         target.add(immutable);
+        st.failedPins.clear();
         st.history.push(new UndoOp(isSource ? PinKind.SRC : PinKind.DST, 1));
         redrawMarkers(player, level, st);
 
@@ -737,6 +758,28 @@ public final class AutoBusWandManager {
         return st == null ? null : st.dimension;
     }
 
+    public static void setFailedPins(ServerPlayer player, ServerLevel level, List<NucleationCoreUi.FailedPin> failed) {
+        if (player == null || level == null) return;
+        PinState st = stateFor(player, level);
+        st.failedPins.clear();
+        if (failed != null && !failed.isEmpty()) {
+            st.failedPins.addAll(failed);
+        }
+        redrawMarkers(player, level, st);
+    }
+
+    public static void clearFailedPins(ServerPlayer player) {
+        if (player == null) return;
+        PinState st = STATES.get(player.getUUID());
+        if (st == null || st.failedPins.isEmpty()) return;
+        st.failedPins.clear();
+        redrawMarkers(player, player.level(), st);
+    }
+
+    public static BusSettings getOrCreateSettings(UUID uuid) {
+        return STATES.computeIfAbsent(uuid, k -> new PinState()).settings;
+    }
+
     public static void clear(ServerPlayer player, boolean notify) {
         PinState st = STATES.get(player.getUUID());
         if (st != null) {
@@ -744,6 +787,7 @@ public final class AutoBusWandManager {
             st.srcPins.clear();
             st.dstPins.clear();
             st.waypoints.clear();
+            st.failedPins.clear();
             st.history.clear();
         }
         NucleationHudManager.refreshWandToolbar(player);
@@ -952,26 +996,35 @@ public final class AutoBusWandManager {
                 PIN_CID_DST, PIN_SIGNAL_GLOW, NucleationShaderSource.PIN_STATE_PROBE);
         int wpEncoded = NucleationShaderSource.encodeProbePin(
                 PIN_CID_WP, PIN_SIGNAL_GLOW, NucleationShaderSource.PIN_STATE_BREAKPOINT_ARMED);
+        int failEncoded = NucleationShaderSource.encodeProbePin(
+                PIN_CID_FAIL, 15, NucleationShaderSource.PIN_STATE_BREAKPOINT_HIT);
 
         for (int i = 0; i < st.srcPins.size(); i++) {
             BlockPos pos = st.srcPins.get(i);
-            spawnTextBadge(player, level, st, pos, "S" + i, SRC_COLOR_RGB, SRC_BG_ARGB);
+            spawnTextBadge(player, level, st, pos, "S" + i, SRC_COLOR_RGB, SRC_BG_ARGB, 1.35);
             if (hasShader) {
                 spawnShaderBezel(player, level, st, pos, srcEncoded, BEZEL_SCALE);
             }
         }
         for (int i = 0; i < st.dstPins.size(); i++) {
             BlockPos pos = st.dstPins.get(i);
-            spawnTextBadge(player, level, st, pos, "D" + i, DST_COLOR_RGB, DST_BG_ARGB);
+            spawnTextBadge(player, level, st, pos, "D" + i, DST_COLOR_RGB, DST_BG_ARGB, 1.35);
             if (hasShader) {
                 spawnShaderBezel(player, level, st, pos, dstEncoded, BEZEL_SCALE);
             }
         }
         for (int i = 0; i < st.waypoints.size(); i++) {
             BlockPos pos = st.waypoints.get(i);
-            spawnTextBadge(player, level, st, pos, "W" + i, WP_COLOR_RGB, WP_BG_ARGB);
+            spawnTextBadge(player, level, st, pos, "W" + i, WP_COLOR_RGB, WP_BG_ARGB, 1.35);
             if (hasShader) {
                 spawnShaderBezel(player, level, st, pos, wpEncoded, WP_BEZEL_SCALE);
+            }
+        }
+        for (NucleationCoreUi.FailedPin fp : st.failedPins) {
+            BlockPos pos = new BlockPos(fp.x(), fp.y(), fp.z());
+            spawnTextBadge(player, level, st, pos, fp.shortBadgeText(), FAIL_COLOR_RGB, FAIL_BG_ARGB, 1.92);
+            if (hasShader) {
+                spawnShaderBezel(player, level, st, pos, failEncoded, FAIL_BEZEL_SCALE);
             }
         }
     }
@@ -983,10 +1036,11 @@ public final class AutoBusWandManager {
             BlockPos pos,
             String label,
             int rgb,
-            int bgArgb
+            int bgArgb,
+            double yOffset
     ) {
         Display.TextDisplay td = new Display.TextDisplay(EntityTypes.TEXT_DISPLAY, level);
-        td.setPos(pos.getX() + 0.5, pos.getY() + 1.35, pos.getZ() + 0.5);
+        td.setPos(pos.getX() + 0.5, pos.getY() + yOffset, pos.getZ() + 0.5);
         td.setBillboardConstraints(Display.BillboardConstraints.CENTER);
         td.setBrightnessOverride(MARKER_BRIGHTNESS);
         td.setTransformation(new Transformation(
@@ -995,7 +1049,7 @@ public final class AutoBusWandManager {
                 MARKER_SCALE,
                 IDENTITY_ROT
         ));
-        td.setLineWidth(120);
+        td.setLineWidth(220);
         td.setBackgroundColor(bgArgb);
         td.setViewRange(8.0f);
         td.setWidth(0.0f);

@@ -108,7 +108,7 @@ final class NucleationCoreCommands {
 
     private static final SuggestionProvider<CommandSourceStack> BUS_OPTION_SUGGESTIONS =
             (ctx, builder) -> SharedSuggestionProvider.suggest(
-                    List.of("block", "equalize", "margin", "refresh", "staircap", "paintfloor", "antitwist"), builder);
+                    List.of("block", "equalize", "margin", "refresh", "staircap", "paintfloor", "antitwist", "analog", "bridge"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> BUS_VALUE_SUGGESTIONS =
             (ctx, builder) -> {
@@ -124,7 +124,8 @@ final class NucleationCoreCommands {
                         list.add("rainbow");
                         yield list;
                     }
-                    case "equalize", "eq", "antitwist", "anti_twist", "anti-twist", "twist" ->
+                    case "equalize", "eq", "antitwist", "anti_twist", "anti-twist", "twist",
+                         "analog", "hex", "comparator", "ss", "bridge", "bridges", "3d" ->
                             List.of("true", "false", "on", "off");
                     case "paintfloor", "paint_floor", "paint-floor", "floor" ->
                             List.of("auto", "on", "off", "true", "false");
@@ -1649,6 +1650,7 @@ final class NucleationCoreCommands {
 
                 NucleationBlockGrid deltaGrid = NucleationBlockGrid.decode(deltaBytes);
                 NucleationCoreUi.AutoBusReport report = parseAutoBusReportAccurate(deltaGrid.metaJson(), bits);
+                List<NucleationCoreUi.FailedPin> failedPins = NucleationCoreUi.parseFailedPins(deltaGrid.metaJson());
                 Map<String, Object> rawMeta = asMap(NucleationCoreUi.parseJson(deltaGrid.metaJson()));
                 boolean twisted = getBool(rawMeta, false, "twisted");
                 boolean untwisted = getBool(rawMeta, false, "untwisted");
@@ -1658,11 +1660,22 @@ final class NucleationCoreCommands {
                 BlockPos pinnedOrigin = new BlockPos(deltaGrid.originX(), deltaGrid.originY(), deltaGrid.originZ());
 
                 server.execute(() -> {
+                    if (!failedPins.isEmpty()) {
+                        AutoBusWandManager.setFailedPins(player, level, failedPins);
+                    } else {
+                        AutoBusWandManager.clearFailedPins(player);
+                    }
                     if (report.failedBits() == bits || schem == null) {
                         playError(player);
                         sendActionBar(player, report.actionBar(), ChatFormatting.RED);
                         for (String line : report.chatLines()) {
                             sendToCaller(src, Component.literal("  " + line).withStyle(ChatFormatting.RED));
+                        }
+                        for (NucleationCoreUi.FailedPin fp : failedPins) {
+                            sendToCaller(src, Component.literal("  " + fp.shortBadgeText() + " ")
+                                    .withStyle(ChatFormatting.RED)
+                                    .append(NucleationUi.pill("TP", "/tp @s " + fp.x() + " " + (fp.y() + 1) + " " + fp.z(),
+                                            "Teleport to failed pin (" + fp.x() + "," + fp.y() + "," + fp.z() + ")", ChatFormatting.YELLOW)));
                         }
                         sendToCaller(src, Component.literal("  ")
                                 .append(NucleationUi.pill("⇄ Swap D", "/nuc bus swap", "Try untwisting pin order", ChatFormatting.YELLOW))
@@ -1696,6 +1709,9 @@ final class NucleationCoreCommands {
                             .append(NucleationUi.sp())
                             .append(NucleationUi.pill("✕ Cancel", "/nuc cancel",
                                     "Dismiss preview", ChatFormatting.RED))
+                            .append(NucleationUi.sp())
+                            .append(NucleationUi.pill("↩ Undo", "/nuc undo",
+                                    "Revert last committed paste cleanly", ChatFormatting.YELLOW))
                             .append(NucleationUi.sp())
                             .append(NucleationUi.pill("⚙ Config", "/nuc bus config",
                                     "Auto-Bus settings & waypoints", ChatFormatting.GOLD))

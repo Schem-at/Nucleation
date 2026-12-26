@@ -1853,23 +1853,74 @@
 
   <div class="panel">
     <div class="panel-head">
-      <div class="panel-title"><span class="accent">⚡</span> Auto-Bus Quick Reference</div>
-      <span class="pill cyan">Equalized Routing</span>
+      <div class="panel-title"><span class="accent">⚡</span> Auto-Bus Router &amp; Settings</div>
+      <div class="btn-row">
+        <span class="pill cyan" id="busStatusPill">Ready</span>
+      </div>
     </div>
     <div class="panel-body">
-      <div class="ctrl-grid">
+      <div class="studio-form" style="flex-wrap:wrap;gap:10px;">
+        <label class="field">Carrier Block
+          <select id="busSupportBlock" class="select">
+            <option value="smooth_stone" selected>smooth_stone</option>
+            <option value="white_concrete">white_concrete</option>
+            <option value="stone">stone</option>
+            <option value="quartz_block">quartz_block</option>
+            <option value="iron_block">iron_block</option>
+            <option value="wool">wool (per-lane*)</option>
+            <option value="concrete">concrete (per-lane*)</option>
+            <option value="terracotta">terracotta (per-lane*)</option>
+            <option value="rainbow">rainbow (per-lane*)</option>
+          </select>
+        </label>
+        <label class="field">Paint Floor
+          <select id="busPaintFloor" class="select">
+            <option value="auto" selected>auto (wool/concrete/terracotta)</option>
+            <option value="true">on (always paint solid floor)</option>
+            <option value="false">off (air-only bridging)</option>
+          </select>
+        </label>
+        <label class="field">Margin
+          <input id="busMargin" class="input" type="number" min="2" max="32" value="8" style="width:72px;">
+        </label>
+        <label class="field">Refresh
+          <input id="busRefresh" class="input" type="number" min="4" max="14" value="13" style="width:72px;">
+        </label>
+        <label class="field">Stair Cap
+          <input id="busStairCap" class="input" type="number" min="1" max="12" value="4" style="width:72px;">
+        </label>
+        <label class="field">Player (optional)
+          <input id="busPlayerInput" class="input" type="text" placeholder="first online" style="width:130px;">
+        </label>
+      </div>
+      <div class="studio-form" style="flex-wrap:wrap;gap:14px;margin-top:8px;">
+        <label class="check"><input id="busEqualize" type="checkbox" checked> Equalize Delay (0-tick skew)</label>
+        <label class="check"><input id="busAntiTwist" type="checkbox"> Anti-Twist (auto-align crossed pins)</label>
+        <label class="check"><input id="busAnalog" type="checkbox"> Analog Mode (comparator 0..15 SS)</label>
+        <label class="check"><input id="busBridge" type="checkbox" checked> 3D Bridges &amp; 0-tick Glass Towers</label>
+      </div>
+      <div class="btn-row" style="margin-top:10px;flex-wrap:wrap;">
+        <button class="btn" id="btnBusSync" type="button">⚙ Sync to In-Game Wand</button>
+        <button class="btn primary" id="btnBusRouteNow" type="button">⚡ Route Ghost Preview</button>
+        <button class="btn xs" id="btnBusCopySetCmds" type="button">Copy /nuc bus set</button>
+        <span class="rh-meta" id="busSyncMeta">Configure carrier painting, anti-twist, analog comparator mode, and 3D bridges live.</span>
+      </div>
+      <div class="ctrl-grid" style="margin-top:12px;">
         <div class="ctrl-group">
-          <div class="ctrl-label">In-Game Multi-Bit Bus Routing</div>
+          <div class="ctrl-label">In-Game Multi-Bit Bus Workflow</div>
           <div class="code-bar">
             <code>/nuc bus wand</code>
             <button class="btn xs" data-copy-text="/nuc bus wand" type="button">Copy</button>
           </div>
           <div class="code-bar">
-            <code>/nuc bus go</code>
+            <code id="busCmdPreview">/nuc bus go</code>
             <button class="btn xs" data-copy-text="/nuc bus go" type="button">Copy</button>
           </div>
-          <div style="font-size:11.5px;color:var(--text-1);line-height:1.45;">
-            Select source &amp; destination port anchors in-game, then route equalized parallel redstone lanes with automated repeater delay matching and inline DRC checks.
+          <div class="btn-row" style="margin-top:6px;">
+            <button class="btn xs" data-copy-text="/nuc confirm" type="button">✓ /nuc confirm</button>
+            <button class="btn xs" data-copy-text="/nuc cancel" type="button">✕ /nuc cancel</button>
+            <button class="btn xs" data-copy-text="/nuc undo" type="button">↩ /nuc undo</button>
+            <button class="btn xs" data-copy-text="/nuc bus swap" type="button">⇄ /nuc bus swap</button>
           </div>
         </div>
         <div class="ctrl-group">
@@ -1882,7 +1933,7 @@
             <button class="btn xs" data-copy-text="/nuc diff" type="button">/nuc diff</button>
             <button class="btn xs" data-copy-text="/nuc normalize" type="button">/nuc normalize</button>
           </div>
-          <div style="font-size:11px;color:var(--text-2);">Click any chip to copy the command straight to your clipboard.</div>
+          <div style="font-size:11px;color:var(--text-2);">Failed pins highlight in-game with pulsing crimson X-Ray bezels &amp; inline diagnostics.</div>
         </div>
       </div>
     </div>
@@ -4159,9 +4210,68 @@
     $('btnGenPalette').addEventListener('click', submitPalette);
     $('btnCopyRecolorCmd').addEventListener('click', () => copyText(state.lastRecolorCmd, '/nuc recolor'));
 
-    // Auto-Stack & DRC
+    // Auto-Stack, Auto-Bus & DRC
     $('btnDetectStack').addEventListener('click', detectAutoStack);
     $('btnRunDrc').addEventListener('click', runCoreDrc);
+    const readBusForm = () => ({
+      player: ($('busPlayerInput').value || '').trim(),
+      supportBlock: $('busSupportBlock').value,
+      paintFloor: $('busPaintFloor').value,
+      equalize: $('busEqualize').checked,
+      antiTwist: $('busAntiTwist').checked,
+      analog: $('busAnalog').checked,
+      bridge: $('busBridge').checked,
+      margin: Math.max(2, Math.min(32, parseInt($('busMargin').value, 10) || 8)),
+      refresh: Math.max(4, Math.min(14, parseInt($('busRefresh').value, 10) || 13)),
+      stairCap: Math.max(1, Math.min(12, parseInt($('busStairCap').value, 10) || 4))
+    });
+    const syncAutoBusConfig = async (routeNow) => {
+      const pill = $('busStatusPill');
+      pill.className = 'pill cyan';
+      pill.textContent = routeNow ? 'Routing…' : 'Syncing…';
+      try {
+        const payload = Object.assign(readBusForm(), { routeNow: !!routeNow });
+        const res = await apiFetch('/api/v1/core/bus/config', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        if (!res || res.ok === false) {
+          pill.className = 'pill err';
+          pill.textContent = 'Error';
+          toast((res && res.error) || 'Auto-Bus sync failed', 'err');
+          return;
+        }
+        const pins = res.pins || { src: 0, wp: 0, dst: 0 };
+        pill.className = 'pill ok';
+        pill.textContent = (routeNow ? 'Preview Sent' : 'Synced') + ' · ' + pins.src + 'S·' + pins.wp + 'W·' + pins.dst + 'D';
+        $('busSyncMeta').textContent = 'Player ' + (res.player || 'online')
+          + ' · block=' + payload.supportBlock
+          + ' · floor=' + payload.paintFloor
+          + (payload.analog ? ' · analog(0..15)' : '')
+          + (payload.antiTwist ? ' · antiTwist' : '')
+          + (!payload.bridge ? ' · planar' : ' · 3D bridges');
+        toast(routeNow ? 'Triggered live Auto-Bus ghost preview for ' + res.player : 'Synced Auto-Bus settings to ' + res.player, 'ok');
+      } catch (e) {
+        pill.className = 'pill err';
+        pill.textContent = 'Error';
+        toast('Auto-Bus request failed: ' + e.message, 'err');
+      }
+    };
+    $('btnBusSync').addEventListener('click', () => syncAutoBusConfig(false));
+    $('btnBusRouteNow').addEventListener('click', () => syncAutoBusConfig(true));
+    $('btnBusCopySetCmds').addEventListener('click', () => {
+      const f = readBusForm();
+      const cmds = [
+        '/nuc bus set block ' + f.supportBlock,
+        '/nuc bus set paintfloor ' + (f.paintFloor === 'true' ? 'on' : f.paintFloor === 'false' ? 'off' : 'auto'),
+        '/nuc bus set equalize ' + (f.equalize ? 'on' : 'off'),
+        '/nuc bus set antitwist ' + (f.antiTwist ? 'on' : 'off'),
+        '/nuc bus set analog ' + (f.analog ? 'on' : 'off'),
+        '/nuc bus set bridge ' + (f.bridge ? 'on' : 'off'),
+        '/nuc bus set margin ' + f.margin
+      ].join('\n');
+      copyText(cmds, 'Auto-Bus commands');
+    });
 
     // Generic copy chips
     document.querySelectorAll('[data-copy-text]').forEach((btn) => {
