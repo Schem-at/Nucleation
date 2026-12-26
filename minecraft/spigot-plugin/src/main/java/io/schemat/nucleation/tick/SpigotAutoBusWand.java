@@ -137,6 +137,7 @@ final class SpigotAutoBusWand {
         final List<PinEntry> waypoints = new ArrayList<>();
         final List<PinEntry> failedMarkers = new ArrayList<>();
         final Deque<PinAction> undoStack = new ArrayDeque<>();
+        long lastPinEditSeq = 0L;
 
         void clearFailedMarkers() {
             for (PinEntry p : failedMarkers) p.removeMarker();
@@ -222,6 +223,14 @@ final class SpigotAutoBusWand {
 
     static BusSettings getOrCreateSettings(UUID playerId) {
         return SESSIONS.computeIfAbsent(playerId, k -> new BusSession()).settings;
+    }
+
+    static void clearFailedMarkers(UUID playerId) {
+        if (playerId == null) return;
+        BusSession s = SESSIONS.get(playerId);
+        if (s != null) {
+            s.clearFailedMarkers();
+        }
     }
 
     static int[] getPinCounts(UUID playerId) {
@@ -426,7 +435,9 @@ final class SpigotAutoBusWand {
                 added++;
             }
             if (added > 0) {
+                sess.clearFailedMarkers();
                 sess.undoStack.push(new PinAction(kind, added));
+                sess.lastPinEditSeq = AutoBusUndoDecision.nextActionSeq();
                 int lastIdx = list.size() - 1;
                 SpigotPlacementManager.playSound(p, Sound.BLOCK_NOTE_BLOCK_CHIME, 0.7f, isSource ? 1.25f : 1.05f);
                 SpigotPlacementManager.sendActionBar(p, color + "⚡ Auto-scanned " + added + " "
@@ -519,7 +530,9 @@ final class SpigotAutoBusWand {
         TextDisplay td = spawnMarker(p, world, x, y, z, prefix + idx, kind);
         ItemDisplay bz = maybeSpawnBezel(p, world, x, y, z, kind);
         list.add(new PinEntry(x, y, z, td, bz));
+        sess.clearFailedMarkers();
         sess.undoStack.push(new PinAction(kind, 1));
+        sess.lastPinEditSeq = AutoBusUndoDecision.nextActionSeq();
         Particle.DustOptions dust = switch (kind) {
             case SRC -> SRC_DUST;
             case DST -> DST_DUST;
@@ -1086,32 +1099,64 @@ final class SpigotAutoBusWand {
     }
 
     static void cmdUndo(Player player) {
-        BusSession sess = SESSIONS.get(player.getUniqueId());
-        if (sess == null || sess.undoStack.isEmpty()) {
-            SpigotHudManager.deferActionBar(player.getUniqueId(), 24);
-            SpigotPlacementManager.sendActionBar(player, ChatColor.YELLOW + "No pins or waypoints to undo");
-            return;
+        UUID pid = player.getUniqueId();
+        BusSession sess = SESSIONS.get(pid);
+        boolean hasBusGhost = SpigotPlacementManager.hasActiveBusGhost(pid);
+        long topBusPasteSeq = SpigotPlacementManager.topBusUndoSeq(pid);
+        boolean hasPinHistory = sess != null && !sess.undoStack.isEmpty();
+        long lastPinSeq = sess != null ? sess.lastPinEditSeq : 0L;
+
+        AutoBusUndoDecision.UndoAction action = AutoBusUndoDecision.resolveBusUndo(
+                hasBusGhost,
+                topBusPasteSeq >= 0L,
+                topBusPasteSeq,
+                hasPinHistory,
+                lastPinSeq
+        );
+
+        switch (action) {
+            case CANCEL_BUS_GHOST -> SpigotPlacementManager.cancel(player);
+            case UNDO_BUS_PASTE -> {
+                SpigotPlacementManager.undo(player);
+                if (sess != null) {
+                    sess.clearFailedMarkers();
+                }
+            }
+            case UNDO_PIN -> {
+                if (sess == null || sess.undoStack.isEmpty()) {
+                    SpigotHudManager.deferActionBar(pid, 24);
+                    SpigotPlacementManager.sendActionBar(player,
+                            ChatColor.YELLOW + "No Auto-Bus preview, pasted bus, pins, or waypoints to undo");
+                    return;
+                }
+                PinAction act = sess.undoStack.pop();
+                List<PinEntry> list = listFor(sess, act.kind());
+                int removed = 0;
+                for (int i = 0; i < act.count() && !list.isEmpty(); i++) {
+                    PinEntry pe = list.remove(list.size() - 1);
+                    pe.removeMarker();
+                    removed++;
+                }
+                sess.clearFailedMarkers();
+                if (!sess.hasAnyPin()) {
+                    sess.worldName = null;
+                }
+                String label = switch (act.kind()) {
+                    case SRC -> "source pin(s)";
+                    case DST -> "dest pin(s)";
+                    case WP -> "waypoint(s)";
+                };
+                SpigotPlacementManager.playSound(player, Sound.UI_BUTTON_CLICK, 0.5f, 0.75f);
+                SpigotHudManager.deferActionBar(pid, 24);
+                SpigotPlacementManager.sendActionBar(player, ChatColor.GOLD + "↩ Undid " + removed + " " + label
+                        + " · " + sess.sources.size() + "S·" + sess.waypoints.size() + "W·" + sess.dests.size() + "D");
+            }
+            case NONE -> {
+                SpigotHudManager.deferActionBar(pid, 24);
+                SpigotPlacementManager.sendActionBar(player,
+                        ChatColor.YELLOW + "No Auto-Bus preview, pasted bus, pins, or waypoints to undo");
+            }
         }
-        PinAction act = sess.undoStack.pop();
-        List<PinEntry> list = listFor(sess, act.kind());
-        int removed = 0;
-        for (int i = 0; i < act.count() && !list.isEmpty(); i++) {
-            PinEntry pe = list.remove(list.size() - 1);
-            pe.removeMarker();
-            removed++;
-        }
-        if (!sess.hasAnyPin()) {
-            sess.worldName = null;
-        }
-        String label = switch (act.kind()) {
-            case SRC -> "source pin(s)";
-            case DST -> "dest pin(s)";
-            case WP -> "waypoint(s)";
-        };
-        SpigotPlacementManager.playSound(player, Sound.UI_BUTTON_CLICK, 0.5f, 0.75f);
-        SpigotHudManager.deferActionBar(player.getUniqueId(), 24);
-        SpigotPlacementManager.sendActionBar(player, ChatColor.GOLD + "↩ Undid " + removed + " " + label
-                + " · " + sess.sources.size() + "S·" + sess.waypoints.size() + "W·" + sess.dests.size() + "D");
     }
 
     static void cmdSwap(Player player) {

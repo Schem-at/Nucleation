@@ -37,7 +37,15 @@ tasks.register('runCommonWandTest', JavaExec) {
     mainClass = 'io.schemat.nucleation.tick.NucleationWandStateTest'
 }
 
+tasks.register('runCommonBusUndoTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs NucleationAutoBusUndoTest.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.schemat.nucleation.tick.NucleationAutoBusUndoTest'
+}
+
 tasks.named('test') {
     failOnNoDiscoveredTests = false
-    dependsOn tasks.named('runCommonPresetsTest'), tasks.named('runCommonGridTest'), tasks.named('runCommonWandTest')
+    dependsOn tasks.named('runCommonPresetsTest'), tasks.named('runCommonGridTest'), tasks.named('runCommonWandTest'), tasks.named('runCommonBusUndoTest')
 }
