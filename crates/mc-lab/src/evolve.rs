@@ -469,7 +469,7 @@ impl PooledPopulationEvaluator {
         } else {
             threads
         }
-        .max(1);
+        .clamp(1, crate::MAX_THREADS);
         Self { threads: workers }
     }
 

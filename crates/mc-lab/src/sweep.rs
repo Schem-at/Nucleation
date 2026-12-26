@@ -91,16 +91,14 @@ pub fn seed_sweep(start: i64, count: usize) -> Vec<Perturbation> {
 /// Generate a 3D grid of world origins `[base + (dx, dy, dz)]` for locationality
 /// testing across redstone wire hash-bucket permutations.
 pub fn origin_sweep(base: [i32; 3], span_x: i32, span_y: i32, span_z: i32) -> Vec<Perturbation> {
-    let mut out = Vec::with_capacity(
-        (span_x.max(1) as usize) * (span_y.max(1) as usize) * (span_z.max(1) as usize),
-    );
+    let mut out = Vec::new();
     for dy in 0..span_y.max(1) {
         for dz in 0..span_z.max(1) {
             for dx in 0..span_x.max(1) {
                 out.push(Perturbation::origin([
-                    base[0] + dx,
-                    base[1] + dy,
-                    base[2] + dz,
+                    base[0].saturating_add(dx),
+                    base[1].saturating_add(dy),
+                    base[2].saturating_add(dz),
                 ]));
             }
         }
