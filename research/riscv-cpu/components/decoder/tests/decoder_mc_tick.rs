@@ -6,7 +6,7 @@ fn pos((x, y, z): Point) -> Pos {
     Pos::new(x, y, z)
 }
 fn lever((x, y, z): Point) -> Pos {
-    Pos::new(x - 1, y, z)
+    Pos::new(x, y, z - 1)
 }
 
 fn load(tile: &BuiltTile) -> (TickEngine, JitSim) {
@@ -93,6 +93,18 @@ fn vectors() -> Vec<u32> {
                 words.push((0xffff_ff80 ^ (1 << b)) | op);
             }
         }
+    }
+    // Exercise the shared funct7 checks with every possible high field,
+    // including non-shift OP-IMM words where the same bits are data.
+    for high in 0..128 {
+        for low in [0x0033, 0x5033, 0x1013, 0x5013, 0x4013] {
+            words.push(high << 25 | 0x01fa_8f80 | low);
+        }
+    }
+    // Flip all the data bits as each possible opcode is selected. This
+    // exposes a stray format select even if its source was zero above.
+    for op in 0..128 {
+        words.extend([op, 0xffff_ff80 | op]);
     }
     words
 }
