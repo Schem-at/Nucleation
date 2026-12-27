@@ -96,7 +96,38 @@ impl UniversalSchematic {
     }
 
 
-    pub fn add_region(&mut self, region: Region) -> bool {
+    /// Leave at most one `minecraft:air` entry in the region's palette.
+    ///
+    /// Readers can hand over several: a Sponge v3 palette always gets a spare
+    /// trailing air slot. The region counts blocks against the first air entry
+    /// but resolves new air writes to the last, so with duplicates every air
+    /// cell written later (by `stamp_box`, `set_block`, ...) counts as a block.
+    fn merge_duplicate_air(region: &mut Region) {
+        let is_air = |block: &BlockState| block.name == "minecraft:air";
+        let duplicated = |region: &Region| {
+            region.palette.iter().filter(|block| is_air(block)).count() > 1
+        };
+        if !duplicated(region) {
+            return;
+        }
+        // Dropping unused trailing entries leaves the other indices as they are.
+        let (counts, _) = region.palette_counts();
+        while duplicated(region)
+            && region.palette.last().is_some_and(is_air)
+            && counts[region.palette.len() - 1] == 0
+        {
+            region.palette.pop();
+        }
+        if duplicated(region) {
+            region.canonicalize_palette();
+        } else {
+            region.rebuild_palette_index();
+        }
+    }
+
+
+    pub fn add_region(&mut self, mut region: Region) -> bool {
+        Self::merge_duplicate_air(&mut region);
         if region.name == self.default_region_name {
             self.default_region = region;
             true
@@ -248,7 +279,8 @@ impl UniversalSchematic {
 
 
     /// Set a new default region directly
-    pub fn set_default_region(&mut self, region: Region) -> Region {
+    pub fn set_default_region(&mut self, mut region: Region) -> Region {
+        Self::merge_duplicate_air(&mut region);
         let old_default = std::mem::replace(&mut self.default_region, region);
         self.default_region_name = self.default_region.name.clone();
         old_default

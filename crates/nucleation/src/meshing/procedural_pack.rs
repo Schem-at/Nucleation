@@ -224,6 +224,64 @@ fn copper_bulbs(pack: &mut ResourcePackSource) {
     }
 }
 
+/// Slabs and the full block whose textures (and double-slab model) they share.
+const SLABS: [(&str, &str); 25] = [
+    ("smooth_stone_slab", "smooth_stone"),
+    ("stone_slab", "stone"),
+    ("cobblestone_slab", "cobblestone"),
+    ("stone_brick_slab", "stone_bricks"),
+    ("mossy_stone_brick_slab", "mossy_stone_bricks"),
+    ("brick_slab", "bricks"),
+    ("deepslate_brick_slab", "deepslate_bricks"),
+    ("andesite_slab", "andesite"),
+    ("diorite_slab", "diorite"),
+    ("granite_slab", "granite"),
+    ("tuff_slab", "tuff"),
+    ("blackstone_slab", "blackstone"),
+    ("quartz_slab", "quartz_block"),
+    ("sandstone_slab", "sandstone"),
+    ("smooth_sandstone_slab", "smooth_sandstone"),
+    ("prismarine_slab", "prismarine"),
+    ("prismarine_brick_slab", "prismarine_bricks"),
+    ("dark_prismarine_slab", "dark_prismarine"),
+    ("cut_copper_slab", "cut_copper"),
+    ("waxed_cut_copper_slab", "cut_copper"),
+    ("oak_slab", "oak_planks"),
+    ("petrified_oak_slab", "oak_planks"),
+    ("spruce_slab", "spruce_planks"),
+    ("birch_slab", "birch_planks"),
+    ("dark_oak_slab", "dark_oak_planks"),
+];
+
+/// Bottom, top and double slabs. The full blocks must already be in the pack.
+/// A slab with no properties resolves to the bottom variant, as in vanilla.
+fn slabs(pack: &mut ResourcePackSource) {
+    for (slab, full) in SLABS {
+        let full = format!("minecraft:block/{full}");
+        // Blocks with distinct faces keep one texture per face.
+        let [top, side, bottom] = ["top", "side", "bottom"].map(|face| {
+            let own = format!("{full}_{face}");
+            if pack.get_texture_info(&own).is_some() { own } else { full.clone() }
+        });
+        for (half, y0, y1, up_cull, down_cull) in [
+            ("bottom", 0, 8, "", r##","cullface":"down""##),
+            ("top", 8, 16, r##","cullface":"up""##, ""),
+        ] {
+            let sides = ["north", "south", "west", "east"]
+                .map(|dir| format!(r##""{dir}":{{"texture":"#side","cullface":"{dir}"}}"##))
+                .join(",");
+            let model = format!(
+                r##"{{"textures":{{"top":"{top}","side":"{side}","bottom":"{bottom}"}},"elements":[{{"from":[0,{y0},0],"to":[16,{y1},16],"faces":{{"up":{{"texture":"#top"{up_cull}}},"down":{{"texture":"#bottom"{down_cull}}},{sides}}}}}]}}"##
+            );
+            let _ = pack.add_model_json(&format!("minecraft:block/{slab}_{half}"), &model);
+        }
+        let blockstate = format!(
+            r##"{{"variants":{{"type=bottom":{{"model":"minecraft:block/{slab}_bottom"}},"type=top":{{"model":"minecraft:block/{slab}_top"}},"type=double":{{"model":"{full}"}}}}}}"##
+        );
+        let _ = pack.add_blockstate_json(&format!("minecraft:{slab}"), &blockstate);
+    }
+}
+
 /// Build the built-in procedural Minecraft block resource pack.
 pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     let mut pack = ResourcePackSource::from_resource_pack(ResourcePack::new());
@@ -1200,6 +1258,51 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     }
     add_cube_all(&mut pack, "terracotta", solid_speckle([152.0, 94.0, 68.0], 10.0, 330));
 
+    slabs(&mut pack);
     mechanisms::register(&mut pack);
     pack
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schematic_mesher::{resolver::StateResolver, InputBlock};
+
+    #[test]
+    fn slabs_resolve_every_type_and_default_to_bottom() {
+        let pack = build_builtin_procedural_pack();
+        let resolver = StateResolver::new(pack.pack());
+        for (slab, full) in SLABS {
+            let id = format!("minecraft:{slab}");
+            assert!(crate::blockpedia::get_block(&id).is_some(), "{id} is not a block");
+            let model = |properties: &[(&str, &str)]| {
+                let mut block = InputBlock::new(id.as_str());
+                for (key, value) in properties {
+                    block.properties.insert(key.to_string(), value.to_string());
+                }
+                let resolved = resolver.resolve(&block).unwrap_or_else(|e| panic!("{id}: {e}"));
+                assert_eq!(resolved.len(), 1, "{id}");
+                resolved[0].model.clone()
+            };
+            let bottom = format!("minecraft:block/{slab}_bottom");
+            assert_eq!(model(&[]), bottom);
+            for waterlogged in ["false", "true"] {
+                for (kind, expected) in [
+                    ("bottom", bottom.clone()),
+                    ("top", format!("minecraft:block/{slab}_top")),
+                    ("double", format!("minecraft:block/{full}")),
+                ] {
+                    let got = model(&[("type", kind), ("waterlogged", waterlogged)]);
+                    assert_eq!(got, expected);
+                    let json: serde_json::Value =
+                        serde_json::from_str(&pack.get_model_json(&got).expect("model exists"))
+                            .unwrap();
+                    for texture in json["textures"].as_object().unwrap().values() {
+                        let texture = texture.as_str().unwrap();
+                        assert!(pack.get_texture_info(texture).is_some(), "{got}: {texture}");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1242,6 +1242,62 @@ fn stamp_box_matches_per_cell_reference() {
     }
 }
 
+/// `total_blocks()` must equal the number of non-air cells.
+fn assert_total_is_real(schematic: &UniversalSchematic, expected: usize) {
+    let real = schematic
+        .iter_blocks()
+        .filter(|(_, block)| block.name != "minecraft:air")
+        .count();
+    assert_eq!(real, expected);
+    assert_eq!(schematic.total_blocks(), expected as i32);
+}
+
+/// A loaded `.schem` used to keep a spare air palette entry, so the air cells
+/// inside a stamped box were counted as blocks.
+#[test]
+fn total_blocks_matches_non_air_cells_after_stamp_box() {
+    let mut built = UniversalSchematic::new("sparse".to_string());
+    built.set_block_str(0, 0, 0, "minecraft:stone");
+    built.set_block_str(4, 4, 4, "minecraft:dirt");
+    let bytes = crate::formats::schematic::to_schematic(&built).unwrap();
+    let source = crate::formats::schematic::from_schematic(&bytes).unwrap();
+    assert_total_is_real(&source, 2);
+    let bounds = source.default_region.get_tight_bounds().unwrap();
+
+    // Next to the original, then over part of it with the source's air.
+    let mut target = source.clone();
+    target.stamp_box(&source, &bounds, (10, 0, 0), &[]).unwrap();
+    assert_total_is_real(&target, 4);
+    target.stamp_box(&source, &bounds, (1, 0, 0), &[]).unwrap();
+    assert_total_is_real(&target, 5);
+    target.stamp_box(&source, &bounds, (0, 0, 0), &[]).unwrap();
+    assert_total_is_real(&target, 5);
+
+    // Clearing a block uses the same palette lookup.
+    target.set_block_str(0, 0, 0, "minecraft:air");
+    assert_total_is_real(&target, 4);
+}
+
+#[test]
+fn regions_with_several_used_air_entries_count_stamped_blocks() {
+    let palette = ["air", "stone", "air", "dirt"].map(|n| BlockState::new(format!("minecraft:{n}")));
+    let mut region = Region::new("Main".to_string(), (0, 0, 0), (1, 1, 1));
+    region.palette = palette.to_vec();
+    region.set_storage((0, 0, 0), (5, 1, 1), vec![1, 0, 2, 3, 2]);
+    region.rebuild_palette_index();
+    region.rescan_content();
+
+    let mut schematic = UniversalSchematic::new("duplicates".to_string());
+    assert!(schematic.add_region(region));
+    assert_total_is_real(&schematic, 2);
+    let source = schematic.clone();
+    schematic
+        .stamp_box(&source, &BoundingBox::new((0, 0, 0), (4, 0, 0)), (0, 2, 0), &[])
+        .unwrap();
+    assert_total_is_real(&schematic, 4);
+    assert_eq!(schematic.get_block(3, 2, 0).unwrap().name, "minecraft:dirt");
+}
+
 #[test]
 fn set_blocks_from_string_matches_per_position_calls() {
     let mut seed = 0x51_7cc1_b727_220au64;
