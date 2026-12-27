@@ -97,6 +97,9 @@
     button:disabled, fieldset:disabled { opacity: 0.5; }
     button:disabled { cursor: not-allowed; }
     :is(button, select, input):focus-visible, .file:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+    /* The canvas is a tab stop inside the viewer; the ring goes around the whole stage. */
+    model-viewer:focus-within { box-shadow: inset 0 0 0 2px var(--accent); }
+    model-viewer::part(default-progress-bar) { display: none; }
 
     .actions { display: grid; gap: 10px; }
 
@@ -114,6 +117,14 @@
     .bar .stats { margin-right: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
     .parts { display: flex; align-items: center; gap: 6px; }
     .parts select { width: auto; max-width: 220px; }
+    .views { display: flex; }
+    .views button { border-radius: 0; margin-left: -1px; }
+    .views button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+    .views button:last-child { border-radius: 0 6px 6px 0; }
+    .views button:is(:hover, :focus-visible) { position: relative; z-index: 1; }
+    [aria-pressed="true"] { background: #1f3a5f; border-color: var(--accent); }
+    .views [aria-pressed="true"] { position: relative; }
+    .views kbd { margin-left: 5px; padding: 0 5px; border-color: var(--edge); color: var(--muted); background: none; }
 
     .state {
       position: absolute;
@@ -198,11 +209,24 @@
       background: var(--raised);
     }
 
+    @media (max-width: 1100px) { .views kbd { display: none; } }
     @media (max-width: 760px) {
       body { height: auto; min-height: 100dvh; }
       main { flex-direction: column-reverse; justify-content: flex-end; }
       .controls { width: auto; overflow: visible; border-right: 0; }
-      .stage { flex: none; height: 62vh; border-bottom: 1px solid var(--edge); }
+      .stage { flex: none; height: max(62vh, 440px); height: max(62dvh, 440px); border-bottom: 1px solid var(--edge); }
+      .bar { gap: 8px; padding: 10px 12px; }
+      .bar .stats, .views, .parts { flex: 1 0 100%; }
+      .views button { flex: 1; padding: 7px 2px; }
+      .bar > button { flex: 1; }
+      .parts select { flex: 1; min-width: 0; max-width: none; }
+      /* iOS zooms the page into any smaller field. */
+      select { font-size: 16px; }
+    }
+    @media (pointer: coarse) {
+      button, select { min-height: 44px; }
+      .check { min-height: 44px; }
+      .check input { width: 20px; height: 20px; }
     }
     @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } }
   </style>
@@ -269,7 +293,7 @@
     </div>
 
     <div class="stage">
-      <model-viewer id="viewer" camera-controls shadow-intensity="1" environment-image="neutral" exposure="1" alt="Generated schematic mesh"></model-viewer>
+      <model-viewer id="viewer" camera-controls min-camera-orbit="auto 0deg auto" max-camera-orbit="auto 180deg auto" shadow-intensity="1" environment-image="neutral" exposure="1" alt="Generated schematic mesh"></model-viewer>
       <div class="state" id="state" role="status">
         <div class="spinner" id="stateSpinner"></div>
         <strong id="stateTitle">Loading the engine</strong>
@@ -283,8 +307,8 @@
           <select id="partSelect" aria-label="Part shown"></select>
           <button id="nextPart" type="button" aria-label="Next part" title="Next part (])">→</button>
         </div>
+        <div class="views" id="views" role="group" aria-label="Camera"></div>
         <button id="spinBtn" type="button" aria-pressed="false">Auto-rotate</button>
-        <button id="recenterBtn" type="button">Reset view</button>
         <button id="downloadBtn" type="button">Download GLB</button>
       </div>
     </div>
@@ -299,7 +323,8 @@
       <dt><kbd>D</kbd></dt><dd>Download GLB</dd>
       <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous or next region or chunk</dd>
       <dt><kbd>R</kbd></dt><dd>Start or stop rotating</dd>
-      <dt><kbd>0</kbd></dt><dd>Reset view</dd>
+      <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Isometric, front, top or side view</dd>
+      <dt><kbd>5</kbd> <kbd>0</kbd></dt><dd>Reset view</dd>
       <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>
     <form method="dialog"><button>Close</button></form>
@@ -518,6 +543,8 @@
         $('parts').hidden = parts.length < 2;
         $('bar').hidden = false;
         show(0);
+        // Remeshing the same build keeps the view someone has set up.
+        if (!before) look('reset');
         toast(parts.length > 1 ? `Mesh ready, in ${parts.length} parts.` : 'Mesh ready.');
       } catch (e) {
         console.error('Meshing failed:', e);
@@ -561,14 +588,52 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
-    function recenter() {
-      viewer.cameraOrbit = 'auto auto auto';
-      viewer.cameraTarget = 'auto auto auto';
-      viewer.fieldOfView = 'auto';
-      viewer.jumpCameraToGoal?.();
+    // ---- camera ------------------------------------------------------------
+
+    /** In key order: 1 to 5. Angles are model-viewer's: around from the south, then down from overhead. */
+    const VIEWS = [
+      { id: 'iso', label: 'Isometric', orbit: '-45deg 54.7356deg' },
+      { id: 'front', label: 'Front', orbit: '0deg 90deg' },
+      { id: 'top', label: 'Top', orbit: '0deg 0deg' },
+      { id: 'side', label: 'Side', orbit: '90deg 90deg' },
+      { id: 'reset', label: 'Reset', orbit: '-45deg 54.7356deg' },
+    ];
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+    /** Turn to a named view. The first four keep the zoom; Reset also undoes zooming and panning. */
+    function look(id) {
+      if (!parts.length) return;
+      spin(false);
+      viewer.resetTurntableRotation?.(0);
+      const reset = id === 'reset';
+      const distance = reset || !viewer.loaded ? 'auto' : `${viewer.getCameraOrbit().radius}m`;
+      viewer.cameraOrbit = `${VIEWS.find((v) => v.id === id).orbit} ${distance}`;
+      if (reset) { viewer.cameraTarget = 'auto auto auto'; viewer.fieldOfView = 'auto'; }
+      if (reducedMotion.matches) viewer.jumpCameraToGoal?.();
+      markView(reset ? 'iso' : id);
     }
-    function spin() {
-      const on = viewer.toggleAttribute('auto-rotate');
+    function markView(id) {
+      for (const node of $('views').querySelectorAll('[aria-pressed]')) node.setAttribute('aria-pressed', String(node.dataset.view === id));
+    }
+    $('views').append(...VIEWS.map(({ id, label }, i) => {
+      const node = document.createElement('button');
+      const key = document.createElement('kbd');
+      node.type = 'button';
+      node.dataset.view = id;
+      node.title = `${label} view (${i + 1})`;
+      node.setAttribute('aria-keyshortcuts', String(i + 1));
+      if (id !== 'reset') node.setAttribute('aria-pressed', 'false');
+      key.textContent = i + 1;
+      key.setAttribute('aria-hidden', 'true');
+      node.append(label, key);
+      node.addEventListener('click', () => look(id));
+      return node;
+    }));
+    viewer.addEventListener('camera-change', (e) => { if (e.detail.source === 'user-interaction') markView(null); });
+
+    function spin(on = !viewer.hasAttribute('auto-rotate')) {
+      viewer.toggleAttribute('auto-rotate', on);
+      if (on) markView(null);
       $('spinBtn').setAttribute('aria-pressed', String(on));
       $('spinBtn').textContent = on ? 'Stop rotating' : 'Auto-rotate';
     }
@@ -582,14 +647,14 @@
     $('partSelect').addEventListener('change', (e) => show(Number(e.target.value)));
     $('prevPart').addEventListener('click', () => show(current - 1));
     $('nextPart').addEventListener('click', () => show(current + 1));
-    $('recenterBtn').addEventListener('click', recenter);
-    $('spinBtn').addEventListener('click', spin);
+    $('spinBtn').addEventListener('click', () => spin());
     $('helpBtn').addEventListener('click', () => $('help').showModal());
 
     addEventListener('keydown', (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey || $('help').open || e.target.closest('input, select')) return;
       const action = {
-        g: generate, d: download, r: () => parts.length && spin(), 0: () => parts.length && recenter(),
+        g: generate, d: download, r: () => parts.length && spin(), 0: () => look('reset'),
+        ...Object.fromEntries(VIEWS.map(({ id }, i) => [i + 1, () => look(id)])),
         '[': () => show(current - 1), ']': () => show(current + 1), '?': () => $('help').showModal(),
       }[e.key.toLowerCase()];
       if (action && !busy) { e.preventDefault(); action(); }

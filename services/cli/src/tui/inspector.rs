@@ -12,7 +12,9 @@ use ratatui::Frame;
 
 use super::app::{draw_empty, draw_scrolled, fit_tail, theme, Filter, Screen, Transition};
 use super::browser::{human_bytes, BrowserState};
+use super::tests_screen::case_report;
 use super::voxel::{self, Camera};
+use crate::commands::test::CaseRun;
 use crate::model::FileReport;
 
 const TABS: [&str; 4] = ["1 overview", "2 entities", "3 test", "4 view"];
@@ -51,6 +53,8 @@ pub(crate) struct InspectorState {
     pub(crate) filter: Filter,
     /// Opened from a test row: Esc returns there, not to the browser.
     pub(crate) from_tests: bool,
+    /// How the case it was opened from went, for the test tab.
+    pub(crate) last_run: Option<CaseRun>,
     /// An overlay is up, so the picture must not be painted under it.
     pub(crate) covered: bool,
     /// Where the tab bar, the test tab's case list, and the 3D panes landed
@@ -91,6 +95,7 @@ impl InspectorState {
             scroll: [0, 0, 0],
             filter: Filter::default(),
             from_tests: false,
+            last_run: None,
             covered: false,
             hit_tabs: Rect::default(),
             hit_cases: None,
@@ -125,6 +130,15 @@ impl InspectorState {
             gpu: GpuMesh::start(move || Ok(schematic)),
             ..Self::new(report)
         })
+    }
+
+    /// Bring along the run this was opened from, with its case selected.
+    pub(crate) fn show_run(&mut self, run: CaseRun) {
+        let cases = self.report.embedded_test.iter().flat_map(|t| &t.case_views);
+        if let Some(case) = cases.into_iter().position(|case| case.name == run.name) {
+            self.case_cursor = case;
+        }
+        self.last_run = Some(run);
     }
 
     /// One-shot read of the hard-clear request.
@@ -638,7 +652,17 @@ fn draw_overview(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
         .areas(area)
     };
 
-    let lines = overview_lines(&state.report);
+    let mut lines = overview_lines(&state.report);
+    if let Some(run) = &state.last_run {
+        let (verdict, style) = match run.outcome {
+            Ok(()) => ("passed · tab 3", theme::pass()),
+            Err(_) => ("did not pass · tab 3 says why", theme::fail()),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<11}", "last run"), theme::muted()),
+            Span::styled(verdict, style),
+        ]));
+    }
     let palette: Vec<&(String, usize)> = state
         .report
         .palette
@@ -865,7 +889,14 @@ fn draw_test(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
             .map(|line| Line::styled(line.to_string(), theme::text()))
             .collect()
     };
+    let width = area.width.saturating_sub(2);
     let Some(test) = &state.report.embedded_test else {
+        if let Some(run) = &state.last_run {
+            let block = theme::focused_panel().title(" last run ");
+            let lines = case_report(run, true, width);
+            draw_scrolled(frame, area, block, lines, &mut state.scroll[TEST]);
+            return;
+        }
         let block = theme::panel().title(" embedded test ");
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -922,13 +953,13 @@ fn draw_test(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
     };
     let case = &cases[state.case_cursor.min(cases.len() - 1)];
     let block = theme::focused_panel().title(format!(" {} ", case.name));
-    draw_scrolled(
-        frame,
-        body,
-        block,
-        text(&case.text),
-        &mut state.scroll[TEST],
-    );
+    let mut lines = Vec::new();
+    if let Some(run) = state.last_run.as_ref().filter(|run| run.name == case.name) {
+        lines.extend(case_report(run, true, body.width.saturating_sub(2)));
+        lines.push(Line::default());
+    }
+    lines.extend(text(&case.text));
+    draw_scrolled(frame, body, block, lines, &mut state.scroll[TEST]);
 }
 
 /// The full-pane 3D view. Rendered through whichever image protocol the

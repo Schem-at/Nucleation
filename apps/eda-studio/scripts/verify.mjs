@@ -367,10 +367,19 @@ try {
     e.focusOn([0, 0, 0]);                       // harmless, just to have UI up
     e.key("Escape");
     e.select([...window.__edaStudio().instances.keys()][0]);
-    e.key("r"); await new Promise((r) => setTimeout(r, 500));
+    // Wait for each toast, not for a fixed time: on a busy machine a rotation
+    // can outlast any sleep, and the first toast is gone after 3.2 s.
+    const count = () => document.querySelectorAll("#toast .toast-item").length;
+    const shows = async (want) => {
+      const end = performance.now() + 10_000;
+      while (count() < want && performance.now() < end) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+    e.key("r"); await shows(1);
     e.key("f");
-    e.key("r"); await new Promise((r) => setTimeout(r, 500));
-    const n = document.querySelectorAll("#toast .toast-item").length;
+    e.key("r"); await shows(2);
+    const n = count();
     const overlapsHint = (() => {
       const t = document.querySelector("#toast").getBoundingClientRect();
       const h = document.querySelector("#hint").getBoundingClientRect();

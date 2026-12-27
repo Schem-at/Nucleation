@@ -91,7 +91,10 @@ annotated map remain available as context.
   Review tags expose missing controls, inventory omissions and possible cutoffs;
   appearance alone does not establish a working mechanism.
 - **Captured run** replays a retained capture with `replay.js`; it does not run
-  the simulation engine. **Live simulation** displays actual iframe-reported
+  the simulation engine. Keys `1` to `5` pick the isometric, front, top, side
+  and reset views, `Space` plays, `,` and `.` step one game tick, `<` and `>`
+  change the speed, and the timeline shows how much changed on each tick.
+  **Live simulation** displays actual iframe-reported
   tick, throughput, entity and engine state. Messages must come from the exact
   iframe and the same origin.
 - Unknown evidence is **Unvalidated**. Functional checks, vanilla parity,
@@ -199,6 +202,11 @@ and movement-review notes alongside the first-pass extraction properties.
 in a separate headless browser. It uses Sim Lab's Playwright development
 dependency; set `CHROME_PATH` to an installed Chromium/Chrome executable if the
 Playwright browser bundle is not installed. It does not operate personal tabs.
+
+`verify-replay.mjs [OUTPUT_DIR]` checks the captured-run player: views, playback,
+stepping, scrubbing, keys, focus rings, teardown and narrow screens. It serves
+the page itself with a made-up capture, so it needs neither the archive nor an
+engine.
 
 `verify-live.mjs` checks the served JS/CSS URLs and MIME types, responsive live
 workspace, reset/step/pause controls and parent telemetry using the real WASM

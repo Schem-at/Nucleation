@@ -1,6 +1,7 @@
 //! Screens render from plain state — provable without a terminal.
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use ratatui::backend::TestBackend;
@@ -17,7 +18,9 @@ use crate::tui::app::{
 };
 use crate::tui::browser::{BrowserState, Kind};
 use crate::tui::inspector::{draw as draw_inspector, InspectorState};
-use crate::tui::tests_screen::{self, RowState, Show, TestsState, UiEvent};
+use crate::tui::tests_screen::{
+    self, state_spans, Rendered, RowState, Show, Side, TestsState, UiEvent,
+};
 use crate::tui::voxel::Camera;
 
 fn rendered<F: FnOnce(&mut ratatui::Frame)>(f: F) -> String {
@@ -186,8 +189,11 @@ fn the_tests_screen_reports_rows_and_expands_failures() {
         let area = frame.area();
         tests_screen::draw(frame, area, &mut state);
     });
-    assert!(text.contains("− want glass"), "{text}");
-    assert!(text.contains("+ got  stone"), "{text}");
+    let diff = text.lines().find(|line| line.contains("glass"));
+    assert!(
+        diff.is_some_and(|line| line.contains("stone")),
+        "both sides of the diff share a line: {text}"
+    );
 }
 
 /// Tab from an inspector must scope the tests screen to *that file* — never
@@ -742,7 +748,7 @@ fn plain(lines: &[ratatui::text::Line]) -> Vec<String> {
 
 #[test]
 fn a_block_diff_reads_as_want_over_got() {
-    let lines = plain(&tests_screen::report_lines(REPORT, "door opens", false));
+    let lines = plain(&tests_screen::report_lines(REPORT, "door opens", false, 40));
     assert_eq!(
         lines,
         [
@@ -778,25 +784,422 @@ fn e_unfolds_the_event_log() {
 #[test]
 fn a_report_under_another_label_is_still_understood() {
     let report = REPORT.replace("door opens", "plot_17");
-    let lines = plain(&tests_screen::report_lines(&report, "Door opens", false));
+    let lines = plain(&tests_screen::report_lines(
+        &report,
+        "Door opens",
+        false,
+        40,
+    ));
     assert_eq!(lines[0], "tick 4: 2 blocks differ:");
     assert!(lines.last().unwrap().contains("e unfolds"), "{lines:?}");
 }
 
 #[test]
 fn only_the_property_that_differs_is_emphasised() {
+    let (want, got) = ("lamp[lit=true,facing=up]", "lamp[lit=false,facing=up]");
+    assert_eq!(loud(&state_spans(want, got, Side::Want)), ["lit=true"]);
+    assert_eq!(loud(&state_spans(got, want, Side::Got)), ["lit=false"]);
+}
+
+/// The emphasised pieces of a line, which carry more than a colour.
+fn loud(spans: &[ratatui::text::Span]) -> Vec<String> {
     use ratatui::style::Modifier;
-    let spans = tests_screen::state_spans(
-        "lamp[lit=true,facing=up]",
-        "lamp[lit=false,facing=up]",
-        theme::pass(),
-    );
-    let loud: Vec<&str> = spans
+    spans
         .iter()
-        .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
-        .map(|s| s.content.as_ref())
+        .filter(|s| {
+            s.style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        })
+        .map(|s| s.content.to_string())
+        .collect()
+}
+
+/// Checks name the properties they care about. What else the block turned out
+/// to have is not part of the mismatch.
+#[test]
+fn a_property_nobody_asked_about_is_not_emphasised() {
+    let want = "minecraft:redstone_wire[power=5]";
+    let got = "minecraft:redstone_wire[east=side,power=8,west=side]";
+    assert_eq!(loud(&state_spans(got, want, Side::Got)), ["power=8"]);
+    assert_eq!(loud(&state_spans(want, got, Side::Want)), ["power=5"]);
+    // A property the block does not have at all is a mismatch.
+    let bare = "minecraft:redstone_wire[east=side]";
+    assert_eq!(loud(&state_spans(want, bare, Side::Want)), ["power=5"]);
+}
+
+#[test]
+fn a_wide_report_sets_expected_beside_got() {
+    let lines = tests_screen::report_lines(REPORT, "door opens", false, 72);
+    assert_eq!(
+        plain(&lines),
+        [
+            "tick 4: 2 blocks differ:",
+            "(1, 2, 3)",
+            "  − expected                        │ + got",
+            "  lamp[lit=true,facing=up]          │ lamp[lit=false,facing=up]",
+            "(4, 0, 0)",
+            "  air                               │ stone",
+            "",
+            "▸ event log, ticks 2..=4 (1 block changes) — e unfolds",
+        ]
+    );
+    assert_eq!(loud(&lines[3].spans), ["lit=true", "lit=false"]);
+}
+
+#[test]
+fn each_side_of_a_diff_wraps_inside_its_own_column_between_properties() {
+    let report = "x: tick 1: at 0,0,0: expected minecraft:oak_door[facing=north,half=lower,hinge=left,open=true,powered=true], got minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=true]";
+    for width in [56, 57, 80, 100] {
+        let lines = tests_screen::report_lines(report, "x", false, width);
+        let text = plain(&lines);
+        assert!(
+            lines.iter().all(|line| line.width() <= usize::from(width)),
+            "{width}: {text:#?}"
+        );
+        let bars: Vec<_> = text[1..].iter().map(|l| l.find('│')).collect();
+        assert!(bars.iter().all(|at| at.is_some()), "{width}: {text:#?}");
+        // Whole properties, wherever the rows break.
+        let left: String = text[2..]
+            .iter()
+            .map(|l| l.split('│').next().unwrap().trim())
+            .collect();
+        assert_eq!(
+            left, "oak_door[facing=north,half=lower,hinge=left,open=true,powered=true]",
+            "{width}"
+        );
+        assert!(
+            text.iter()
+                .any(|l| l.contains("open=true") && l.contains("open=false")),
+            "the mismatch lines up at {width}: {text:#?}"
+        );
+    }
+}
+
+/// One word longer than its column still has to go somewhere.
+#[test]
+fn a_diff_of_unbreakable_text_neither_overflows_nor_loses_any() {
+    let long = "z".repeat(90);
+    let report = format!("a: tick 1: expected {long}, got short");
+    let lines = tests_screen::report_lines(&report, "a", false, 60);
+    assert!(lines.iter().all(|line| line.width() <= 60));
+    let kept = plain(&lines).concat().matches('z').count();
+    assert_eq!(kept, 90);
+}
+
+/// The pane narrows to the stacked form rather than to unreadable columns.
+#[test]
+fn a_narrow_terminal_stacks_the_diff() {
+    let mut state = TestsState::for_test(vec![ran("d.schem", vec![failed("door opens", REPORT)])]);
+    press(&mut state, "f");
+    let mut at = |width| rendered_at(width, 30, |f| tests_screen::draw(f, f.area(), &mut state));
+    assert!(at(50).contains("− want air"));
+    let wide = at(90);
+    assert!(
+        wide.contains("− expected") && !wide.contains("− want"),
+        "{wide}"
+    );
+}
+
+// ---- jumping between plots and categories ---------------------------------
+
+/// A world whose worker has reported its categories, in the order the engine
+/// reports plots: by id, with the categories scattered.
+fn grouped_world() -> TestsState {
+    let mut state = TestsState::for_test(Vec::new());
+    state.absorb(UiEvent::Discovered(vec![
+        ("".into(), "a/one.schem".into()),
+        ("".into(), "w".into()),
+    ]));
+    state.absorb(UiEvent::Done(
+        "a/one.schem".into(),
+        FileOutcome::Ran(vec![ok("solo")]),
+    ));
+    let category = |name: &str, category: &str| (name.to_string(), category.to_string());
+    state.absorb(UiEvent::Grouped(
+        "w".into(),
+        [
+            category("arm", "pistons"),
+            category("beam", "dust"),
+            category("crank", "pistons"),
+            category("dot", "dust"),
+            category("echo", "homemade"),
+        ]
+        .into(),
+    ));
+    let plots = ["arm", "beam", "crank", "dot", "echo", "stray"];
+    state.absorb(UiEvent::Done(
+        "w".into(),
+        FileOutcome::Ran(plots.map(ok).into()),
+    ));
+    state
+}
+
+fn selected(state: &TestsState) -> &str {
+    let row = state.open_row().expect("a report is open");
+    let RowState::Done(FileOutcome::Ran(cases)) = &state.rows[row].1 else {
+        panic!("it ran")
+    };
+    &cases[state.case_cursor].name
+}
+
+#[test]
+fn a_worlds_plots_are_listed_by_category_in_the_worlds_order() {
+    let mut state = grouped_world();
+    state.on_key(KeyCode::Down);
+    state.on_key(KeyCode::Enter);
+    let mut order = vec![selected(&state).to_string()];
+    for _ in 0..5 {
+        state.on_key(KeyCode::Down);
+        order.push(selected(&state).to_string());
+    }
+    // Known categories first, then others by name, then plots without one.
+    assert_eq!(order, ["beam", "dot", "arm", "crank", "echo", "stray"]);
+    let text = tests_text(&mut state);
+    for heading in ["Dust & power 2", "Pistons 2", "homemade 1", "Uncategorised"] {
+        assert!(text.contains(heading), "missing {heading:?} in\n{text}");
+    }
+}
+
+#[test]
+fn c_walks_the_categories_of_an_open_world_and_wraps() {
+    let mut state = grouped_world();
+    state.on_key(KeyCode::Down);
+    state.on_key(KeyCode::Enter);
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        press(&mut state, "c");
+        seen.push((
+            selected(&state).to_string(),
+            state.notice.clone().unwrap_or_default(),
+        ));
+    }
+    let want = [
+        ("arm", "Pistons · 2 of 4"),
+        ("echo", "homemade · 3 of 4"),
+        ("stray", "Uncategorised · 4 of 4"),
+        ("beam", "Dust & power · 1 of 4"),
+    ];
+    assert_eq!(
+        seen,
+        want.map(|(a, b)| (a.to_string(), b.to_string())),
+        "forwards"
+    );
+    press(&mut state, "C");
+    assert_eq!(selected(&state), "stray", "C goes back, round the end");
+    // From the middle of a category, C reaches the one before it.
+    press(&mut state, "CC");
+    state.on_key(KeyCode::Down);
+    assert_eq!(selected(&state), "crank");
+    press(&mut state, "C");
+    assert_eq!(selected(&state), "beam");
+}
+
+#[test]
+fn the_filter_understands_categories() {
+    let mut state = grouped_world();
+    press(&mut state, "/pistons");
+    state.on_key(KeyCode::Enter);
+    assert_eq!(state.visible_rows(), [1]);
+    state.on_key(KeyCode::Enter);
+    assert_eq!(selected(&state), "arm");
+    press(&mut state, "c");
+    assert_eq!(state.notice.as_deref(), Some("only one category listed"));
+}
+
+#[test]
+fn c_with_the_report_closed_goes_from_folder_to_folder() {
+    let mut state = TestsState::for_test(vec![
+        ran("doors/a.schem", vec![ok("x")]),
+        ran("doors/b.schem", vec![ok("x")]),
+        ran("lamps/c.schem", vec![ok("x")]),
+        ran("lamps/d.schem", vec![ok("x")]),
+    ]);
+    state.on_key(KeyCode::Down);
+    press(&mut state, "c");
+    assert_eq!(state.cursor, 2);
+    assert_eq!(state.notice.as_deref(), Some("lamps · 2 of 2"));
+    assert_eq!(state.open_row(), None, "nothing opened by itself");
+    press(&mut state, "c");
+    assert_eq!(state.cursor, 0);
+    // With a report open it follows along, as it does for [ and ].
+    state.on_key(KeyCode::Enter);
+    press(&mut state, "c");
+    assert_eq!(state.open_row(), Some(2));
+}
+
+#[test]
+fn n_and_p_step_through_every_case_across_files() {
+    let mut state = corpus();
+    let mut seen = Vec::new();
+    for _ in 0..9 {
+        press(&mut state, "n");
+        seen.push((state.expanded.unwrap(), state.case_cursor));
+    }
+    let world = (0..5).map(|case| (1, case));
+    let want: Vec<_> = [(0, 0), (0, 1)]
+        .into_iter()
+        .chain(world)
+        .chain([(2, 0), (0, 0)])
         .collect();
-    assert_eq!(loud, ["lit=true"]);
+    assert_eq!(seen, want);
+    assert_eq!(state.notice.as_deref(), Some("case 1 of 8, wrapped"));
+    press(&mut state, "p");
+    assert_eq!(state.expanded, Some(2), "p goes back, and wraps too");
+}
+
+#[test]
+fn clicks_in_a_grouped_list_count_the_headings() {
+    let mut state = grouped_world();
+    state.on_key(KeyCode::Down);
+    state.on_key(KeyCode::Enter);
+    let text = tests_text(&mut state);
+    let find = |what: &str| {
+        let y = text.lines().position(|l| l.contains(what)).unwrap();
+        u16::try_from(y).unwrap()
+    };
+    state.click(4, find("crank"));
+    assert_eq!(selected(&state), "crank");
+    state.click(4, find("Dust & power"));
+    assert_eq!(selected(&state), "beam", "a heading picks its first plot");
+}
+
+// ---- rendering on request -------------------------------------------------
+
+/// A render the test controls: nothing is spawned.
+fn rendering(state: &mut TestsState, path: &str, case: &str) -> mpsc::Sender<Rendered> {
+    let (sender, receiver) = mpsc::channel();
+    state.begin_render(path.into(), case.into(), receiver, None);
+    sender
+}
+
+#[test]
+fn a_report_offers_a_render_and_never_starts_one_by_itself() {
+    let mut state = corpus();
+    press(&mut state, "f");
+    let text = tests_text(&mut state);
+    assert!(text.contains("▢ r renders this in 3D"), "{text}");
+    // A plot the engine refused has no run to show.
+    press(&mut state, "ff");
+    assert_eq!(state.case_cursor, 4);
+    let text = tests_text(&mut state);
+    assert!(!text.contains("renders this"), "{text}");
+}
+
+#[test]
+fn a_render_shows_its_progress_then_where_the_file_is() {
+    let mut state = corpus();
+    press(&mut state, "f");
+    let sender = rendering(&mut state, "worlds/oracle", "hopper_chain");
+    state.notice = None; // as any key does
+    let text = tests_text(&mut state);
+    assert!(text.contains("rendering in 3D…"), "{text}");
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .contains("rendering hopper_chain"),
+        "the summary says so whatever is selected: {text}"
+    );
+    press(&mut state, "r");
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("still rendering hopper_chain"),
+        "one at a time"
+    );
+
+    let file = PathBuf::from("out/hopper.gif");
+    sender
+        .send(Ok(vec![("hopper_chain".into(), file)]))
+        .unwrap();
+    state.drain_events();
+    assert_eq!(state.notice.as_deref(), Some("rendered hopper_chain"));
+    let text = tests_text(&mut state);
+    assert!(text.contains("▣ 3D render  out/hopper.gif"), "{text}");
+    assert!(
+        text.contains("✗ ▣ hopper_chain"),
+        "marked in the list: {text}"
+    );
+
+    press(&mut state, "r");
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("already rendered: out/hopper.gif")
+    );
+    press(&mut state, "n");
+    let text = tests_text(&mut state);
+    assert!(
+        text.contains("▢ r renders this in 3D"),
+        "the next case has none yet: {text}"
+    );
+}
+
+#[test]
+fn a_render_that_fails_says_why_and_can_be_tried_again() {
+    let mut state = corpus();
+    press(&mut state, "f");
+    let sender = rendering(&mut state, "worlds/oracle", "hopper_chain");
+    sender.send(Err("no graphics adapter".into())).unwrap();
+    state.drain_events();
+    let text = tests_text(&mut state);
+    assert!(
+        text.contains("! 3D render failed  no graphics adapter"),
+        "{text}"
+    );
+
+    // A worker that dies without a word must not leave it spinning for ever.
+    drop(rendering(&mut state, "worlds/oracle", "hopper_chain"));
+    state.drain_events();
+    let text = tests_text(&mut state);
+    assert!(text.contains("stopped unexpectedly"), "{text}");
+}
+
+#[test]
+fn the_runners_answer_is_read_for_files_or_a_reason() {
+    let out = r#"{"files":[
+        {"path":"w","status":"ran","cases":[{"name":"a","ok":true,"render":"r/a.gif"}]},
+        {"path":"w","status":"broken","error":"no"},
+        {"path":"w","status":"ran","cases":[{"name":"b","ok":false}]}]}"#;
+    let read = |case, err| tests_screen::read_render(case, out, err);
+    assert_eq!(read("a", ""), Ok(vec![("a".into(), "r/a.gif".into())]));
+    let warnings = "render warning (b): no adapter\nWarning: Failed to resolve block x\n";
+    assert_eq!(read("b", warnings), Err("(b): no adapter".into()));
+    // A structure it cannot convert is dropped without a word.
+    let silent = "the renderer cannot read this structure";
+    assert_eq!(read("b", "Warning: Failed\n"), Err(silent.into()));
+    // Refused before it got as far as a report.
+    let refused = tests_screen::read_render("a", "", "loading pack p.zip: not a zip\n");
+    assert_eq!(refused, Err("loading pack p.zip: not a zip".into()));
+}
+
+#[test]
+fn a_render_finishing_after_its_file_was_run_again_is_harmless() {
+    let mut state = corpus();
+    let sender = rendering(&mut state, "worlds/oracle", "hopper_chain");
+    state.rows[1].1 = RowState::Running;
+    sender
+        .send(Ok(vec![("hopper_chain".into(), "x.gif".into())]))
+        .unwrap();
+    state.drain_events();
+    assert!(matches!(state.rows[1].1, RowState::Running));
+}
+
+#[test]
+fn r_where_there_is_nothing_to_render_explains_itself() {
+    let mut state = corpus();
+    press(&mut state, "fffr"); // the refused plot
+    let why = |state: &TestsState| state.notice.clone().unwrap_or_default();
+    assert!(why(&state).contains("never ran"), "{}", why(&state));
+    press(&mut state, "fr"); // the unreadable file
+    assert!(why(&state).contains("never ran"), "{}", why(&state));
+    state.on_key(KeyCode::Esc);
+    state.on_key(KeyCode::End);
+    press(&mut state, "r");
+    assert!(why(&state).contains("no test"), "{}", why(&state));
+
+    let mut state = TestsState::for_test(vec![("a.schem".into(), RowState::Pending)]);
+    press(&mut state, "r");
+    assert_eq!(why(&state), "not finished yet");
 }
 
 #[test]
@@ -920,6 +1323,8 @@ fn i_on_a_plot_opens_it_and_takes_its_notice_away() {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(opened.from_tests, "esc must come back here");
+    let run = opened.last_run.expect("the run comes along");
+    assert_eq!(run.name, name);
     assert_eq!(state.notice, None);
 }
 
@@ -1036,6 +1441,37 @@ fn the_inspector_filter_narrows_the_palette_and_the_cases() {
     }
     assert_eq!(state.visible_cases(), [1]);
     assert_eq!(state.case_cursor, 1, "the selection moves onto the match");
+}
+
+/// Opening a failure in the inspector must not lose what failed.
+#[test]
+fn the_test_tab_shows_the_run_it_was_opened_from() {
+    let mut state = InspectorState::new(sample_report());
+    state.show_run(failed(
+        "a door shuts",
+        "a door shuts: tick 2: at 1,2,3: expected minecraft:air, got minecraft:stone",
+    ));
+    assert_eq!(state.case_cursor, 1, "on the case that was selected");
+    let text = rendered_at(100, 30, |frame| {
+        draw_inspector(frame, frame.area(), &mut state)
+    });
+    assert!(text.contains("did not pass"), "{text}");
+    state.tab = 2;
+    let mut draw = |state: &mut InspectorState| {
+        rendered_at(100, 30, |frame| draw_inspector(frame, frame.area(), state))
+    };
+    let text = draw(&mut state);
+    assert!(text.contains("− expected"), "{text}");
+    assert!(text.contains("1 check(s)"), "its digest follows: {text}");
+    state.on_key(KeyCode::Char('n'));
+    let text = draw(&mut state);
+    assert!(!text.contains("− expected"), "another case: {text}");
+
+    // A plot lifted out of a world carries no suite of its own.
+    state.report.embedded_test = None;
+    let text = draw(&mut state);
+    assert!(text.contains("last run"), "{text}");
+    assert!(text.contains("− expected"), "{text}");
 }
 
 #[test]
