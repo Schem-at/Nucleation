@@ -7,7 +7,8 @@
 //! * **Directory** and **Mca** sources: peak memory is O(one decompressed
 //!   chunk) — only the chunk being decoded is held in memory at any one time.
 //! * **Zip** sources: each region entry is decompressed fully into memory
-//!   before lazy chunk decode begins, so peak is O(one region file).  The
+//!   before lazy chunk decode begins, so peak is O(one region file), and a
+//!   region inflating past [`DecodeLimits::max_decompressed_bytes`] is an error.  The
 //!   underlying archive `Arc<Vec<u8>>` stays alive (shared with the source and
 //!   every entry read) as long as the `WorldSource` or any `ChunkIter`
 //!   derived from it is alive.
@@ -20,10 +21,13 @@ use std::sync::Arc;
 
 use crate::block_entity::BlockEntity;
 use crate::entity::Entity;
-use crate::formats::anvil::{floor_div, parse_entity_mca, ChunkData, RegionReader};
+use crate::formats::anvil::{floor_div, parse_entity_mca_with_limits, ChunkData, RegionReader};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::formats::anvil::parse_entity_mca;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::formats::anvil::{write_entity_mca, EntityChunkData, McaFile};
 use crate::formats::error::Result;
+use crate::formats::limits::{open_archive, read_archive_entry, DecodeLimits};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::formats::world::{generate_level_dat, parse_region_filename, WorldExportOptions};
 use crate::formats::world::{load_chunk_into_schematic, WorldZipIndex};
@@ -95,7 +99,11 @@ impl Seek for ArcCursor {
 enum SourceKind {
     #[cfg(not(target_arch = "wasm32"))]
     Directory(PathBuf),
-    Zip(Arc<Vec<u8>>, Arc<WorldZipIndex>),
+    Zip {
+        data: Arc<Vec<u8>>,
+        index: Arc<WorldZipIndex>,
+        limits: Arc<DecodeLimits>,
+    },
     Mca(Arc<Vec<u8>>),
 }
 
@@ -137,14 +145,32 @@ impl WorldSource {
         })
     }
 
+    /// Open a zipped world with the default [`DecodeLimits`], except that the
+    /// archive itself may have any size: the caller already holds it.
     pub fn from_zip_bytes(data: Vec<u8>) -> Result<Self> {
-        let mut archive = zip::ZipArchive::new(Cursor::new(&data))?;
+        Self::open_zip(data, DecodeLimits::default())
+    }
+
+    /// Open a zipped world within `limits`. Only one region is in memory at a
+    /// time, so `max_decompressed_bytes` applies to each region (its blocks and
+    /// entities together) and to each chunk, not to the whole world.
+    pub fn from_zip_bytes_with_limits(data: Vec<u8>, limits: &DecodeLimits) -> Result<Self> {
+        limits.check_input(&data)?;
+        Self::open_zip(data, limits.clone())
+    }
+
+    fn open_zip(data: Vec<u8>, limits: DecodeLimits) -> Result<Self> {
+        let mut archive = open_archive(Cursor::new(&data), &limits)?;
         let index = WorldZipIndex::read(&mut archive)?;
         if index.blocks.is_empty() {
             return Err("zip contains no region/*.mca entries".into());
         }
         Ok(Self {
-            kind: SourceKind::Zip(Arc::new(data), Arc::new(index)),
+            kind: SourceKind::Zip {
+                data: Arc::new(data),
+                index: Arc::new(index),
+                limits: Arc::new(limits),
+            },
         })
     }
 
@@ -175,7 +201,7 @@ impl WorldSource {
                 }
                 out
             }
-            SourceKind::Zip(_, index) => index.blocks.iter().map(|&(_, x, z)| (x, z)).collect(),
+            SourceKind::Zip { index, .. } => index.blocks.iter().map(|&(_, x, z)| (x, z)).collect(),
             SourceKind::Mca(data) => {
                 let reader = RegionReader::new_auto(ArcCursor {
                     data: data.clone(),
@@ -245,16 +271,19 @@ impl ChunkIter {
                 };
                 (reader, entity_chunks)
             }
-            SourceKind::Zip(data, index) => {
-                let mut archive = zip::ZipArchive::new(Cursor::new(data.as_slice()))?;
+            SourceKind::Zip {
+                data,
+                index,
+                limits,
+            } => {
+                let mut archive = open_archive(Cursor::new(data.as_slice()), limits)?;
+                let mut remaining = limits.max_decompressed_bytes;
                 let mut read_region = |regions: &[(usize, i32, i32)]| -> Result<Option<Vec<u8>>> {
                     let Some(&(i, _, _)) = regions.iter().find(|&&(_, x, z)| (x, z) == (rx, rz))
                     else {
                         return Ok(None);
                     };
-                    let mut bytes = Vec::new();
-                    archive.by_index(i)?.read_to_end(&mut bytes)?;
-                    Ok(Some(bytes))
+                    read_archive_entry(&mut archive, i, &mut remaining).map(Some)
                 };
                 let region_bytes = read_region(&index.blocks)?
                     .ok_or_else(|| format!("region r.{}.{}.mca not found in zip", rx, rz))?;
@@ -262,9 +291,12 @@ impl ChunkIter {
                     Box::new(Cursor::new(region_bytes)) as Box<dyn ReadSeek>,
                     rx,
                     rz,
-                )?;
+                )?
+                .with_limits(limits);
                 let entity_chunks = match read_region(&index.entities)? {
-                    Some(bytes) => parse_entity_mca(&bytes, rx, rz).unwrap_or_default(),
+                    Some(bytes) => {
+                        parse_entity_mca_with_limits(&bytes, rx, rz, limits).unwrap_or_default()
+                    }
                     None => Vec::new(),
                 };
                 (reader, entity_chunks)

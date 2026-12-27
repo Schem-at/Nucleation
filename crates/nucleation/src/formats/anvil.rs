@@ -144,6 +144,16 @@ pub fn is_mca(data: &[u8]) -> bool {
 impl McaFile {
     /// Parse an MCA region file from raw bytes.
     pub fn from_bytes(data: &[u8], region_x: i32, region_z: i32) -> Result<Self> {
+        Self::from_bytes_with_limits(data, region_x, region_z, &DecodeLimits::default())
+    }
+
+    /// [`Self::from_bytes`] with each chunk decoded within `limits`.
+    pub(crate) fn from_bytes_with_limits(
+        data: &[u8],
+        region_x: i32,
+        region_z: i32,
+        limits: &DecodeLimits,
+    ) -> Result<Self> {
         if data.len() < 8192 {
             return Err("MCA file too small (< 8192 bytes)".into());
         }
@@ -191,7 +201,7 @@ impl McaFile {
 
             let compressed_data = &data[compressed_start..compressed_start + compressed_len];
 
-            let nbt = decode_chunk(compressed_data, compression, &DecodeLimits::default())?;
+            let nbt = decode_chunk(compressed_data, compression, limits)?;
 
             // Parse chunk data
             let chunk_x = (region_x * 32) + ((i % 32) as i32);
@@ -374,6 +384,13 @@ fn parse_chunk_nbt(
     let z_pos = nbt.get::<_, i32>("zPos").unwrap_or(chunk_z);
     let y_pos = nbt.get::<_, i32>("yPos").unwrap_or(-4);
 
+    // A section without blocks takes a few bytes here and 8 KiB once parsed.
+    // `Y` is a byte, so a longer list only repeats sections.
+    if let Ok(list) = nbt.get::<_, &NbtList>("sections") {
+        if list.len() > 256 {
+            return Err(format!("chunk has {} sections, at most 256 exist", list.len()).into());
+        }
+    }
     let sections = chunk_entries(nbt, "sections", strict, |tag| parse_section(tag, strict))?;
     let block_entities = chunk_entries(nbt, "block_entities", strict, |tag| {
         if strict {
@@ -589,6 +606,16 @@ pub struct EntityChunkData {
 /// Uses the same binary MCA format but chunk NBT structure is:
 /// { DataVersion: int, Position: int[2], Entities: list<compound> }
 pub fn parse_entity_mca(data: &[u8], region_x: i32, region_z: i32) -> Result<Vec<EntityChunkData>> {
+    parse_entity_mca_with_limits(data, region_x, region_z, &DecodeLimits::default())
+}
+
+/// [`parse_entity_mca`] with each chunk decoded within `limits`.
+pub(crate) fn parse_entity_mca_with_limits(
+    data: &[u8],
+    region_x: i32,
+    region_z: i32,
+    limits: &DecodeLimits,
+) -> Result<Vec<EntityChunkData>> {
     if data.len() < 8192 {
         return Err("Entity MCA file too small (< 8192 bytes)".into());
     }
@@ -633,7 +660,7 @@ pub fn parse_entity_mca(data: &[u8], region_x: i32, region_z: i32) -> Result<Vec
         }
 
         let compressed_data = &data[compressed_start..compressed_start + compressed_len];
-        let Ok(nbt) = decode_chunk(compressed_data, compression, &DecodeLimits::default()) else {
+        let Ok(nbt) = decode_chunk(compressed_data, compression, limits) else {
             continue;
         };
 
@@ -918,6 +945,7 @@ pub struct RegionReader<R: Read + Seek> {
     region_z: i32,
     /// (local index 0..1024, absolute byte offset) for present chunks.
     locations: Vec<(u32, u64)>,
+    limits: DecodeLimits,
 }
 
 impl<R: Read + Seek> RegionReader<R> {
@@ -941,7 +969,14 @@ impl<R: Read + Seek> RegionReader<R> {
             region_x,
             region_z,
             locations,
+            limits: DecodeLimits::default(),
         })
+    }
+
+    /// Decode each chunk within `limits`.
+    pub(crate) fn with_limits(mut self, limits: &DecodeLimits) -> Self {
+        self.limits = limits.clone();
+        self
     }
 
     /// Like `new`, but infers region coordinates from the first parseable
@@ -1026,7 +1061,7 @@ impl<R: Read + Seek> RegionReader<R> {
         let compression = CompressionType::from_byte(head[4])?;
         let mut compressed = vec![0u8; (chunk_len as usize) - 1];
         self.reader.read_exact(&mut compressed)?;
-        decode_chunk(&compressed, compression, &DecodeLimits::default()).map(Some)
+        decode_chunk(&compressed, compression, &self.limits).map(Some)
     }
 }
 
