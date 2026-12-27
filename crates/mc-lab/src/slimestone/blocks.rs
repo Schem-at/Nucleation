@@ -28,6 +28,8 @@ pub enum SlimestoneError {
     Unsupported(String),
     /// A module cannot be built from the arguments given.
     InvalidModule(String),
+    /// A solver looked and found no answer.
+    Unsolvable(String),
 }
 
 impl std::fmt::Display for SlimestoneError {
@@ -38,6 +40,7 @@ impl std::fmt::Display for SlimestoneError {
             Self::NotAPiston(p) => write!(f, "no piston at {p:?}"),
             Self::Unsupported(what) => write!(f, "cannot simulate: {what}"),
             Self::InvalidModule(what) => write!(f, "invalid module: {what}"),
+            Self::Unsolvable(why) => write!(f, "no solution: {why}"),
         }
     }
 }

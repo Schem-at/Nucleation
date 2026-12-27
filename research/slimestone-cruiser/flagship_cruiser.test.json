@@ -1,0 +1,739 @@
+[
+  {
+    "checks": [
+      {
+        "count": 0,
+        "expect": "changes",
+        "tick": 300
+      },
+      {
+        "expect": "quiescent",
+        "tick": 300
+      },
+      {
+        "blocks": {
+          "10,5,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "10,5,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "10,6,7": "minecraft:slime_block",
+          "10,6,8": "minecraft:honey_block",
+          "10,7,7": "minecraft:white_concrete",
+          "10,7,8": "minecraft:white_concrete",
+          "11,5,6": "minecraft:observer[facing=north,powered=false]",
+          "11,5,7": "minecraft:redstone_lamp[lit=false]",
+          "11,5,8": "minecraft:redstone_lamp[lit=false]",
+          "11,5,9": "minecraft:observer[facing=south,powered=false]",
+          "11,6,6": "minecraft:slime_block",
+          "11,6,7": "minecraft:slime_block",
+          "11,6,8": "minecraft:honey_block",
+          "11,6,9": "minecraft:honey_block",
+          "11,7,7": "minecraft:slime_block",
+          "11,7,8": "minecraft:honey_block",
+          "11,8,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "11,8,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "12,5,7": "minecraft:sticky_piston[extended=false,facing=east]",
+          "12,5,8": "minecraft:sticky_piston[extended=false,facing=east]",
+          "12,6,7": "minecraft:slime_block",
+          "12,6,8": "minecraft:honey_block",
+          "12,7,7": "minecraft:light_blue_stained_glass",
+          "12,7,8": "minecraft:light_blue_stained_glass",
+          "13,5,6": "minecraft:blue_concrete",
+          "13,5,7": "minecraft:honey_block",
+          "13,5,8": "minecraft:slime_block",
+          "13,5,9": "minecraft:blue_concrete",
+          "13,6,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "13,6,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "14,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "14,5,7": "minecraft:honey_block",
+          "14,5,8": "minecraft:slime_block",
+          "14,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "14,6,7": "minecraft:observer[facing=east,powered=false]",
+          "14,6,8": "minecraft:observer[facing=east,powered=false]",
+          "15,4,6": "minecraft:blue_concrete",
+          "15,4,9": "minecraft:blue_concrete",
+          "15,5,10": "minecraft:white_concrete",
+          "15,5,5": "minecraft:white_concrete",
+          "15,5,6": "minecraft:honey_block",
+          "15,5,7": "minecraft:honey_block",
+          "15,5,8": "minecraft:slime_block",
+          "15,5,9": "minecraft:slime_block",
+          "16,5,6": "minecraft:blue_concrete",
+          "16,5,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "16,5,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "16,5,9": "minecraft:blue_concrete",
+          "6,5,6": "minecraft:blue_concrete",
+          "6,5,7": "minecraft:blue_concrete",
+          "6,5,8": "minecraft:blue_concrete",
+          "6,5,9": "minecraft:blue_concrete",
+          "6,6,7": "minecraft:white_concrete",
+          "6,6,8": "minecraft:white_concrete",
+          "7,5,6": "minecraft:honey_block",
+          "7,5,7": "minecraft:honey_block",
+          "7,5,8": "minecraft:slime_block",
+          "7,5,9": "minecraft:slime_block",
+          "7,6,6": "minecraft:white_concrete",
+          "7,6,7": "minecraft:honey_block",
+          "7,6,8": "minecraft:slime_block",
+          "7,6,9": "minecraft:white_concrete",
+          "7,7,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "7,7,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "8,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "8,5,7": "minecraft:honey_block",
+          "8,5,8": "minecraft:slime_block",
+          "8,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "9,5,6": "minecraft:blue_concrete",
+          "9,5,7": "minecraft:honey_block",
+          "9,5,8": "minecraft:slime_block",
+          "9,5,9": "minecraft:blue_concrete"
+        },
+        "expect": "blocks",
+        "tick": 300
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                9,
+                5,
+                7
+              ],
+              [
+                9,
+                5,
+                7
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 300
+      }
+    ],
+    "name": "held at home, nothing moves and nothing is pending",
+    "settle": "in-world"
+  },
+  {
+    "actions": [
+      {
+        "tick": 2,
+        "use": [
+          5,
+          8,
+          5
+        ]
+      },
+      {
+        "tick": 200,
+        "use": [
+          5,
+          8,
+          5
+        ]
+      }
+    ],
+    "checks": [
+      {
+        "expect": "air",
+        "region": [
+          [
+            6,
+            5,
+            6
+          ],
+          [
+            16,
+            5,
+            9
+          ]
+        ],
+        "tick": 300
+      },
+      {
+        "expect": "air",
+        "region": [
+          [
+            54,
+            5,
+            6
+          ],
+          [
+            64,
+            5,
+            9
+          ]
+        ],
+        "tick": 300
+      },
+      {
+        "expect": "air",
+        "region": [
+          [
+            6,
+            5,
+            6
+          ],
+          [
+            16,
+            5,
+            9
+          ]
+        ],
+        "tick": 542
+      },
+      {
+        "blocks": {
+          "54,5,6": "minecraft:blue_concrete",
+          "54,5,7": "minecraft:blue_concrete",
+          "54,5,8": "minecraft:blue_concrete",
+          "54,5,9": "minecraft:blue_concrete",
+          "54,6,7": "minecraft:white_concrete",
+          "54,6,8": "minecraft:white_concrete",
+          "55,5,6": "minecraft:honey_block",
+          "55,5,7": "minecraft:honey_block",
+          "55,5,8": "minecraft:slime_block",
+          "55,5,9": "minecraft:slime_block",
+          "55,6,6": "minecraft:white_concrete",
+          "55,6,7": "minecraft:honey_block",
+          "55,6,8": "minecraft:slime_block",
+          "55,6,9": "minecraft:white_concrete",
+          "55,7,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "55,7,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "56,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "56,5,7": "minecraft:honey_block",
+          "56,5,8": "minecraft:slime_block",
+          "56,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "57,5,6": "minecraft:blue_concrete",
+          "57,5,7": "minecraft:honey_block",
+          "57,5,8": "minecraft:slime_block",
+          "57,5,9": "minecraft:blue_concrete",
+          "58,5,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,5,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,6,7": "minecraft:slime_block",
+          "58,6,8": "minecraft:honey_block",
+          "58,7,7": "minecraft:white_concrete",
+          "58,7,8": "minecraft:white_concrete",
+          "59,5,6": "minecraft:observer[facing=north,powered=false]",
+          "59,5,7": "minecraft:redstone_lamp[lit=false]",
+          "59,5,8": "minecraft:redstone_lamp[lit=false]",
+          "59,5,9": "minecraft:observer[facing=south,powered=false]",
+          "59,6,6": "minecraft:slime_block",
+          "59,6,7": "minecraft:slime_block",
+          "59,6,8": "minecraft:honey_block",
+          "59,6,9": "minecraft:honey_block",
+          "59,7,7": "minecraft:slime_block",
+          "59,7,8": "minecraft:honey_block",
+          "59,8,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "59,8,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "60,5,7": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,5,8": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,6,7": "minecraft:slime_block",
+          "60,6,8": "minecraft:honey_block",
+          "60,7,7": "minecraft:light_blue_stained_glass",
+          "60,7,8": "minecraft:light_blue_stained_glass",
+          "61,5,6": "minecraft:blue_concrete",
+          "61,5,7": "minecraft:honey_block",
+          "61,5,8": "minecraft:slime_block",
+          "61,5,9": "minecraft:blue_concrete",
+          "61,6,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "61,6,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "62,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,5,7": "minecraft:honey_block",
+          "62,5,8": "minecraft:slime_block",
+          "62,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,6,7": "minecraft:observer[facing=east,powered=false]",
+          "62,6,8": "minecraft:observer[facing=east,powered=false]",
+          "63,4,6": "minecraft:blue_concrete",
+          "63,4,9": "minecraft:blue_concrete",
+          "63,5,10": "minecraft:white_concrete",
+          "63,5,5": "minecraft:white_concrete",
+          "63,5,6": "minecraft:honey_block",
+          "63,5,7": "minecraft:honey_block",
+          "63,5,8": "minecraft:slime_block",
+          "63,5,9": "minecraft:slime_block",
+          "64,5,6": "minecraft:blue_concrete",
+          "64,5,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,9": "minecraft:blue_concrete"
+        },
+        "expect": "blocks",
+        "tick": 542
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                57,
+                5,
+                7
+              ],
+              [
+                57,
+                5,
+                7
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 542
+      },
+      {
+        "expect": "air",
+        "region": [
+          [
+            54,
+            5,
+            6
+          ],
+          [
+            64,
+            5,
+            9
+          ]
+        ],
+        "tick": 794
+      },
+      {
+        "blocks": {
+          "10,5,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "10,5,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "10,6,7": "minecraft:slime_block",
+          "10,6,8": "minecraft:honey_block",
+          "10,7,7": "minecraft:white_concrete",
+          "10,7,8": "minecraft:white_concrete",
+          "11,5,6": "minecraft:observer[facing=north,powered=false]",
+          "11,5,7": "minecraft:redstone_lamp[lit=false]",
+          "11,5,8": "minecraft:redstone_lamp[lit=false]",
+          "11,5,9": "minecraft:observer[facing=south,powered=false]",
+          "11,6,6": "minecraft:slime_block",
+          "11,6,7": "minecraft:slime_block",
+          "11,6,8": "minecraft:honey_block",
+          "11,6,9": "minecraft:honey_block",
+          "11,7,7": "minecraft:slime_block",
+          "11,7,8": "minecraft:honey_block",
+          "11,8,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "11,8,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "12,5,7": "minecraft:sticky_piston[extended=false,facing=east]",
+          "12,5,8": "minecraft:sticky_piston[extended=false,facing=east]",
+          "12,6,7": "minecraft:slime_block",
+          "12,6,8": "minecraft:honey_block",
+          "12,7,7": "minecraft:light_blue_stained_glass",
+          "12,7,8": "minecraft:light_blue_stained_glass",
+          "13,5,6": "minecraft:blue_concrete",
+          "13,5,7": "minecraft:honey_block",
+          "13,5,8": "minecraft:slime_block",
+          "13,5,9": "minecraft:blue_concrete",
+          "13,6,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "13,6,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "14,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "14,5,7": "minecraft:honey_block",
+          "14,5,8": "minecraft:slime_block",
+          "14,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "14,6,7": "minecraft:observer[facing=east,powered=false]",
+          "14,6,8": "minecraft:observer[facing=east,powered=false]",
+          "15,4,6": "minecraft:blue_concrete",
+          "15,4,9": "minecraft:blue_concrete",
+          "15,5,10": "minecraft:white_concrete",
+          "15,5,5": "minecraft:white_concrete",
+          "15,5,6": "minecraft:honey_block",
+          "15,5,7": "minecraft:honey_block",
+          "15,5,8": "minecraft:slime_block",
+          "15,5,9": "minecraft:slime_block",
+          "16,5,6": "minecraft:blue_concrete",
+          "16,5,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "16,5,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "16,5,9": "minecraft:blue_concrete",
+          "6,5,6": "minecraft:blue_concrete",
+          "6,5,7": "minecraft:blue_concrete",
+          "6,5,8": "minecraft:blue_concrete",
+          "6,5,9": "minecraft:blue_concrete",
+          "6,6,7": "minecraft:white_concrete",
+          "6,6,8": "minecraft:white_concrete",
+          "7,5,6": "minecraft:honey_block",
+          "7,5,7": "minecraft:honey_block",
+          "7,5,8": "minecraft:slime_block",
+          "7,5,9": "minecraft:slime_block",
+          "7,6,6": "minecraft:white_concrete",
+          "7,6,7": "minecraft:honey_block",
+          "7,6,8": "minecraft:slime_block",
+          "7,6,9": "minecraft:white_concrete",
+          "7,7,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "7,7,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "8,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "8,5,7": "minecraft:honey_block",
+          "8,5,8": "minecraft:slime_block",
+          "8,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "9,5,6": "minecraft:blue_concrete",
+          "9,5,7": "minecraft:honey_block",
+          "9,5,8": "minecraft:slime_block",
+          "9,5,9": "minecraft:blue_concrete"
+        },
+        "expect": "blocks",
+        "tick": 1094
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                9,
+                5,
+                7
+              ],
+              [
+                9,
+                5,
+                7
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 1094
+      },
+      {
+        "expect": "initial",
+        "tick": 1094
+      },
+      {
+        "expect": "quiescent",
+        "tick": 1094
+      }
+    ],
+    "name": "lever off and on again: 48 blocks out, docks, turns by itself, 48 home, all 72 blocks and the cart in place",
+    "settle": "in-world"
+  },
+  {
+    "actions": [
+      {
+        "tick": 2,
+        "use": [
+          5,
+          8,
+          5
+        ]
+      }
+    ],
+    "checks": [
+      {
+        "blocks": {
+          "54,5,6": "minecraft:blue_concrete",
+          "54,5,7": "minecraft:blue_concrete",
+          "54,5,8": "minecraft:blue_concrete",
+          "54,5,9": "minecraft:blue_concrete",
+          "54,6,7": "minecraft:white_concrete",
+          "54,6,8": "minecraft:white_concrete",
+          "55,5,6": "minecraft:honey_block",
+          "55,5,7": "minecraft:honey_block",
+          "55,5,8": "minecraft:slime_block",
+          "55,5,9": "minecraft:slime_block",
+          "55,6,6": "minecraft:white_concrete",
+          "55,6,7": "minecraft:honey_block",
+          "55,6,8": "minecraft:slime_block",
+          "55,6,9": "minecraft:white_concrete",
+          "55,7,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "55,7,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "56,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "56,5,7": "minecraft:honey_block",
+          "56,5,8": "minecraft:slime_block",
+          "56,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "57,5,6": "minecraft:blue_concrete",
+          "57,5,7": "minecraft:honey_block",
+          "57,5,8": "minecraft:slime_block",
+          "57,5,9": "minecraft:blue_concrete",
+          "58,5,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,5,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,6,7": "minecraft:slime_block",
+          "58,6,8": "minecraft:honey_block",
+          "58,7,7": "minecraft:white_concrete",
+          "58,7,8": "minecraft:white_concrete",
+          "59,5,6": "minecraft:observer[facing=north,powered=false]",
+          "59,5,7": "minecraft:redstone_lamp[lit=false]",
+          "59,5,8": "minecraft:redstone_lamp[lit=false]",
+          "59,5,9": "minecraft:observer[facing=south,powered=false]",
+          "59,6,6": "minecraft:slime_block",
+          "59,6,7": "minecraft:slime_block",
+          "59,6,8": "minecraft:honey_block",
+          "59,6,9": "minecraft:honey_block",
+          "59,7,7": "minecraft:slime_block",
+          "59,7,8": "minecraft:honey_block",
+          "59,8,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "59,8,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "60,5,7": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,5,8": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,6,7": "minecraft:slime_block",
+          "60,6,8": "minecraft:honey_block",
+          "60,7,7": "minecraft:light_blue_stained_glass",
+          "60,7,8": "minecraft:light_blue_stained_glass",
+          "61,5,6": "minecraft:blue_concrete",
+          "61,5,7": "minecraft:honey_block",
+          "61,5,8": "minecraft:slime_block",
+          "61,5,9": "minecraft:blue_concrete",
+          "61,6,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "61,6,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "62,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,5,7": "minecraft:honey_block",
+          "62,5,8": "minecraft:slime_block",
+          "62,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,6,7": "minecraft:observer[facing=east,powered=false]",
+          "62,6,8": "minecraft:observer[facing=east,powered=false]",
+          "63,4,6": "minecraft:blue_concrete",
+          "63,4,9": "minecraft:blue_concrete",
+          "63,5,10": "minecraft:white_concrete",
+          "63,5,5": "minecraft:white_concrete",
+          "63,5,6": "minecraft:honey_block",
+          "63,5,7": "minecraft:honey_block",
+          "63,5,8": "minecraft:slime_block",
+          "63,5,9": "minecraft:slime_block",
+          "64,5,6": "minecraft:blue_concrete",
+          "64,5,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,9": "minecraft:blue_concrete"
+        },
+        "expect": "blocks",
+        "tick": 542
+      },
+      {
+        "expect": "changed",
+        "tick": 400
+      },
+      {
+        "as_tick": 400,
+        "expect": "same-as",
+        "tick": 1434
+      },
+      {
+        "blocks": {
+          "54,5,6": "minecraft:blue_concrete",
+          "54,5,7": "minecraft:blue_concrete",
+          "54,5,8": "minecraft:blue_concrete",
+          "54,5,9": "minecraft:blue_concrete",
+          "54,6,7": "minecraft:white_concrete",
+          "54,6,8": "minecraft:white_concrete",
+          "55,5,6": "minecraft:honey_block",
+          "55,5,7": "minecraft:honey_block",
+          "55,5,8": "minecraft:slime_block",
+          "55,5,9": "minecraft:slime_block",
+          "55,6,6": "minecraft:white_concrete",
+          "55,6,7": "minecraft:honey_block",
+          "55,6,8": "minecraft:slime_block",
+          "55,6,9": "minecraft:white_concrete",
+          "55,7,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "55,7,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "56,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "56,5,7": "minecraft:honey_block",
+          "56,5,8": "minecraft:slime_block",
+          "56,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "57,5,6": "minecraft:blue_concrete",
+          "57,5,7": "minecraft:honey_block",
+          "57,5,8": "minecraft:slime_block",
+          "57,5,9": "minecraft:blue_concrete",
+          "58,5,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,5,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,6,7": "minecraft:slime_block",
+          "58,6,8": "minecraft:honey_block",
+          "58,7,7": "minecraft:white_concrete",
+          "58,7,8": "minecraft:white_concrete",
+          "59,5,6": "minecraft:observer[facing=north,powered=false]",
+          "59,5,7": "minecraft:redstone_lamp[lit=false]",
+          "59,5,8": "minecraft:redstone_lamp[lit=false]",
+          "59,5,9": "minecraft:observer[facing=south,powered=false]",
+          "59,6,6": "minecraft:slime_block",
+          "59,6,7": "minecraft:slime_block",
+          "59,6,8": "minecraft:honey_block",
+          "59,6,9": "minecraft:honey_block",
+          "59,7,7": "minecraft:slime_block",
+          "59,7,8": "minecraft:honey_block",
+          "59,8,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "59,8,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "60,5,7": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,5,8": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,6,7": "minecraft:slime_block",
+          "60,6,8": "minecraft:honey_block",
+          "60,7,7": "minecraft:light_blue_stained_glass",
+          "60,7,8": "minecraft:light_blue_stained_glass",
+          "61,5,6": "minecraft:blue_concrete",
+          "61,5,7": "minecraft:honey_block",
+          "61,5,8": "minecraft:slime_block",
+          "61,5,9": "minecraft:blue_concrete",
+          "61,6,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "61,6,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "62,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,5,7": "minecraft:honey_block",
+          "62,5,8": "minecraft:slime_block",
+          "62,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,6,7": "minecraft:observer[facing=east,powered=false]",
+          "62,6,8": "minecraft:observer[facing=east,powered=false]",
+          "63,4,6": "minecraft:blue_concrete",
+          "63,4,9": "minecraft:blue_concrete",
+          "63,5,10": "minecraft:white_concrete",
+          "63,5,5": "minecraft:white_concrete",
+          "63,5,6": "minecraft:honey_block",
+          "63,5,7": "minecraft:honey_block",
+          "63,5,8": "minecraft:slime_block",
+          "63,5,9": "minecraft:slime_block",
+          "64,5,6": "minecraft:blue_concrete",
+          "64,5,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,9": "minecraft:blue_concrete"
+        },
+        "expect": "blocks",
+        "tick": 1576
+      },
+      {
+        "as_tick": 400,
+        "expect": "same-as",
+        "tick": 2468
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                57,
+                5,
+                7
+              ],
+              [
+                57,
+                5,
+                7
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 2610
+      }
+    ],
+    "name": "lever left off: it shuttles, and every lap is the same as the last",
+    "settle": "in-world"
+  },
+  {
+    "actions": [
+      {
+        "tick": 100,
+        "use": [
+          5,
+          8,
+          5
+        ]
+      },
+      {
+        "tick": 300,
+        "use": [
+          5,
+          8,
+          5
+        ]
+      }
+    ],
+    "checks": [
+      {
+        "expect": "initial",
+        "tick": 100
+      },
+      {
+        "expect": "quiescent",
+        "tick": 100
+      },
+      {
+        "blocks": {
+          "54,5,6": "minecraft:blue_concrete",
+          "54,5,7": "minecraft:blue_concrete",
+          "54,5,8": "minecraft:blue_concrete",
+          "54,5,9": "minecraft:blue_concrete",
+          "54,6,7": "minecraft:white_concrete",
+          "54,6,8": "minecraft:white_concrete",
+          "55,5,6": "minecraft:honey_block",
+          "55,5,7": "minecraft:honey_block",
+          "55,5,8": "minecraft:slime_block",
+          "55,5,9": "minecraft:slime_block",
+          "55,6,6": "minecraft:white_concrete",
+          "55,6,7": "minecraft:honey_block",
+          "55,6,8": "minecraft:slime_block",
+          "55,6,9": "minecraft:white_concrete",
+          "55,7,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "55,7,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "56,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "56,5,7": "minecraft:honey_block",
+          "56,5,8": "minecraft:slime_block",
+          "56,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "57,5,6": "minecraft:blue_concrete",
+          "57,5,7": "minecraft:honey_block",
+          "57,5,8": "minecraft:slime_block",
+          "57,5,9": "minecraft:blue_concrete",
+          "58,5,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,5,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "58,6,7": "minecraft:slime_block",
+          "58,6,8": "minecraft:honey_block",
+          "58,7,7": "minecraft:white_concrete",
+          "58,7,8": "minecraft:white_concrete",
+          "59,5,6": "minecraft:observer[facing=north,powered=false]",
+          "59,5,7": "minecraft:redstone_lamp[lit=false]",
+          "59,5,8": "minecraft:redstone_lamp[lit=false]",
+          "59,5,9": "minecraft:observer[facing=south,powered=false]",
+          "59,6,6": "minecraft:slime_block",
+          "59,6,7": "minecraft:slime_block",
+          "59,6,8": "minecraft:honey_block",
+          "59,6,9": "minecraft:honey_block",
+          "59,7,7": "minecraft:slime_block",
+          "59,7,8": "minecraft:honey_block",
+          "59,8,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "59,8,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "60,5,7": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,5,8": "minecraft:sticky_piston[extended=false,facing=east]",
+          "60,6,7": "minecraft:slime_block",
+          "60,6,8": "minecraft:honey_block",
+          "60,7,7": "minecraft:light_blue_stained_glass",
+          "60,7,8": "minecraft:light_blue_stained_glass",
+          "61,5,6": "minecraft:blue_concrete",
+          "61,5,7": "minecraft:honey_block",
+          "61,5,8": "minecraft:slime_block",
+          "61,5,9": "minecraft:blue_concrete",
+          "61,6,7": "minecraft:sticky_piston[extended=false,facing=west]",
+          "61,6,8": "minecraft:sticky_piston[extended=false,facing=west]",
+          "62,5,6": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,5,7": "minecraft:honey_block",
+          "62,5,8": "minecraft:slime_block",
+          "62,5,9": "minecraft:blue_glazed_terracotta[facing=east]",
+          "62,6,7": "minecraft:observer[facing=east,powered=false]",
+          "62,6,8": "minecraft:observer[facing=east,powered=false]",
+          "63,4,6": "minecraft:blue_concrete",
+          "63,4,9": "minecraft:blue_concrete",
+          "63,5,10": "minecraft:white_concrete",
+          "63,5,5": "minecraft:white_concrete",
+          "63,5,6": "minecraft:honey_block",
+          "63,5,7": "minecraft:honey_block",
+          "63,5,8": "minecraft:slime_block",
+          "63,5,9": "minecraft:slime_block",
+          "64,5,6": "minecraft:blue_concrete",
+          "64,5,7": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,8": "minecraft:copper_bulb[lit=true,powered=false]",
+          "64,5,9": "minecraft:blue_concrete"
+        },
+        "expect": "blocks",
+        "tick": 640
+      },
+      {
+        "expect": "initial",
+        "tick": 1192
+      },
+      {
+        "expect": "quiescent",
+        "tick": 1192
+      }
+    ],
+    "name": "pasted into a world, with no block updates, it waits for the lever and makes the trip",
+    "settle": "quiet"
+  }
+]

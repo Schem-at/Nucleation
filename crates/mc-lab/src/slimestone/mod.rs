@@ -1,6 +1,6 @@
 //! Slimestone: represent, analyse, debug, and build Minecraft flying machines.
 //!
-//! Five layers, each usable alone, all sharing one [`BlockMap`]:
+//! Seven layers, each usable alone, all sharing one [`BlockMap`]:
 //!
 //! | Module | Question it answers |
 //! |---|---|
@@ -9,6 +9,8 @@
 //! | [`push_preview`] | What does this piston move, and exactly why not? |
 //! | [`kinematics`] | Does it fly? How fast? What jammed, what got left behind? |
 //! | [`modules`] | Give me an engine, elevator, dock, or starter known to work. |
+//! | [`optimizer`] | It sticks together and is too heavy: which blocks should be honey? |
+//! | [`docking`] | Where do the docks and triggers go, so it parks and comes home? |
 //!
 //! ```
 //! use mc_lab::slimestone::{analyze, FlightConfig, Material, ModuleKind, SlimeIr, Verdict};
@@ -35,21 +37,27 @@
 
 pub mod adhesion;
 pub mod blocks;
+pub mod docking;
 pub mod ir;
 pub mod kinematics;
 pub mod modules;
+pub mod optimizer;
 pub mod push_preview;
 
 pub use adhesion::{
     AdhesionReport, Boundary, BoundaryKind, Cluster, Island, IslandKind, PistonLink, RiskLevel,
 };
 pub use blocks::{canonical_descriptor, BlockMap, Cell, Frame, SlimestoneError};
+pub use docking::{dock_solver, DockPlan, Station, Trigger, TriggerKind};
 pub use ir::{SlimeIr, SlimeLayer, SlimeSummary, View};
 pub use kinematics::{
     analyze, FlightConfig, FlightReport, JamEvent, Kick, LeftBehind, PistonDuty, Placement,
     TrajectoryPoint, Verdict,
 };
 pub use modules::{Material, Module, ModuleKind};
+pub use optimizer::{
+    optimize_adhesion, optimize_adhesion_with, AdhesionGoal, AdhesionPlan, PlannedStroke,
+};
 pub use push_preview::{
     preview_all, preview_pull, preview_push, PistonPreview, PushBlocker, PushFailure, PushPreview,
     RefusedPull, RefusedPullReason, Stroke,
