@@ -1,4 +1,5 @@
 /** Ephemeral files go directly to the same-origin simulator, never to the archive. */
+import { toast } from './toast.js';
 const $ = selector => document.querySelector(selector);
 const MAX_BYTES = 128 * 1024 * 1024;
 let current = null;
@@ -13,6 +14,7 @@ function error(text) {
   $('#local-file-error').textContent = text;
   if (current) current.inputError = text;
   if ($('#local-live').open) message(text, 'error');
+  else toast(text, 'error'); // the drop zone may be scrolled out of sight
 }
 function clearSession() {
   if (current) { clearTimeout(current.timer); current.frame.remove(); }
@@ -59,11 +61,15 @@ $('#local-live').addEventListener('close', () => {
   $('#local-drop').focus();
 });
 
+function dragging(on) {
+  $('#local-drop').classList.toggle('drag-over', on);
+  const veil = $('#drop-veil');
+  if (on !== veil.matches(':popover-open')) { if (on) veil.showPopover(); else veil.hidePopover(); }
+}
 const isFiles = event => [...(event.dataTransfer?.types || [])].includes('Files');
 document.addEventListener('dragenter', event => {
   if (!isFiles(event)) return;
-  event.preventDefault(); dragDepth++;
-  $('#local-drop').classList.add('drag-over');
+  event.preventDefault(); dragDepth++; dragging(true);
 });
 document.addEventListener('dragover', event => {
   if (!isFiles(event)) return;
@@ -72,14 +78,14 @@ document.addEventListener('dragover', event => {
 document.addEventListener('dragleave', event => {
   if (!isFiles(event)) return;
   dragDepth = Math.max(0, dragDepth - 1);
-  if (!dragDepth) $('#local-drop').classList.remove('drag-over');
+  if (!dragDepth) dragging(false);
 });
 document.addEventListener('drop', event => {
   if (!isFiles(event)) return;
-  event.preventDefault(); dragDepth = 0; $('#local-drop').classList.remove('drag-over');
+  event.preventDefault(); dragDepth = 0; dragging(false);
   openFiles(event.dataTransfer.files);
 });
-window.addEventListener('blur', () => { dragDepth = 0; $('#local-drop').classList.remove('drag-over'); });
+window.addEventListener('blur', () => { dragDepth = 0; dragging(false); });
 window.addEventListener('message', event => {
   const session = current;
   if (!session || event.origin !== location.origin || event.source !== session.frame.contentWindow) return;

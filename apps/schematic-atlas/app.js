@@ -1,4 +1,5 @@
 import './local-live.js';
+import { toast } from './toast.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const nf = new Intl.NumberFormat();
@@ -19,7 +20,7 @@ const state = {
   query: '', filter: 'all', sort: 'recommended', view: 'grid', limit: PAGE_SIZE,
   selected: null, detail: null, property: 'overview', viewer: 'inspect',
   entryAbort: null, captureAbort: null, replayCleanup: null, liveFrame: null,
-  favorites: readFavorites(), opener: null, toastTimer: null,
+  favorites: readFavorites(), opener: null,
 };
 
 function el(tag, className, text) {
@@ -65,16 +66,20 @@ function readFavorites() {
   try { const values = JSON.parse(localStorage.getItem('nucleation-atlas-favorites') || '[]'); return new Set(Array.isArray(values) ? values.filter(x => typeof x === 'string') : []); }
   catch { return new Set(); }
 }
-function toast(message) {
-  clearTimeout(state.toastTimer); $('#toast').textContent = message; $('#toast').hidden = false;
-  state.toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 2600);
+// Lists are rebuilt whole. Without this, the button just pressed is gone and a
+// keyboard user is sent back to the top of the page.
+function keepFocus(root, render) {
+  const index = root.contains(document.activeElement) ? $$('button', root).indexOf(document.activeElement) : -1;
+  render();
+  if (index >= 0) { const nodes = $$('button', root); (nodes[index] || nodes.at(-1))?.focus({ preventScroll: true }); }
 }
 function toggleFavorite(id) {
-  if (state.favorites.has(id)) state.favorites.delete(id); else state.favorites.add(id);
-  try { localStorage.setItem('nucleation-atlas-favorites', JSON.stringify([...state.favorites])); }
+  const saved = !state.favorites.has(id);
+  if (saved) state.favorites.add(id); else state.favorites.delete(id);
+  try { localStorage.setItem('nucleation-atlas-favorites', JSON.stringify([...state.favorites])); toast(saved ? 'Saved for later.' : 'Removed from saved.'); }
   catch { toast('Saved for this visit; browser storage is unavailable.'); }
-  renderNav(); renderResults();
-  if (state.selected === id) renderDetailBadges();
+  renderNav(); keepFocus($('#results'), renderResults);
+  if (state.selected === id) keepFocus($('#detail-badges'), renderDetailBadges);
 }
 function validation(row) {
   const raw = String(row.validation_status || '').toLowerCase();
@@ -147,7 +152,7 @@ function belongs(group, collection) {
 }
 function chooseCollection(collection, source = null) {
   state.collection = collection; state.source = source; state.limit = PAGE_SIZE;
-  renderNav(); renderResults();
+  keepFocus($('.sidebar'), renderNav); renderResults();
   history.replaceState(null, '', collectionURL());
 }
 function collectionURL() {
@@ -249,7 +254,7 @@ function favoriteButton(id, table = false) {
 }
 function card(group) {
   const row = group.row; const node = el('article', 'schematic-card');
-  const open = button('', 'card-open', event => navigate(group.id, event.currentTarget)); open.setAttribute('aria-label', `Inspect ${title(row)}`);
+  const open = button('', 'card-open', event => navigate(group.id, event.currentTarget)); open.dataset.entry = group.id; open.setAttribute('aria-label', `Inspect ${title(row)}`);
   open.append(thumbnail(row)); const body = el('div', 'card-body');
   body.append(el('p', 'card-eyebrow', sourceName(row.source) + (group.rows.length > 1 ? ` · ${group.rows.length} sources / paths` : '')), el('h3', 'card-title', title(row)));
   const meta = el('div', 'card-meta'); meta.append(el('span', '', blocks(row) === null ? 'Blocks unknown' : `${count(blocks(row))} blocks`), el('span', '', row.data_version == null ? 'DV unknown' : `DV ${row.data_version}`)); body.append(meta);
@@ -260,7 +265,7 @@ function table(groups) {
   const table = el('table'); const head = el('thead'); const tr = el('tr');
   for (const name of ['Mechanism', 'Evidence', 'Blocks', 'Data version', 'File size', 'Saved']) tr.append(el('th', '', name)); head.append(tr); table.append(head);
   const body = el('tbody'); for (const group of groups) {
-    const row = group.row; const tr = el('tr'); const name = el('td'); const open = button(title(row), 'table-title', event => navigate(group.id, event.currentTarget)); name.append(open, el('span', 'table-source', sourceName(row.source))); tr.append(name);
+    const row = group.row; const tr = el('tr'); const name = el('td'); const open = button(title(row), 'table-title', event => navigate(group.id, event.currentTarget)); open.dataset.entry = group.id; name.append(open, el('span', 'table-source', sourceName(row.source))); tr.append(name);
     const evidence = el('td'); evidence.append(chip(row)); tr.append(evidence, el('td', 'table-number', blocks(row) === null ? '—' : count(blocks(row))), el('td', 'table-number', row.data_version ?? 'Unknown'), el('td', 'table-number', size(row.bytes)));
     const fav = el('td'); fav.append(favoriteButton(group.id, true)); tr.append(fav); body.append(tr);
   } table.append(body); return table;
@@ -280,7 +285,7 @@ function renderResults() {
     $('#collection-download').href = `/api/door-bundle/${verified ? 'verified-doors' : 'interactive-door-candidates'}`;
     $('#collection-download').textContent = verified ? 'Download verified doors + tests ↓' : 'Download all interactive candidates + protocols ↓';
   }
-  $('#result-count').textContent = `${nf.format(result.length)} unique files`;
+  $('#result-count').textContent = `${nf.format(result.length)} unique ${result.length === 1 ? 'file' : 'files'}`;
   const container = $('#results'); container.setAttribute('aria-busy', 'false'); container.replaceChildren(); container.className = state.view === 'grid' ? 'card-grid' : 'results-table';
   if (!result.length) {
     container.className = 'card-grid'; const empty = el('div', 'empty-state'); empty.append(el('span', 'nav-icon', '⌕'), el('h3', '', state.collection === 'favorites' ? 'Make this collection yours.' : 'No matching mechanisms'), el('p', '', state.collection === 'favorites' ? 'Use the star on a schematic to keep it here for later.' : 'Try a broader name, mechanism, source, or native data version.'));
@@ -316,7 +321,7 @@ async function openDetail(id) {
   if (state.selected === id && $('#detail').open) return;
   if (!/^[a-f0-9]{64}$/i.test(id)) { toast('This file identifier is not valid.'); return; }
   state.entryAbort?.abort(); clearReplay(); clearLive();
-  state.selected = id; state.detail = null; state.property = 'overview';
+  state.selected = id; state.detail = null; state.property = 'overview'; updateSteps();
   setDetailsVisible(true);
   const row = state.byId.get(id)?.row || { sha256: id, title: 'Schematic details' };
   $('#detail-title').textContent = title(row); $('#detail-source').textContent = sourceName(row.source); $('#detail-loading').hidden = false;
@@ -335,9 +340,16 @@ async function openDetail(id) {
     renderDetailBadges(); renderProperties(); renderInspect(current); configureCaptures(); configureLive();
     if (state.viewer === 'replay') loadCapture();
   } catch (error) {
-    if (error.name !== 'AbortError') { $('#launch-note').textContent = 'Details could not be loaded. The original file and listed metadata remain available.'; $('#property-content').append(el('p', 'detail-note', error.message)); }
+    if (error.name !== 'AbortError') { $('#launch-note').textContent = 'Details could not be loaded. The original file and listed metadata remain available.'; const failed = el('div', 'detail-failed'); failed.setAttribute('role', 'alert'); failed.append(el('p', 'evidence-box fail', `Details could not be loaded. ${error.message}`), button('Try again', 'button secondary', () => { state.selected = null; openDetail(id); })); $('#property-content').prepend(failed); }
   } finally { if (state.selected === id) $('#detail-loading').hidden = true; }
 }
+// Walk the list as filtered and sorted behind the dialog.
+function neighbour(step) {
+  const list = matchingGroups(); const at = list.findIndex(group => group.id === state.selected);
+  return at < 0 ? null : list[at + step] || null;
+}
+function updateSteps() { $('#detail-prev').disabled = !neighbour(-1); $('#detail-next').disabled = !neighbour(1); }
+function stepDetail(step) { const next = neighbour(step); if (next) navigate(next.id, state.opener); }
 function renderDetailBadges() {
   const row = primaryDetail(); $('#detail-badges').replaceChildren(chip(row));
   if (row.kind === 'layout') $('#detail-badges').append(el('span', 'tag', 'Text layout'));
@@ -572,10 +584,15 @@ function updateLive(event) {
 }
 function closeDetails() { if ($('#detail').open) $('#detail').close(); }
 $('#detail').addEventListener('close', () => {
+  const last = state.selected;
   state.entryAbort?.abort(); clearReplay(); clearLive(); state.selected = null; state.detail = null;
   if (!$('#local-live').open) document.body.style.overflow = '';
   if (location.hash.startsWith('#entry=')) history.replaceState(null, '', collectionURL());
-  if (!$('#local-live').open) { if (state.opener?.isConnected) state.opener.focus(); else $('#search').focus(); }
+  if (!$('#local-live').open) {
+    // Stepping or saving may have moved on from, or rebuilt, the card that opened this.
+    const shown = $$('#results [data-entry]').find(node => node.dataset.entry === last);
+    (state.opener?.isConnected && !state.opener.dataset.entry ? state.opener : shown || $('#search')).focus();
+  }
   state.opener = null;
 });
 $('#detail').addEventListener('click', event => { const r = $('#detail').getBoundingClientRect(); if (event.target === $('#detail') && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) closeDetails(); });
@@ -600,10 +617,32 @@ $('#validation-filter').addEventListener('change', event => { state.filter = eve
 $('#sort').addEventListener('change', event => { state.sort = event.target.value; state.limit = PAGE_SIZE; renderResults(); });
 $('#load-more').addEventListener('click', () => { state.limit += PAGE_SIZE; renderResults(); });
 for (const view of ['grid', 'table']) $(`#${view}-view`).addEventListener('click', () => { state.view = view; for (const v of ['grid', 'table']) { $(`#${v}-view`).classList.toggle('active', v === view); $(`#${v}-view`).setAttribute('aria-pressed', String(v === view)); } renderResults(); });
-document.addEventListener('keydown', event => { if (event.key === '/' && !$('#detail').open && !$('#local-live').open && !['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) { event.preventDefault(); $('#search').focus(); } });
+$('#detail-prev').addEventListener('click', () => stepDetail(-1));
+$('#detail-next').addEventListener('click', () => stepDetail(1));
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+const isDark = () => { const chosen = document.documentElement.dataset.theme; return chosen ? chosen === 'dark' : systemDark.matches; };
+function labelTheme() { const next = isDark() ? 'light' : 'dark'; $('#theme-toggle').setAttribute('aria-label', `Switch to ${next} theme`); $('#theme-toggle').title = `Switch to ${next} theme (T)`; }
+function toggleTheme() {
+  const theme = isDark() ? 'light' : 'dark'; document.documentElement.dataset.theme = theme; labelTheme();
+  try { localStorage.setItem('nucleation-atlas-theme', theme); } catch { /* The choice lasts for this visit. */ }
+}
+$('#theme-toggle').addEventListener('click', toggleTheme); systemDark.addEventListener('change', labelTheme); labelTheme();
+$('#show-shortcuts').addEventListener('click', () => $('#shortcuts').showModal());
+$('#close-shortcuts').addEventListener('click', () => $('#shortcuts').close());
+document.addEventListener('keydown', event => {
+  if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.target.closest('input, textarea, select')) return;
+  if ($('#shortcuts').open || $('#local-live').open) return;
+  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  const action = key === '?' ? () => $('#shortcuts').showModal() : ($('#detail').open
+    ? { j: () => stepDetail(1), k: () => stepDetail(-1), s: () => toggleFavorite(state.selected), t: toggleTheme }
+    : { '/': () => { $('#search').focus(); $('#search').select(); }, v: () => $(state.view === 'grid' ? '#table-view' : '#grid-view').click(), o: () => $('#local-drop').click(), t: toggleTheme })[key];
+  if (action) { event.preventDefault(); action(); }
+});
 window.addEventListener('hashchange', handleHash); window.addEventListener('message', updateLive);
 
 async function boot() {
+  const loading = el('div', 'loading-state'); loading.append(el('span', 'loading-ring'), el('h3', '', 'Opening the collection'), el('p', '', 'Reading source files and their recorded evidence.'));
+  $('#results').setAttribute('aria-busy', 'true'); $('#results').replaceChildren(loading);
   try {
     const data = await getJSON('/api/library'); state.summary = data.summary || {}; buildGroups(data.entries || []);
     renderSummary(); renderNav(); renderFeatured(); renderResults(); handleHash();
