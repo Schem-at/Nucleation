@@ -723,6 +723,14 @@ pub enum PendingSpawn {
         /// Ticks until detonation.
         fuse: i32,
     },
+    /// A `PrimedTnt` ignited by `TntBlock` during this tick's block phase.
+    /// Ticks in the entity phase of the very tick it ignites (matching vanilla).
+    IgnitedTnt {
+        /// Spawn position (feet centre).
+        pos: [f64; 3],
+        /// Ticks until detonation.
+        fuse: i32,
+    },
     /// Any minecart kind, dropped onto whatever is there.
     Minecart {
         /// Registry name, e.g. `minecraft:tnt_minecart`.

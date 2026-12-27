@@ -774,18 +774,34 @@ impl Simulation {
         Ok(id)
     }
 
-    /// Set down the carts dispensed this tick, ahead of the entity pass.
+    /// Set down carts dispensed and TNT ignited this tick, ahead of the entity pass.
     pub(super) fn drain_dispensed_carts(&mut self) {
         let mut carts = Vec::new();
+        let mut tnts = Vec::new();
         self.item_entities.pending_spawns.retain(|spawn| match spawn {
             crate::entity::PendingSpawn::DispensedMinecart { kind, pos } => {
                 carts.push((*kind, *pos));
+                false
+            }
+            crate::entity::PendingSpawn::IgnitedTnt { pos, fuse } => {
+                tnts.push((*pos, *fuse));
                 false
             }
             _ => true,
         });
         for (kind, pos) in carts {
             self.spawn_minecart(kind.to_string(), pos, [0.0; 3]);
+        }
+        for (pos, fuse) in tnts {
+            let id = self.item_entities.next_id;
+            self.item_entities.next_id += 1;
+            self.tnts.push(crate::explosion::PrimedTnt {
+                id,
+                pos,
+                vel: [0.0; 3],
+                fuse,
+                removed: false,
+            });
         }
     }
 
@@ -795,7 +811,8 @@ impl Simulation {
             self.item_entities.pending_spawns.drain(..).collect();
         for spawn in pending {
             match spawn {
-                crate::entity::PendingSpawn::Tnt { pos, fuse } => {
+                crate::entity::PendingSpawn::Tnt { pos, fuse }
+                | crate::entity::PendingSpawn::IgnitedTnt { pos, fuse } => {
                     let id = self.item_entities.next_id;
                     self.item_entities.next_id += 1;
                     self.tnts.push(crate::explosion::PrimedTnt {
@@ -890,7 +907,7 @@ impl Simulation {
     /// and items. Fuses that run out explode *after* the loop, in trigger
     /// order: a chain where one explosion must be visible to a same-tick
     /// later entity is unmeasured.
-    pub(super) fn tick_tnt_and_bodies(&mut self) -> bool {
+    pub(super) fn tick_tnt_and_bodies(&mut self, tnt_cart_pre_positions: &[(u32, [f64; 3])]) -> bool {
         let mut explosions: Vec<([f64; 3], f32, bool)> = Vec::new();
         let mut any_changed = false;
         {
@@ -1297,22 +1314,38 @@ impl Simulation {
                 body.physics,
                 crate::entity::BodyPhysics::Chick { death_time: 20.., .. }
             ));
-            // A primed TNT cart counts down here; the activator-rail check
-            // that primes it lives in the cart loop's wake, below.
+            // Vanilla `MinecartTNT.tick()`: decrement an active fuse BEFORE
+            // `super.tick()` checks the pre-move rail for `activateMinecart`.
             if self.has_tnt_minecarts {
                 for cart in &mut self.minecarts {
                     if cart.removed || cart.kind != "minecraft:tnt_minecart" {
                         continue;
                     }
-                    let cell = Pos::new(
-                        cart.pos[0].floor() as i32,
-                        cart.pos[1].floor() as i32,
-                        cart.pos[2].floor() as i32,
-                    );
-                    let on_rail = [cell, Pos::new(cell.x, cell.y - 1, cell.z)]
-                        .into_iter()
-                        .find(|p| crate::entity::CollisionWorld::rail(&collision, *p).is_some());
+                    if let Some(fuse) = cart.fuse.as_mut() {
+                        any_changed = true;
+                        *fuse -= 1;
+                        if *fuse <= 0 {
+                            cart.removed = true;
+                            // `MinecartTNT.explode(speedSq)`: parked, the speed
+                            // term is zero and the power is exactly 4.
+                            explosions.push(([cart.pos[0], cart.pos[1], cart.pos[2]], 4.0, true));
+                            continue;
+                        }
+                    }
                     if cart.fuse.is_none() {
+                        let pre_pos = tnt_cart_pre_positions
+                            .iter()
+                            .find(|(id, _)| *id == cart.id)
+                            .map(|(_, p)| *p)
+                            .unwrap_or(cart.pos);
+                        let cell = Pos::new(
+                            pre_pos[0].floor() as i32,
+                            pre_pos[1].floor() as i32,
+                            pre_pos[2].floor() as i32,
+                        );
+                        let on_rail = [cell, Pos::new(cell.x, cell.y - 1, cell.z)]
+                            .into_iter()
+                            .find(|p| crate::entity::CollisionWorld::rail(&collision, *p).is_some());
                         if let Some(rail_cell) = on_rail {
                             let descriptor = self
                                 .registry
@@ -1326,16 +1359,6 @@ impl Simulation {
                                 cart.fuse = Some(80);
                                 any_changed = true;
                             }
-                        }
-                    }
-                    if let Some(fuse) = cart.fuse.as_mut() {
-                        any_changed = true;
-                        *fuse -= 1;
-                        if *fuse <= 0 {
-                            cart.removed = true;
-                            // `MinecartTNT.explode(speedSq)`: parked, the speed
-                            // term is zero and the power is exactly 4.
-                            explosions.push(([cart.pos[0], cart.pos[1], cart.pos[2]], 4.0, true));
                         }
                     }
                 }

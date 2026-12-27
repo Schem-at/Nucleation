@@ -403,10 +403,18 @@ fn entities_snbt(schematic: &crate::UniversalSchematic, min: (i32, i32, i32)) ->
             "Age",
             "IsChickenJockey",
             "EggLayTime",
+            "NoAI",
             "NoGravity",
             "Small",
             "Marker",
             "Health",
+            "Facing",
+            "ItemRotation",
+            "Fixed",
+            "Invisible",
+            "TileX",
+            "TileY",
+            "TileZ",
         ] {
             if let Some(value) = entity.nbt.get(key) {
                 let _ = write!(out, ", {key}: {}", entity_value_snbt(value));

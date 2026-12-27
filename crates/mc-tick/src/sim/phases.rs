@@ -3053,6 +3053,8 @@ impl Simulation {
                     }));
                 }
                 let mut any_cart_pos_changed = false;
+                let mut tnt_cart_pre_positions: smallvec::SmallVec<[(u32, [f64; 3]); 4]> =
+                    smallvec::SmallVec::new();
                 // Snapshot existing item count before carts tick so a cart
                 // broken by a cactus this tick spawns its dropped item for the
                 // *next* tick's entity pass (matching `Level.addFreshEntity`).
@@ -3062,6 +3064,9 @@ impl Simulation {
                         continue;
                     }
                     let pos_before = self.minecarts[index].pos;
+                    if self.has_tnt_minecarts && self.minecarts[index].kind == "minecraft:tnt_minecart" {
+                        tnt_cart_pre_positions.push((self.minecarts[index].id, pos_before));
+                    }
                     let was_removed = self.minecarts[index].removed;
                     // Riders follow vehicles that already moved this phase.
                     obstacles.truncate(prefix);
@@ -3199,7 +3204,7 @@ impl Simulation {
                 }
                 let ent_ticks_after_hopper = self.ticks.len();
                 let tnt_or_body_changed = if need_body_tick {
-                    self.tick_tnt_and_bodies()
+                    self.tick_tnt_and_bodies(&tnt_cart_pre_positions)
                 } else {
                     false
                 };

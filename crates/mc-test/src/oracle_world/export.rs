@@ -31,6 +31,7 @@ pub fn write_plan(scan: &Scan, path: &Path) -> Result<(), String> {
                 "fields": spec.fields.names(),
                 "settle": spec.case.settle,
                 "setup": spec.case.setup,
+                "seed": spec.case.seed,
                 "horizon": spec.horizon,
                 "actions": spec.case.actions,
             })
@@ -453,7 +454,7 @@ fn support(state: &str) -> Option<[i32; 3]> {
 /// Whether the vanilla driver can reproduce this plot's setup, and why not.
 pub fn drivable(plot: &Plot) -> Result<(), String> {
     let case = &plot.spec.case;
-    if case.random_ticks > 0 || case.seed.is_some() {
+    if case.random_ticks > 0 {
         return Err("random ticks cannot be seeded in vanilla".to_string());
     }
     if case.settle != SettleMode::InWorld {

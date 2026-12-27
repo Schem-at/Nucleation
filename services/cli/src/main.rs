@@ -71,13 +71,11 @@ pub(crate) fn usage_and_exit() -> ! {
          <stem>.test.json sidecar or a --specs match. Structures with no test\n\
          report as unported. Exit 1 on any failure.\n\
          \n\
-         nucleation port [--path P]... [--specs DIR] [--max-ticks N] --out DIR\n\
+         nucleation port [--path P]... [--specs DIR] [--format litematic|schem] [--filter S] [--max-ticks N] --out DIR [paths...]\n\
          \n\
-         Converts every .snbt under the given paths into OUT/<rel>.litematic\n\
-         with its test embedded: a --specs/sidecar descriptor when one exists,\n\
-         else one synthesized from the structure's test_blocks (start pulses\n\
-         emulated, accept feeders must leave their off state). Structures with\n\
-         neither are skipped and say so."
+         Converts .snbt structures or Anvil oracle worlds (containing Insign\n\
+         chest books) into self-contained .litematic or .schem test files under\n\
+         OUT with their test embedded."
     );
     std::process::exit(2);
 }

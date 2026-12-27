@@ -2877,7 +2877,7 @@ impl<P: PowerSource> Tnt<P> {
             ctx.vibrate(pos, crate::sculk::OPENS);
             ctx.item_entities
                 .pending_spawns
-                .push(crate::entity::PendingSpawn::Tnt {
+                .push(crate::entity::PendingSpawn::IgnitedTnt {
                     pos: [
                         f64::from(pos.x) + 0.5,
                         f64::from(pos.y),

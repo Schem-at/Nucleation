@@ -442,6 +442,35 @@ result["outputs"]["y"]["value"]                                   # 178, read of
 
 Read more: [Redstone circuits](docs/features/redstone-simulation.md)
 
+### Vanilla parity and self-testing datasets
+
+Nucleation ships two self-testing datasets directly in this repository — verified against real **Minecraft 26.2** and runnable from one command:
+
+- **[`worlds/mc-tick-oracle/`](worlds/mc-tick-oracle/README.md)** — a playable **330-plot** Minecraft Anvil world where every plot's chest holds an Insign written book driving both real Minecraft 26.2 and `mc-tick` tick-for-tick across 15 categories (redstone, pistons, minecarts, Breeze/projectiles, sculk, fluids, falling blocks, TNT/explosions, contraptions, and bit-for-bit seeded `LegacyRandomSource` RNG). Currently **327 / 330 exact (99.1%)** on `interpreted` (0 real engine bugs; 3 documented Vanilla server-harness artifacts), **58 / 58 (100%)** on `compiled`, and **47 / 47 (100%)** on `jit` — see [PARITY.md](worlds/mc-tick-oracle/PARITY.md) and [ORACLE_REPORT.md](worlds/mc-tick-oracle/ORACLE_REPORT.md).
+- **[`benchmarks/schematics/`](benchmarks/schematics/README.md)** — **70 original MIT-licensed circuits** (105 tests, 6,953 checked steps, from full adders to a 32-bit Kogge-Stone adder and 4-bit CPU) with Insign chest books declaring typed I/O ports, unit tests, and benchmark profiles.
+
+<p align="center">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/oracle/hero-cactus-minecart-test.png">
+  <img src="docs/media/oracle/hero-cactus-minecart-test.gif" width="900" alt="A minecart rolling down rails, breaking on a cactus, and dropping into a hopper driving a comparator, repeater, and redstone lamp beside its Insign book">
+</picture>
+<br><sub>Real-3D tick render of an oracle plot alongside its Insign book — every block, cart, item, and signal verified tick-by-tick against Minecraft 26.2.</sub>
+</p>
+
+<p align="center">
+<img src="docs/media/oracle/cli-schematic-tests.gif" width="840" alt="nucleation test running a folder of self-testing schematics showing pass and fail diagnostics">
+<br><sub><code>nucleation test</code> runs folders of <code>.schem</code>/<code>.litematic</code> files, <code>.snbt</code> pairs, and Anvil oracle worlds — with opt-in 3D rendering.</sub>
+</p>
+
+```bash
+nucleation test worlds/mc-tick-oracle                                       # run all 330 MC 26.2 parity plots
+nucleation test worlds/mc-tick-oracle/showcase --render out/ --yaw 34 --pitch 28  # opt-in 3D GIF/MP4 renders
+nucleation port --format schem --out ./schems worlds/mc-tick-oracle         # export standalone .schem tests
+cargo schem-bench test benchmarks/schematics                                # run all 70 benchmark circuits
+```
+
+Read more: [Oracle world dataset](worlds/mc-tick-oracle/README.md) · [Benchmark schematics](benchmarks/schematics/README.md) · [`mc-test` harness](crates/mc-test/README.md)
+
 ### Performance
 
 Measured on an Apple M2 Max. A normal Minecraft world runs at 10 redstone ticks per second.

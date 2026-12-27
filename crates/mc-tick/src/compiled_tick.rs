@@ -755,7 +755,19 @@ impl CompiledTickEngine {
         // dispensers, and any previously escaped dynamic cells so mechanical
         // pockets co-execute cleanly in vanilla `mc-tick` without bailing the
         // surrounding static compiled logic graph.
+        let has_stacked_boundaries = raw_nodes.iter().any(|&(pos, _, k)| {
+            matches!(k, CompiledCellKind::Boundary { is_piston: false, .. })
+                && bounds.index(pos.offset(Dir::Up)).is_some_and(|up_idx| {
+                    let up_nid = cell_to_node[up_idx];
+                    up_nid != NO_NODE
+                        && matches!(
+                            raw_nodes[up_nid as usize].2,
+                            CompiledCellKind::Boundary { is_piston: false, .. }
+                        )
+                })
+        });
         let has_dynamic_zones = has_projectiles
+            || has_stacked_boundaries
             || !dynamic_zone_cells.is_empty()
             || !halo_active_indices.is_empty()
             || raw_nodes.iter().any(|&(_, _, k)| {
@@ -802,6 +814,26 @@ impl CompiledTickEngine {
                                     mark_core(p1.offset(sdir));
                                     mark_core(p2.offset(sdir));
                                 }
+                            }
+                        }
+                    }
+                } else if matches!(kind, CompiledCellKind::Boundary { is_piston: false, .. }) {
+                    if let Some(up_idx) = bounds.index(pos.offset(Dir::Up)) {
+                        let up_nid = cell_to_node[up_idx];
+                        if up_nid != NO_NODE
+                            && matches!(
+                                raw_nodes[up_nid as usize].2,
+                                CompiledCellKind::Boundary { is_piston: false, .. }
+                            )
+                        {
+                            // Stacked QC-coupled boundaries (e.g. vertical dropper
+                            // towers) depend on exact intra-tick observer/driver
+                            // ordering across adjacent layers.
+                            mark_core(pos);
+                            mark_core(pos.offset(Dir::Up));
+                            for sdir in ALL_DIRS {
+                                mark_core(pos.offset(sdir));
+                                mark_core(pos.offset(Dir::Up).offset(sdir));
                             }
                         }
                     }

@@ -163,6 +163,11 @@ impl Draft {
         self
     }
 
+    /// Pin the simulation's Vanilla `LegacyRandomSource` seed (`#seed=<N>`).
+    pub fn seed(self, seed: i64) -> Self {
+        self.option(&format!("#seed={seed}"))
+    }
+
     /// Move the chest, for plots whose ports want it nearer one end.
     pub fn chest_x(mut self, x: i32) -> Self {
         self.chest_x = Some(x);
@@ -511,7 +516,7 @@ fn items_nbt<'a>(stacks: impl Iterator<Item = (u8, &'a str, u8)>) -> NbtList {
 }
 
 /// Category → floor colour and heading, in row order.
-pub const CATEGORIES: [(&str, &str, &str); 14] = [
+pub const CATEGORIES: [(&str, &str, &str); 15] = [
     ("dust", "red", "Dust & power"),
     ("diodes", "orange", "Repeaters & comparators"),
     ("torches", "yellow", "Torches"),
@@ -526,6 +531,7 @@ pub const CATEGORIES: [(&str, &str, &str); 14] = [
     ("entities", "green", "Items, Mobs & Bodies"),
     ("fluids", "black", "Fluids & Falling Blocks"),
     ("machines", "white", "Doors & Contraptions"),
+    ("explosions", "light_gray", "TNT & Explosions"),
 ];
 
 /// Lay the drafts out and build the world.

@@ -21,19 +21,27 @@ The [`nucleation` CLI](../../services/cli) finds and runs them:
 ```bash
 cargo install --locked --path services/cli
 
-nucleation test crates/nucleation/tests/scenarios     # tests stored inside .litematic files
-nucleation test crates/mc-tick/tests/cases            # .test.json files beside .snbt structures
+nucleation test worlds/mc-tick-oracle                # 330-plot Vanilla 26.2 Anvil oracle world
+nucleation test worlds/mc-tick-oracle/showcase       # standalone self-testing .schem files
+nucleation test crates/nucleation/tests/scenarios    # tests stored inside .litematic files
+nucleation test crates/mc-tick/tests/cases           # .test.json files beside .snbt structures
 nucleation test --filter door --json crates/mc-tick/tests/cases
+
+# Opt-in headless 3D rendering (GIF/MP4/WebM/MOV/PNG) with camera controls
+nucleation test worlds/mc-tick-oracle/showcase --render out/ --yaw 34 --pitch 28 --zoom 1.1
+nucleation test worlds/mc-tick-oracle --render-failures diffs/ --render-format mp4 \
+    --camera 0:30,25,1.0 --camera 40:60,32,1.25
 ```
 
-It exits with status 1 if any test fails. A failure lists every missed check, plus the last block changes before it.
+It exits with status 1 if any test fails. A failure lists every missed check, plus the last block changes before it. Passing `--render <DIR>` or `--render-failures <DIR>` renders clean headless 3D animations (with `--pack` or built-in procedural block textures) and includes the output path in both human and `--json` output.
 
 | Where the test lives | Format |
 |---|---|
+| Anvil world (`level.dat` + `region/`) | [Insign](../../worlds/mc-tick-oracle/README.md) written books inside plot chests |
 | `<name>.test.json` beside `<name>.snbt` | One test, or an array of tests |
 | Inside a `.litematic` or `.schem` | The same JSON, in a root `NucleationTest` tag |
 
-`nucleation port --out <dir> <paths>` turns `.snbt` gametest structures into self-contained `.litematic` tests.
+`nucleation port --out <dir> [--format schem|litematic] [--filter <substr>] <paths>` converts `.snbt` gametest structures or Anvil oracle worlds into self-contained `.litematic` or `.schem` test files. See [`worlds/mc-tick-oracle/README.md`](../../worlds/mc-tick-oracle/README.md) for the 330-plot Minecraft 26.2 parity dataset.
 
 ## A test
 

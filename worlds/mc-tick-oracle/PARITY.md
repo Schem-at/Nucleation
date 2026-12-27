@@ -6,11 +6,11 @@ shows the same with the first differing tick of each plot.
 
 | Engine | Matches | Known differences | New differences | Not run |
 |---|--:|--:|--:|--:|
-| interpreted | 279 | 5 | 0 | 0 |
-| compiled | 50 | 0 | 0 | 234 |
-| jit | 37 | 0 | 0 | 247 |
+| interpreted | 327 | 3 | 0 | 0 |
+| compiled | 58 | 0 | 0 | 272 |
+| jit | 47 | 0 | 0 | 283 |
 
-Of 284 plots. The JIT does not report dust strengths, so dust is left out of its column.
+Of 330 plots. The JIT does not report dust strengths, so dust is left out of its column.
 In the tables, ✓ matches on every tick; ▲ differs as listed in
 `known-divergences.json`, ✕ in a new way, each with the first tick that differs and how
 many do; – was not run.
@@ -69,6 +69,9 @@ many do; – was not run.
 | `rs_comp_decorated_pot` | ✓ | – | – |  |
 | `rs_comp_respawn_anchor` | ✓ | ✓ | – |  |
 | `rs_comp_subtract_container` | ✓ | ✓ | – |  |
+| `rs_copper_bulb_comparator_lit` | ✓ | – | ✓ |  |
+| `rs_lectern_comparator_page_levels` | ✓ | ✓ | – |  |
+| `rs_repeater_1_2_3_4_race` | ✓ | ✓ | ✓ |  |
 | `rs_repeater_lock_midpulse` | ✓ | ✓ | ✓ |  |
 | `rs_repeater_lock_off` | ✓ | ✓ | ✓ |  |
 
@@ -77,12 +80,17 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `rs_torch_repeater_clock_gated` | ✓ | ✓ | ✓ |  |
+| `torch_and_gate` | ✓ | ✓ | ✓ |  |
 | `torch_burnout` | ✓ | – | ✓ |  |
 | `torch_inverter` | ✓ | – | ✓ |  |
+| `torch_rs_nor_latch_dual` | ✓ | ✓ | ✓ |  |
 | `torch_short_circuit` | ✓ | – | ✓ |  |
 | `torch_strong_up` | ✓ | – | ✓ |  |
 | `torch_tie` | ✓ | – | – |  |
 | `torch_tower` | ✓ | ✓ | ✓ |  |
+| `torch_vertical_tower_up_down` | ✓ | ✓ | ✓ |  |
+| `torch_wall_vs_floor_power` | ✓ | – | ✓ |  |
+| `torch_xor_gate` | ✓ | ✓ | ✓ |  |
 
 ## Observers
 
@@ -102,6 +110,9 @@ many do; – was not run.
 | `rs_obs_crafter_pulse` | ✓ | – | – |  |
 | `rs_obs_noteblock_instrument` | ✓ | – | – |  |
 | `rs_obs_redstone_ore_lamp` | ✓ | ✓ | – |  |
+| `rs_observer_rail_shape_flip` | ✓ | – | – |  |
+| `wall_pillar_instant_wire` | ✓ | – | – |  |
+| `wall_side_connect_observer` | ✓ | – | – |  |
 
 ## Pistons
 
@@ -134,6 +145,7 @@ many do; – was not run.
 | `rs_piston_breaks_non_solid` | ✓ | – | – |  |
 | `rs_piston_glazed_terracotta` | ✓ | – | – |  |
 | `rs_piston_honey_slime_stack` | ✓ | – | – |  |
+| `rs_piston_qc_diagonal_bud` | ✓ | – | – |  |
 | `rs_qc_piston_diagonal` | ✓ | – | – |  |
 | `rs_zero_tick_chain` | ✓ | – | – |  |
 | `sand_on_piston` | ✓ | – | – |  |
@@ -157,9 +169,14 @@ many do; – was not run.
 | `hopper_pickup` | ✓ | – | – |  |
 | `hopper_tie` | ✓ | – | – |  |
 | `hopper_timer` | ✓ | – | – |  |
-| `rs_crafter_bucket_retention` | ✓ | ✓ | – |  |
+| `rng_seeded_dispenser_item_vel` | ✓ | – | – |  |
+| `rng_seeded_dropper_slots` | ✓ | – | – |  |
+| `rs_chiseled_bookshelf_hopper_slots` | ✓ | – | – |  |
+| `rs_crafter_bucket_retention` | ✓ | – | – |  |
+| `rs_crafter_disabled_slot_order` | ✓ | – | – |  |
 | `rs_double_chest_comparator` | ✓ | – | – |  |
 | `rs_hopper_push_vs_pull_order` | ✓ | – | – |  |
+| `rs_jukebox_hopper_insert_extract` | ✓ | – | – |  |
 | `rs_qc_dispenser_bud` | ✓ | – | – |  |
 
 ## Inputs, outputs & physics
@@ -186,6 +203,7 @@ many do; – was not run.
 | `sand_landings` | ✓ | – | – |  |
 | `sand_pushed` | ✓ | – | – |  |
 | `scaffolding_collapse` | ✓ | – | – |  |
+| `scaffolding_distance_signal` | ✓ | – | – |  |
 | `scaffolding_reach` | ✓ | – | – |  |
 | `target_block` | ✓ | – | – |  |
 | `tripwire_item` | ✓ | – | – |  |
@@ -199,6 +217,14 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `adder_2bit` | ✓ | ✓ | ✓ |  |
+| `comp_1tick_monostable` | ✓ | – | – |  |
+| `comp_3bit_copper_bulb_counter` | ✓ | ✓ | ✓ |  |
+| `comp_4bit_repeater_shift_reg` | ✓ | ✓ | ✓ |  |
+| `comp_analog_subtractor` | ✓ | – | – |  |
+| `comp_dropper_item_elevator` | ✓ | – | – |  |
+| `comp_etho_clock_4_item` | ✓ | – | – |  |
+| `comp_minecart_call_station` | ✓ | – | – |  |
+| `comp_priority_encoder_4bit` | ✓ | ✓ | ✓ |  |
 | `piston_door_2x2` | ✓ | – | – |  |
 | `piston_flip_flop` | ✓ | – | – |  |
 | `rising_edge` | ✓ | ✓ | ✓ |  |
@@ -240,11 +266,13 @@ many do; – was not run.
 | `mc_cart_unpowered_brake_slope` | ✓ | – | – |  |
 | `phys_cart_armor_stand_bump` | ✓ | – | – |  |
 | `phys_cart_ascending_turn` | ✓ | – | – |  |
+| `phys_cart_chest_vs_empty_slope` | ✓ | – | – |  |
 | `phys_cart_chest_vs_hopper_comp` | ✓ | – | – |  |
 | `phys_cart_double_hopper_drain` | ✓ | – | – |  |
 | `phys_cart_hopper_pull_chest_above` | ✓ | – | – |  |
 | `phys_cart_piston_launcher` | ✓ | – | – |  |
 | `phys_cart_slime_bounce` | ✓ | – | – |  |
+| `phys_cart_tnt_vs_hopper_detector` | ✓ | – | – |  |
 | `phys_cart_waterlogged_rail` | ✓ | – | – |  |
 | `rail_switch` | ✓ | – | – |  |
 | `rail_unsupported` | ✓ | – | – |  |
@@ -254,9 +282,17 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `rs_sculk_calibrated_freq_1_vs_8` | ✓ | – | – |  |
+| `sculk_button_press_and_release` | ✓ | – | – |  |
 | `sculk_calibrated` | ✓ | – | – |  |
+| `sculk_cooldown_deaf_window` | ✓ | – | – |  |
+| `sculk_distance_delay_and_power` | ✓ | – | – |  |
+| `sculk_door_trapdoor_gate_freq` | ✓ | – | – |  |
 | `sculk_lever` | ✓ | – | – |  |
+| `sculk_noteblock_freq6` | ✓ | – | – |  |
+| `sculk_piston_extend_retract_freq` | ✓ | – | – |  |
+| `sculk_waterlogged_sensor` | ✓ | – | – |  |
 | `sculk_wool` | ✓ | – | – |  |
+| `sculk_wool_piston_occlusion` | ✓ | – | – |  |
 
 ## Projectiles & Breeze
 
@@ -274,15 +310,17 @@ many do; – was not run.
 | `breeze_deflect_arrow_no_owner` | ✓ | – | – |  |
 | `breeze_deflect_wind_charge` | ✓ | – | – |  |
 | `breeze_wind_charge_wide_radius` | ✓ | ✓ | – |  |
-| `dispenser_shoots_wind_charge` | ▲ 7 (20/37) | – | – | vanilla arrow dispenser RNG spread (uncertainty=6.0f) samples target power 10..15 vs deterministic mean 13 |
+| `dispenser_shoots_wind_charge` | ✓ | – | – |  |
 | `phys_arrow_double_tripwire` | ✓ | – | – |  |
 | `phys_arrow_open_vs_closed_door` | ✓ | – | – |  |
 | `phys_arrow_slime_vs_honey` | ✓ | – | – |  |
+| `phys_arrow_target_center_vs_corner` | ✓ | ✓ | – |  |
 | `phys_arrow_vertical_drop_plate` | ✓ | – | – |  |
 | `phys_arrow_waterlogged_slab` | ✓ | – | – |  |
 | `phys_breeze_multi_arrow_deflect` | ✓ | – | – |  |
 | `phys_wind_charge_candle_extinguish` | ✓ | – | – |  |
 | `phys_wind_charge_chain_openables` | ▲ 12 (10/46) | – | – | vanilla global server ENTITY_COUNTER % 4 item resting phase wakes the falling ingot 1 tick earlier in vanilla |
+| `phys_wind_charge_oak_vs_iron_doors` | ✓ | – | – |  |
 | `wind_charge_bell_ring` | ✓ | ✓ | – |  |
 | `wind_charge_burst_radius` | ✓ | ✓ | – |  |
 | `wind_charge_copper_bulb` | ✓ | – | – |  |
@@ -308,7 +346,7 @@ many do; – was not run.
 | `item_lava_destroy` | ✓ | – | – |  |
 | `item_merge_weighted_plate` | ✓ | – | – |  |
 | `item_piston_push` | ✓ | – | – |  |
-| `item_slime_bounce` | ▲ 56 (10/66) | – | – | vanilla global server ENTITY_COUNTER % 4 item resting phase differs from isolated plot entity id |
+| `item_slime_bounce` | ✓ | – | – |  |
 | `item_water_stream_flow` | ✓ | – | – |  |
 | `item_weighted_plate_heavy` | ✓ | – | – |  |
 | `item_weighted_plate_light` | ✓ | – | – |  |
@@ -344,6 +382,8 @@ many do; – was not run.
 | `fluid_waterlog_trapdoor` | ✓ | – | – |  |
 | `phys_fall_sand_through_cobweb` | ✓ | – | – |  |
 | `phys_fluid_water_cauldron_trough` | ✓ | – | – |  |
+| `phys_lava_water_all_three` | ✓ | – | – |  |
+| `phys_waterlogged_slab_containment` | ✓ | ✓ | – |  |
 
 ## Doors & Contraptions
 
@@ -351,11 +391,11 @@ many do; – was not run.
 |---|---|---|---|---|
 | `mach_abba_switch` | ✓ | ✓ | ✓ |  |
 | `mach_analog_memory_cell` | ✓ | ✓ | ✓ |  |
-| `mach_auto_crafter_iron_block` | ✓ | ✓ | – |  |
+| `mach_auto_crafter_iron_block` | ✓ | – | – |  |
 | `mach_cobble_generator_pusher` | ✓ | – | – |  |
 | `mach_comparator_pulse_extender` | ✓ | ✓ | ✓ |  |
 | `mach_copper_bulb_4bit_counter` | ✓ | ✓ | ✓ |  |
-| `mach_dropper_hopper_tff` | ✓ | ✓ | – |  |
+| `mach_dropper_hopper_tff` | ✓ | – | – |  |
 | `mach_dual_edge_detector` | ✓ | ✓ | – |  |
 | `mach_falling_edge_detector` | ✓ | ✓ | ✓ |  |
 | `mach_hopper_minecart_unloader` | ✓ | – | – |  |
@@ -368,3 +408,14 @@ many do; – was not run.
 | `phys_mach_comparator_sub_clock` | ✓ | ✓ | ✓ |  |
 | `phys_mach_redstone_mux_4to1` | ✓ | ✓ | ✓ |  |
 | `phys_mach_triple_extender_horiz` | ✓ | ✓ | – |  |
+
+## TNT & Explosions
+
+| Plot | interpreted | compiled | jit | |
+|---|---|---|---|---|
+| `tnt_fall_into_pit` | ✓ | – | – |  |
+| `tnt_fuse_and_obsidian_shield` | ✓ | – | – |  |
+| `tnt_ignites_sculk_freq15` | ✓ | – | – |  |
+| `tnt_minecart_activator_rail` | ✓ | – | – |  |
+| `tnt_water_absorbs_blast` | ✓ | – | – |  |
+| `tnt_water_flow_push` | ✓ | – | – |  |

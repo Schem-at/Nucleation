@@ -135,6 +135,7 @@ public final class VanillaOracle {
         AABB box;
         List<String> fields = new ArrayList<>();
         long setup;
+        Long seed;
         long horizon;
         JsonArray actions;
 
@@ -248,6 +249,9 @@ public final class VanillaOracle {
             plot.high = plot.origin.offset(pos(watch.get(1).getAsJsonArray()));
             json.getAsJsonArray("fields").forEach(field -> plot.fields.add(field.getAsString()));
             plot.setup = json.get("setup").getAsLong();
+            plot.seed = (json.has("seed") && !json.get("seed").isJsonNull())
+                    ? json.get("seed").getAsLong()
+                    : null;
             plot.horizon = json.get("horizon").getAsLong();
             plot.actions = json.getAsJsonArray("actions");
             plots.add(plot);
@@ -284,31 +288,71 @@ public final class VanillaOracle {
             }
         }
 
-        long end = 0;
+        List<Plot> unseeded = new ArrayList<>();
+        List<Plot> seeded = new ArrayList<>();
         for (Plot plot : plots) {
-            end = Math.max(end, plot.setup + plot.horizon);
+            if (plot.seed == null) {
+                unseeded.add(plot);
+            } else {
+                seeded.add(plot);
+            }
+        }
+
+        // Seeded plots run FIRST, one at a time, while every unseeded plot is
+        // still completely at rest (no clocks, furnaces, or flyers running),
+        // with `level.random` reset to each plot's exact seed so Java's
+        // LegacyRandomSource matches mc-tick's JavaRandom draw-for-draw.
+        for (Plot plot : seeded) {
+            level.getRandom().setSeed(plot.seed);
             if (viaDatapack) {
                 command(server, "function oracle:" + plot.id + "/start");
             }
-        }
-        for (long now = 0; now <= end; now++) {
-            for (Plot plot : plots) {
+            long plotEnd = plot.setup + plot.horizon;
+            for (long now = 0; now <= plotEnd; now++) {
                 long tick = now - plot.setup;
-                if (tick < 0 || tick > plot.horizon) {
-                    continue;
+                if (tick >= 0 && tick <= plot.horizon) {
+                    Frame frame = look(level, plot);
+                    if (tick == 0) {
+                        plot.first = frame;
+                    } else {
+                        record(plot, tick - 1, plot.last, frame);
+                    }
+                    plot.last = frame;
+                    if (!viaDatapack && tick < plot.horizon) {
+                        act(server, level, plot, tick);
+                    }
                 }
-                Frame frame = look(level, plot);
-                if (tick == 0) {
-                    plot.first = frame;
-                } else {
-                    record(plot, tick - 1, plot.last, frame);
-                }
-                plot.last = frame;
-                if (!viaDatapack && tick < plot.horizon) {
-                    act(server, level, plot, tick);
+                tick(server);
+            }
+        }
+
+        if (!unseeded.isEmpty()) {
+            long end = 0;
+            for (Plot plot : unseeded) {
+                end = Math.max(end, plot.setup + plot.horizon);
+                if (viaDatapack) {
+                    command(server, "function oracle:" + plot.id + "/start");
                 }
             }
-            tick(server);
+            for (long now = 0; now <= end; now++) {
+                for (Plot plot : unseeded) {
+                    long tick = now - plot.setup;
+                    if (tick < 0 || tick > plot.horizon) {
+                        continue;
+                    }
+                    Frame frame = look(level, plot);
+                    if (tick == 0) {
+                        plot.first = frame;
+                    } else {
+                        record(plot, tick - 1, plot.last, frame);
+                    }
+                    plot.last = frame;
+                    if (!viaDatapack && tick < plot.horizon) {
+                        act(server, level, plot, tick);
+                    }
+                }
+                tick(server);
+            }
         }
     }
 
@@ -486,19 +530,26 @@ public final class VanillaOracle {
         return new ItemStack(BuiltInRegistries.ITEM.getOptional(id).orElseThrow(), count);
     }
 
+    private static ServerLevel cachedPlayerLevel;
+    private static Player cachedPlayer;
+
     /** `GameTestHelper.useBlock`: a creative player's empty hand, facing north. */
     private static void click(ServerLevel level, BlockPos pos) {
-        Player player = new Player(level, new GameProfile(new UUID(0, 0), "oracle")) {
-            @Override
-            public GameType gameMode() {
-                return GameType.CREATIVE;
-            }
+        if (cachedPlayer == null || cachedPlayerLevel != level) {
+            cachedPlayerLevel = level;
+            cachedPlayer = new Player(level, new GameProfile(new UUID(0, 0), "oracle")) {
+                @Override
+                public GameType gameMode() {
+                    return GameType.CREATIVE;
+                }
 
-            @Override
-            public boolean isClientAuthoritative() {
-                return false;
-            }
-        };
+                @Override
+                public boolean isClientAuthoritative() {
+                    return false;
+                }
+            };
+        }
+        Player player = cachedPlayer;
         // A new entity faces a random way, and which way a fence gate swings
         // depends on it. South, always.
         player.setYRot(0);

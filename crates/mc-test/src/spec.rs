@@ -11,48 +11,61 @@ use serde::{Deserialize, Serialize};
 /// Air margin around the build, matching mc-tick's `conformance.rs`.
 pub const MARGIN: i32 = 4;
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_origin(v: &[i32; 3]) -> bool {
+    *v == [0, 0, 0]
+}
+fn is_default_settle(v: &SettleMode) -> bool {
+    *v == SettleMode::Placement
+}
+
 /// One scenario.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
     /// What this proves, in one sentence. Used in every failure message.
     pub name: String,
     /// Structure file, relative to the case file. Defaults to `<stem>.snbt`.
     /// Meaningless — and rejected — for a carrier that *is* the structure.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure: Option<String>,
     /// Where the capture's (0,0,0) sat in the game's coordinates — wire update
     /// order hashes absolute positions, so an in-world build needs its origin.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_origin")]
     pub origin: [i32; 3],
     /// How the loaded structure is settled before tick 0.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_settle")]
     pub settle: SettleMode,
     /// Seed for the vanilla random source. Behaviours that jitter (dispense
     /// trajectories, dispenser slot choice, destroy drops) draw from it in a
     /// fixed order, so a seeded case is exactly reproducible. Omitted: the
     /// engine uses each distribution's mean.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     /// `randomTickSpeed` for the run: random-tick attempts per 4096-block
     /// volume per tick. Zero (the default) disables the pass; lithium's
     /// gametest environment sets 3. Pair with `seed` for reproducibility.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub random_ticks: u8,
     /// Ticks stepped before the case's tick 0, off the record — the gametest
     /// `setup_ticks`. Placement transients (an observer's placement pulse, a
     /// falling block finding its floor) happen here and are excluded from
     /// `initial`, from `changes` counts, and from `events` claims.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub setup: u64,
     /// What a player does, and when.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
     /// Block names the author asserts are inert *for this run* — the escape
     /// hatch for foreign structures carrying blocks the engine does not model
     /// (a lithium `test_block`). An explicit per-case assertion rather than a
     /// silent skip: the engine itself never treats an unknown block as inert.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inert: Vec<String>,
     /// The claims this case makes.
     pub checks: Vec<Check>,
@@ -60,7 +73,7 @@ pub struct Case {
     /// a case checks end states only, and an optimisation that preserves them
     /// passes without golden churn. Diagnostics on failure are separate and
     /// always on.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<EventExpect>,
 }
 
@@ -178,7 +191,7 @@ pub struct DropStack {
 }
 
 /// One end-state assertion, evaluated after exactly `tick` ticks.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
     /// The tick this looks at: the world after exactly this many steps,
@@ -187,117 +200,120 @@ pub struct Check {
     /// What is asserted.
     pub expect: Expect,
     /// With `expect: "same-as"`: the earlier check's tick to compare against.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_tick: Option<u64>,
     /// Restrict the comparison to an inclusive box; whole world when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<[[i32; 3]; 2]>,
     /// With `expect: "blocks"`: `"x,y,z"` → expected state. A descriptor
     /// without properties matches on block name alone; listed properties must
     /// each hold, unlisted ones are free (`redstone_wire[power=15]` matches
     /// any fully-connected dust at power 15).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<BTreeMap<String, String>>,
     /// With `expect: "entities"`: each entry must be satisfied.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entities: Option<Vec<EntityExpect>>,
     /// With `expect: "fill"`: the cell set whose non-air members are counted.
     /// A doorway is nine cells; how many of them are filled is the whole
     /// question, and *which* nine is the authored part.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cells: Option<Vec<String>>,
     /// Exact count, for `entity-count`, `fill` and `changes`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     /// Lower bound, for the same three. A count is pinned with `count`;
     /// a budget is expressed with these.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_least: Option<usize>,
     /// Upper bound, the other half of a budget.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_most: Option<usize>,
     /// With `expect: "min-entity-y"`: no entity may sit below this y. The
     /// cheap, backend-agnostic form of "the build did not fall apart" — a cart
     /// that lost its NaN velocity leaves through the floor.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>,
     /// With `expect: "riders"`: the passenger kind.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// With `expect: "riders"`: the exact seat heights the save records,
     /// ascending. Entity *seats* are structure, not physics: a rider 0.1875
     /// above its cart is where the file put it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seats: Option<Vec<f64>>,
     /// With `expect: "items"`: item id → total count.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<BTreeMap<String, u32>>,
 }
 
 /// One entity expectation inside an `entities` check.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityExpect {
     /// Item id for item entities (`minecraft:iron_ingot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
     /// Entity kind for minecarts (`minecraft:minecart`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// Inclusive block box the entity's position must fall inside.
     pub region: [[i32; 3]; 2],
     /// Exact count; when absent, at least one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     /// Container contents the item must carry (a dropped shulker box's
     /// slots): every listed `{id, count}` must appear.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with_contents: Option<Vec<ContentExpect>>,
     /// The item must carry no container contents at all — a shulker box that
     /// was drained before it dropped.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_contents: Option<bool>,
     /// Total item count summed over matching entities. Two ejected diamonds
     /// may merge into one entity of two, or land as two of one — this asserts
     /// the diamonds, not the entity bookkeeping.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items_total: Option<u32>,
 }
 
 /// One expectation against the recorded event log.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventExpect {
     /// The tick it must land on; any tick when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<u64>,
     /// Count only events at or after this tick. The block-based auto-ports
     /// use it to keep an emulated start pulse from satisfying its own accept
     /// claim through adjacent wiring.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
     /// What kind of event. This format version understands `"block-changed"`.
     pub kind: String,
     /// The cell it must touch; anywhere when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[i32; 3]>,
     /// State the change must leave, subset-matched like a `blocks` check:
     /// listed properties must hold, unlisted ones are free.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// State the change must arrive at, subset-matched the same way.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     /// Exact match count; with `at_least`/`at_most` all absent, "at least one".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     /// Lower bound on matches.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_least: Option<usize>,
     /// Upper bound on matches.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_most: Option<usize>,
 }
 
 /// One `{id, count}` a container must hold.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContentExpect {
     /// The item id.
@@ -307,7 +323,7 @@ pub struct ContentExpect {
 }
 
 /// What a check asserts.
-#[derive(Debug, Deserialize, PartialEq, Clone, Copy)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "kebab-case")]
 pub enum Expect {
     /// Equals the settled pre-action world (a reset check).

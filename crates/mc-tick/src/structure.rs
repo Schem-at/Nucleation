@@ -1591,7 +1591,10 @@ impl<'a> Parser<'a> {
                 // Container carts ride the same hitbox as a plain cart, and
                 // their inventory now rides with them — which is the thing
                 // that made loading them as plain carts a silent lie.
-                "minecraft:minecart" | "minecraft:chest_minecart" | "minecraft:hopper_minecart" => {
+                "minecraft:minecart"
+                | "minecraft:chest_minecart"
+                | "minecraft:hopper_minecart"
+                | "minecraft:tnt_minecart" => {
                     match pos {
                         Some(pos) => Ok(SpawnedEntity::Minecart(SpawnedMinecart {
                             no_gravity,

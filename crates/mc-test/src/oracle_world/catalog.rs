@@ -29,6 +29,8 @@ pub fn all() -> Vec<Draft> {
     plots.extend(super::machines::all());
     plots.extend(super::redstone_deep::all());
     plots.extend(super::physics_deep::all());
+    plots.extend(super::explosions_sculk::all());
+    plots.extend(super::circuits_deep::all());
     plots
 }
 
