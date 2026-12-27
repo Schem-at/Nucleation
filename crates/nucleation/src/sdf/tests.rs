@@ -296,6 +296,73 @@ fn layered_materials_slope_depth_fluid_and_scatter_pipeline() {
 }
 
 #[test]
+fn material_solid_parses_block_state_properties() {
+    let source = "minecraft:oak_stairs[facing=north,half=top]";
+    let Material::Solid(state) = Material::solid(source) else {
+        panic!("expected a solid material");
+    };
+    assert_eq!(state.get_name(), "minecraft:oak_stairs");
+    assert_eq!(state.get_property("facing").unwrap(), "north");
+    assert_eq!(state.get_property("half").unwrap(), "top");
+    assert_eq!(state.to_string(), source);
+
+    // Plain names stay plain; malformed strings are kept verbatim.
+    for plain in [
+        "minecraft:stone",
+        "minecraft:oak_stairs[facing",
+        "[facing=north]",
+    ] {
+        let Material::Solid(state) = Material::solid(plain) else {
+            panic!("expected a solid material");
+        };
+        assert_eq!(state, BlockState::new(plain));
+    }
+}
+
+#[test]
+fn fluid_layer_parses_block_state_properties() {
+    let field = Field::plane([0.0, 1.0, 0.0], 0.0).unwrap();
+    let source = "minecraft:water[level=0]";
+    for layer in [
+        FluidLayer::new(field, source),
+        FluidLayer::level(0.0, source).unwrap(),
+    ] {
+        assert_eq!(layer.block.get_name(), "minecraft:water");
+        assert_eq!(layer.block.get_property("level").unwrap(), "0");
+        assert_eq!(layer.block.to_string(), source);
+    }
+}
+
+#[test]
+fn pipeline_block_state_properties_survive_schem_roundtrip() {
+    let stairs = "minecraft:oak_stairs[facing=north]";
+    let water = "minecraft:water[level=0]";
+    let ground = Field::plane([0.0, 1.0, 0.0], 0.0).unwrap();
+    let pipe = VoxelPipeline::new(ground, Material::solid(stairs))
+        .with_fluid(FluidLayer::level(2.0, water).unwrap());
+    let bounds = SampleBounds::new([0, -2, 0], [3, 4, 3]).unwrap();
+    let schem = pipe.to_schematic(Some(bounds), "states").unwrap();
+
+    let bytes = crate::formats::schematic::to_schematic(&schem).unwrap();
+    let reloaded = crate::formats::schematic::from_schematic(&bytes).unwrap();
+    for (label, schem) in [("built", &schem), ("reloaded", &reloaded)] {
+        let states: std::collections::BTreeSet<String> = schem
+            .iter_blocks()
+            .filter(|(_, block)| block.get_name() != "minecraft:air")
+            .map(|(_, block)| {
+                assert!(!block.get_name().contains('['), "{label}: {block}");
+                block.to_string()
+            })
+            .collect();
+        assert_eq!(
+            states.iter().map(String::as_str).collect::<Vec<_>>(),
+            [stairs, water],
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn graph_json_roundtrip_preserves_shared_identity_and_expressions() {
     let shared = Field::perlin_fbm3(0.05, 11, 4).unwrap();
     let surf = Field::sphere(10.0)

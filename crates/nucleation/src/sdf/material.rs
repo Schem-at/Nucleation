@@ -341,8 +341,11 @@ impl std::fmt::Debug for Material {
 }
 
 impl Material {
+    /// A single block, given as `name` or `name[key=value,...]`. A malformed
+    /// string is kept verbatim as the block name; parse it yourself and use
+    /// [`Material::solid_state`] to reject it instead.
     pub fn solid(block: impl Into<String>) -> Self {
-        Material::Solid(BlockState::new(block.into()))
+        Material::Solid(BlockState::from_block_string_lossy(&block.into()))
     }
 
     pub fn solid_state(block: BlockState) -> Self {
@@ -518,10 +521,12 @@ pub struct FluidLayer {
 }
 
 impl FluidLayer {
+    /// `block` is `name` or `name[key=value,...]`. A malformed string is kept
+    /// verbatim as the block name.
     pub fn new(field: Field, block: impl Into<String>) -> Self {
         Self {
             field,
-            block: BlockState::new(block.into()),
+            block: BlockState::from_block_string_lossy(&block.into()),
         }
     }
 
