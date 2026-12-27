@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "astra-alu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nucleation = { path = "../../../../crates/nucleation", default-features = false }
+mc-tick = { path = "../../../../crates/mc-tick", features = ["live-wire-plans"] }
+
+[dev-dependencies]
+mc-tick-jit = { path = "../../../../crates/mc-tick-jit" }
+
+[profile.dev]
+strip = "none"
+debug = 0
+
+[profile.test]
+opt-level = 2
+debug = 0
