@@ -91,9 +91,9 @@ The Python demo launches a private in-memory stdio server. It checks predictions
 
 ## Parity with Minecraft
 
-The [oracle world](../../worlds/mc-tick-oracle/README.md) runs 418 small builds in
+The [oracle world](../../worlds/mc-tick-oracle/README.md) runs 469 small builds in
 both Minecraft 26.2 and this repository's engines, and compares every tick. The
-`jit` engine takes 48 of them and matches on all 48. Dust strength isn't compared,
+`jit` engine takes 69 of them and matches on all 69. Dust strength isn't compared,
 because the compiled graph never writes it back. The other builds need entities,
 actions other than a right-click, or parts the compiler rejects.
 

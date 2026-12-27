@@ -92,7 +92,7 @@ Every `WorldGenerator` request runs the exact same compiled CSE graph and
 
 Whereas `WorldGenerator.sdf` pairs one `Field` with a single `Brush`,
 **`WorldGenerator.pipeline`** runs a complete multi-material
-[`VoxelPipeline`](sdf-and-fields.md#composable-materials-voxelpipeline) inside
+[`VoxelPipeline`](sdf-and-fields.md#composable-materials-and-voxelpipeline) inside
 every chunk column — including `heightmap` elevation, 3D `Field.expr` cave
 carving, `ExposedFace` + `Slope` + `WorldY` biome layers, `FluidLayer` oceans
 or underground aquifers, and `ScatterRule` flora or hanging vines.

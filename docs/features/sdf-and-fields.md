@@ -478,7 +478,7 @@ Classify custom expressions honestly via `FieldDistanceKind` (`DistanceKind` in 
 
 ---
 
-## Composable materials & `VoxelPipeline`
+## Composable materials and `VoxelPipeline`
 
 `BuildingTool.fill` with a single `Brush` works great for uniform or
 gradient-painted volumes. For multi-material worlds, stratified cliffs, biome

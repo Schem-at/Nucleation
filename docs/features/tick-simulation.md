@@ -44,8 +44,8 @@ entity loading, displacement laws, and measured hitboxes are documented in the
 [mechanics notes](tick-simulation-mechanics.md).
 
 The widest check is the [oracle world](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/README.md):
-418 small builds in one Minecraft save, run by both Minecraft 26.2 and mc-tick
-and compared on every tick. 387 match exactly. The other 31 are
+469 small builds in one Minecraft save, run by both Minecraft 26.2 and mc-tick
+and compared on every tick. 462 match exactly. The other 7 are
 [listed with their causes](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/ORACLE_REPORT.md#open-divergences).
 
 <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/oracle-world-map.png" width="820" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">

@@ -20,7 +20,7 @@ Use it as a library in seven languages, a command-line tool, a Fabric or Paper/S
 [![Docs](https://github.com/Schem-at/Nucleation/actions/workflows/docs.yml/badge.svg)](https://schem-at.github.io/Nucleation/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**[Quickstart](#quickstart)** · **[Generate](#generate)** · **[Color](#color)** · **[Worlds](#worlds)** · **[Edit and analyze](#edit-and-analyze)** · **[Simulate](#simulate)** · **[Route](#route)** · **[Render](#render-and-animate)** · **[Languages and agents](#languages-and-agents)** · **[Minecraft](#inside-minecraft)** · **[Docs site](https://schem-at.github.io/Nucleation/)**
+**[Quickstart](#quickstart)** · **[Showcase](#showcase)** · **[Generate](#generate)** · **[Color](#color)** · **[Worlds](#worlds)** · **[Edit and analyze](#edit-and-analyze)** · **[Simulate](#simulate)** · **[Route](#route)** · **[Render](#render-and-animate)** · **[Languages and agents](#languages-and-agents)** · **[Minecraft](#inside-minecraft)** · **[Docs site](https://schem-at.github.io/Nucleation/)**
 
 </div>
 
@@ -38,13 +38,62 @@ npm install nucleation      # JavaScript and TypeScript, Node 18+ or a bundler
 | 🎨 | **[Color](#color)** | Measured block colors, OKLab gradients, ordered dithering, images and textures mapped onto builds |
 | 🌍 | **[Worlds](#worlds)** | Infinite generated terrain, real mountains and cities, and chunk streaming in flat memory |
 | 🔍 | **[Edit and analyze](#edit-and-analyze)** | Every common schematic format, regions, transforms, diffs, fingerprints, repeat detection and version migration |
-| ⏱️ | **[Simulate](#simulate)** | Redstone, pistons, fluids and entities in vanilla phase order, checked on 418 plots against Minecraft 26.2, plus flying-machine analysis and circuits compiled to native code |
+| ⏱️ | **[Simulate](#simulate)** | Redstone, pistons, fluids and entities in vanilla phase order, checked on 469 plots against Minecraft 26.2, plus flying-machine analysis and circuits compiled to native code |
 | 🔀 | **[Route](#route)** | Multi-bit redstone buses with matched delays, and Verilog compiled to working schematics |
 | 🎬 | **[Render and animate](#render-and-animate)** | Headless PNG, GIF and video, GLB and USDZ export, and construction animations |
 | 🤖 | **[Languages and agents](#languages-and-agents)** | Seven languages from one API, embedded Lua and JS, and an MCP server with a live 3D Studio |
 | ⛏️ | **[Inside Minecraft](#inside-minecraft)** | Fabric and Paper/Spigot mods that run each region at its own tick rate |
 
 Every image below was rendered by Nucleation or captured from its own interface.
+
+## Showcase
+
+### A flying machine that brings itself home
+
+<p align="center">
+<a href="research/slimestone-cruiser/README.md"><img src="docs/media/showcase/cruiser-overview.png" width="100%" alt="The slime and honey cruiser in flight between its two docks, above a line of marker buoys"></a>
+</p>
+
+The **[flagship cruiser](research/slimestone-cruiser/README.md)** is 72 blocks in six segments. Each segment is exactly the 12 blocks a piston can push. Slime and honey don't stick to each other, so alternating them keeps the segments apart. Release the lever and it flies 48 blocks, docks, turns round and returns. The schematic carries its own test, which passes in `mc-tick`; it hasn't been flown in the game itself yet.
+
+Agents can build machines like it with the MCP server's [slimestone tools](#design-flying-machines).
+
+### Teapot-1, a RISC-V computer in copper bulbs
+
+<table>
+<tr>
+<td width="46%" align="center"><a href="research/riscv-teapot/SPEC.md"><img src="docs/media/showcase/teapot-1-computer.png" alt="Teapot-1 in 3D: a 128 by 128 copper bulb screen showing a diamond, in front of a tall block of bulb memory"></a></td>
+<td width="54%">
+
+**663,154 blocks**, laid out for an RV32I processor with graphics:
+
+- a **128×128 screen**, one bulb per pixel, with a second buffer behind it
+- **32 KiB of memory**, one bulb per bit, so loading a program only means switching bulbs
+- hardware lines, sine tables and fixed-point multiply in the [design](research/riscv-teapot/SPEC.md)
+
+**The processor isn't wired up in redstone yet.** Programs run in a Rust model, which also drew the picture on this screen. The memory cell, a 16×16 piece of screen and the one-bit ALU slice are tested in `mc-tick`.
+
+</td>
+</tr>
+</table>
+
+<p align="center">
+<a href="research/riscv-teapot/firmware/README.md"><img src="docs/media/showcase/utah-teapot-strip.png" width="100%" alt="Eight frames of the Utah teapot turning, as a wireframe on a 128 by 128 one-bit screen"></a>
+<br><sub>The Utah teapot, drawn by 201 words of <a href="research/riscv-teapot/firmware/programs/teapot.S">RISC-V assembly</a> in the firmware's emulator.</sub>
+</p>
+
+### Builds that test themselves
+
+<table>
+<tr>
+<td width="50%" align="center"><a href="#vanilla-parity-and-self-testing-datasets"><img src="docs/media/oracle-world-map.png" alt="The oracle world from above: 15 rows of small redstone builds on coloured floor tiles"></a></td>
+<td width="50%" align="center"><a href="benchmarks/schematics/README.md"><img src="docs/media/kogge-stone-adder32.png" alt="A 32-bit Kogge-Stone adder in redstone, one of the benchmark circuits"></a></td>
+</tr>
+<tr>
+<td align="center"><sub><b><a href="worlds/mc-tick-oracle/README.md">469-plot oracle world</a></b>: <code>mc-tick</code> matches Minecraft 26.2 on every tick of 462</sub></td>
+<td align="center"><sub><b><a href="benchmarks/schematics/README.md">121 benchmark circuits</a></b>, MIT-licensed, each with its tests inside</sub></td>
+</tr>
+</table>
 
 ## Generate
 
@@ -446,20 +495,20 @@ Read more: [Redstone circuits](docs/features/redstone-simulation.md)
 
 Two datasets in this repository test themselves. Every build carries its inputs and expected results in written books, so there is no separate test file to lose.
 
-**[The oracle world](worlds/mc-tick-oracle/README.md)** is a playable Minecraft save with **418 plots in 15 categories**. The same books drive real **Minecraft 26.2** and `mc-tick`, and every tick is compared.
+**[The oracle world](worlds/mc-tick-oracle/README.md)** is a playable Minecraft save with **469 plots in 15 categories**. The same books drive real **Minecraft 26.2** and `mc-tick`, and every tick is compared.
 
 <p align="center">
 <a href="worlds/mc-tick-oracle/README.md"><img src="docs/media/oracle-world-map.png" width="900" alt="Isometric view of the oracle world: 15 labelled rows of small redstone builds on coloured floor tiles, one row per category"></a>
-<br><sub>All 418 plots, one row per category.</sub>
+<br><sub>All 469 plots, one row per category.</sub>
 </p>
 
 | Engine | Plots it can run | Exact on every tick |
 |---|---:|---:|
-| `interpreted`, the full simulator | 417 | **387** (92.6% of 418) |
-| `compiled` | 67 | **66** |
-| `jit`, dust strength not compared | 48 | **48** |
+| `interpreted`, the full simulator | 469 | **462** (98.5%) |
+| `compiled` | 152 | **148** |
+| `jit`, dust strength not compared | 69 | **69** |
 
-The newest 88 plots were written to find gaps, and they did. Each of the 31 plots that don't match, or don't run, is listed with its cause in the [oracle report](worlds/mc-tick-oracle/ORACLE_REPORT.md#open-divergences). [PARITY.md](worlds/mc-tick-oracle/PARITY.md) has the result for every plot.
+The 7 plots that differ are listed with their causes in the [oracle report](worlds/mc-tick-oracle/ORACLE_REPORT.md#open-divergences). That report and the plot-by-plot [PARITY.md](worlds/mc-tick-oracle/PARITY.md) were written before the latest engine fixes, so they still count 434 matches.
 
 <p align="center">
 <picture>
@@ -490,7 +539,7 @@ cargo oracle-run                                                      # compare 
 cargo schem-bench test benchmarks/schematics                          # run the benchmark circuits
 ```
 
-The first command reports 401 passes, 16 failures and 1 plot it can't run, because of those same known gaps. It exits with 1.
+The first command passes all 469. It checks only what each book asserts, which is less than the tick-by-tick comparison in the table.
 
 <p align="center">
 <img src="docs/media/oracle/cli-schematic-tests.gif" width="840" alt="nucleation test running a folder of self-testing schematics showing pass and fail diagnostics">
@@ -514,7 +563,7 @@ S  S  <S >O      <S >S  sticky pistons, pointing where they push
                  S      slime
 ```
 
-- **For agents**, the MCP server has six `nuc.slime.*` tools, a [`slimestone` skill](services/mcp/skills/slimestone/SKILL.md) with recipes, and a [flying-machine panel](services/mcp/examples/panels/flying-machine.js) for the Studio.
+- **For agents**, the MCP server has eight `nuc.slime.*` tools, a [`slimestone` skill](services/mcp/skills/slimestone/SKILL.md) with recipes, and a [flying-machine panel](services/mcp/examples/panels/flying-machine.js) for the Studio.
 - **For Rust**, [`mc-lab`](crates/mc-lab/README.md) has the same ideas as a library: a text format, an adhesion graph, push previews, flight analysis and seven tested modules.
 
 ```js
@@ -857,7 +906,7 @@ flowchart TB
 | [`bindings/`](bindings/) | Diplomat-generated FFI & language SDKs (`c`, `cpp`, `js`, `npm`, `kotlin`, `php`, `python`) |
 | [`apps/`](apps/) | Web & WebAssembly applications (`eda-studio`, `door-cert`, `flying-ga`, `schematic-atlas`, `sim-lab-wasm`, `web`) |
 | [`deploy/`](deploy/) | Containers ([`docker/`](deploy/docker/)), Kubernetes manifests ([`k8s/nucleation-worker.yaml`](deploy/k8s/nucleation-worker.yaml)), systemd unit ([`systemd/`](deploy/systemd/)), and installers ([`install/`](deploy/install/)) |
-| [`research/`](research/) | Prototypes, EDA corpus, reference circuits, and design notes (`redstone-eda`, `circuit-adapters`, `computational-schematics`, `samples`, `notes`) |
+| [`research/`](research/) | Prototypes, EDA corpus, reference circuits, and design notes (`redstone-eda`, `riscv-teapot`, `slimestone-cruiser`, `circuit-adapters`, `computational-schematics`, `samples`, `notes`) |
 | [`docs/`](docs/) & [`tools/`](tools/) | Material for MkDocs documentation site (`docs/overrides/`) and developer/benchmark tooling (`tools/tick/`, `tools/docs/`, `tools/mc-data/`). [`docs/scripts/`](docs/scripts/README.md) renders GIFs and videos for the docs |
 
 ## Development
