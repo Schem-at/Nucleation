@@ -46,6 +46,15 @@ schematic.save_to_file("demo.litematic")
 loaded = nucleation.Schematic.load_from_file("demo.litematic")
 ```
 
+### Cookbooks
+
+Short scripts that run as they are, straight after `pip install nucleation`:
+
+| Script | What it does |
+|---|---|
+| [`flying_machine.py`](https://github.com/Schem-at/Nucleation/blob/master/bindings/python/examples/flying_machine.py) | Builds a slime flying machine, flies it ten blocks in the simulator, checks that all of it arrived, saves a `.schem` |
+| [`lamp_island.py`](https://github.com/Schem-at/Nucleation/blob/master/bindings/python/examples/lamp_island.py) | Shapes and paints a floating island, wires a row of lamps, simulates them, renders a GIF, saves a `.schem` |
+
 ### Normalize imported content
 
 Preview and apply the same versioned policy contract used by every language
@@ -126,13 +135,13 @@ Changing a filter therefore cannot silently reuse an older curated result.
 
 ## What is included
 
-The published wheel contains the core feature set: schematic editing, all schematic formats,
-world import and export (including streaming), the schematic builder, the procedural building
-tool, definition regions, diff and fingerprinting, autostack, NBT helpers, SDF sampling, and
-the in-memory/filesystem store.
+The published wheel contains the full feature set (`bridge-full`): schematic editing, all
+schematic formats, world import and export (including streaming), the schematic builder, the
+procedural building tool, definition regions, diff and fingerprinting, autostack, NBT helpers,
+SDF sampling, the in-memory/filesystem store, redstone simulation, mesh generation, GPU
+rendering, and embedded scripting.
 
-Redstone simulation, mesh generation, GPU rendering, and embedded scripting require building
-the package from source with the extra cargo features enabled (a Rust toolchain is required):
+To build the package from source instead (a Rust toolchain is required):
 
 ```bash
 git clone https://github.com/Schem-at/Nucleation
