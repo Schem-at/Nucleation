@@ -1,33 +1,33 @@
-/// Test custom IO circuit with repeater - wires show power=0 even when they should be powered
-///
-/// Layout from user's failing case:
-/// ```
-/// # Base layer
-/// cc
-/// cc
-/// cc
-/// cc
-/// cc
-/// # Logic layer
-/// ·│
-/// ┌▲
-/// ├┘
-/// ↑·
-/// │·
-/// ```
-///
-/// Circuit flow:
-/// [0,1,4]=INPUT (should be 15)
-///    ↓
-/// [0,1,3]=REPEATER (shows powered=true, good!)
-///    ↓
-/// [0,1,2]=WIRE (shows power=0, BUG!)
-///    ↓
-/// [1,1,2]=WIRE (back input, shows power=0, BUG!)
-///    ↓
-/// [1,1,1]=COMPARATOR
-///    ↓
-/// [1,1,0]=OUTPUT (shows power=0, BUG!)
+//! Test custom IO circuit with repeater - wires show power=0 even when they should be powered
+//!
+//! Layout from user's failing case:
+//! ```
+//! # Base layer
+//! cc
+//! cc
+//! cc
+//! cc
+//! cc
+//! # Logic layer
+//! ·│
+//! ┌▲
+//! ├┘
+//! ↑·
+//! │·
+//! ```
+//!
+//! Circuit flow:
+//! [0,1,4]=INPUT (should be 15)
+//!    ↓
+//! [0,1,3]=REPEATER (shows powered=true, good!)
+//!    ↓
+//! [0,1,2]=WIRE (shows power=0, BUG!)
+//!    ↓
+//! [1,1,2]=WIRE (back input, shows power=0, BUG!)
+//!    ↓
+//! [1,1,1]=COMPARATOR
+//!    ↓
+//! [1,1,0]=OUTPUT (shows power=0, BUG!)
 
 #[cfg(feature = "simulation")]
 use nucleation::{

@@ -109,6 +109,7 @@ pub mod ffi {
         /// Configure a one-block world grid. Models are centred on integer
         /// schematic coordinates, so grid lines are placed on half-integer
         /// block boundaries automatically.
+        #[allow(clippy::too_many_arguments)]
         pub fn set_grid(
             &mut self,
             half_extent: i32,
@@ -132,6 +133,7 @@ pub mod ffi {
         }
 
         /// Configure a compact grid fitted to half-integer block boundaries.
+        #[allow(clippy::too_many_arguments)]
         pub fn set_fitted_grid(
             &mut self,
             margin: i32,

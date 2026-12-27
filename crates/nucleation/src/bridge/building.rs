@@ -79,14 +79,16 @@ pub mod ffi {
             coordinates: &[f64],
             closed: bool,
         ) -> Result<Box<Curve3D>, NucleationError> {
-            if coordinates.len() % 3 != 0 {
+            if !coordinates.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             if coordinates.len() / 3 > crate::building::Curve3D::MAX_POINTS {
                 return Err(NucleationError::InvalidArgument);
             }
             let points = coordinates
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|point| (point[0], point[1], point[2]))
                 .collect();
             crate::building::Curve3D::new(points, closed)
@@ -385,7 +387,9 @@ pub mod ffi {
                 return Err(NucleationError::InvalidArgument);
             }
             let points: Vec<(f64, f64, f64)> = control_points
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| (p[0] as f64, p[1] as f64, p[2] as f64))
                 .collect();
             Ok(Box::new(Shape(crate::building::ShapeEnum::BezierCurve(
@@ -978,8 +982,10 @@ pub mod ffi {
             }
             #[allow(clippy::type_complexity)]
             let points: Vec<((i32, i32, i32), (u8, u8, u8))> = positions
-                .chunks_exact(3)
-                .zip(colors.chunks_exact(3))
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(colors.as_chunks::<3>().0)
                 .map(|(p, c)| ((p[0], p[1], p[2]), (c[0], c[1], c[2])))
                 .collect();
             let brush = crate::building::PointGradientBrush::new(points)
@@ -1035,7 +1041,7 @@ pub mod ffi {
             validate_gradient_data(stops, colors)?;
             let stops: Vec<(f64, (u8, u8, u8))> = stops
                 .iter()
-                .zip(colors.chunks_exact(3))
+                .zip(colors.as_chunks::<3>().0)
                 .map(|(t, c)| (*t as f64, (c[0], c[1], c[2])))
                 .collect();
             let brush = crate::building::CurveGradientBrush::new(stops).with_space(space.to_core());
@@ -1131,7 +1137,7 @@ pub mod ffi {
         }
         let gstops = stops
             .iter()
-            .zip(colors.chunks_exact(3))
+            .zip(colors.as_chunks::<3>().0)
             .map(|(position, color)| crate::building::GradientStop {
                 position: *position as f64,
                 color: crate::blockpedia::ExtendedColorData::from_rgb(color[0], color[1], color[2]),

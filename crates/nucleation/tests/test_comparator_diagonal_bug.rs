@@ -1,22 +1,22 @@
-/// Test comparator with diagonal wire feeding both back and side inputs
-///
-/// Layout (matching the user's failing case):
-/// ```
-/// # Base layer
-/// ·c
-/// cc
-/// cc
-/// # Logic layer
-/// ·│
-/// ┌▲
-/// ├┴
-/// ```
-///
-/// Input at [0,1,2] with power 15
-/// -> [1,1,2] with power 14 (back input)
-/// -> [0,1,1] with power 14 (side input)
-/// Comparator at [1,1,1] in subtract mode should output: max(14-14, 0) = 0
-/// But it outputs 14 instead (BUG!)
+//! Test comparator with diagonal wire feeding both back and side inputs
+//!
+//! Layout (matching the user's failing case):
+//! ```
+//! # Base layer
+//! ·c
+//! cc
+//! cc
+//! # Logic layer
+//! ·│
+//! ┌▲
+//! ├┴
+//! ```
+//!
+//! Input at [0,1,2] with power 15
+//! -> [1,1,2] with power 14 (back input)
+//! -> [0,1,1] with power 14 (side input)
+//! Comparator at [1,1,1] in subtract mode should output: max(14-14, 0) = 0
+//! But it outputs 14 instead (BUG!)
 
 #[cfg(feature = "simulation")]
 use nucleation::{

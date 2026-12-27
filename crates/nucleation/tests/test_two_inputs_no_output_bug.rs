@@ -1,24 +1,25 @@
-/// Test for bug where two custom IO inputs without an output node causes power loss
-///
-/// Bug report: When a circuit has:
-/// - Two custom IO inputs
-/// - No custom IO outputs
-/// The redstone wire power doesn't propagate correctly.
-///
-/// Adding an output node "fixes" the bug, which suggests a compilation issue in MCHPRS.
-///
-/// Circuit layout:
-/// ```
-/// [0,1,2] [1,1,1] [2,1,1] [3,1,1] [3,1,2]
-///    │       │       │       │       │
-///   IN1  ━━━━┼━━━━━━┼━━━━━━┼━━━━━  IN2
-///    │       │       │       │       │
-///  (OFF)  [1,1,1]  [2,1,1] [3,1,1] (ON)
-///    │                               
-/// [0,1,1]                            
-///    │                               
-/// [0,1,0]  <- This should be powered (but isn't without output node)
-/// ```
+//! Test for bug where two custom IO inputs without an output node causes power loss
+//!
+//! Bug report: When a circuit has:
+//! - Two custom IO inputs
+//! - No custom IO outputs
+//!
+//! The redstone wire power doesn't propagate correctly.
+//!
+//! Adding an output node "fixes" the bug, which suggests a compilation issue in MCHPRS.
+//!
+//! Circuit layout:
+//! ```
+//! [0,1,2] [1,1,1] [2,1,1] [3,1,1] [3,1,2]
+//!    │       │       │       │       │
+//!   IN1  ━━━━┼━━━━━━┼━━━━━━┼━━━━━  IN2
+//!    │       │       │       │       │
+//!  (OFF)  [1,1,1]  [2,1,1] [3,1,1] (ON)
+//!    │                               
+//! [0,1,1]                            
+//!    │                               
+//! [0,1,0]  <- This should be powered (but isn't without output node)
+//! ```
 
 #[cfg(feature = "simulation")]
 use nucleation::{

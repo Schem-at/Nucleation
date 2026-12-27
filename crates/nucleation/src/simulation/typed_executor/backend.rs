@@ -470,7 +470,7 @@ impl McTickBackend {
             return false;
         }
         let n = self.settled_comp_hist.len();
-        self.sim.tick_count() % 2 == 0
+        self.sim.tick_count().is_multiple_of(2)
             && (2..=8).any(|period| {
                 n >= period * 2
                     && (0..period).all(|k| {

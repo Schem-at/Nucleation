@@ -92,9 +92,7 @@ fn captured_glass_strokes() {
         let local = |[x, y, z]: [i32; 3]| Pos::new(x - a, y - b, z - c);
         let load = from_schematic(&s, TickSettleMode::InWorld, Pos::new(a, b, c), &[]);
         if file.contains("/322_") {
-            let why = load
-                .err()
-                .expect("a NoGravity creaking must refuse at load");
+            let why = load.expect_err("a NoGravity creaking must refuse at load");
             assert!(why.to_string().contains("creaking on NoGravity minecart"));
             continue;
         }

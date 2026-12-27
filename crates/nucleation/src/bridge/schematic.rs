@@ -691,7 +691,7 @@ pub mod ffi {
 
             let (mut min_x, mut min_y, mut min_z) = (data[0], data[1], data[2]);
             let (mut max_x, mut max_y, mut max_z) = (min_x, min_y, min_z);
-            for chunk in data.chunks_exact(4) {
+            for chunk in data.as_chunks::<4>().0 {
                 let id = chunk[3];
                 if id < 0 || (id as usize) >= palette_len {
                     return Err(NucleationError::InvalidArgument);
@@ -705,8 +705,13 @@ pub mod ffi {
             }
 
             region.ensure_bounds((min_x, min_y, min_z), (max_x, max_y, max_z));
-            for chunk in data.chunks_exact(4) {
-                region.set_block_at_index_unchecked(chunk[3] as usize, chunk[0], chunk[1], chunk[2]);
+            for chunk in data.as_chunks::<4>().0 {
+                region.set_block_at_index_unchecked(
+                    chunk[3] as usize,
+                    chunk[0],
+                    chunk[1],
+                    chunk[2],
+                );
             }
             Ok(count_i32)
         }
@@ -721,7 +726,7 @@ pub mod ffi {
             block_name: &DiplomatStr,
         ) -> Result<i32, NucleationError> {
             let block_name_str = utf8(block_name)?;
-            if positions.len() % 3 != 0 {
+            if !positions.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             let count = positions.len() / 3;
@@ -730,7 +735,9 @@ pub mod ffi {
             }
             let count_i32 = i32::try_from(count).map_err(|_| NucleationError::InvalidArgument)?;
             let positions: Vec<(i32, i32, i32)> = positions
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| (p[0], p[1], p[2]))
                 .collect();
             // Parses (and so validates) before mutating any position; keeps
@@ -755,13 +762,15 @@ pub mod ffi {
         ) -> Result<i32, NucleationError> {
             let palette: Vec<String> = serde_json::from_slice(palette_json)
                 .map_err(|_| NucleationError::InvalidArgument)?;
-            if positions.len() % 3 != 0 {
+            if !positions.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             let count =
                 i32::try_from(positions.len() / 3).map_err(|_| NucleationError::InvalidArgument)?;
             let positions: Vec<(i32, i32, i32)> = positions
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| (p[0], p[1], p[2]))
                 .collect();
             let palette: Vec<&str> = palette.iter().map(String::as_str).collect();
@@ -791,12 +800,14 @@ pub mod ffi {
             positions: &[i32],
             block_name: &DiplomatStr,
         ) -> Result<i32, NucleationError> {
-            if positions.len() % 3 != 0 {
+            if !positions.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             let descriptor = utf8(block_name)?;
             let placements: Vec<(i32, i32, i32)> = positions
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| (p[0], p[1], p[2]))
                 .collect();
 
@@ -831,12 +842,14 @@ pub mod ffi {
             positions: &[i32],
             block_name: &DiplomatStr,
         ) -> Result<i32, NucleationError> {
-            if positions.len() % 3 != 0 {
+            if !positions.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             let descriptor = utf8(block_name)?;
             let placements: Vec<(i32, i32, i32)> = positions
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| (p[0], p[1], p[2]))
                 .collect();
 
@@ -872,7 +885,7 @@ pub mod ffi {
             positions: &[i32],
             out: &mut DiplomatWrite,
         ) -> Result<(), NucleationError> {
-            if positions.len() % 3 != 0 {
+            if !positions.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             let count = positions.len() / 3;

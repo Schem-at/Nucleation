@@ -120,7 +120,7 @@ pub fn mesher_timeline_json(
 
 fn relative_tick(tick: u64, start: u64) -> Result<u32, String> {
     u32::try_from(tick - start)
-        .map_err(|_| format!("selected range is too long for the mesher's u32 ticks"))
+        .map_err(|_| "selected range is too long for the mesher's u32 ticks".to_string())
 }
 
 #[cfg(test)]

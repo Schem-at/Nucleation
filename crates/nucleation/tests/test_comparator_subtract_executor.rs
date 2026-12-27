@@ -1,5 +1,5 @@
-/// Test comparator subtract mode bug using TypedCircuitExecutor
-/// This matches the browser test setup exactly
+//! Test comparator subtract mode bug using TypedCircuitExecutor
+//! This matches the browser test setup exactly
 
 #[cfg(feature = "simulation")]
 use nucleation::{

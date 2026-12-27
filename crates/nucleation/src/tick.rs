@@ -115,7 +115,7 @@ pub fn from_schematic_cropped(
     cropped.metadata = schematic.metadata.clone();
     for (p, st) in schematic.iter_blocks() {
         if st.name != "minecraft:air" {
-            cropped.set_block(p.x - min.0, p.y - min.1, p.z - min.2, &st);
+            cropped.set_block(p.x - min.0, p.y - min.1, p.z - min.2, st);
         }
     }
     for be in schematic.get_block_entities_as_list() {

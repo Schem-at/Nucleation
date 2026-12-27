@@ -370,7 +370,7 @@ impl CircuitBuilder {
         }
 
         // Check for overlaps between all regions
-        let all_regions: Vec<(&str, &Vec<(i32, i32, i32)>)> = self
+        let all_regions: Vec<(&str, &Vec<_>)> = self
             .input_regions
             .iter()
             .map(|(n, p)| (n.as_str(), p))

@@ -169,6 +169,7 @@ impl TickMovie {
                 config,
             )
         });
+        #[allow(clippy::type_complexity)]
         let stream = |sink: &mut dyn FnMut(usize, &[u8]) -> Result<(), RenderError>| {
             let mut canvas = Vec::new();
             render_draw_lists(&self.meshes, samples, config, |index, pixels| {

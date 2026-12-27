@@ -500,9 +500,11 @@ impl Design {
             .shorts
             .iter()
             .any(|s| (mine(&s.net_a) || mine(&s.net_b)) && !interior(&[s.at_a, s.at_b]));
-        let pre_shorts = needs_short_baseline
-            .then(|| self.shorts_without_fragment(name))
-            .unwrap_or_default();
+        let pre_shorts = if needs_short_baseline {
+            self.shorts_without_fragment(name)
+        } else {
+            Default::default()
+        };
         for s in &lvs.shorts {
             if !mine(&s.net_a) && !mine(&s.net_b) {
                 continue;
@@ -625,7 +627,7 @@ impl Design {
         let Ok(mut flat) = self.flatten() else {
             return BTreeSet::new();
         };
-        for (p, _) in &layer.fragment {
+        for p in layer.fragment.keys() {
             let _ = flat.set_block_from_string(p.0, p.1, p.2, "minecraft:air");
         }
         let ws = crate::routing::workspace_from_schematic(&flat);
@@ -1023,7 +1025,8 @@ impl Design {
             (2 * (pitch * (width - 1) + 1)) as u32
         };
         let mut coherence = 0u32;
-        let mut slices: BTreeMap<i32, ((i32, i32), (i32, i32))> = BTreeMap::new();
+        type Span = (i32, i32);
+        let mut slices: BTreeMap<i32, (Span, Span)> = BTreeMap::new();
         for p in f.keys() {
             let (key, a, b) = if along_x {
                 (p.0, p.1, p.2)

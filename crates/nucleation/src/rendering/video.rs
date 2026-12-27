@@ -288,9 +288,11 @@ impl VideoEncoder {
             .write_all(rgba);
         if let Err(error) = result {
             let stderr = self.abort();
-            let suffix = (!stderr.is_empty())
-                .then(|| format!(": {stderr}"))
-                .unwrap_or_default();
+            let suffix = if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr}")
+            };
             return Err(RenderError::VideoEncode(format!(
                 "failed to stream frame to FFmpeg: {error}{suffix}"
             )));

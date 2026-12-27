@@ -8,6 +8,10 @@
 //! types (`NucleationError`, `Dimensions`, …) live in [`shared`]; every other module
 //! references them (and each other's opaques) by path.
 
+// Method names and sets here are the public API of every generated binding, so
+// Rust-only conventions (`is_empty` next to `len`, `next` on `Iterator`) don't apply.
+#![allow(clippy::len_without_is_empty, clippy::should_implement_trait)]
+
 pub mod shared;
 
 thread_local! {

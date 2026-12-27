@@ -511,7 +511,7 @@ fn visit_node(
                 Some(ix) => ix.into_u32().collect(),
                 None => (0..positions.len() as u32).collect(),
             };
-            for chunk in indices.chunks_exact(3) {
+            for chunk in indices.as_chunks::<3>().0 {
                 let [a, b, c] = [chunk[0] as usize, chunk[1] as usize, chunk[2] as usize];
                 if a >= positions.len() || b >= positions.len() || c >= positions.len() {
                     continue;

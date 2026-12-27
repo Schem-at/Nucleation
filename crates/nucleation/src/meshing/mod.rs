@@ -502,17 +502,19 @@ impl MeshConfig {
     }
 
     fn to_mesher_config(&self) -> MesherConfig {
-        let mut config = MesherConfig::default();
-        config.cull_hidden_faces = self.cull_hidden_faces;
-        config.ambient_occlusion = self.ambient_occlusion;
-        config.ao_intensity = self.ao_intensity;
-        config.atlas_max_size = self.atlas_max_size;
-        config.cull_occluded_blocks = self.cull_occluded_blocks;
-        config.greedy_meshing = self.greedy_meshing;
-        if let Some(biome) = &self.biome {
-            config = config.with_biome(biome);
+        let config = MesherConfig {
+            cull_hidden_faces: self.cull_hidden_faces,
+            ambient_occlusion: self.ambient_occlusion,
+            ao_intensity: self.ao_intensity,
+            atlas_max_size: self.atlas_max_size,
+            cull_occluded_blocks: self.cull_occluded_blocks,
+            greedy_meshing: self.greedy_meshing,
+            ..Default::default()
+        };
+        match &self.biome {
+            Some(biome) => config.with_biome(biome),
+            None => config,
         }
-        config
     }
 }
 
@@ -2140,12 +2142,13 @@ mod tests {
         // the same minimal-mesh construction as `test_mesh_output_is_empty`.
         use schematic_mesher::TextureAtlas;
 
-        let mut opaque = MeshLayer::default();
-        opaque.positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        opaque.normals = vec![[0.0, 1.0, 0.0]; 3];
-        opaque.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-        opaque.colors = vec![[1.0, 1.0, 1.0, 1.0]; 3];
-        opaque.indices = vec![0, 1, 2];
+        let opaque = MeshLayer {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            colors: vec![[1.0, 1.0, 1.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+        };
 
         let output = MeshOutput {
             opaque,

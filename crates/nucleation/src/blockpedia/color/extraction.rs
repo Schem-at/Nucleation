@@ -286,6 +286,47 @@ impl ColorExtractor {
     }
 }
 
+/// Extract colors from multiple texture variants of the same block
+pub fn extract_block_color_variants(
+    block_name: &str,
+    texture_paths: &[&Path],
+) -> Result<ExtendedColorData> {
+    if texture_paths.is_empty() {
+        anyhow::bail!("No texture paths provided for block: {}", block_name);
+    }
+
+    let extractor = ColorExtractor::new(ExtractionMethod::Average);
+    let mut colors = Vec::new();
+
+    for path in texture_paths {
+        match image::open(path) {
+            Ok(img) => {
+                if let Ok(color) = extractor.extract_color(&img) {
+                    colors.push(color);
+                }
+            }
+            Err(e) => {
+                eprintln!("Warning: Failed to process texture {:?}: {}", path, e);
+            }
+        }
+    }
+
+    if colors.is_empty() {
+        anyhow::bail!("No valid textures found for block: {}", block_name);
+    }
+
+    // Average all the colors
+    let r_avg = colors.iter().map(|c| c.rgb[0] as u32).sum::<u32>() / colors.len() as u32;
+    let g_avg = colors.iter().map(|c| c.rgb[1] as u32).sum::<u32>() / colors.len() as u32;
+    let b_avg = colors.iter().map(|c| c.rgb[2] as u32).sum::<u32>() / colors.len() as u32;
+
+    Ok(ExtendedColorData::from_rgb(
+        r_avg as u8,
+        g_avg as u8,
+        b_avg as u8,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,45 +372,4 @@ mod tests {
             "median {median:?} should be strongly red"
         );
     }
-}
-
-/// Extract colors from multiple texture variants of the same block
-pub fn extract_block_color_variants(
-    block_name: &str,
-    texture_paths: &[&Path],
-) -> Result<ExtendedColorData> {
-    if texture_paths.is_empty() {
-        anyhow::bail!("No texture paths provided for block: {}", block_name);
-    }
-
-    let extractor = ColorExtractor::new(ExtractionMethod::Average);
-    let mut colors = Vec::new();
-
-    for path in texture_paths {
-        match image::open(path) {
-            Ok(img) => {
-                if let Ok(color) = extractor.extract_color(&img) {
-                    colors.push(color);
-                }
-            }
-            Err(e) => {
-                eprintln!("Warning: Failed to process texture {:?}: {}", path, e);
-            }
-        }
-    }
-
-    if colors.is_empty() {
-        anyhow::bail!("No valid textures found for block: {}", block_name);
-    }
-
-    // Average all the colors
-    let r_avg = colors.iter().map(|c| c.rgb[0] as u32).sum::<u32>() / colors.len() as u32;
-    let g_avg = colors.iter().map(|c| c.rgb[1] as u32).sum::<u32>() / colors.len() as u32;
-    let b_avg = colors.iter().map(|c| c.rgb[2] as u32).sum::<u32>() / colors.len() as u32;
-
-    Ok(ExtendedColorData::from_rgb(
-        r_avg as u8,
-        g_avg as u8,
-        b_avg as u8,
-    ))
 }

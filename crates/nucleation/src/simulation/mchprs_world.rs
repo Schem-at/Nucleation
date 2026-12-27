@@ -121,7 +121,7 @@ impl MchprsWorld {
     fn initialize_compiler(&mut self) -> Result<(), String> {
         let (bounds, compiler_options) = self.build_compile_inputs();
 
-        let ticks = self.to_be_ticked.drain(..).collect();
+        let ticks = std::mem::take(&mut self.to_be_ticked);
         let monitor = Default::default();
 
         let mut temp_compiler = std::mem::take(&mut self.compiler);
@@ -355,10 +355,10 @@ impl MchprsWorld {
 
             // Sort by priority (higher priority first)
             self.to_be_ticked
-                .sort_by(|a, b| b.tick_priority.cmp(&a.tick_priority));
+                .sort_by_key(|tick| std::cmp::Reverse(tick.tick_priority));
 
             // Take all ticks to process this pass
-            let ticks_to_process: Vec<_> = self.to_be_ticked.drain(..).collect();
+            let ticks_to_process: Vec<_> = std::mem::take(&mut self.to_be_ticked);
 
             for tick in ticks_to_process {
                 let block = self.get_block(tick.pos);

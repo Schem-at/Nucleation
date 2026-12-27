@@ -33,7 +33,11 @@ use std::collections::HashMap;
 /// Parse a flat `[x,y,z,x,y,z,...]` slice into position triples. Any trailing
 /// partial triple is ignored (matches the old `count * 3` contract).
 pub(crate) fn positions_from_flat(flat: &[i32]) -> Vec<(i32, i32, i32)> {
-    flat.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+    flat.as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| (c[0], c[1], c[2]))
+        .collect()
 }
 
 /// Parse a state mode string ("stateless" | "stateful" | "manual").
@@ -291,7 +295,9 @@ pub mod ffi {
             custom_io_positions: &[i32],
         ) -> Result<Box<MchprsWorld>, NucleationError> {
             let custom_io = custom_io_positions
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| MPos::new(c[0], c[1], c[2]))
                 .collect();
             let options = SimulationOptions {
@@ -316,7 +322,7 @@ pub mod ffi {
         ) -> Result<Box<Schematic>, NucleationError> {
             let mut world = crate::simulation::MchprsWorld::new(schematic.0.clone())
                 .map_err(|_| NucleationError::Simulation)?;
-            for ev in events_xyz.chunks_exact(3) {
+            for ev in events_xyz.as_chunks::<3>().0 {
                 world.on_use_block(MPos::new(ev[0], ev[1], ev[2]));
             }
             world.tick(ticks);

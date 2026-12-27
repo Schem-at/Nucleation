@@ -965,8 +965,8 @@ fn updates_heat_range(sim: &mc_tick::Simulation, from: u64, to: u64) -> String {
 
     let phases = phase_legend();
     // BTreeMap so ticks and cells come out in a stable, sorted order.
-    let mut per_tick: BTreeMap<u64, BTreeMap<(i32, i32, i32), (u32, u32, u32, Vec<u32>)>> =
-        BTreeMap::new();
+    type HeatCells = BTreeMap<(i32, i32, i32), (u32, u32, u32, Vec<u32>)>;
+    let mut per_tick: BTreeMap<u64, HeatCells> = BTreeMap::new();
     for update in sim.recorded_updates() {
         if update.tick < from || update.tick >= to {
             continue;
@@ -1229,6 +1229,7 @@ fn non_air_stats(sim: &mc_tick::Simulation) -> (u32, f64, i32, i32) {
 /// full palette rides along (indices are alphabet indices verbatim), so
 /// behaviours bind to every alphabet state exactly as the SNBT path did via
 /// its EXTRA_STATES list.
+#[allow(clippy::too_many_arguments)]
 fn structure_from_blocks(
     bx: i32,
     by: i32,
@@ -1376,7 +1377,7 @@ fn fly_on(
             sim.run(u64::from(t - elapsed));
             elapsed = t;
         }
-        let (_, com, _, _) = non_air_stats(&sim);
+        let (_, com, _, _) = non_air_stats(sim);
         if Some(t) == move_check {
             com_move = com;
         }
@@ -1405,12 +1406,12 @@ fn fly_on(
             elapsed = win_start;
         }
         let mut gaps: Vec<u32> = Vec::new();
-        let (_, _, mut prev_min, _) = non_air_stats(&sim);
+        let (_, _, mut prev_min, _) = non_air_stats(sim);
         let mut last_rise: i64 = -1;
         while elapsed < eval_ticks {
             sim.run(1);
             elapsed += 1;
-            let (_, _, mx, _) = non_air_stats(&sim);
+            let (_, _, mx, _) = non_air_stats(sim);
             if mx > prev_min {
                 if last_rise >= 0 {
                     gaps.push(elapsed - last_rise as u32);
@@ -1425,7 +1426,7 @@ fn fly_on(
         sim.run(u64::from(eval_ticks - elapsed));
     }
 
-    let (n1, end_com, end_min, end_max) = non_air_stats(&sim);
+    let (n1, end_com, end_min, end_max) = non_air_stats(sim);
     row[4] = com_move;
     row[5] = com_mid;
     row[6] = f64::from(period);
@@ -1703,7 +1704,9 @@ pub mod ffi {
                 .collect();
             let extras: Vec<&str> = pal.iter().map(String::as_str).collect();
             let volume = (bx.max(0) as usize) * (by.max(0) as usize) * (bz.max(0) as usize);
-            if volume == 0 || cells.len() % volume != 0 || kicks.len() != (cells.len() / volume) * 3
+            if volume == 0
+                || !cells.len().is_multiple_of(volume)
+                || kicks.len() != (cells.len() / volume) * 3
             {
                 return Err(NucleationError::InvalidArgument);
             }
@@ -1917,6 +1920,7 @@ pub mod ffi {
         /// in the inclusive local box. Tick +1 is the first completed tick.
         /// `stable_clear_tick` is null without an obstruction followed by
         /// at least `required_ticks` clear samples through the end.
+        #[allow(clippy::too_many_arguments)]
         pub fn measure_aperture_json(
             &mut self,
             x1: i32, y1: i32, z1: i32,
@@ -2801,6 +2805,7 @@ pub mod ffi {
 ///
 /// Split out of the bridge method so the GA's contract can be tested without
 /// standing up a `DiplomatWrite`.
+#[allow(clippy::too_many_arguments)]
 fn machine_graph_batch(
     bx: i32,
     by: i32,
@@ -2820,7 +2825,7 @@ fn machine_graph_batch(
         .map(str::to_string)
         .collect();
     let volume = (bx.max(0) as usize) * (by.max(0) as usize) * (bz.max(0) as usize);
-    if volume == 0 || cells.is_empty() || cells.len() % volume != 0 {
+    if volume == 0 || cells.is_empty() || !cells.len().is_multiple_of(volume) {
         return Err("cells length is not a whole number of bbox volumes".into());
     }
     let n_genomes = cells.len() / volume;

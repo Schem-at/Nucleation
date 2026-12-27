@@ -1,8 +1,8 @@
-/// Test nibble/signal_strength data type for Packed4 encoding
-///
-/// This test verifies that the "nibble", "signal", and "signal_strength" data types
-/// work correctly with TypedCircuitExecutor, allowing 4-bit values (0-15) to be
-/// encoded on a single wire using Packed4 layout.
+//! Test nibble/signal_strength data type for Packed4 encoding
+//!
+//! This test verifies that the "nibble", "signal", and "signal_strength" data types
+//! work correctly with TypedCircuitExecutor, allowing 4-bit values (0-15) to be
+//! encoded on a single wire using Packed4 layout.
 
 #[cfg(feature = "simulation")]
 #[test]

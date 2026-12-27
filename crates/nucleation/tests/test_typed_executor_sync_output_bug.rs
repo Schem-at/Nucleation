@@ -1,10 +1,10 @@
-/// Test to reproduce TypedCircuitExecutor not syncing output IO positions
-///
-/// Bug Description:
-/// When using TypedCircuitExecutor.sync_and_get_schematic(), the output wire power levels
-/// at IO positions are not being updated correctly. The executor returns the correct
-/// output values (e.g., {out: true}), but after syncing, the output wire blocks
-/// still show power=0.
+//! Test to reproduce TypedCircuitExecutor not syncing output IO positions
+//!
+//! Bug Description:
+//! When using TypedCircuitExecutor.sync_and_get_schematic(), the output wire power levels
+//! at IO positions are not being updated correctly. The executor returns the correct
+//! output values (e.g., {out: true}), but after syncing, the output wire blocks
+//! still show power=0.
 
 #[cfg(feature = "simulation")]
 #[test]

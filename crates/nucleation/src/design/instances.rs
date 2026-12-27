@@ -832,10 +832,12 @@ impl Design {
     /// Hardware scan of one connection cell, seeing `overlay` (instance
     /// bodies) as well as the loose layer.
     pub(super) fn scan_bit_with(&self, cell: P3, overlay: &BTreeMap<P3, String>) -> BitHardware {
-        let mut hw = BitHardware::default();
-        hw.connectable = self
-            .block_at(cell, overlay)
-            .is_some_and(|b| rblocks::is_dust(&b));
+        let mut hw = BitHardware {
+            connectable: self
+                .block_at(cell, overlay)
+                .is_some_and(|b| rblocks::is_dust(&b)),
+            ..Default::default()
+        };
         // Levers power adjacent dust: the 4 horizontal neighbours, the cell
         // above and the support below.
         for d in AROUND {

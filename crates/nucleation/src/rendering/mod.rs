@@ -652,9 +652,11 @@ mod config_tests {
 
     #[test]
     fn to_camera_propagates_projection_and_background() {
-        let mut c = RenderConfig::default();
-        c.projection = Projection::Orthographic;
-        c.background = Some([1.0, 0.0, 0.0, 0.5]);
+        let c = RenderConfig {
+            projection: Projection::Orthographic,
+            background: Some([1.0, 0.0, 0.0, 0.5]),
+            ..Default::default()
+        };
         let cam = c.to_camera();
         assert_eq!(cam.projection, Projection::Orthographic);
         assert_eq!(cam.background, Some([1.0, 0.0, 0.0, 0.5]));

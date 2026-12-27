@@ -151,17 +151,15 @@ fn initial_label(node: &RedstoneNode, spec: &GraphFingerprintSpec) -> u128 {
                 buf.push(*delay);
             }
         }
-        RedstoneNodeKind::Comparator { mode, far_input } => {
-            if spec.include_comparator_mode {
-                buf.push(0xC0);
-                buf.push(match mode {
-                    ComparatorMode::Compare => 0,
-                    ComparatorMode::Subtract => 1,
-                });
-                // far_input: presence flag + value (0 when absent).
-                buf.push(far_input.is_some() as u8);
-                buf.push(far_input.unwrap_or(0));
-            }
+        RedstoneNodeKind::Comparator { mode, far_input } if spec.include_comparator_mode => {
+            buf.push(0xC0);
+            buf.push(match mode {
+                ComparatorMode::Compare => 0,
+                ComparatorMode::Subtract => 1,
+            });
+            // far_input: presence flag + value (0 when absent).
+            buf.push(far_input.is_some() as u8);
+            buf.push(far_input.unwrap_or(0));
         }
         _ => {}
     }

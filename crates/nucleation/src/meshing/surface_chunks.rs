@@ -309,7 +309,12 @@ fn is_texture_fully_opaque(pack: &ResourcePack, path: &str) -> bool {
         return false;
     };
     let frame = tex.first_frame();
-    frame.pixels.chunks_exact(4).all(|px| px[3] == 255)
+    frame
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px[3] == 255)
 }
 
 #[inline]
@@ -796,7 +801,7 @@ impl LayerBuilder {
             return Ok(());
         }
         let [bx, by, bz] = sub_origin;
-        for tri in layer.indices.chunks_exact(3) {
+        for tri in layer.indices.as_chunks::<3>().0 {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             let p0 = layer.positions[i0];
             let p1 = layer.positions[i1];
@@ -2283,9 +2288,9 @@ impl ExposedBlocks {
             (
                 bbox.min,
                 (
-                    ((w as usize) + 15) / 16,
-                    ((h as usize) + 15) / 16,
-                    ((l as usize) + 15) / 16,
+                    (w as usize).div_ceil(16),
+                    (h as usize).div_ceil(16),
+                    (l as usize).div_ceil(16),
                 ),
             )
         };
@@ -2655,7 +2660,7 @@ mod tests {
         let model = format!(
             r##"{{"textures":{{"all":"{tex}"}},"elements":[{{"from":[2,0,2],"to":[14,14,14],"faces":{{"down":{{"texture":"#all"}},"up":{{"texture":"#all"}},"north":{{"texture":"#all"}},"south":{{"texture":"#all"}},"west":{{"texture":"#all"}},"east":{{"texture":"#all"}}}}}},{{"from":[16,4,4],"to":[28,26,12],"faces":{{"down":{{"texture":"#all"}},"up":{{"texture":"#all"}},"north":{{"texture":"#all"}},"south":{{"texture":"#all"}},"west":{{"texture":"#all"}},"east":{{"texture":"#all"}}}}}}]}}"##
         );
-        let pixels = vec![200u8, 120, 40, 255].repeat(16 * 16);
+        let pixels = [200u8, 120, 40, 255].repeat(16 * 16);
         pack.add_blockstate_json(block, &bs).unwrap();
         pack.add_model_json(tex, &model).unwrap();
         pack.add_texture(tex, 16, 16, pixels).unwrap();
@@ -2712,22 +2717,47 @@ mod tests {
         // transparent padding in the uploaded atlas).
         let campfire_bs = r#"{"variants":{"facing=north,lit=true":{"model":"minecraft:block/campfire"},"facing=north,lit=false":{"model":"minecraft:block/campfire"}}}"#;
         let campfire_model = r##"{"textures":{"log":"block/campfire_log","lit_log":"minecraft:block/campfire_log_lit","fire":"minecraft:block/campfire_fire"},"elements":[{"from":[0,0,0],"to":[16,7,16],"faces":{"down":{"texture":"#log"},"up":{"texture":"#lit_log"},"north":{"texture":"#log"},"south":{"texture":"#log"},"west":{"texture":"#log"},"east":{"texture":"#log"}}},{"from":[2,4,8],"to":[14,16,8],"faces":{"north":{"texture":"#fire"},"south":{"texture":"#fire"}}}]}"##;
-        pack.add_blockstate_json("minecraft:campfire", campfire_bs).unwrap();
-        pack.add_model_json("minecraft:block/campfire", campfire_model).unwrap();
-        pack.add_texture("minecraft:block/campfire_log", 16, 16, vec![120, 80, 40, 255].repeat(16 * 16)).unwrap();
-        pack.add_texture("minecraft:block/campfire_log_lit", 16, 16, vec![220, 100, 20, 255].repeat(16 * 16)).unwrap();
-        pack.add_texture("minecraft:block/campfire_fire", 16, 16, vec![255, 160, 20, 255].repeat(16 * 16)).unwrap();
+        pack.add_blockstate_json("minecraft:campfire", campfire_bs)
+            .unwrap();
+        pack.add_model_json("minecraft:block/campfire", campfire_model)
+            .unwrap();
+        pack.add_texture(
+            "minecraft:block/campfire_log",
+            16,
+            16,
+            [120, 80, 40, 255].repeat(16 * 16),
+        )
+        .unwrap();
+        pack.add_texture(
+            "minecraft:block/campfire_log_lit",
+            16,
+            16,
+            [220, 100, 20, 255].repeat(16 * 16),
+        )
+        .unwrap();
+        pack.add_texture(
+            "minecraft:block/campfire_fire",
+            16,
+            16,
+            [255, 160, 20, 255].repeat(16 * 16),
+        )
+        .unwrap();
         for i in 0..12 {
             pack.add_texture(
                 &format!("minecraft:particle/big_smoke_{i}"),
                 16,
                 16,
-                vec![200, 200, 200, 255].repeat(16 * 16),
+                [200, 200, 200, 255].repeat(16 * 16),
             )
             .unwrap();
         }
-        pack.add_texture("minecraft:particle/flame", 8, 8, vec![255, 180, 40, 255].repeat(8 * 8))
-            .unwrap();
+        pack.add_texture(
+            "minecraft:particle/flame",
+            8,
+            8,
+            [255, 180, 40, 255].repeat(8 * 8),
+        )
+        .unwrap();
 
         for top_block in ["minecraft:campfire", "minecraft:torch"] {
             let mut s = UniversalSchematic::new("Pillar".to_string());

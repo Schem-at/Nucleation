@@ -351,6 +351,7 @@ pub fn index_snapshot(
 /// Capture damaged region bytes and their errors explicitly when requested.
 /// This preserves archival evidence, NOT a promise of readable world coverage:
 /// SnapshotTiles always fails when an extraction intersects a damaged region.
+#[allow(clippy::too_many_arguments)]
 pub fn index_snapshot_with_policy(
     input: &str,
     output: &dyn Store,
