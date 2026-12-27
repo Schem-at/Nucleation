@@ -1,0 +1,19 @@
+[package]
+name = "astra-regfile"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+mc-tick = { path = "../../../../crates/mc-tick", features = ["live-wire-plans"] }
+nucleation = { path = "../../../../crates/nucleation", default-features = false }
+
+[dev-dependencies]
+mc-tick-jit = { path = "../../../../crates/mc-tick-jit" }
+
+[profile.dev]
+debug = 0
+strip = "none"
+opt-level = 2
