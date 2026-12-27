@@ -2,7 +2,9 @@
 
 A 32-bit RISC-V computer laid out in Minecraft blocks, with a 128×128 screen and a small graphics unit, and the software that draws a rotating Utah teapot on it.
 
-![Rotating Utah teapot with hidden lines removed](firmware/gallery/teapot.gif)
+![The rotating teapot on the copper-bulb screen of the schematic, with the memories behind it](firmware/gallery/teapot_3d_screen.gif)
+
+This is a render of `riscv_teapot_v1.schem`, block by block: 128 × 128 × 47, with the screen in front, the processor behind it and the program memory at the back. The picture on the screen comes from the emulator and was placed there frame by frame, and the glow was added to the render. **The redstone does not compute it yet**; see [what works today](#what-works-today).
 
 The same CPU runs any RV32I program. Changing the program only switches copper bulbs on or off inside the finished schematic; the machine is never rebuilt.
 
@@ -15,25 +17,26 @@ The same CPU runs any RV32I program. Changing the program only switches copper b
 
 | | |
 |---|---|
-| Programs | All run on the golden RTL model (`rtl/sim_rtl.rs`) and on an independent emulator, with identical frames and instruction counts. |
-| Reprogramming | Programs are written into `synth/riscv_teapot_v1.schem` and read back bit for bit. The model runs what was read back. |
-| Redstone parts | Memory cell, 16×16 display patch, ALU slice and branch unit are simulated one by one in `mc-tick` (`synth/tests/hardware_verify.rs`). |
+| Programs | **Yes, in the emulator.** Every frame is checked against independent models. |
+| Reprogramming | **Yes.** Programs are written into `riscv_teapot_v1.schem` and read back bit for bit, all 1,024 words of IMEM and of DMEM. |
+| Golden RTL model | **Yes, when it has the registers below.** All four programs, read back from the schematic, then match the emulator in every frame and in instruction count. For the older layout of `SPEC.md` v1.1 the comparison is skipped; `run_tests.py` shows it as `skipped`. |
+| Redstone parts | **One by one.** Memory cell, 32×32 display patch, ALU slice and branch unit are simulated in `mc-tick` (`synth/tests`). |
 | **Whole computer in redstone** | **Not yet.** The schematic stores programs but cannot execute them in Minecraft. |
 
-`riscv_teapot_v1.schem` is a floor plan with working memory cells, not a wired computer:
+`riscv_teapot_v1.schem` is a dense floor plan, not a wired computer. Every one of the 65,536 memory bits now has a comparator to read it, but:
 
-- Planes z = 64–66 and z = 112–120 contain no blocks at all, so nothing connects the memories to the CPU, or the CPU to the screen.
-- Only even z planes of IMEM and DMEM have readout comparators, which leaves half of all words unreadable.
-
-The images here are therefore output of the emulator, checked against the RTL model, and not screenshots of redstone. [`SPEC.md`](SPEC.md) §6 says a flashed schematic is "ready to run immediately"; that is not true of this build.
+- **Memory cells disturb each other.** The comparator that reads a bit points at the same bit of the next word, and a copper bulb toggles when it is powered. Stored bits are safe only until a block update reaches them: in `mc-tick`, a row holding `1000` turns into `1111`.
+- **The CPU is not connected to the screen.** Planes z = 35 and z = 37 contain no blocks at all.
+- **Half of the screen cannot be updated.** Only every second row has gates between the hidden and the visible buffer.
+- **`teapot.S` needs more DMEM than there is**: 1,095 words, of 1,024. The other programs fit, provided that DMEM repeats every 4 KiB, because the stack starts at the top of the 16 KiB address range.
 
 ## Architecture
 
 ```
- IMEM 16 KiB ──► decoder, PC ──► registers ──► ALU, shifter, branch unit
+ IMEM ─────────► decoder, PC ──► registers ──► ALU, shifter, branch unit
  (program)                          ▲                  │
                                     │                  ▼
-                                    └──── load/store ──┬──► DMEM 16 KiB
+                                    └──── load/store ──┬──► DMEM
                                                        │
                                                        └──► graphics unit at 0x4000_0000
                                                             sine table, multiplier, line drawer
@@ -45,12 +48,12 @@ The images here are therefore output of the emulator, checked against the RTL mo
 - **CPU**: all of RV32I, one instruction per cycle. `EBREAK` and `ECALL` halt.
 - **Graphics unit**: one store draws a whole line; other registers give sine, cosine and a 32×32-bit multiplication, which RV32I itself lacks.
 - **Screen**: two buffers of copper bulbs. Drawing goes to the hidden one; a swap shows it.
-- **Schematic**: 128 × 128 × 130 blocks, 663,154 of them not air.
+- **Schematic**: 128 × 128 × 47 blocks. 362,935 of them, or 47.1%, are not air.
 
-| Address | Size | Region |
+| Address | Range | Region |
 |---|---|---|
-| `0x0000_0000` | 16 KiB | IMEM: code and constants, read-only to programs. Execution starts here. |
-| `0x1000_0000` | 16 KiB | DMEM: data and stack. Flashed together with the code. |
+| `0x0000_0000` | 16 KiB | IMEM: code and constants, read-only to programs. Execution starts here. This build has the first 4 KiB. |
+| `0x1000_0000` | 16 KiB | DMEM: data and stack. Flashed together with the code. This build has 4 KiB. |
 | `0x4000_0000` | 80 bytes | Graphics unit, word access only |
 
 ## Graphics registers
@@ -93,7 +96,7 @@ python3 flash_program.py read   life.schem imem                           # also
 python3 flash_program.py screen life.schem screen.png
 ```
 
-`write` changes only memory bulbs, clears whatever a longer previous program left behind, then re-reads the saved file and compares every word. The build ships with a test picture on its screen, which stays until the first swap; `--clear-screen` removes it.
+`write` changes only memory bulbs, clears whatever a longer previous program left behind, then re-reads the saved file and compares every word. The screen of the build is dark. `synth/riscv_teapot_flashed_teapot.schem` comes with a teapot on it; `--clear-screen` removes such a picture.
 
 To write your own program:
 
@@ -102,16 +105,16 @@ python3 rvemu.py my.S --frames 24 --gif my.gif            # assemble, run, look 
 python3 flash_program.py write ../synth/riscv_teapot_v1.schem my.S my.schem
 ```
 
-A raw `.bin` from another toolchain also works: up to 16 KiB is code for IMEM, anything after that goes to DMEM.
+A raw `.bin` from another toolchain also works: up to 16 KiB is code for IMEM, anything after that goes to DMEM. A program that does not fit in the 1,024 words of either memory is rejected.
 
-Where the bits are, for word `w` and bit `b` ([`SPEC.md`](SPEC.md) §5, [`maps/teapot-1.map.json`](firmware/maps/teapot-1.map.json)):
+Where the bits are, for word `w` from 0 to 1023 and bit `b` ([`SPEC.md`](SPEC.md) §5, [`maps/teapot-1.map.json`](firmware/maps/teapot-1.map.json)):
 
 | Contents | x | y | z |
 |---|---|---|---|
 | IMEM | 2 (w mod 64) | 2b | ⌊w / 64⌋ |
 | DMEM | 2 (w mod 64) | 64 + 2b | ⌊w / 64⌋ |
-| Register `w` | 2w | 2b | 68 |
-| Screen, column `b` of row `w` | b | 127 − w | 128 (hidden buffer: 124) |
+| Register `w` | 2w | 2b | 18 |
+| Screen, column `b` of row `w` | b | 127 − w | 45 (hidden buffer: 41) |
 
 Each is a `minecraft:waxed_copper_bulb`, `lit=true` for 1.
 
@@ -138,12 +141,13 @@ cd research/riscv-teapot/firmware && python3 run_tests.py
 |---|---|
 | Instruction encodings | 891 encodings from LLVM |
 | Emulator | The definition of each instruction, and QEMU if `unicorn` is installed |
-| Register map and flash map | The tables and formulas in `SPEC.md` |
+| Register map | The tables in `SPEC.md`; skipped for the older v1.1 layout |
+| Flash map | The formulas in `SPEC.md` §5 and the map written by the generator |
 | Self-test program | Must fail when any instruction is swapped for another of its format |
 | Teapot, all 24 frames | A floating-point z-buffer: no hidden line shows, no visible line is missing |
 | Life and cube | Independent models of both |
 | Flashing one program over another | Every block of the real schematic |
-| All four programs, as read back from the flashed schematic | The golden RTL model (needs `rustc`) |
+| All four programs, as read back from the flashed schematic | The golden RTL model (needs `rustc`); skipped for the older v1.1 layout |
 
 The hardware has its own tests in `synth/tests`.
 

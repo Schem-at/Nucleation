@@ -9,6 +9,9 @@ import tempfile
 import unittest
 
 from rvkit import nbt, rom
+from rvkit import platform as hw
+from rvkit.asm import assemble_file
+from rvkit.emu import Machine
 from rvkit.flash import FlashError, FlashMap, flash
 from rvkit.schem import Schem, SchemError, parse_state, varint
 
@@ -16,6 +19,8 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MAP = os.path.join(ROOT, "tests", "comparator.map.json")  # a harder cell than the real one
 TEAPOT_MAP = os.path.join(ROOT, "maps", "teapot-1.map.json")
 TEAPOT_SCHEM = os.path.join(ROOT, "..", "synth", "riscv_teapot_v1.schem")
+SYNTH_MAP = os.path.join(ROOT, "..", "synth", "riscv_teapot_v1.map.json")  # written by the generator
+SHOWCASE = os.path.join(ROOT, "..", "synth", "riscv_teapot_flashed_teapot.schem")
 CORPUS = os.path.join(ROOT, "..", "..", "..", "benchmarks", "schematics")
 FACING = "minecraft:comparator[facing=north,mode=subtract,powered=false]"
 REPEATER = "minecraft:repeater[delay=1,facing=west,locked=true,powered=false]"
@@ -201,15 +206,15 @@ class Teapot1(Base):
     SPEC = {
         "imem": lambda w, b: ((w % 64) * 2, b * 2, w // 64),
         "dmem": lambda w, b: ((w % 64) * 2, 64 + b * 2, w // 64),
-        "registers": lambda r, b: (r * 2, b * 2, 68),
-        "front": lambda py, px: (px, 127 - py, 128),
-        "back": lambda py, px: (px, 127 - py, 124),
+        "registers": lambda r, b: (r * 2, b * 2, 18),
+        "front": lambda py, px: (px, 127 - py, 45),
+        "back": lambda py, px: (px, 127 - py, 41),
     }
 
     def test_map_follows_the_specification(self):
         fmap = FlashMap.load(TEAPOT_MAP)
         self.assertEqual({n: (b.words, b.bits) for n, b in fmap.banks.items()}, {
-            "imem": (4096, 32), "dmem": (4096, 32), "registers": (32, 32), "front": (128, 128), "back": (128, 128),
+            "imem": (1024, 32), "dmem": (1024, 32), "registers": (32, 32), "front": (128, 128), "back": (128, 128),
         })  # fmt: skip
         for name, bank in fmap.banks.items():
             for w in range(bank.words):
@@ -219,6 +224,43 @@ class Teapot1(Base):
                     bulbs = [("minecraft:waxed_copper_bulb", {"lit": v, "powered": "false"}) for v in ("false", "true")]
                     self.assertEqual(list(part.states), bulbs)
 
+    def test_map_agrees_with_the_generator(self):
+        ours, theirs = FlashMap.load(TEAPOT_MAP), FlashMap.load(SYNTH_MAP)
+        self.assertEqual(ours.size, theirs.size)
+        for name, bank in theirs.banks.items():
+            mine = ours.banks[name]
+            self.assertEqual(
+                (mine.words, mine.bits, mine.fill, mine.origin, mine.word_at, mine.bit_at),
+                (bank.words, bank.bits, bank.fill, bank.origin, bank.word_at, bank.bit_at),
+            )
+
+    def test_programs_in_the_memory_that_is_built(self):
+        """Programs address 16 KiB of DMEM, with the stack at the top, but the build has
+        1,024 words. That is enough if DMEM repeats every 4 KiB and no two words collide."""
+        banks = FlashMap.load(TEAPOT_MAP).banks
+
+        class Traced(Machine):
+            def load(self, addr, size, signed=False):
+                touched.add(addr >> 2)
+                return super().load(addr, size, signed)
+
+            def store(self, addr, size, v):
+                touched.add(addr >> 2)
+                super().store(addr, size, v)
+
+        collide = set()
+        for name, frames in (("teapot", 2), ("life", 3), ("bouncing_cube", 64), ("selftest", None)):
+            program = assemble_file(os.path.join(ROOT, "programs", f"{name}.S"))
+            self.assertLessEqual(len(program.text_words()), banks["imem"].words, name)
+            first = hw.DMEM_BASE >> 2
+            touched = {first + i for i in range(len(program.data_words()))}
+            Traced(program.text, program.data).run(frames=frames)
+            data = [a - first for a in touched if 0 <= a - first < hw.DMEM_SIZE >> 2]
+            if len({a % banks["dmem"].words for a in data}) < len(data):
+                collide.add(name)
+        # teapot.S spans 1,092 words and 3 of stack. When that is fixed, say so in ../README.md.
+        self.assertEqual(collide, {"teapot"})
+
     def reprogram(self, first, second):
         """Flash one image over another; every block must be what SPEC.md says, and no other may change."""
         for name, source in ((first, TEAPOT_SCHEM), (second, self.out)):
@@ -226,7 +268,7 @@ class Teapot1(Base):
             flash(source, FlashMap.load(TEAPOT_MAP), code, self.out)
         want = {}
         for bank in ("imem", "dmem"):
-            for w in range(4096):
+            for w in range(1024):
                 value = code[bank][w] if w < len(code[bank]) else 0
                 for b in range(32):
                     want[self.SPEC[bank](w, b)] = value >> b & 1
@@ -268,12 +310,19 @@ class CommandLine(Base):
 
     def test_default_map_and_screen(self):
         tool, png = "flash_program.py", os.path.join(self.dir, "screen.png")
-        r = self.run_tool(tool, "read", TEAPOT_SCHEM, "front")
-        lit = sum(int(row, 16).bit_count() for row in r.stdout.split())
-        self.assertEqual(lit, 621)  # the picture the hardware build ships with (SPEC.md 7)
-        r = self.run_tool(tool, "write", "--clear-screen", TEAPOT_SCHEM, "roms/teapot.bin", self.out)
+        # The build itself is dark; the showcase next to it has a picture on its screen.
+        lit = {}
+        for schem in (TEAPOT_SCHEM, SHOWCASE):
+            r = self.run_tool(tool, "read", schem, "front")
+            lit[schem] = sum(int(row, 16).bit_count() for row in r.stdout.split())
+        self.assertEqual(lit[TEAPOT_SCHEM], 0)
+        self.assertGreater(lit[SHOWCASE], 0)
+        r = self.run_tool(tool, "write", TEAPOT_SCHEM, "roms/teapot.bin", self.out)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertIn("front: 621 bits changed", r.stdout)
+        self.assertEqual(self.run_tool(tool, "check", self.out, "roms/teapot.bin").returncode, 0)
+        r = self.run_tool(tool, "write", "--clear-screen", SHOWCASE, "roms/teapot.bin", self.out)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn(f"front: {lit[SHOWCASE]} bits changed", r.stdout)
         self.assertEqual(self.run_tool(tool, "screen", self.out, png).returncode, 0)
         with open(png, "rb") as f:
             self.assertEqual(f.read(4), b"\x89PNG")

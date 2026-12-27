@@ -1,6 +1,6 @@
 // Runs a program image on the golden RTL model, for test_rtl.py:
 //
-//     rtl_run IMAGE.bin FRAMES
+//     rtl_run IMEM.bin DMEM.bin FRAMES
 //
 // Prints every frame as 128 rows of hex (bit x = column x), then the number of
 // instructions retired and whether the CPU has halted.
@@ -11,23 +11,25 @@ mod rtl;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let frames: u32 = args[2].parse().unwrap();
-    let image: Vec<u32> = std::fs::read(&args[1])
-        .unwrap()
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let (imem, dmem) = image.split_at(rtl::IMEM_WORDS);
+    let frames: u32 = args[3].parse().unwrap();
+    let words = |path: &String| -> Vec<u32> {
+        let bytes = std::fs::read(path).unwrap();
+        bytes
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
     let mut cpu = rtl::TeapotCpu::new();
-    cpu.load_imem(imem);
-    cpu.load_dmem(dmem);
+    cpu.load_imem(&words(&args[1]));
+    cpu.load_dmem(&words(&args[2]));
     let mut shown = 0;
     while shown < frames && !cpu.halted && cpu.instr_retired < 50_000_000 {
         cpu.step();
         if cpu.frame_count != shown {
             shown = cpu.frame_count;
             for y in 0..rtl::FB_HEIGHT {
-                let row = (0..rtl::FB_WIDTH).fold(0u128, |r, x| r | (cpu.front_pixel(x, y) as u128) << x);
+                let row =
+                    (0..rtl::FB_WIDTH).fold(0u128, |r, x| r | (cpu.front_pixel(x, y) as u128) << x);
                 println!("{row:032x}");
             }
         }
