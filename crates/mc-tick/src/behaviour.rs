@@ -2495,7 +2495,8 @@ impl<'a> TickCtx<'a> {
     }
 
     /// Fast flag-2 write for a wire power-only change when the interior flat
-    /// index `(base, row, layer)` is already known.
+    /// index `(base, row, layer)` is already known, under the same terms as
+    /// [`Self::set_wire_power_only`].
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn set_wire_power_only_at(
@@ -2571,7 +2572,8 @@ impl<'a> TickCtx<'a> {
     }
 
     /// Fast flag-2 write specifically for a wire power-only change (same wire
-    /// connection shape). When update recording/tracing is off and none of the
+    /// connection shape) that turns no dust ([`crate::wire::WireWorld::turns_dust`]).
+    /// When update recording/tracing is off and none of the
     /// six orthogonal neighbours have a shape handler that can observe a wire's
     /// power property (e.g. observer, leaves, waterlogged wall/fence, falling
     /// block, or custom behaviour), all shape notifications and diagonal
@@ -2607,7 +2609,7 @@ impl<'a> TickCtx<'a> {
         if let Some(table) = self.behaviours {
             // Check whether any of the 6 orthogonal neighbours can react to a
             // wire power-only shape change. Diagonal indirect_shapes only ever
-            // targets other wires, whose shape never depends on wire power.
+            // targets other wires, and the caller has ruled those out.
             let needs_shape = if let Some((base, row, layer)) = self.world.interior_neighbors_base(pos) {
                 let states = self.world.raw_states();
                 let steps = [-1, 1, -row, row, -layer, layer];
@@ -2844,12 +2846,11 @@ impl<'a> TickCtx<'a> {
     }
 
     /// `HopperBlockEntity.getEntityContainer`: the container cart whose box
-    /// intersects the 1-cube centred at `center`. Vanilla picks a *random*
-    /// entity when several overlap; the engine takes the lowest id, which is
-    /// identical whenever at most one cart straddles the cell — true of every
-    /// measured machine, and the honest place to look when one day it is not.
-    pub fn cart_container_at(&self, center: [f64; 3]) -> Option<usize> {
-        let mut found: Option<usize> = None;
+    /// intersects the 1-cube centred at `center`. Vanilla picks one at random
+    /// and draws for it even when there is only one, so each look counts in a
+    /// seeded run. Without a seed it is the cart with the lowest id.
+    pub fn cart_container_at(&mut self, center: [f64; 3]) -> Option<usize> {
+        let mut found: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
         for (index, cart) in self.minecarts.iter().enumerate() {
             if cart.removed || cart.inventory.is_none() {
                 continue;
@@ -2857,11 +2858,16 @@ impl<'a> TickCtx<'a> {
             let (emin, emax) = crate::minecart::cart_aabb(cart.pos);
             let hit = (0..3)
                 .all(|axis| emin[axis] < center[axis] + 0.5 && emax[axis] > center[axis] - 0.5);
-            if hit && found.is_none_or(|prev: usize| cart.id < self.minecarts[prev].id) {
-                found = Some(index);
+            if hit {
+                found.push(index);
             }
         }
-        found
+        found.sort_unstable_by_key(|&index| self.minecarts[index].id);
+        let pick = match self.item_entities.rng.as_mut() {
+            Some(rng) if !found.is_empty() => rng.next_int(found.len() as i32) as usize,
+            _ => 0,
+        };
+        found.get(pick).copied()
     }
 
     /// Read a container cart's slot, hopper-style: `(id, count)` or `None`.

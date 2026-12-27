@@ -23,6 +23,7 @@ pub(crate) const CHANGES: u8 = 11;
 pub(crate) const DESTROYED: u8 = 12;
 pub(crate) const FLUID_TAKEN: u8 = 12;
 pub(crate) const PLACED: u8 = 13;
+pub(crate) const SPAWNED: u8 = 14;
 pub(crate) const EXPLODES: u8 = 15;
 
 /// Ticks a sensor stays deaf after it was active.

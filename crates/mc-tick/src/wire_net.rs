@@ -614,6 +614,9 @@ impl NetTable {
         for (ci, cell) in cells.iter().enumerate() {
             let base = cell.world_idx;
             let bit = if small_net { 1u64 << ci } else { 0 };
+            // Until all dust in reach lies as it should, only the exact
+            // evaluator turns it.
+            has_shape_watcher |= crate::wire::turns_dust_vanilla(rules, world, cell.pos);
             for (fi, &step) in self.faces.iter().enumerate() {
                 let s = states[base.wrapping_add_signed(step)];
                 if s == StateId::AIR {

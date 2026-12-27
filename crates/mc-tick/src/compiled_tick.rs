@@ -29,6 +29,7 @@ use crate::vanilla::{
     INFO_REDSTONE_BLOCK, INFO_SIGNAL_SOURCE, INFO_STURDY_UP, INFO_WIRE, INFO_WIRE_CONNECTED,
     SHIFT_LEVEL,
 };
+use crate::wire::BentWire;
 use crate::world::World;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -62,6 +63,8 @@ enum OutKind {
     LampDustWake = 8,
     /// Last: `Node::out_len` stops short of these.
     ShapeWatch = 9,
+    /// A shape update for bent dust: `dst` indexes `bent_links`.
+    BentDust = 10,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,6 +169,27 @@ struct DustObserverWatch {
     last_power: u8,
     /// Observers, and lamps that were out of step when the board was compiled.
     observers: Vec<u32>,
+    /// Bent dust beside it, by index into `bent_links`.
+    bent: Vec<u32>,
+}
+
+/// Dust with arms that do not fit its surroundings. See [`BentWire`].
+struct BentDust {
+    didx: u32,
+    wire: BentWire,
+    /// What looks at this dust, by index into `dust_obs_watches`.
+    watch: u32,
+}
+
+/// The way a shape update takes to bent dust.
+#[derive(Clone, Copy)]
+struct BentLink {
+    bent: u32,
+    /// The face of the bent dust it arrives at.
+    from: Dir,
+    /// `updateIndirectNeighbourShapes`: dust a step up or down passes it on only
+    /// with an arm, here `(dust, arm)`, toward the block between them.
+    arm: Option<(u32, usize)>,
 }
 
 struct Node {
@@ -180,7 +204,7 @@ struct Node {
     side_len: u16,
     out_start: u32,
     out_len: u32,
-    /// Trailing contiguous `OutKind::ShapeWatch` edges starting at `out_start + out_len`.
+    /// Trailing contiguous `ShapeWatch` and `BentDust` edges starting at `out_start + out_len`.
     shape_len: u16,
     /// Dust nets driven by this node (for lazy world sync).
     net_start: u32,
@@ -290,6 +314,10 @@ pub(crate) struct CompiledTickEngine {
     is_metastable: Vec<bool>,
     any_metastable: bool,
     lamp_dust: Vec<LampDust>,
+
+    bent_dust: Vec<BentDust>,
+    bent_links: Vec<BentLink>,
+    bent_by_pos: HashMap<Pos, u32, PosBuildHasher>,
 }
 
 #[inline]
@@ -719,8 +747,11 @@ impl CompiledTickEngine {
                             safe = false;
                             break;
                         }
-                        // Ensure no boundary (e.g. observer) watches this wire.
-                        let mut wire_ok = true;
+                        // Ensure no boundary (e.g. observer) watches this wire, and
+                        // that its shape will not change for another reason.
+                        let code = rules.wire_shape_code_of(ns);
+                        let mut wire_ok =
+                            BentWire::find(&rules, world, npos, code).is_none();
                         for &wstep in &faces {
                             let wnid = cell_to_node[nidx.wrapping_add_signed(wstep)];
                             if wnid != NO_NODE
@@ -1514,6 +1545,29 @@ impl CompiledTickEngine {
         let mut dust_obs_watches: Vec<DustObserverWatch> = Vec::new();
         let mut dust_obs_watch_map: HashMap<u32, u32, PosBuildHasher> =
             HashMap::with_hasher(PosBuildHasher);
+        // The watch on a dust cell that is not frozen, made on first use.
+        let mut watch_dust =
+            |didx: u32, watches: &mut Vec<DustObserverWatch>, out_lists: &mut [Vec<OutEdge>]| {
+                *dust_obs_watch_map.entry(didx).or_insert_with(|| {
+                    let id = watches.len() as u32;
+                    let dc = &dust_cells[didx as usize];
+                    let start = dc.drv_start as usize;
+                    for edge in &dust_cell_drivers[start..start + dc.drv_len as usize] {
+                        out_lists[edge.src as usize].push(OutEdge {
+                            dst: id,
+                            kind: OutKind::WatchDustObserver,
+                        });
+                    }
+                    let level = info[states[dc.world_idx].raw() as usize] >> SHIFT_LEVEL;
+                    watches.push(DustObserverWatch {
+                        didx,
+                        last_power: (level & 15) as u8,
+                        observers: Vec::new(),
+                        bent: Vec::new(),
+                    });
+                    id
+                })
+            };
 
         let dir_step = |d: Dir| -> isize { faces[d as usize] };
 
@@ -1636,30 +1690,7 @@ impl CompiledTickEngine {
                                         kind: OutKind::ShapeWatch,
                                     });
                                 } else {
-                                    let wid = *dust_obs_watch_map.entry(w_didx).or_insert_with(
-                                        || {
-                                            let id = dust_obs_watches.len() as u32;
-                                            let cur_p = ((info[states[dc.world_idx].raw()
-                                                as usize]
-                                                >> SHIFT_LEVEL)
-                                                & 15)
-                                                as u8;
-                                            let ds = dc.drv_start as usize;
-                                            let de = ds + dc.drv_len as usize;
-                                            for edge in &dust_cell_drivers[ds..de] {
-                                                out_lists[edge.src as usize].push(OutEdge {
-                                                    dst: id,
-                                                    kind: OutKind::WatchDustObserver,
-                                                });
-                                            }
-                                            dust_obs_watches.push(DustObserverWatch {
-                                                didx: w_didx,
-                                                last_power: cur_p,
-                                                observers: Vec::new(),
-                                            });
-                                            id
-                                        },
-                                    );
+                                    let wid = watch_dust(w_didx, &mut dust_obs_watches, &mut out_lists);
                                     dust_obs_watches[wid as usize].observers.push(nid);
                                 }
                             }
@@ -1874,26 +1905,7 @@ impl CompiledTickEngine {
                                     kind: OutKind::ShapeWatch,
                                 });
                             } else {
-                                let wid = *dust_obs_watch_map.entry(w_didx).or_insert_with(|| {
-                                    let id = dust_obs_watches.len() as u32;
-                                    let cur_p = ((info[states[dc.world_idx].raw() as usize]
-                                        >> SHIFT_LEVEL)
-                                        & 15) as u8;
-                                    let ds = dc.drv_start as usize;
-                                    let de = ds + dc.drv_len as usize;
-                                    for edge in &dust_cell_drivers[ds..de] {
-                                        out_lists[edge.src as usize].push(OutEdge {
-                                            dst: id,
-                                            kind: OutKind::WatchDustObserver,
-                                        });
-                                    }
-                                    dust_obs_watches.push(DustObserverWatch {
-                                        didx: w_didx,
-                                        last_power: cur_p,
-                                        observers: Vec::new(),
-                                    });
-                                    id
-                                });
+                                let wid = watch_dust(w_didx, &mut dust_obs_watches, &mut out_lists);
                                 dust_obs_watches[wid as usize].observers.push(nid);
                             }
                         }
@@ -2216,22 +2228,7 @@ impl CompiledTickEngine {
                             if is_lamp && dc.frozen_id == NO_NODE {
                                 // Only when its level changes: a wake too many can cost a lamp
                                 // its light. See `LampDust`.
-                                let wid = *dust_obs_watch_map.entry(didx).or_insert_with(|| {
-                                    let id = dust_obs_watches.len() as u32;
-                                    for edge in &dust_cell_drivers[ds..de] {
-                                        out_lists[edge.src as usize].push(OutEdge {
-                                            dst: id,
-                                            kind: OutKind::WatchDustObserver,
-                                        });
-                                    }
-                                    let level = info[states[dc.world_idx].raw() as usize] >> SHIFT_LEVEL;
-                                    dust_obs_watches.push(DustObserverWatch {
-                                        didx,
-                                        last_power: (level & 15) as u8,
-                                        observers: Vec::new(),
-                                    });
-                                    id
-                                });
+                                let wid = watch_dust(didx, &mut dust_obs_watches, &mut out_lists);
                                 dust_obs_watches[wid as usize].observers.push(nid);
                                 continue;
                             }
@@ -2397,6 +2394,67 @@ impl CompiledTickEngine {
             finfo.stray_nodes.dedup();
         }
 
+        // Pass 3d: everything whose change gives bent dust a shape update.
+        let mut bent_dust: Vec<BentDust> = Vec::new();
+        let mut bent_links: Vec<BentLink> = Vec::new();
+        let mut bent_by_pos: HashMap<Pos, u32, PosBuildHasher> =
+            HashMap::with_hasher(PosBuildHasher);
+        for (didx, dc) in dust_cells.iter().enumerate() {
+            let pos = world.pos_of_flat_index(dc.world_idx);
+            if let Some(wire) = BentWire::find(&rules, world, pos, dc.shape_code) {
+                bent_by_pos.insert(pos, bent_dust.len() as u32);
+                bent_dust.push(BentDust {
+                    didx: didx as u32,
+                    wire,
+                    watch: NO_NODE,
+                });
+            }
+        }
+        for (bent, bd) in bent_dust.iter_mut().enumerate() {
+            let widx = dust_cells[bd.didx as usize].world_idx;
+            let mut link = |src_idx: usize, from: Dir, toward: Option<Dir>| {
+                let didx = cell_to_dust_idx[src_idx];
+                let arm = toward.map(|dir| (didx, crate::wire::side_index(dir).unwrap_or(0)));
+                let id = bent_links.len() as u32;
+                let edge = OutEdge {
+                    dst: id,
+                    kind: OutKind::BentDust,
+                };
+                if didx == NO_NODE {
+                    let nid = cell_to_node[src_idx];
+                    if arm.is_some() || nid == NO_NODE {
+                        return;
+                    }
+                    out_lists[nid as usize].push(edge);
+                } else if let Some(frozen) =
+                    frozen_cells.get(dust_cells[didx as usize].frozen_id as usize)
+                {
+                    out_lists[frozen.proxy_nid as usize].push(edge);
+                } else {
+                    let wid = watch_dust(didx, &mut dust_obs_watches, &mut out_lists);
+                    dust_obs_watches[wid as usize].bent.push(id);
+                }
+                bent_links.push(BentLink {
+                    bent: bent as u32,
+                    from,
+                    arm,
+                });
+            };
+            link(widx.wrapping_add_signed(faces[1]), Dir::Up, None);
+            for dir in crate::wire::WIRE_SIDES {
+                let side = widx.wrapping_add_signed(faces[dir as usize]);
+                link(side, dir, None);
+                if info[states[side].raw() as usize] & INFO_WIRE == 0 {
+                    for step in [faces[0], faces[1]] {
+                        link(side.wrapping_add_signed(step), dir, Some(dir.opposite()));
+                    }
+                }
+            }
+            if dust_cells[bd.didx as usize].frozen_id == NO_NODE {
+                bd.watch = watch_dust(bd.didx, &mut dust_obs_watches, &mut out_lists);
+            }
+        }
+
         // Attach wire-shape toggle tables to promoted ExternalSource nodes.
         let mut ext_wire_shapes: Vec<Vec<(u32, u8, u8)>> = Vec::new();
         let mut ext_shape_owners: HashSet<u32, PosBuildHasher> =
@@ -2430,7 +2488,7 @@ impl CompiledTickEngine {
             list.sort_unstable_by_key(|e| (e.kind as u8, e.dst));
             list.dedup_by_key(|e| (e.dst, e.kind as u8));
             node.out_start = out_edges.len() as u32;
-            let shape_start = list.partition_point(|e| e.kind != OutKind::ShapeWatch);
+            let shape_start = list.partition_point(|e| (e.kind as u8) < OutKind::ShapeWatch as u8);
             node.out_len = shape_start as u32;
             node.shape_len = (list.len() - shape_start) as u16;
             out_edges.extend_from_slice(list);
@@ -2596,6 +2654,9 @@ impl CompiledTickEngine {
             is_metastable,
             any_metastable,
             lamp_dust,
+            bent_dust,
+            bent_links,
+            bent_by_pos,
         });
 
         // Import any existing torch toggles.
@@ -2957,16 +3018,8 @@ impl CompiledTickEngine {
         let node = &self.nodes[nid as usize];
         let start = node.net_start as usize;
         let end = start + node.net_len as usize;
-        for &net_id in &self.node_nets[start..end] {
-            let ni = net_id as usize;
-            if self.dirty_net_mark[ni] == 0 {
-                self.dirty_net_mark[ni] = 1;
-                self.dirty_nets.push(net_id);
-            }
-            if self.net_is_seam[ni] != 0 && self.dirty_seam_net_mark[ni] == 0 {
-                self.dirty_seam_net_mark[ni] = 1;
-                self.dirty_seam_nets.push(net_id);
-            }
+        for i in start..end {
+            self.mark_net_dirty(self.node_nets[i]);
         }
     }
 
@@ -3159,7 +3212,7 @@ impl CompiledTickEngine {
                         self.on_neighbor_changed(lamp, now, boundary);
                     }
                 }
-                OutKind::ShapeWatch => {
+                OutKind::ShapeWatch | OutKind::BentDust => {
                     // Handled explicitly via `notify_shape_watchers` on actual
                     // block-state flips in exact vanilla notification order.
                 }
@@ -3206,8 +3259,79 @@ impl CompiledTickEngine {
         let start = node.out_start as usize + node.out_len as usize;
         let end = start + slen;
         for ei in start..end {
-            let dst = self.out_edges[ei].dst;
-            self.trigger_observer(dst, now, boundary);
+            let OutEdge { dst, kind } = self.out_edges[ei];
+            if kind == OutKind::BentDust {
+                self.follow_bent_link(dst, now, boundary);
+            } else {
+                self.trigger_observer(dst, now, boundary);
+            }
+        }
+    }
+
+    fn follow_bent_link(&mut self, link: u32, now: u64, boundary: bool) {
+        let BentLink { bent, from, arm } = self.bent_links[link as usize];
+        let passed_on = arm.is_none_or(|(didx, side)| {
+            let code = self.dust_cells[didx as usize].shape_code;
+            crate::vanilla::wire_sides_of_code(code)[side].connected()
+        });
+        if passed_on {
+            self.straighten(bent, from, now, boundary);
+        }
+    }
+
+    /// Give bent dust a shape update from its face `from`. If that changes it,
+    /// the dust beside it and the observers facing it get one in turn.
+    fn straighten(&mut self, bent: u32, from: Dir, now: u64, boundary: bool) {
+        let bi = bent as usize;
+        let mut wire = self.bent_dust[bi].wire;
+        let Some(code) = wire.update(from) else {
+            return;
+        };
+        if !self.rules.has_all_wire_powers(code) {
+            return;
+        }
+        let BentDust { didx, watch, .. } = self.bent_dust[bi];
+        self.bent_dust[bi].wire = wire;
+        self.dust_cells[didx as usize].shape_code = code;
+        self.mark_net_dirty(self.dust_cell_net[didx as usize]);
+        if watch == NO_NODE {
+            let frozen = self.dust_cells[didx as usize].frozen_id as usize;
+            self.notify_shape_watchers(self.frozen_cells[frozen].proxy_nid, now, boundary);
+            return;
+        }
+        for i in 0..self.dust_obs_watches[watch as usize].observers.len() {
+            let nid = self.dust_obs_watches[watch as usize].observers[i];
+            if !matches!(self.nodes[nid as usize].kind, NodeKind::Lamp { .. }) {
+                self.trigger_observer(nid, now, boundary);
+            }
+        }
+        self.follow_bent_links_of(watch, now, boundary);
+    }
+
+    fn follow_bent_links_of(&mut self, watch: u32, now: u64, boundary: bool) {
+        for i in 0..self.dust_obs_watches[watch as usize].bent.len() {
+            let link = self.dust_obs_watches[watch as usize].bent[i];
+            self.follow_bent_link(link, now, boundary);
+        }
+    }
+
+    /// A shape update the interpreter sent to compiled dust.
+    pub(crate) fn update_dust_shape(&mut self, pos: Pos, from: Dir, now: u64) {
+        if let Some(&bent) = self.bent_by_pos.get(&pos) {
+            self.straighten(bent, from, now, false);
+        }
+    }
+
+    #[inline]
+    fn mark_net_dirty(&mut self, net_id: u32) {
+        let ni = net_id as usize;
+        if self.dirty_net_mark[ni] == 0 {
+            self.dirty_net_mark[ni] = 1;
+            self.dirty_nets.push(net_id);
+        }
+        if self.net_is_seam[ni] != 0 && self.dirty_seam_net_mark[ni] == 0 {
+            self.dirty_seam_net_mark[ni] = 1;
+            self.dirty_seam_nets.push(net_id);
         }
     }
 
@@ -3298,6 +3422,7 @@ impl CompiledTickEngine {
                 self.trigger_observer(nid, now, boundary);
             }
         }
+        self.follow_bent_links_of(wid, now, boundary);
     }
 
     fn check_dust_watch(&mut self, wid: u32, now: u64, boundary: bool) {
@@ -3339,16 +3464,7 @@ impl CompiledTickEngine {
             return;
         }
         self.frozen_cells[fi].frozen = false;
-        let net_id = self.frozen_cells[fi].net_id;
-        let ni = net_id as usize;
-        if self.dirty_net_mark[ni] == 0 {
-            self.dirty_net_mark[ni] = 1;
-            self.dirty_nets.push(net_id);
-        }
-        if self.net_is_seam[ni] != 0 && self.dirty_seam_net_mark[ni] == 0 {
-            self.dirty_seam_net_mark[ni] = 1;
-            self.dirty_seam_nets.push(net_id);
-        }
+        self.mark_net_dirty(self.frozen_cells[fi].net_id);
         let proxy_nid = self.frozen_cells[fi].proxy_nid;
         let pi = proxy_nid as usize;
         let new_p = self.eval_main(pi);
@@ -3585,6 +3701,11 @@ impl CompiledTickEngine {
         // signal 15 may have been baked into `const_floor`/`main_floor`; bail
         // once so the caller promotes `pos` into `compiled_dynamic_sources`.
         if old_rb {
+            return false;
+        }
+
+        // Dust the new node powers would have to pass its changes on to these.
+        if !self.bent_dust.is_empty() {
             return false;
         }
 

@@ -732,7 +732,7 @@ pub enum PendingSpawn {
         /// Ticks until detonation.
         fuse: i32,
     },
-    /// A `PrimedTnt` ignited by `TntBlock` during this tick's block phase.
+    /// A `PrimedTnt` lit by `TntBlock` or a dispenser in this tick's block phase.
     /// Ticks in the entity phase of the very tick it ignites (matching vanilla).
     IgnitedTnt {
         /// Spawn position (feet centre).

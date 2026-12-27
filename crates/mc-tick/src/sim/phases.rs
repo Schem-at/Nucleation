@@ -620,9 +620,10 @@ impl Simulation {
             for entry in extracted {
                 eng.absorb_compiled_tick(entry.pos, entry.target, entry.priority);
             }
-            for (pos, _, kind) in blocked.drain(..) {
-                if kind == crate::behaviour::UpdateKind::Neighbor {
-                    eng.wake_lamp(pos, now);
+            for (pos, from, kind) in blocked.drain(..) {
+                match kind {
+                    crate::behaviour::UpdateKind::Neighbor => eng.wake_lamp(pos, now),
+                    crate::behaviour::UpdateKind::Shape => eng.update_dust_shape(pos, from, now),
                 }
             }
         }
@@ -2632,8 +2633,22 @@ impl Simulation {
                         inv_log: self.inv_log.as_mut(),
                         log: self.log.as_mut(),
                     };
-                    for index in 0..ticker_len {
-                        let pos = if use_hot_tickers {
+                    // Once an item has moved, a hopper left out of `hot_tickers`
+                    // may have something to do: go on through all of the rest.
+                    let inv_gen = ctx.world.inv_gen();
+                    let mut rest: Option<Vec<Pos>> = None;
+                    let mut next = 0;
+                    loop {
+                        let index = next;
+                        next += 1;
+                        let pos = if let Some(rest) = &rest {
+                            let Some(&pos) = rest.get(index) else {
+                                break;
+                            };
+                            pos
+                        } else if index >= ticker_len {
+                            break;
+                        } else if use_hot_tickers {
                             self.hot_tickers[index]
                         } else if let Some(ref act) = active {
                             act[index]
@@ -2655,9 +2670,21 @@ impl Simulation {
                         {
                             ctx.drain();
                         }
+                        if use_hot_tickers && rest.is_none() && ctx.world.inv_gen() != inv_gen {
+                            let after = ctx.tickers.iter().skip_while(|&&p| p != pos).skip(1);
+                            // As above, a record just put in starts to play next tick.
+                            let later = matches!(self.data_version, Some(3953..));
+                            let started = |p: &Pos| ctx.world.jukebox_ticks.contains_key(p);
+                            rest = Some(after.copied().filter(|p| !later || !started(p)).collect());
+                            next = 0;
+                        }
                     }
                 }
+                // A hopper that finds a container cart draws from the rng every time.
+                let hoppers_draw = self.item_entities.rng.is_some()
+                    && self.minecarts.iter().any(|cart| cart.inventory.is_some());
                 if self.moves.is_empty()
+                    && !hoppers_draw
                     && self.world.creaking_hearts.is_empty()
                     && self.world.working.is_empty()
                     && self.item_entities.items.is_empty()

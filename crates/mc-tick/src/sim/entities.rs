@@ -908,12 +908,11 @@ impl Simulation {
         }
     }
 
-    /// Tick primed TNT and ballistic bodies — the entity pass between carts
-    /// and items. Fuses that run out explode *after* the loop, in trigger
-    /// order: a chain where one explosion must be visible to a same-tick
-    /// later entity is unmeasured.
+    /// Tick ballistic bodies and primed TNT — the entity pass between carts
+    /// and items. TNT carts whose fuses run out explode after it all, in
+    /// trigger order: one going off before a later entity moves is unmeasured.
     pub(super) fn tick_tnt_and_bodies(&mut self, tnt_cart_pre_positions: &[(u32, [f64; 3])]) -> bool {
-        let mut explosions: Vec<([f64; 3], f32, bool)> = Vec::new();
+        let mut cart_explosions: Vec<[f64; 3]> = Vec::new();
         let mut any_changed = false;
         {
             let collision = SimCollision {
@@ -931,21 +930,6 @@ impl Simulation {
                 conductors: &self.conductors,
                 data_version: self.data_version,
             };
-            for tnt in &mut self.tnts {
-                if tnt.removed {
-                    continue;
-                }
-                any_changed = true;
-                if crate::explosion::tick_tnt(tnt, &collision) {
-                    tnt.removed = true;
-                    // `PrimedTnt.explode`: centred at `y + height * 0.0625`.
-                    explosions.push((
-                        [tnt.pos[0], tnt.pos[1] + 0.98 * 0.0625, tnt.pos[2]],
-                        4.0,
-                        false,
-                    ));
-                }
-            }
             let mut supports = Vec::new();
             if self.bodies.iter().any(|body| {
                 body.kind == "minecraft:armor_stand"
@@ -1336,7 +1320,7 @@ impl Simulation {
                             cart.removed = true;
                             // `MinecartTNT.explode(speedSq)`: parked, the speed
                             // term is zero and the power is exactly 4.
-                            explosions.push(([cart.pos[0], cart.pos[1], cart.pos[2]], 4.0, true));
+                            cart_explosions.push(cart.pos);
                             continue;
                         }
                     }
@@ -1372,11 +1356,50 @@ impl Simulation {
                 }
             }
         }
-        if !explosions.is_empty() {
+        any_changed |= self.tick_tnts();
+        for center in cart_explosions {
             any_changed = true;
+            self.explode(center, 4.0, true);
         }
-        for (center, power, rail_shielded) in explosions {
-            self.explode(center, power, rail_shielded);
+        any_changed
+    }
+
+    /// Tick primed TNT, oldest first. Each charge goes off in its own turn, so
+    /// the ones after it move with its push already, and the ones it lights
+    /// start next tick.
+    fn tick_tnts(&mut self) -> bool {
+        if self.tnts.is_empty() {
+            return false;
+        }
+        let moving = self.blocks_in_flight_to_ordinary_motion();
+        let mut any_changed = false;
+        for index in 0..self.tnts.len() {
+            let collision = SimCollision {
+                world: &self.world,
+                solidity: &self.solidity,
+                frictions: &self.frictions,
+                heights: &self.heights,
+                shapes: &self.shapes,
+                physics_origin: self.physics_origin,
+                webs: &self.webs,
+                water_kinds: &self.water_kinds,
+                lava_kinds: &self.lava_kinds,
+                bubble_kinds: &self.bubble_kinds,
+                rails: &self.rails,
+                conductors: &self.conductors,
+                data_version: self.data_version,
+            };
+            let tnt = &mut self.tnts[index];
+            if tnt.removed {
+                continue;
+            }
+            any_changed = true;
+            if crate::explosion::tick_tnt(tnt, &collision, &moving) {
+                tnt.removed = true;
+                // `PrimedTnt.explode`: centred at `y + height * 0.0625`.
+                let [x, y, z] = tnt.pos;
+                self.explode([x, y + 0.98 * 0.0625, z], 4.0, false);
+            }
         }
         any_changed
     }
@@ -2903,16 +2926,25 @@ impl Simulation {
                             }
                         }
                         Slot::Body(index) => {
-                            // A vertical piston shove clipped against the ceiling
-                            // cancels the stand's accumulated fall velocity.
-                            if sim.bodies[*index].kind == "minecraft:armor_stand"
-                                && travel.axis() == 1
-                                && moved[1].abs() != amount
-                            {
+                            // Slime flings what it hits. A shove clipped by a block
+                            // then cancels the velocity along it, a fall's as well.
+                            if sim.bodies[*index].kind == "minecraft:armor_stand" {
                                 if let crate::entity::BodyPhysics::Ballistic { vel, .. } =
                                     &mut sim.bodies[*index].physics
                                 {
-                                    vel[1] *= 0.0;
+                                    let (dx, dy, dz) = travel.delta();
+                                    let axis = travel.axis() as usize;
+                                    if is_slime_block {
+                                        vel[axis] = f64::from([dx, dy, dz][axis]);
+                                    }
+                                    let clipped = if axis == 1 {
+                                        moved[1].abs() != amount
+                                    } else {
+                                        amount - moved[axis].abs() >= 1e-5
+                                    };
+                                    if clipped {
+                                        vel[axis] *= 0.0;
+                                    }
                                 }
                             }
                             if let crate::entity::BodyPhysics::Frozen { pos }

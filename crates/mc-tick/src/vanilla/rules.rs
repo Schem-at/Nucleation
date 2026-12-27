@@ -46,7 +46,6 @@ impl VanillaRules {
         self.power_info.clone()
     }
 
-    #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn wire_shape_code_of(&self, state: StateId) -> u8 {
         self.wire_shape_code
@@ -911,13 +910,13 @@ impl VanillaRules {
     }
 
     /// Compute whether any of the 6 orthogonal neighbors of interior `base`
-    /// watches wire power shape updates.
+    /// watches wire power shape updates, or any dust would turn at one.
     #[inline]
     fn compute_wire_shape_watcher(
+        &self,
         world: &World,
         behaviours: Option<&crate::behaviour::BehaviourTable>,
         pos: Pos,
-        states: &[StateId],
         base: usize,
         row: isize,
         layer: isize,
@@ -925,6 +924,9 @@ impl VanillaRules {
         let Some(table) = behaviours else {
             return true;
         };
+        if crate::wire::turns_dust_vanilla(self, world, pos) {
+            return true;
+        }
         if !table.has_custom
             && (world.orth_listener_bits_interior(table.chunk_meta_version(), pos)
                 & crate::behaviour::CHUNK_HAS_WIRE_SHAPE_WATCHER)
@@ -932,6 +934,7 @@ impl VanillaRules {
         {
             return false;
         }
+        let states = world.raw_states();
         let flags_slice = table.flags_slice();
         let steps = [-1, 1, -row, row, -layer, layer];
         steps.into_iter().any(|step| {
@@ -994,7 +997,7 @@ impl VanillaRules {
         };
         if blk == 15 {
             let has_watcher =
-                Self::compute_wire_shape_watcher(world, behaviours, pos, reader.states, base, row, layer);
+                self.compute_wire_shape_watcher(world, behaviours, pos, base, row, layer);
             if !saw_comparator {
                 world.memo_wire_plan_put(rules_ptr, base, 15, 0, has_watcher);
             }
@@ -1008,11 +1011,10 @@ impl VanillaRules {
         let (inc, wire_mask) =
             Self::incoming_signal_and_mask_from_reader(pinfo, reader.states, base, row, layer);
         let has_watcher = if !saw_comparator && blk <= 15 {
-            let hw = Self::compute_wire_shape_watcher(
+            let hw = self.compute_wire_shape_watcher(
                 world,
                 behaviours,
                 pos,
-                reader.states,
                 base,
                 row,
                 layer,
@@ -1328,6 +1330,10 @@ impl crate::wire::WireWorld for VanillaRules {
         self.wires.get(&world.get(pos)).copied()
     }
 
+    fn turns_dust(&self, world: &World, pos: Pos) -> bool {
+        self.has_power_info() && crate::wire::turns_dust_vanilla(self, world, pos)
+    }
+
     fn wire_with_shape(&self, power: u8, sides: [crate::wire::WireSide; 4]) -> Option<StateId> {
         self.wire_shapes.get(wire_shape_index(power, sides)).copied().flatten()
     }
@@ -1511,6 +1517,10 @@ impl crate::wire::WireWorld for Arc<VanillaRules> {
 
     fn wire_shape(&self, world: &World, pos: Pos) -> Option<(u8, [crate::wire::WireSide; 4])> {
         <VanillaRules as crate::wire::WireWorld>::wire_shape(self.as_ref(), world, pos)
+    }
+
+    fn turns_dust(&self, world: &World, pos: Pos) -> bool {
+        self.as_ref().turns_dust(world, pos)
     }
 
     fn wire_with_shape(&self, power: u8, sides: [crate::wire::WireSide; 4]) -> Option<StateId> {
