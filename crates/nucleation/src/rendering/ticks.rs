@@ -11,7 +11,8 @@ use crate::{Entity, NbtValue, UniversalSchematic};
 use mc_tick::{Bounds, MovingBlock, Pos, Simulation, StateId, StopReason};
 pub use output::Playback;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// An interaction before tick `tick`. Omit state to use the block.
 #[derive(Clone, Debug, Deserialize)]
@@ -213,8 +214,16 @@ struct Span {
 }
 #[derive(Default)]
 struct RunVisuals {
+    /// A span's `end` is only final once it has left `active`.
     spans: Vec<Span>,
+    /// The spans showing at the last capture.
     active: HashMap<Key, usize>,
+    /// The world at the last capture, so that the next one visits only the
+    /// cells that changed since.
+    world: Vec<StateId>,
+    bounds: Option<Bounds>,
+    /// The keys the last capture took from moving blocks.
+    moving: Vec<Key>,
     entities: BTreeMap<(u8, u32), EntityTrack>,
     samples: usize,
 }
@@ -225,13 +234,37 @@ struct EntityTrack {
     samples: BTreeMap<u64, [f64; 3]>,
     last_tick: u64,
 }
+/// Air is not drawn, and a block in motion is drawn from its move.
+fn drawn_in_place(sim: &Simulation, state: StateId) -> bool {
+    state != StateId::AIR
+        && !sim
+            .registry()
+            .descriptor(state)
+            .is_some_and(|d| d.split('[').next() == Some("minecraft:moving_piston"))
+}
+
+fn moving_keys(sim: &Simulation) -> Vec<Key> {
+    let mut keys = Vec::new();
+    for m in sim.moving_blocks() {
+        if let Some(s) = m.remains {
+            keys.push(Key::block(m.to, s));
+        }
+        keys.push(Key::flight(
+            m,
+            m.carried,
+            if m.carried_short.is_some() { 1 } else { 3 },
+        ));
+        if let Some(s) = m.carried_short {
+            keys.push(Key::flight(m, s, 2));
+        }
+    }
+    keys.sort_by_key(|k| (k.pos, k.state.raw(), k.kind, k.started));
+    keys
+}
+
 impl RunVisuals {
-    // The world iterator visits every cell in deterministic storage order.
-    // Extend live spans in place. Only moving blocks need a temporary sort.
     fn visit(&mut self, key: Key, tick: u64) -> Result<(), String> {
-        if let Some(&i) = self.active.get(&key) {
-            self.spans[i].end = tick + 1;
-        } else {
+        if !self.active.contains_key(&key) {
             if self.spans.len() >= 500_000 {
                 return Err(
                     "Recording exceeds 500000 block spans. Use a smaller crop or shorter clip."
@@ -250,34 +283,57 @@ impl RunVisuals {
     }
 
     fn capture(&mut self, sim: &Simulation, tick: u64) -> Result<(), String> {
-        for (pos, state) in sim.world().iter_non_air() {
-            if !sim
-                .registry()
-                .descriptor(state)
-                .is_some_and(|d| d.split('[').next() == Some("minecraft:moving_piston"))
-            {
-                self.visit(Key::block(pos, state), tick)?;
+        let drawn = |state| drawn_in_place(sim, state);
+        // Everything that may have stopped showing since the last capture.
+        let mut left = std::mem::take(&mut self.moving);
+        let bounds = sim.world().bounds();
+        let states = sim.world().raw_states();
+        if self.bounds != Some(bounds) {
+            left.extend(self.active.keys());
+            self.world = vec![StateId::AIR; states.len()];
+            self.bounds = Some(bounds);
+        }
+        // Few cells change in a tick, so compare whole runs before cells.
+        // Storage order keeps the order of new spans deterministic.
+        const RUN: usize = 64;
+        let mut entered = Vec::new();
+        for (run, (old, new)) in self.world.chunks_mut(RUN).zip(states.chunks(RUN)).enumerate() {
+            if old == new {
+                continue;
+            }
+            for (cell, (old, new)) in old.iter_mut().zip(new).enumerate() {
+                if old == new {
+                    continue;
+                }
+                if let Some(pos) = bounds.position_of(run * RUN + cell) {
+                    if drawn(*old) {
+                        left.push(Key::block(pos, *old));
+                    }
+                    if drawn(*new) {
+                        entered.push(Key::block(pos, *new));
+                    }
+                }
+                *old = *new;
             }
         }
-        let mut keys = Vec::new();
-        for m in sim.moving_blocks() {
-            if let Some(s) = m.remains {
-                keys.push(Key::block(m.to, s));
-            }
-            keys.push(Key::flight(
-                m,
-                m.carried,
-                if m.carried_short.is_some() { 1 } else { 3 },
-            ));
-            if let Some(s) = m.carried_short {
-                keys.push(Key::flight(m, s, 2));
-            }
-        }
-        keys.sort_by_key(|k| (k.pos, k.state.raw(), k.kind, k.started));
-        for key in keys {
+        for key in entered {
             self.visit(key, tick)?;
         }
-        self.active.retain(|_, index| self.spans[*index].end > tick);
+        let keys = moving_keys(sim);
+        for &key in &keys {
+            self.visit(key, tick)?;
+        }
+        let moving: HashSet<&Key> = keys.iter().collect();
+        for key in left {
+            let stays = moving.contains(&key)
+                || (key.kind == 0 && drawn(key.state) && sim.world().get(key.pos) == key.state);
+            if !stays {
+                if let Some(i) = self.active.remove(&key) {
+                    self.spans[i].end = tick;
+                }
+            }
+        }
+        self.moving = keys;
         let mut entities = Vec::new();
         for c in sim.minecarts().iter().filter(|c| !c.removed) {
             entities.push(((0u8, c.id), c.kind.clone(), None, c.pos, [0.98, 0.7, 0.98]));
@@ -342,6 +398,13 @@ impl RunVisuals {
             }
         }
         Ok(())
+    }
+
+    /// End the spans still showing at the last captured tick.
+    fn finish(&mut self, last_tick: u64) {
+        for (_, i) in self.active.drain() {
+            self.spans[i].end = last_tick + 1;
+        }
     }
 }
 fn frame_pose(span: &Span, state_tick: u64, t: f64) -> Option<Pose> {
@@ -651,6 +714,7 @@ fn simulate(
         }
         visuals.capture(&sim, tick + 1)?;
     }
+    visuals.finish(o.ticks);
     if let Some(unknown) = sim.unknown_report() {
         return Err(format!(
             "Recording encountered blocks without behaviour: {unknown}"
@@ -681,6 +745,7 @@ impl TickMovie {
         o: &TickPlan,
     ) -> Result<Self, String> {
         let (sim, mut visuals, offset, aperture) = simulate(source, o)?;
+        let mesher = pack.mesher(&MeshConfig::default());
         let mut meshes: Vec<MeshOutput> = Vec::new();
         let mut cache = HashMap::new();
         let mut static_scene = UniversalSchematic::new("constant blocks".into());
@@ -718,28 +783,34 @@ impl TickMovie {
         if has_static {
             meshes.push(
                 static_scene
-                    .to_mesh(pack, &MeshConfig::default())
+                    .to_mesh_with(&mesher)
                     .map_err(|e| format!("Meshing constant blocks: {e:?}"))?,
             );
             visuals
                 .spans
                 .retain(|s| !(s.start == 0 && s.end == o.ticks + 1 && s.key.kind == 0));
         }
+        // One mesh per distinct block and position, shared by all of its spans.
+        let mut blocks = Vec::new();
         for span in &mut visuals.spans {
             let key = (span.key.pos, span.key.state);
             if let Some(i) = cache.get(&key) {
                 span.mesh = *i;
                 continue;
             }
-            if meshes.len() + visuals.entities.len() >= 4096 {
+            span.mesh = meshes.len() + blocks.len();
+            if span.mesh + visuals.entities.len() >= 4096 {
                 return Err("More than 4096 meshes. Use a smaller crop or shorter clip.".into());
             }
-            let mut one = UniversalSchematic::new("video block".into());
-            let p = span.key.pos;
             let state = sim
                 .registry()
                 .descriptor(span.key.state)
                 .ok_or("Missing registry state")?;
+            cache.insert(key, span.mesh);
+            blocks.push((span.key.pos, state));
+        }
+        let mesh_block = |&(p, state): &(Pos, &str)| -> Result<MeshOutput, String> {
+            let mut one = UniversalSchematic::new("video block".into());
             one.set_block_from_string(p.x, p.y, p.z, state)?;
             let original = crate::block_position::BlockPosition {
                 x: p.x + offset[0],
@@ -758,13 +829,15 @@ impl TickMovie {
                     be,
                 );
             }
-            let mesh = one
-                .to_mesh(pack, &MeshConfig::default())
-                .map_err(|e| format!("Meshing {state}: {e:?}"))?;
-            span.mesh = meshes.len();
-            cache.insert(key, span.mesh);
-            meshes.push(mesh);
-        }
+            one.to_mesh_with(&mesher)
+                .map_err(|e| format!("Meshing {state}: {e:?}"))
+        };
+        meshes.extend(
+            blocks
+                .par_iter()
+                .map(mesh_block)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
         if meshes.len() + visuals.entities.len() > 4096 {
             return Err("Recording exceeds 4096 meshes".into());
         }
@@ -791,7 +864,7 @@ impl TickMovie {
                 }
                 one.add_entity(entity);
                 let mut mesh = one
-                    .to_mesh(pack, &MeshConfig::default())
+                    .to_mesh_with(&mesher)
                     .map_err(|e| format!("Meshing {}: {e:?}", track.kind))?;
                 if mesh.total_vertices() == 0 {
                     mesh = shapes::proxy(&track.kind, track.size, first)?;
@@ -1077,6 +1150,56 @@ mod tests {
                 .any(|s| s.key.kind != 0 && !s.key.extending));
         }
     }
+    /// Recording visits changed cells only. Its spans must be the ones that
+    /// visiting every cell on every tick finds, in the same order.
+    #[test]
+    fn recording_changes_finds_the_spans_of_a_full_scan() {
+        let mut sim = crate::tick::from_schematic(
+            &piston_scene(0),
+            TickSettleMode::InWorld,
+            Pos::new(0, 0, 0),
+            &[],
+        )
+        .unwrap();
+        let mut visuals = RunVisuals::default();
+        let mut scanned: Vec<(Key, u64, u64)> = Vec::new();
+        let mut active: HashMap<Key, usize> = HashMap::new();
+        let last = 80;
+        for tick in 0..=last {
+            // Full strokes, one reversed halfway, and a block that comes and goes.
+            if [10, 30, 45, 47, 60].contains(&tick) {
+                sim.use_block(Pos::new(0, 1, 1));
+            }
+            let floor = Pos::new(0, 0, 0);
+            let stone = sim.registry().get("minecraft:stone").unwrap();
+            match tick {
+                20 => sim.place_block(floor, StateId::AIR),
+                25 => sim.place_block(floor, stone),
+                _ => {}
+            }
+            sim.step();
+            visuals.capture(&sim, tick).unwrap();
+
+            let world = sim.world().iter_non_air();
+            let still = world.filter(|(_, state)| drawn_in_place(&sim, *state));
+            let keys = still.map(|(pos, state)| Key::block(pos, state));
+            for key in keys.chain(moving_keys(&sim)) {
+                let span = *active.entry(key).or_insert_with(|| {
+                    scanned.push((key, tick, tick));
+                    scanned.len() - 1
+                });
+                scanned[span].2 = tick + 1;
+            }
+            active.retain(|_, span| scanned[*span].2 > tick);
+        }
+        visuals.finish(last);
+        let recorded: Vec<_> = visuals.spans.iter().map(|s| (s.key, s.start, s.end)).collect();
+        assert_eq!(recorded, scanned);
+        assert!(recorded.iter().any(|(key, ..)| key.kind != 0));
+        let floor = |(key, ..): &&(Key, u64, u64)| key.pos == Pos::new(0, 0, 0);
+        assert_eq!(recorded.iter().filter(floor).count(), 2);
+    }
+
     #[test]
     fn camera_interpolates_angle_zoom_and_pan_and_holds_endpoints() {
         let keys = [

@@ -234,6 +234,17 @@ impl ResourcePackSource {
         Ok(Self::with_mesher_texture_aliases(pack))
     }
 
+    /// A mesher over this pack. It owns a copy of every texture and model, so
+    /// make one and keep it rather than one per mesh.
+    pub(crate) fn mesher(&self, config: &MeshConfig) -> Mesher {
+        let started = prof_now();
+        let mesher = Mesher::with_config(self.pack.clone(), config.to_mesher_config());
+        if let Some(t) = started.filter(|_| std::env::var("NUCLEATION_MESH_PROFILE").is_ok()) {
+            eprintln!("PROFILE\tconfig+pack_clone\t{}", t.elapsed().as_micros());
+        }
+        mesher
+    }
+
     /// Get a reference to the underlying ResourcePack.
     pub fn pack(&self) -> &ResourcePack {
         &self.pack
@@ -997,6 +1008,10 @@ impl UniversalSchematic {
         pack: &ResourcePackSource,
         config: &MeshConfig,
     ) -> Result<MesherOutput> {
+        self.compute_mesh_output_with(&pack.mesher(config))
+    }
+
+    fn compute_mesh_output_with(&self, mesher: &Mesher) -> Result<MesherOutput> {
         let _prof = std::env::var("NUCLEATION_MESH_PROFILE").is_ok();
         macro_rules! phase {
             ($t:expr, $label:expr) => {
@@ -1007,11 +1022,6 @@ impl UniversalSchematic {
                 }
             };
         }
-
-        let t0 = prof_now();
-        let mesher_config = config.to_mesher_config();
-        let mesher = Mesher::with_config(pack.pack.clone(), mesher_config);
-        phase!(t0, "config+pack_clone");
 
         // Collect all blocks from all regions into a flat, palette-indexed Vec
         // (not a HashMap): the mesher only iterates the source, and storing palette
@@ -1029,7 +1039,7 @@ impl UniversalSchematic {
         }
 
         let t3 = prof_now();
-        let out = mesh_blocks(&mesher, &palette, &all_blocks);
+        let out = mesh_blocks(mesher, &palette, &all_blocks);
         phase!(t3, "mesher.mesh");
         out
     }
@@ -1040,6 +1050,14 @@ impl UniversalSchematic {
     /// per-layer typed arrays, a shared texture atlas, and export helpers.
     pub fn to_mesh(&self, pack: &ResourcePackSource, config: &MeshConfig) -> Result<MeshOutput> {
         let output = self.compute_mesh_output(pack, config)?;
+        Ok(mesh_output_from_mesher(output, None))
+    }
+
+    /// [`Self::to_mesh`] with a mesher from [`ResourcePackSource::mesher`], for
+    /// callers with many small schematics to mesh.
+    #[cfg(all(feature = "rendering", feature = "mc-tick", not(target_arch = "wasm32")))]
+    pub(crate) fn to_mesh_with(&self, mesher: &Mesher) -> Result<MeshOutput> {
+        let output = self.compute_mesh_output_with(mesher)?;
         Ok(mesh_output_from_mesher(output, None))
     }
 

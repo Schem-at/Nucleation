@@ -74,6 +74,20 @@ is behind `NUCLEATION_BENCH_LARGE=1`. Every case rebuilds the mask and the
 surface field per iteration (`MeshShape::clone_uncached`), so the numbers are
 cold fill times, not cache hit times.
 
+## Simulation movies
+
+```bash
+cargo bench --features rendering,mc-tick --bench tick_movie
+cargo bench --features rendering,mc-tick --bench tick_movie -- capture   # a subset
+TICK_BENCH_ITERS=9 cargo bench --features rendering,mc-tick --bench tick_movie
+```
+
+`capture/*` records a circuit with `TickMovie::capture`: simulating, finding
+what changed on each tick, and meshing. The `24MiB_pack` case adds textures the
+scene does not use, and `big_floor_400t` a large floor that never changes;
+neither should cost much. `render/*` draws frames and needs a GPU adapter. Each
+row ends in a hash of the result, which an optimization must not change.
+
 ## Baselines and regression checks
 
 Criterion compares against a named baseline recorded on the same machine:
