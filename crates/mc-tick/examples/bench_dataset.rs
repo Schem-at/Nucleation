@@ -413,7 +413,7 @@ fn prepare(id: &str) -> Simulation {
 fn step_case(sim: &mut Simulation, id: &str, tick: u64) {
     match id {
         "piston_bank_12" => {
-            if tick % 12 == 0 {
+            if tick.is_multiple_of(12) {
                 sim.use_block(Pos::new(2, 1, 2));
             }
         }
@@ -445,12 +445,12 @@ fn step_case(sim: &mut Simulation, id: &str, tick: u64) {
         "hybrid_logic_piston" => {
             // Static-only lanes toggle every 20 ticks; piston-driving lanes
             // actuate every 160 ticks so adaptive compiled re-entry pays off.
-            if tick % 20 == 0 {
+            if tick.is_multiple_of(20) {
                 for lane in [1i32, 3, 5, 7] {
                     sim.use_block(Pos::new(2, 1, 3 + lane * 4));
                 }
             }
-            if tick % 160 == 0 {
+            if tick.is_multiple_of(160) {
                 for lane in [0i32, 2, 4, 6] {
                     sim.use_block(Pos::new(2, 1, 3 + lane * 4));
                 }

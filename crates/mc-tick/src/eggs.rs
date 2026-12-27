@@ -340,12 +340,10 @@ impl Simulation {
                         ctx.set_cart_slot_contents(cart, slot, Some(carried));
                     }
                 }
-                drop(ctx);
                 self.propagate();
                 return true;
             } else if left < orig_count {
                 ctx.item_entities.items[index].item.1 = left;
-                drop(ctx);
                 self.propagate();
                 return true;
             }

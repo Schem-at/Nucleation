@@ -560,7 +560,7 @@ fn engine_b_phase_probe() {
             sim.place_block(Pos::new(2, 1, 1), mc_tick::StateId::AIR);
         }
         sim.step();
-        if t >= 58 && t <= 66 {
+        if (58..=66).contains(&t) {
             let mut cells: Vec<String> = sim
                 .world()
                 .iter_non_air()

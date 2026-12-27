@@ -486,11 +486,9 @@ fn snapshot_bulbs(sim: &Simulation) -> Vec<bool> {
     let world = sim.world();
     let reg = sim.registry();
     let mut is_lit = vec![false; reg.len()];
-    for i in 0..reg.len() {
+    for (i, lit) in is_lit.iter_mut().enumerate() {
         let d = reg.descriptor(StateId(i as u16)).unwrap_or("");
-        if d.contains("copper_bulb") && d.contains("lit=true") {
-            is_lit[i] = true;
-        }
+        *lit = d.contains("copper_bulb") && d.contains("lit=true");
     }
     for x in SCREEN_X0..=SCREEN_X1 {
         let rx = (x - SCREEN_X0) as usize;

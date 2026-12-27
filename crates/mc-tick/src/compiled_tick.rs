@@ -303,8 +303,8 @@ fn dust_in_mask(
     let bits = |d: isize| info[states[base.wrapping_add_signed(d)].raw() as usize];
     let covered = bits(faces[1]) & INFO_CONDUCTOR != 0;
     let mut m = 0u16;
-    for i in 2..6 {
-        let side = bits(faces[i]);
+    for (i, &face) in faces.iter().enumerate().skip(2) {
+        let side = bits(face);
         let solid = side & INFO_CONDUCTOR != 0;
         if side & INFO_WIRE != 0 {
             m |= 1 << (i - 2);
@@ -657,6 +657,7 @@ impl CompiledTickEngine {
         // Promote previously toggled redstone_block/inert positions into dynamic
         // ExternalSource nodes when locally safe (including horizontal adjacent
         // wires with reversible single-side shape toggles).
+        #[allow(clippy::type_complexity)]
         let mut pending_ext_wire_shapes: Vec<(u32, Vec<(usize, u8, u8)>)> = Vec::new();
         let mut claimed_wire_widx: HashSet<usize, PosBuildHasher> =
             HashSet::with_hasher(PosBuildHasher);
@@ -973,8 +974,8 @@ impl CompiledTickEngine {
 
             while let Some(u_widx) = bfs_q.pop_front() {
                 let in_u = comp_cells[comp_map[&u_widx] as usize].1;
-                for k in 0..12 {
-                    let v_widx = u_widx.wrapping_add_signed(dust_offsets[k]);
+                for (k, &step) in dust_offsets.iter().enumerate() {
+                    let v_widx = u_widx.wrapping_add_signed(step);
                     if wire_visited[v_widx] != 0 {
                         continue;
                     }
@@ -2244,13 +2245,14 @@ impl CompiledTickEngine {
                             }
                         } else {
                             let qnid = cell_to_node[q_idx];
-                            if qnid != NO_NODE && qnid != nid {
-                                if updates_reach(raw_nodes[qnid as usize].2, q, pos) {
-                                    out_lists[qnid as usize].push(OutEdge {
-                                        dst: nid,
-                                        kind: OutKind::Notify,
-                                    });
-                                }
+                            if qnid != NO_NODE
+                                && qnid != nid
+                                && updates_reach(raw_nodes[qnid as usize].2, q, pos)
+                            {
+                                out_lists[qnid as usize].push(OutEdge {
+                                    dst: nid,
+                                    kind: OutKind::Notify,
+                                });
                             }
                         }
                     }
@@ -4084,7 +4086,7 @@ impl CompiledTickEngine {
                         self.running[i] = 1;
                     }
                     self.pending_count -= list.len();
-                    self.due_buf.extend(list.drain(..));
+                    self.due_buf.append(list);
                 }
             } else {
                 let mut mask = self.ring_mask;
@@ -4100,7 +4102,7 @@ impl CompiledTickEngine {
                             self.running[i] = 1;
                         }
                         self.pending_count -= list.len();
-                        self.due_buf.extend(list.drain(..));
+                        self.due_buf.append(list);
                     }
                 }
             }

@@ -606,7 +606,7 @@ mod wide_bodies {
         );
         assert_eq!(
             xs[replica][1] - xs[replica][2],
-            0.49000000000000021,
+            0.490_000_000_000_000_2,
             "and the second is clipped to 0.49"
         );
         assert_eq!(

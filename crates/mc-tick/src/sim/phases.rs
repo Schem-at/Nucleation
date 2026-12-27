@@ -899,7 +899,7 @@ impl Simulation {
                             || before[1].floor() != after[1].floor()
                             || before[2].floor() != after[2].floor();
                         let interval = if crossed { 2 } else { 40 };
-                        if self.item_entities.items[index].tick_count % interval == 0 {
+                        if self.item_entities.items[index].tick_count.is_multiple_of(interval) {
                             crate::entity::merge_neighbours(&mut self.item_entities, index);
                         }
                     }
@@ -2396,7 +2396,6 @@ impl Simulation {
                             continue;
                         }
                         if ctx.item_entities.refusal.is_some() {
-                            drop(ctx);
                             due.clear();
                             self.moving_phase_scratch.due_ticks = due;
                             return Some(StopReason::Unsupported);
@@ -2489,7 +2488,7 @@ impl Simulation {
                     && self.tickers.iter().all(|p| {
                         self.hopper_state
                             .get(p)
-                            .map_or(true, |h| h.cooldown == 0 || h.cooldown > 1)
+                            .is_none_or(|h| h.cooldown == 0 || h.cooldown > 1)
                     })
                     && self.world.jukebox_ticks.values().all(|&left| left > 1)
                 {
@@ -2922,7 +2921,6 @@ impl Simulation {
                         }
                     }
                 }
-                drop(ctx);
                 self.moving_phase_scratch.due = due;
                 if land_first {
                     self.displace_entities_by_pistons();
@@ -2967,7 +2965,7 @@ impl Simulation {
                     || (self.world.entity_watch_active()
                         && self.moves.iter().all(|m| {
                             !self.world.is_entity_watched_pos(m.pos)
-                                && m.sweep.map_or(true, |s| {
+                                && m.sweep.is_none_or(|s| {
                                     !self
                                         .world
                                         .is_entity_watched_pos(m.pos.offset(s.travel.opposite()))
@@ -3220,7 +3218,6 @@ impl Simulation {
                 // the movement above. The item loop below rebuilds its
                 // collision view because a transfer can change inventory
                 // and the HAS_RECORD state of a jukebox.
-                drop(collision);
                 if self.has_hopper_carts {
                     self.tick_hopper_carts();
                 }
@@ -3323,7 +3320,7 @@ impl Simulation {
                             || before[1].floor() != after[1].floor()
                             || before[2].floor() != after[2].floor();
                         let interval = if crossed { 2 } else { 40 };
-                        if self.item_entities.items[index].tick_count % interval == 0 {
+                        if self.item_entities.items[index].tick_count.is_multiple_of(interval) {
                             crate::entity::merge_neighbours(&mut self.item_entities, index);
                         }
                     }

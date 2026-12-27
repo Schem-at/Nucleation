@@ -945,11 +945,10 @@ pub(crate) fn try_collapse(
         return false;
     };
     let fast_wire = ctx.world.fast_wire();
-    if !fast_wire {
-        if ctx.world.wire_nets_bypassed() || ctx.world.wire_net_is_exact_fallback(base) {
+    if !fast_wire
+        && (ctx.world.wire_nets_bypassed() || ctx.world.wire_net_is_exact_fallback(base)) {
             return false;
         }
-    }
     if !ctx.world.wire_nets_enabled() && !fast_wire {
         return false;
     }

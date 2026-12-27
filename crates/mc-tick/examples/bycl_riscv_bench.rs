@@ -406,11 +406,11 @@ fn read_bar(sim: &Simulation, x: i32, z: i32, ys: &[i32]) -> u32 {
 
 fn read_screen(sim: &Simulation) -> [[bool; 64]; 64] {
     let mut fb = [[false; 64]; 64];
-    for row in 0..64 {
+    for (row, cells) in fb.iter_mut().enumerate() {
         let y = 209 - row as i32;
-        for col in 0..64 {
+        for (col, cell) in cells.iter_mut().enumerate() {
             let z = 192 - col as i32;
-            fb[row][col] = is_lamp_lit(sim, Pos::new(228, y, z));
+            *cell = is_lamp_lit(sim, Pos::new(228, y, z));
         }
     }
     fb
@@ -418,10 +418,11 @@ fn read_screen(sim: &Simulation) -> [[bool; 64]; 64] {
 
 fn print_screen(fb: &[[bool; 64]; 64], trim_empty: bool) {
     let mut lit = 0usize;
-    for row in 0..64 {
-        let line: String = (0..64)
-            .map(|c| {
-                if fb[row][c] {
+    for (row, cells) in fb.iter().enumerate() {
+        let line: String = cells
+            .iter()
+            .map(|&on| {
+                if on {
                     lit += 1;
                     '#'
                 } else {
@@ -658,8 +659,7 @@ fn run_ref_rv32(prog: &[u32], max_steps: u64) -> RefRv32 {
 
 fn ref_screen_fb(st: &RefRv32) -> [[bool; 64]; 64] {
     let mut fb = [[false; 64]; 64];
-    for lcol in 0..32 {
-        let mask = st.screen_cols[lcol];
+    for (lcol, &mask) in st.screen_cols.iter().enumerate().take(32) {
         for lrow in 0..32 {
             if (mask >> lrow) & 1 != 0 {
                 for dy in 0..2 {

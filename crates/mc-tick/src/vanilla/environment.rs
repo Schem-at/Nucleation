@@ -20,6 +20,7 @@ pub fn max_stack(id: &str) -> u8 {
     // blockpedia's global item table on every comparator analog signal query.
     // Falls back to the exact blockpedia lookup on miss.
     std::thread_local! {
+        #[allow(clippy::type_complexity)]
         static CACHE: std::cell::RefCell<[Option<(Box<str>, u8)>; 32]> =
             const { std::cell::RefCell::new([const { None }; 32]) };
     }
@@ -597,6 +598,7 @@ fn lava_table_from(descriptors: &[Option<DescriptorRef<'_>>]) -> Vec<Option<crat
 ///
 /// The nested tuples are the values returned by [`physics_tables`],
 /// [`fluid_tables`], [`lava_table`] and [`rail_tables`], in that order.
+#[allow(clippy::type_complexity)]
 pub fn environment_tables(
     registry: &StateRegistry,
 ) -> (

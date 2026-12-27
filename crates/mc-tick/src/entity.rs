@@ -470,7 +470,7 @@ mod hitbox_tests {
         );
         assert_eq!(
             entity_dimensions("minecraft:armor_stand").unwrap().1,
-            1.975_000_023_841_857_9
+            1.975_000_023_841_858
         );
     }
 
@@ -1257,7 +1257,7 @@ pub(crate) fn tick_item_versioned(
     });
     let horizontal_sqr = entity.vel[0] * entity.vel[0] + entity.vel[2] * entity.vel[2];
     let resting =
-        entity.on_ground && horizontal_sqr <= 1.0e-5 && (entity.tick_count + rest_phase.unwrap_or(entity.id)) % 4 != 0;
+        entity.on_ground && horizontal_sqr <= 1.0e-5 && !(entity.tick_count + rest_phase.unwrap_or(entity.id)).is_multiple_of(4);
     if resting {
         // Even a rest-skipped tick re-applies block effects from the last
         // movements (`applyEffectsFromBlocksForLastMovements`): a sunk item in

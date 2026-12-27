@@ -196,6 +196,10 @@ pub fn analog_from(fullness_sum: f32, slots: u32) -> u8 {
     stepped + u8::from(fullness > 0.0)
 }
 
+/// Container contents by position — the map the simulation owns.
+pub type InventoryMap =
+    std::collections::HashMap<crate::pos::Pos, Inventory, crate::pos::PosBuildHasher>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +270,3 @@ mod tests {
         assert_eq!(crafter.crafter_signal(), 2);
     }
 }
-
-/// Container contents by position — the map the simulation owns.
-pub type InventoryMap =
-    std::collections::HashMap<crate::pos::Pos, Inventory, crate::pos::PosBuildHasher>;

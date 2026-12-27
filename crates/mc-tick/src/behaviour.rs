@@ -148,6 +148,7 @@ enum UpdateEntryRepr {
         pos: Pos,
         packed: u32,
     },
+    #[allow(clippy::type_complexity)]
     Custom(Box<(Vec<(Pos, Dir, UpdateKind)>, usize)>),
 }
 
@@ -392,6 +393,7 @@ impl UpdateEntry {
     }
 
     /// The next notification, if any.
+    #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn next(&mut self) -> Option<(Pos, Dir, UpdateKind)> {
         match &mut self.repr {
@@ -793,8 +795,8 @@ impl<'a> TickCtx<'a> {
             let ca = self.world.cell_active_slice(meta_ver).unwrap();
             let mut m = ca_mask6(ca, base, steps, bit_shift) & !((1u8 << i) - 1);
             if let Some(ex) = except {
-                for k in i..6 {
-                    if order[k] == ex {
+                for (k, &dir) in order.iter().enumerate().skip(i) {
+                    if dir == ex {
                         omitted = 1;
                         m &= !(1u8 << k);
                         break;
@@ -912,8 +914,8 @@ impl<'a> TickCtx<'a> {
                 };
                 let mut m = ca_mask6(ca, base, steps, bit_shift) & !((1u8 << next_i) - 1);
                 if let Some(ex) = except {
-                    for k in next_i..6 {
-                        if order[k] == ex {
+                    for (k, &dir) in order.iter().enumerate().skip(next_i) {
+                        if dir == ex {
                             m &= !(1u8 << k);
                             break;
                         }
@@ -1155,7 +1157,7 @@ impl<'a> TickCtx<'a> {
         #[inline(always)]
         fn ca_five(ca: &[u64], center: usize) -> (u32, u32, u32, u32, u32) {
             let lane = center & 31;
-            if lane >= 2 && lane <= 29 {
+            if (2..=29).contains(&lane) {
                 let w = (ca[center >> 5] >> ((lane - 2) << 1)) as u32;
                 (
                     w & 1,
@@ -2462,6 +2464,7 @@ impl<'a> TickCtx<'a> {
 
     /// Fast flag-2 write for a wire power-only change when the interior flat
     /// index `(base, row, layer)` is already known.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn set_wire_power_only_at(
         &mut self,

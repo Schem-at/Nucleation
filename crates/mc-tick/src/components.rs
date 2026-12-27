@@ -281,6 +281,7 @@ pub trait PowerSource: Send + Sync {
 
     /// Dense per-StateId powered/activator rail table `(is_activator, shape, powered)`
     /// for zero-overhead flat-index rail-chain traversal.
+    #[allow(clippy::type_complexity)]
     fn powered_rail_table(&self) -> Option<&[Option<(bool, crate::minecart::RailShape, bool)>]> {
         None
     }
@@ -1276,7 +1277,7 @@ impl<P: PowerSource> Hopper<P> {
                     }
                     let carried = ctx.take_slot_contents(pos, slot);
                     let remaining = count - 1;
-                    ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
+                    ctx.set_inventory_slot(pos, slot, (remaining > 0).then_some((id, remaining)));
                     ctx.set_slot_contents(*seg, target_slot, carried);
                     return true;
                 }
@@ -1307,7 +1308,7 @@ impl<P: PowerSource> Hopper<P> {
                 continue;
             };
             let remaining = count - 1;
-            ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
+            ctx.set_inventory_slot(pos, slot, (remaining > 0).then_some((id, remaining)));
             Composter::insert_item(ctx, target, level, chance);
             return true;
         }
@@ -1389,7 +1390,7 @@ impl<P: PowerSource> Hopper<P> {
                     {
                         let carried = ctx.take_slot_contents(*seg, slot);
                         let remaining = count - 1;
-                        ctx.write_slot(*seg, slot, (remaining > 0).then(|| (id, remaining)));
+                        ctx.write_slot(*seg, slot, (remaining > 0).then_some((id, remaining)));
                         container_touched(ctx, *seg, *seg_slots, slot);
                         // `CompoundContainer.setChanged` notifies both halves of a double chest.
                         for &(s_pos, _) in segments {
@@ -1434,7 +1435,7 @@ impl<P: PowerSource> Hopper<P> {
                 if let Some(target_slot) = cart_insert_one(ctx, &self.power, cart, &id) {
                     let carried = ctx.take_slot_contents(pos, slot);
                     let remaining = count - 1;
-                    ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
+                    ctx.set_inventory_slot(pos, slot, (remaining > 0).then_some((id, remaining)));
                     ctx.set_cart_slot_contents(cart, target_slot, carried);
                     return true;
                 }
@@ -1457,7 +1458,7 @@ impl<P: PowerSource> Hopper<P> {
                 {
                     let carried = ctx.take_cart_slot_contents(cart, slot);
                     let remaining = count - 1;
-                    ctx.set_cart_slot(cart, slot, (remaining > 0).then(|| (id, remaining)));
+                    ctx.set_cart_slot(cart, slot, (remaining > 0).then_some((id, remaining)));
                     ctx.set_slot_contents(pos, target_slot, carried);
                     return true;
                 }
@@ -1611,7 +1612,7 @@ impl<P: PowerSource> BlockBehaviour for Hopper<P> {
                 let awake = !entity.on_ground
                     || entity.pos != entity.prev_pos
                     || h_sqr > 1.0e-5
-                    || (entity.tick_count + entity.id) % 4 == 0;
+                    || (entity.tick_count + entity.id).is_multiple_of(4);
                 if !awake {
                     continue;
                 }
@@ -2145,11 +2146,10 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         // no seeded rng the engine keeps its deterministic first-occupied
         // choice, which the conformance goldens were recorded against (their
         // dispensers hold one stack, where the two rules agree).
-        let chosen = if ctx.item_entities.rng.is_some() {
-            let occupied: Vec<u8> = (0..slots)
-                .filter(|s| ctx.inventory_slot(pos, *s).is_some())
-                .collect();
-            let rng = ctx.item_entities.rng.as_mut().expect("checked above");
+        let occupied: Vec<u8> = (0..slots)
+            .filter(|s| ctx.inventory_slot(pos, *s).is_some())
+            .collect();
+        let chosen = if let Some(rng) = ctx.item_entities.rng.as_mut() {
             let mut chosen = None;
             for (i, s) in occupied.iter().enumerate() {
                 if rng.next_int(i as i32 + 1) == 0 {
@@ -2471,7 +2471,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
             ctx.item_entities.contents.insert(entity, carried);
         }
         let remaining = count - 1;
-        ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
+        ctx.set_inventory_slot(pos, slot, (remaining > 0).then_some((id, remaining)));
     }
 
     fn dispenser_facing(&self) -> Option<Dir> {
@@ -4395,6 +4395,126 @@ impl<P: PowerSource> BlockBehaviour for NoteBlock<P> {
     }
 }
 
+/// Leaves — `LeavesBlock`, for their *scheduling* only.
+///
+/// A shape update makes leaves book a tick to re-check their `distance`, and
+/// that schedule is observable in the game's pending queue even when nothing
+/// comes of it. Every leaf block in this corpus is `persistent=true` with no
+/// logs nearby, so the tick recomputes the same distance and writes nothing —
+/// which is why the tick itself is a no-op here.
+///
+/// Decay is not modelled: non-persistent leaves cut off from wood would
+/// disappear in vanilla and will not here. No fixture depends on it, and a
+/// half-implemented decay would be worse than a named gap.
+pub struct Leaves<P: PowerSource> {
+    /// This state's `distance`.
+    pub distance: u8,
+    /// The same leaf at each distance 1..=7, for the rewrite.
+    pub family: [Option<StateId>; 8],
+    /// How to read a neighbour's distance.
+    pub rules: P,
+}
+
+impl<P: PowerSource> crate::behaviour::BlockBehaviour for Leaves<P> {
+    /// `LeavesBlock.updateShape`: book a re-check unless the changed neighbour
+    /// already accounts for this leaf's distance.
+    ///
+    /// The condition is the game's, verbatim — `distance != 1 || DISTANCE !=
+    /// distance` where `distance` is the *changed neighbour's* distance plus
+    /// one. It declines to schedule in exactly one case: a leaf already at
+    /// distance 1 hearing from a log. There is deliberately no queue guard;
+    /// `LevelChunkTicks` deduplicates pending bookings on its own, and adding
+    /// `willTickThisTick` on top of that drops the booking a leaf makes while
+    /// its own tick is running — which is precisely when a piston has just set
+    /// a log down beside it.
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        let distance = self
+            .rules
+            .leaf_distance(ctx.world, pos.offset(from))
+            .saturating_add(1);
+        if distance != 1 || self.distance != distance {
+            ctx.schedule(pos, 1, TickPriority::Normal);
+        }
+    }
+
+    /// `LeavesBlock.tick` → `updateDistance`: one more than the nearest
+    /// neighbour's, capped at 7, written **loudly** (flag 3).
+    ///
+    /// It matters more than foliage bookkeeping suggests. A door that carries
+    /// logs past a leaf block changes that leaf's `distance`, and the write
+    /// notifies its neighbours like any other — which is what drives the
+    /// observers watching it. Leaving the tick a no-op cost the 4x4 vault two
+    /// whole steps of its opening sequence.
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        let mut nearest = 7u8;
+        for dir in crate::pos::JAVA_DIRECTIONS {
+            nearest = nearest.min(
+                self.rules
+                    .leaf_distance(ctx.world, pos.offset(dir))
+                    .saturating_add(1),
+            );
+            if nearest == 1 {
+                break;
+            }
+        }
+        if nearest != self.distance {
+            if let Some(state) = self.family.get(nearest as usize).copied().flatten() {
+                ctx.set(pos, state);
+            }
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "leaves"
+    }
+}
+
+/// A lever — `LeverBlock`.
+///
+/// `useWithoutItem` cycles `powered` (loud write), then additionally updates
+/// the neighbours of the block it is attached to: a powered lever powers
+/// every face weakly and its support block **strongly**, so components on the
+/// far side of that block hear the flip through the extra update wave.
+pub struct Lever {
+    /// Current `powered`.
+    pub powered: bool,
+    /// The unpowered/powered pair.
+    pub states: StatePair,
+    /// The direction from the lever to its support block (floor → down,
+    /// ceiling → up, wall → behind the facing).
+    pub attached: crate::pos::Dir,
+}
+
+impl crate::behaviour::BlockBehaviour for Lever {
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        // pull: setBlock (entry 1, via set), then updateNeighbours —
+        // updateNeighborsAt(pos) again and at the support block.
+        ctx.set(
+            pos,
+            if self.powered {
+                self.states.off
+            } else {
+                self.states.on
+            },
+        );
+        ctx.update_neighbors_at(pos);
+        ctx.update_neighbors_at(pos.offset(self.attached));
+        ctx.vibrate(pos, opens(!self.powered));
+    }
+
+    /// `LeverBlock.affectNeighborsAfterRemoval`: a lever broken while on.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.powered {
+            ctx.update_neighbors_at(pos);
+            ctx.update_neighbors_at(pos.offset(self.attached));
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "lever"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5496,125 +5616,5 @@ mod tests {
         assert!(TickPriority::ExtremelyHigh < TickPriority::VeryHigh);
         assert!(TickPriority::VeryHigh < TickPriority::High);
         assert!(TickPriority::High < TickPriority::Normal);
-    }
-}
-
-/// Leaves — `LeavesBlock`, for their *scheduling* only.
-///
-/// A shape update makes leaves book a tick to re-check their `distance`, and
-/// that schedule is observable in the game's pending queue even when nothing
-/// comes of it. Every leaf block in this corpus is `persistent=true` with no
-/// logs nearby, so the tick recomputes the same distance and writes nothing —
-/// which is why the tick itself is a no-op here.
-///
-/// Decay is not modelled: non-persistent leaves cut off from wood would
-/// disappear in vanilla and will not here. No fixture depends on it, and a
-/// half-implemented decay would be worse than a named gap.
-pub struct Leaves<P: PowerSource> {
-    /// This state's `distance`.
-    pub distance: u8,
-    /// The same leaf at each distance 1..=7, for the rewrite.
-    pub family: [Option<StateId>; 8],
-    /// How to read a neighbour's distance.
-    pub rules: P,
-}
-
-impl<P: PowerSource> crate::behaviour::BlockBehaviour for Leaves<P> {
-    /// `LeavesBlock.updateShape`: book a re-check unless the changed neighbour
-    /// already accounts for this leaf's distance.
-    ///
-    /// The condition is the game's, verbatim — `distance != 1 || DISTANCE !=
-    /// distance` where `distance` is the *changed neighbour's* distance plus
-    /// one. It declines to schedule in exactly one case: a leaf already at
-    /// distance 1 hearing from a log. There is deliberately no queue guard;
-    /// `LevelChunkTicks` deduplicates pending bookings on its own, and adding
-    /// `willTickThisTick` on top of that drops the booking a leaf makes while
-    /// its own tick is running — which is precisely when a piston has just set
-    /// a log down beside it.
-    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
-        let distance = self
-            .rules
-            .leaf_distance(ctx.world, pos.offset(from))
-            .saturating_add(1);
-        if distance != 1 || self.distance != distance {
-            ctx.schedule(pos, 1, TickPriority::Normal);
-        }
-    }
-
-    /// `LeavesBlock.tick` → `updateDistance`: one more than the nearest
-    /// neighbour's, capped at 7, written **loudly** (flag 3).
-    ///
-    /// It matters more than foliage bookkeeping suggests. A door that carries
-    /// logs past a leaf block changes that leaf's `distance`, and the write
-    /// notifies its neighbours like any other — which is what drives the
-    /// observers watching it. Leaving the tick a no-op cost the 4x4 vault two
-    /// whole steps of its opening sequence.
-    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        let mut nearest = 7u8;
-        for dir in crate::pos::JAVA_DIRECTIONS {
-            nearest = nearest.min(
-                self.rules
-                    .leaf_distance(ctx.world, pos.offset(dir))
-                    .saturating_add(1),
-            );
-            if nearest == 1 {
-                break;
-            }
-        }
-        if nearest != self.distance {
-            if let Some(state) = self.family.get(nearest as usize).copied().flatten() {
-                ctx.set(pos, state);
-            }
-        }
-    }
-
-    fn name(&self) -> &'static str {
-        "leaves"
-    }
-}
-
-/// A lever — `LeverBlock`.
-///
-/// `useWithoutItem` cycles `powered` (loud write), then additionally updates
-/// the neighbours of the block it is attached to: a powered lever powers
-/// every face weakly and its support block **strongly**, so components on the
-/// far side of that block hear the flip through the extra update wave.
-pub struct Lever {
-    /// Current `powered`.
-    pub powered: bool,
-    /// The unpowered/powered pair.
-    pub states: StatePair,
-    /// The direction from the lever to its support block (floor → down,
-    /// ceiling → up, wall → behind the facing).
-    pub attached: crate::pos::Dir,
-}
-
-impl crate::behaviour::BlockBehaviour for Lever {
-    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        // pull: setBlock (entry 1, via set), then updateNeighbours —
-        // updateNeighborsAt(pos) again and at the support block.
-        ctx.set(
-            pos,
-            if self.powered {
-                self.states.off
-            } else {
-                self.states.on
-            },
-        );
-        ctx.update_neighbors_at(pos);
-        ctx.update_neighbors_at(pos.offset(self.attached));
-        ctx.vibrate(pos, opens(!self.powered));
-    }
-
-    /// `LeverBlock.affectNeighborsAfterRemoval`: a lever broken while on.
-    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        if self.powered {
-            ctx.update_neighbors_at(pos);
-            ctx.update_neighbors_at(pos.offset(self.attached));
-        }
-    }
-
-    fn name(&self) -> &'static str {
-        "lever"
     }
 }
