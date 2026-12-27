@@ -263,6 +263,14 @@ impl InspectorState {
                     ..c.facing(home.yaw, home.pitch)
                 });
             }
+            KeyCode::Char('5' | 'd' | 'D') => {
+                self.spinning = false;
+                let aspect = self.aspect();
+                if let Some(grid) = &self.report.voxels {
+                    let (dims, display) = (voxel::size(grid), voxel::display(grid));
+                    self.steer(|c| c.squared_up(dims, aspect, &display));
+                }
+            }
             KeyCode::Char(' ') => self.spinning = !self.spinning,
             // Cycle the image protocol: the probe's answer is a claim, the
             // eye is the test. One keypress reaches half-blocks, which
@@ -427,6 +435,7 @@ impl InspectorState {
                 ("HJKL", "pan"),
                 ("+ -", "zoom"),
                 ("t f s", "top front side"),
+                ("5", "display"),
                 ("0", "reset"),
                 ("space", "spin"),
                 ("v", "protocol"),
@@ -440,6 +449,7 @@ impl InspectorState {
         }
         if self.has_camera() {
             hints.push(("+ -", "zoom"));
+            hints.push(("5", "display"));
             hints.push(("space", "spin"));
         }
         hints.extend([("tab", "run its tests"), ("esc", "back"), ("q", "quit")]);

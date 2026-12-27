@@ -48,6 +48,8 @@ impl Camera {
 
     /// Just short of the pole, where "up" stops meaning anything.
     const MAX_PITCH: f32 = 1.45;
+    /// The furthest out and the closest in.
+    const ZOOM: [f32; 2] = [0.2, 16.0];
 
     pub(crate) fn orbited(self, yaw: f32, pitch: f32) -> Self {
         Self {
@@ -59,7 +61,7 @@ impl Camera {
 
     pub(crate) fn zoomed(self, factor: f32) -> Self {
         Self {
-            zoom: (self.zoom * factor).clamp(0.2, 16.0),
+            zoom: (self.zoom * factor).clamp(Self::ZOOM[0], Self::ZOOM[1]),
             ..self
         }
     }
@@ -73,6 +75,25 @@ impl Camera {
     }
     pub(crate) fn side_view(self) -> Self {
         self.facing(0.0, 0.0)
+    }
+    /// Straight on to `display`, as close as leaves its whole face in the
+    /// pane, however deep the machine behind it is.
+    pub(crate) fn squared_up(self, dims: [f32; 3], aspect: f32, display: &Display) -> Self {
+        let turned = self.facing(display.yaw, display.pitch);
+        let [_, right, up] = turned.basis();
+        let across = |way: [f32; 3]| -> f32 {
+            (0..3)
+                .map(|axis| (way[axis] * display.extent[axis]).abs())
+                .sum()
+        };
+        let tall = 2.0 * tan_half() / MARGIN;
+        let back = (across(right) / (tall * aspect)).max(across(up) / tall);
+        let whole = fit(dims, [0.0; 3], turned, aspect, MARGIN);
+        Self {
+            zoom: (whole / back.max(0.1)).clamp(Self::ZOOM[0], Self::ZOOM[1]),
+            pan: std::array::from_fn(|axis| display.middle[axis] - dims[axis] / 2.0),
+            ..turned
+        }
     }
     /// The same view from the far side: a wall display is only worth looking
     /// at from the side its lamps are on.
@@ -120,7 +141,7 @@ impl Camera {
 
     /// The yaw the GPU renderer calls this one, in degrees. It counts from
     /// the south and the other way round.
-    #[cfg(any(test, feature = "render"))]
+    #[cfg(feature = "render")]
     pub(crate) fn gpu_yaw(self) -> f32 {
         (-self.yaw - FRAC_PI_2).to_degrees()
     }
@@ -214,7 +235,7 @@ pub(crate) fn distance(dims: [f32; 3], camera: Camera, aspect: f32) -> f32 {
 /// The GPU renderer fits the box around the *panned* target, so there a pan
 /// would also zoom out, and then steps back by a tenth of the whole distance.
 /// This is the zoom that makes it stand at [`distance`].
-#[cfg(any(test, feature = "render"))]
+#[cfg(feature = "render")]
 pub(crate) fn gpu_zoom(dims: [f32; 3], camera: Camera, aspect: f32) -> f32 {
     const STEP_BACK: f32 = 1.1;
     fit(dims, camera.pan, camera, aspect, 1.0) * STEP_BACK / distance(dims, camera, aspect)
@@ -223,6 +244,110 @@ pub(crate) fn gpu_zoom(dims: [f32; 3], camera: Camera, aspect: f32) -> f32 {
 pub(crate) fn size(grid: &VoxelGrid) -> [f32; 3] {
     let (dx, dy, dz) = grid.dims;
     [dx as f32, dy as f32, dz as f32]
+}
+
+/// The lit face of a build: a wall of lamps or copper bulbs.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Display {
+    /// The middle of the face, in blocks from the build's corner.
+    pub(crate) middle: [f32; 3],
+    /// Its size along each axis; nothing along the one it faces.
+    pub(crate) extent: [f32; 3],
+    /// Where to look from to have it straight ahead.
+    yaw: f32,
+    pitch: f32,
+}
+
+/// Fewer lamps in one plane than this are indicators, not a picture.
+const DISPLAY_FROM: usize = 9;
+
+/// Find the build's display: the plane with the most lamps showing on one
+/// side. A build without one is its own: the whole south face.
+pub(crate) fn display(grid: &VoxelGrid) -> Display {
+    // In order of preference where two sides show as many: the south first,
+    // which is the front everywhere else.
+    const SIDES: [(usize, bool, f32, f32); 6] = [
+        (2, true, -FRAC_PI_2, 0.0),
+        (2, false, FRAC_PI_2, 0.0),
+        (0, true, PI, 0.0),
+        (0, false, 0.0, 0.0),
+        (1, true, -FRAC_PI_2, Camera::MAX_PITCH),
+        (1, false, -FRAC_PI_2, -Camera::MAX_PITCH),
+    ];
+    // The grid keeps colours and not names, so a lamp is what has the exact
+    // colour of one.
+    let lamps: Vec<u32> = ["", "exposed_", "weathered_", "oxidized_"]
+        .iter()
+        .flat_map(|age| ["", "waxed_"].map(|wax| format!("{wax}{age}copper_bulb")))
+        .chain(["redstone_lamp".to_string()])
+        .map(|name| block_color(&name))
+        .collect();
+    let dims = [grid.dims.0, grid.dims.1, grid.dims.2];
+    let cell = |[x, y, z]: [usize; 3]| grid.cells[(y * dims[2] + z) * dims[0] + x];
+
+    #[derive(Clone, Copy)]
+    struct Plane {
+        lamps: usize,
+        low: [usize; 3],
+        high: [usize; 3],
+    }
+    let none = Plane {
+        lamps: 0,
+        low: [usize::MAX; 3],
+        high: [0; 3],
+    };
+    let mut planes = SIDES.map(|(axis, ..)| vec![none; dims[axis]]);
+    for (index, colour) in grid.cells.iter().enumerate() {
+        if !lamps.contains(colour) {
+            continue;
+        }
+        let row = index / dims[0];
+        let at = [index % dims[0], row / dims[2], row % dims[2]];
+        for (side, &(axis, outward, ..)) in SIDES.iter().enumerate() {
+            let next = if outward {
+                Some(at[axis] + 1).filter(|next| *next < dims[axis])
+            } else {
+                at[axis].checked_sub(1)
+            };
+            let covered = next.is_some_and(|next| {
+                let mut beside = at;
+                beside[axis] = next;
+                cell(beside) != 0
+            });
+            if !covered {
+                let plane = &mut planes[side][at[axis]];
+                plane.lamps += 1;
+                for a in 0..3 {
+                    plane.low[a] = plane.low[a].min(at[a]);
+                    plane.high[a] = plane.high[a].max(at[a]);
+                }
+            }
+        }
+    }
+
+    let south = Plane {
+        lamps: DISPLAY_FROM - 1,
+        low: [0, 0, dims[2].saturating_sub(1)],
+        high: dims.map(|d| d.saturating_sub(1)),
+    };
+    let mut best = (SIDES[0], south);
+    for (side, planes) in SIDES.iter().zip(&planes) {
+        for plane in planes {
+            if plane.lamps > best.1.lamps {
+                best = (*side, *plane);
+            }
+        }
+    }
+    let ((facing, outward, yaw, pitch), plane) = best;
+    let mut display = Display {
+        middle: std::array::from_fn(|a| (plane.low[a] + plane.high[a] + 1) as f32 / 2.0),
+        extent: std::array::from_fn(|a| (plane.high[a] + 1 - plane.low[a]) as f32),
+        yaw,
+        pitch,
+    };
+    display.middle[facing] += if outward { 0.5 } else { -0.5 };
+    display.extent[facing] = 0.0;
+    display
 }
 
 /// Half the diagonal of the build.
@@ -631,6 +756,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A 40-deep machine with a 32×24 lamp wall on `side` of it, off centre,
+    /// and a few indicator lamps on the opposite one.
+    fn machine(lamps_at: impl Fn([usize; 3]) -> bool) -> VoxelGrid {
+        let dims = [40, 40, 40];
+        let mut cells = vec![0u32; 40 * 40 * 40];
+        for y in 0..dims[1] {
+            for z in 0..dims[2] {
+                for x in 0..dims[0] {
+                    let inside = [x, y, z].iter().all(|v| (1..39).contains(v));
+                    cells[(y * 40 + z) * 40 + x] = if lamps_at([x, y, z]) {
+                        block_color("minecraft:redstone_lamp")
+                    } else if inside {
+                        block_color("minecraft:stone")
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        VoxelGrid {
+            dims: (40, 40, 40),
+            cells,
+        }
+    }
+
+    /// Whichever side the lamps are on, the preset faces them, and they fill
+    /// the pane with nothing cut off.
+    #[test]
+    fn squaring_up_faces_the_lamps_and_fills_the_pane_with_them() {
+        let lamp = block_color("minecraft:redstone_lamp");
+        let on = |v: usize, from: usize, len: usize| (from..from + len).contains(&v);
+        type Lamps = fn([usize; 3], &dyn Fn(usize, usize, usize) -> bool) -> bool;
+        let walls: [(&str, Lamps); 4] = [
+            ("looking north", |[x, y, z], on| {
+                z == 39 && on(x, 2, 32) && on(y, 10, 24) || z == 0 && x == 5 && on(y, 5, 5)
+            }),
+            ("looking south", |[x, y, z], on| {
+                z == 0 && on(x, 2, 32) && on(y, 10, 24) || z == 39 && x == 5 && on(y, 5, 5)
+            }),
+            ("looking west", |[x, y, z], on| {
+                x == 39 && on(z, 2, 32) && on(y, 10, 24)
+            }),
+            ("looking east", |[x, y, z], on| {
+                x == 0 && on(z, 2, 32) && on(y, 10, 24)
+            }),
+        ];
+        for (looking, lamps) in walls {
+            let grid = machine(|at| lamps(at, &on));
+            let found = display(&grid);
+            for (width, height) in [(200u32, 110u32), (90, 120)] {
+                let aspect = width as f32 / height as f32;
+                let camera = Camera::HOME.squared_up(size(&grid), aspect, &found);
+                assert_eq!(camera.looking(), looking);
+                assert_eq!(camera.pitch, 0.0);
+                // Only the wall, so that the picture shows where it is.
+                let wall = VoxelGrid {
+                    dims: grid.dims,
+                    cells: grid
+                        .cells
+                        .iter()
+                        .map(|c| if *c == lamp { *c } else { 0 })
+                        .collect(),
+                };
+                let [left, right, top, bottom] = extent(&render(&wall, camera, width, height, 3));
+                let place = format!("{looking} {width}×{height}: {left} {right} {top} {bottom}");
+                assert!((right - left).max(bottom - top) > 0.85, "{place}");
+                assert!(
+                    left > 0.0 && right < 1.0 && top > 0.0 && bottom < 1.0,
+                    "{place}"
+                );
+                assert!((left + right - 1.0).abs() < 0.03, "{place}: off centre");
+                assert!((top + bottom - 1.0).abs() < 0.03, "{place}: off centre");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_wall_of_lamps_the_south_face_is_squared_up() {
+        let whole = Display {
+            middle: [35.0, 6.0, 16.0],
+            extent: [70.0, 12.0, 0.0],
+            yaw: -FRAC_PI_2,
+            pitch: 0.0,
+        };
+        assert_eq!(display(&solid((70, 12, 16))), whole);
+        // Two lamps are not a display.
+        let mut grid = solid((70, 12, 16));
+        grid.cells[..2].fill(block_color("minecraft:redstone_lamp"));
+        assert_eq!(display(&grid), whole);
+    }
+
+    /// The computer this preset is for: 128×128 bulbs at z = 45, behind a
+    /// panel one block further south.
+    #[test]
+    fn teapot_1_is_squared_up_on_its_screen() {
+        let file = std::path::Path::new("../../research/riscv-teapot/synth/riscv_teapot_v1.schem");
+        if !file.is_file() {
+            return;
+        }
+        let report = crate::model::gather(file).expect("reads");
+        let grid = report.voxels.expect("small enough to preview");
+        assert_eq!(grid.dims, (128, 128, 47));
+        assert_eq!(
+            display(&grid),
+            Display {
+                middle: [64.0, 64.0, 46.0],
+                extent: [128.0, 128.0, 0.0],
+                yaw: -FRAC_PI_2,
+                pitch: 0.0,
+            }
+        );
     }
 
     /// Panning follows the image plane at any zoom, stops at the end of the

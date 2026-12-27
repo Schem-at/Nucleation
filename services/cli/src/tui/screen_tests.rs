@@ -1722,7 +1722,7 @@ fn painted_width(state: &mut InspectorState, width: u16, height: u16) -> f32 {
 fn the_cruiser_and_the_teapot_fill_the_preview() {
     for (file, dims) in [
         ("slimestone-cruiser/flagship_cruiser.schem", (70, 12, 16)),
-        ("riscv-teapot/synth/riscv_teapot_v1.schem", (128, 128, 130)),
+        ("riscv-teapot/synth/riscv_teapot_v1.schem", (128, 128, 47)),
     ] {
         let path = PathBuf::from("../../research").join(file);
         if !path.exists() {
@@ -1771,6 +1771,41 @@ fn asking_for_the_front_twice_shows_the_back() {
     assert!(state.goal.unwrap().faces_like(front));
     press_all(&mut state, "t");
     assert_eq!(state.goal.unwrap().looking(), "looking down");
+}
+
+#[test]
+fn five_and_d_square_up_on_the_display_and_zero_undoes_it() {
+    let lamp = crate::tui::voxel::block_color("minecraft:waxed_copper_bulb");
+    let mut report = sample_report();
+    // An 8×8 screen on the north side of a machine 20 deep.
+    let mut cells = vec![0x40_80_c0; 8 * 8 * 20];
+    for y in 0..8 {
+        cells[y * 20 * 8..][..8].fill(lamp);
+    }
+    report.voxels = Some(crate::model::VoxelGrid {
+        dims: (8, 8, 20),
+        cells,
+    });
+    let mut state = InspectorState::new(report);
+    for tab in [0, 3] {
+        state.tab = tab;
+        rendered(|frame| draw_inspector(frame, frame.area(), &mut state));
+        for key in ["5", "d", "D"] {
+            press_all(&mut state, "0+ ");
+            press_all(&mut state, key);
+            let goal = state.goal.expect("a movement is under way");
+            assert_eq!((goal.looking(), goal.pitch), ("looking south", 0.0));
+            assert_eq!(goal.pan, [0.0, 0.0, -10.0], "the middle of the screen");
+            assert!(!state.spinning, "held still to be read");
+        }
+        assert_eq!(state.tab, tab, "not a tab key");
+    }
+    press_all(&mut state, "0");
+    assert_eq!(state.goal.unwrap().pan, [0.0; 3]);
+    state.tab = 1;
+    state.goal = None;
+    press_all(&mut state, "5d");
+    assert!(state.goal.is_none(), "nothing to turn on the other tabs");
 }
 
 fn press_all(state: &mut InspectorState, keys: &str) {

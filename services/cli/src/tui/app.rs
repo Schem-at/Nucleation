@@ -1008,6 +1008,10 @@ const CAMERA_KEYS: Keys = &[
         "t  f  s",
         "from the top / front / side; f or s again, the far side",
     ),
+    (
+        "5  d",
+        "square up on the display, whichever side its lamps are on",
+    ),
     ("0", "reset the camera"),
     ("space", "turntable on or off"),
     ("drag", "orbit; right-drag pans"),

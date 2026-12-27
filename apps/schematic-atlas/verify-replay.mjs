@@ -45,7 +45,15 @@ const record = (at, ticks) => {
   const one = tick => ({ tick, blocks: at(tick), players: 0, comparator_outputs: [], inventories: [] });
   return { fixture: at(0).map(b => ({ pos: b.slice(0, 3) })), initial: one(0), snapshots: Array.from({ length: ticks }, (_, i) => one(i + 1)), actions: [] };
 };
-const captures = { one: capture, wall: record(wallAt, 20), flight: record(flyerAt, FLIGHT) };
+// A computer 60 deep whose 40 × 24 screen of bulbs faces north, off to one side, with a few lamps on its south face.
+const deepAt = tick => {
+  const blocks = [];
+  for (let x = 0; x < 60; x++) for (let y = 0; y < 40; y++) for (const z of [1, 59]) blocks.push([x, y, z, 'minecraft:stone']);
+  for (let x = 15; x < 55; x++) for (let y = 4; y < 28; y++) blocks.push([x, y, 0, `minecraft:waxed_copper_bulb[lit=${(x + y + tick) % 2 === 0},powered=false]`]);
+  for (let x = 0; x < 4; x++) blocks.push([x, 0, 60, 'minecraft:redstone_lamp[lit=true]']);
+  return blocks;
+};
+const captures = { one: capture, wall: record(wallAt, 20), flight: record(flyerAt, FLIGHT), deep: record(deepAt, 2) };
 const api = { '/api/library': { summary: {}, entries: [entry] },
   ...Object.fromEntries(Object.entries(captures).map(([id, body]) => [`/api/capture/${id}`, body])),
   [`/api/entry/${sha}`]: { entries: [entry], inspection: {}, captures: Object.entries(captures).map(([id, body]) => ({ id, label: id, ticks: body.snapshots.length })), capabilities: {} } };
@@ -67,7 +75,7 @@ async function open(options) {
   const context = await browser.newContext(options), page = await context.newPage();
   page.setDefaultTimeout(15000); page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${base}/#entry=${sha}`);
-  await page.locator('#capture-count', { hasText: '3' }).waitFor();
+  await page.locator('#capture-count', { hasText: '4' }).waitFor();
   await page.getByRole('tab', { name: /Captured run/ }).click();
   await page.locator('.atlas-replay').waitFor();
   return page;
@@ -123,12 +131,12 @@ try {
   assert(await pressed(page) === '', 'dragging leaves the named view');
   await page.mouse.wheel(0, -400);
   await page.waitForFunction(old => document.querySelector('.replay-stage-canvas').toDataURL() !== old, pictures.iso);
-  await page.keyboard.press('5');
-  assert(await pressed(page) === 'iso' && await picture(page) === pictures.iso, '5 puts back the angle and the zoom exactly');
+  await page.keyboard.press('0');
+  assert(await pressed(page) === 'iso' && await picture(page) === pictures.iso, '0 puts back the angle and the zoom exactly');
   await stage.focus(); await page.keyboard.press('ArrowLeft');
   assert(await pressed(page) === '' && await tick(page) === 'Tick 0 / 40', 'arrow keys orbit the focused canvas without moving time');
   await page.getByRole('button', { name: 'Reset' }).click();
-  assert(await picture(page) === pictures.iso, 'the Reset button does what 5 does');
+  assert(await picture(page) === pictures.iso, 'the Reset button does what 0 does');
 
   await page.keyboard.press('.'); await page.keyboard.press('.'); await page.keyboard.press(',');
   assert(await tick(page) === 'Tick 1 / 40', 'the . and , keys step one game tick');
@@ -240,6 +248,22 @@ try {
   assert(await pressed(big) === 'front', 'moving keeps the named view');
   await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'wall-close.png') });
   await big.keyboard.press('5');
+  assert(await pressed(big) === 'display' && await badge(big, 'view') === 'Display, looking north', '5 selects the display view');
+  const square = await extent(big);
+  assert(square.every((v, i) => Math.abs(v - wall[i]) < .005), `from up close, 5 squares the 128 × 128 wall up again (${square.map(v => v.toFixed(3))})`);
+
+  await choose(big, 'deep');
+  await big.getByRole('button', { name: 'Display' }).click();
+  assert(await badge(big, 'view') === 'Display, looking south', 'the display is found on the far side of a deep machine');
+  const box5 = await big.locator('.replay-stage-canvas').boundingBox(), px = Math.min((box5.width - 48) / 40, (box5.height - 64) / 24);
+  const at = async (x, y) => { await big.mouse.move(box5.x + box5.width / 2 + x * px, box5.y + box5.height / 2 + 14 - y * px); return big.locator('.replay-block').innerText(); };
+  // Seen from the north, east is on the left.
+  assert((await at(-19.5, 11.5)).startsWith('[54, 27, 0]') && (await at(19.5, -11.5)).startsWith('[15, 4, 0]'), 'its corner bulbs are in the corners of the stage');
+  await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'display-deep.png') });
+  await big.keyboard.press('1'); await big.keyboard.press('d');
+  assert(await pressed(big) === 'display', 'D does what 5 does');
+  await big.keyboard.press('0');
+  assert(await badge(big, 'zoom') === '1.0× zoom' && await pressed(big) === 'iso', '0 leaves the display for the whole build');
 
   await choose(big, 'flight');
   assert(await badge(big, 'size') === '65 × 4 × 5', 'the size takes in the whole flight');
@@ -257,8 +281,8 @@ try {
   }
   assert(held60.every(box => inside(box) && box[0] > .15 && box[1] < .85), `following keeps the machine near the middle (${held60.map(b => b.slice(0, 2).map(v => v.toFixed(2)).join('–')).join(', ')})`);
   await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'flight-follow.png') });
-  await big.keyboard.press('5');
-  assert(!await big.locator('[data-hud=follow]').isVisible() && await badge(big, 'zoom') === '1.0× zoom', '5 stops following and fits the whole flight');
+  await big.keyboard.press('0');
+  assert(!await big.locator('[data-hud=follow]').isVisible() && await badge(big, 'zoom') === '1.0× zoom', '0 stops following and fits the whole flight');
   await big.context().close();
 
   for (const width of [390, 320]) {
