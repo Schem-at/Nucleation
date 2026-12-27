@@ -13,7 +13,7 @@
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -202,6 +202,19 @@ fn resolved_addr(cfg: &WorkFolderConfig, opts: &DaemonCliOpts) -> String {
 }
 
 fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("resolve current executable: {e}"))?;
+    start_daemon(wf, opts, &exe, false)
+}
+
+/// With `must_answer`, a daemon that does not become healthy is stopped again, so that
+/// another can take its place.
+fn start_daemon(
+    wf: &WorkFolder,
+    opts: &DaemonCliOpts,
+    exe: &Path,
+    must_answer: bool,
+) -> Result<(), String> {
     wf.ensure_dirs()?;
     let cfg = wf.load_config()?;
 
@@ -267,8 +280,6 @@ fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
         return crate::cli_main(fg_args.into_iter());
     }
 
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("resolve current executable: {e}"))?;
     let log_path = wf.daemon_log_path();
     let log_out = OpenOptions::new()
         .create(true)
@@ -279,7 +290,7 @@ fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
         .try_clone()
         .map_err(|e| format!("clone daemon log handle: {e}"))?;
 
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(exe);
     // Support both standalone `nucleation-mcp` and `nucleation mcp` binaries.
     if exe
         .file_name()
@@ -314,7 +325,8 @@ fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
         .map_err(|e| format!("spawn daemon {}: {e}", exe.display()))?;
     let child_pid = child.id();
 
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let patience = if must_answer { 60 } else { 12 };
+    let deadline = Instant::now() + Duration::from_secs(patience);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             let tail = read_tail(&log_path, 20).unwrap_or_default();
@@ -349,8 +361,12 @@ fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    if must_answer {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     Err(format!(
-        "daemon (pid {child_pid}) did not become healthy on http://{addr}/health within 12s; check {}",
+        "daemon (pid {child_pid}) did not become healthy on http://{addr}/health within {patience}s; check {}",
         log_path.display()
     ))
 }
@@ -984,31 +1000,57 @@ fn cmd_update(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
         return Ok(());
     }
 
-    // Remember whether the daemon was running so we can restart it cleanly afterward.
-    let prev_running = wf
-        .read_daemon_info()
-        .filter(|i| is_pid_alive(i.pid) && http_get_json(&i.addr, "/health").is_ok());
-
-    if prev_running.is_some() {
-        println!("Stopping running daemon before updating to {tag}...");
-        let _ = cmd_stop(wf);
-    }
+    // Resolved now: on Linux it no longer can be once the file has been replaced.
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("resolve current executable: {e}"))?;
+    let restart = |prev: &DaemonInfo| {
+        let installed = wf
+            .root()
+            .join("bin")
+            .join(format!("nucleation-mcp{}", std::env::consts::EXE_SUFFIX));
+        let exe = if installed.is_file() {
+            &installed
+        } else {
+            &current_exe
+        };
+        println!("Restarting daemon on {}...", prev.addr);
+        let restart_opts = DaemonCliOpts {
+            work_dir: Some(wf.root().to_path_buf()),
+            addr: Some(prev.addr.clone()),
+            ..Default::default()
+        };
+        start_daemon(wf, &restart_opts, exe, true)
+    };
 
     // Fast path: download and unpack prebuilt release bundle directly.
     if !opts.from_source {
         if let Some(url) = download_url {
             println!("Downloading {asset_name} ({tag}) from GitHub Releases...");
-            install_release_archive(wf, &url, &asset_name, &tag)?;
-            println!("Updated Nucleation to {tag} in {}", wf.root().display());
-            if let Some(prev) = prev_running {
-                println!("Restarting daemon on {}...", prev.addr);
-                let restart_opts = DaemonCliOpts {
-                    work_dir: Some(wf.root().to_path_buf()),
-                    addr: Some(prev.addr),
-                    ..Default::default()
+            // The daemon keeps running until there is something to replace it with.
+            let bundle = ReleaseBundle::download(&url, &asset_name)?;
+            let prev_running = stop_for_update(wf, &tag)?;
+            let mut result = bundle.install(wf, &tag);
+            if let Some(prev) = &prev_running {
+                let started = restart(prev);
+                result = match (result, started) {
+                    (Ok(backup), Err(e)) => {
+                        backup.restore();
+                        let old = match restart(prev) {
+                            Ok(()) => "the previous version is running again".to_owned(),
+                            Err(again) => {
+                                format!("the previous version did not start either: {again}")
+                            }
+                        };
+                        Err(format!("{tag} did not start, so it was not kept ({old}): {e}"))
+                    }
+                    (Err(e), Err(start)) => {
+                        Err(format!("{e}; the daemon could not be restarted: {start}"))
+                    }
+                    (result, Ok(())) => result,
                 };
-                cmd_start(wf, &restart_opts)?;
             }
+            result?;
+            println!("Updated Nucleation to {tag} in {}", wf.root().display());
             return Ok(());
         }
         println!(
@@ -1016,36 +1058,58 @@ fn cmd_update(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
         );
     }
 
-    // Fallback / --from-source: delegate to installed or remote install script.
-    run_platform_installer(wf, &tag, opts.from_source)?;
-    let _ = std::fs::write(wf.root().join("version.txt"), format!("{tag}\n"));
-
-    if let Some(prev) = prev_running {
-        println!("Restarting daemon on {}...", prev.addr);
-        let restart_opts = DaemonCliOpts {
-            work_dir: Some(wf.root().to_path_buf()),
-            addr: Some(prev.addr),
-            ..Default::default()
-        };
-        cmd_start(wf, &restart_opts)?;
+    // Fallback / --from-source: delegate to installed or remote install script, which
+    // stops the daemon itself on macOS and Linux. Whatever it does, start it again.
+    let script = InstallerScript::locate(wf)?;
+    let prev_running = stop_for_update(wf, &tag)?;
+    let installed = script.run(wf, &tag, opts.from_source);
+    if installed.is_ok() {
+        let _ = std::fs::write(wf.root().join("version.txt"), format!("{tag}\n"));
     }
-    Ok(())
+    let restarted = prev_running.as_ref().map_or(Ok(()), restart);
+    match (installed, restarted) {
+        (Err(e), Err(start)) => Err(format!("{e}; the daemon could not be restarted: {start}")),
+        (installed, restarted) => installed.and(restarted),
+    }
 }
 
-fn install_release_archive(
-    wf: &WorkFolder,
-    url: &str,
-    asset_name: &str,
-    tag: &str,
-) -> Result<(), String> {
-    let tmp = std::env::temp_dir().join(format!(
-        "nucleation-update-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("create temp dir: {e}"))?;
-    let archive_path = tmp.join(asset_name);
+/// Stops the daemon if it is running, and returns what is needed to start it again.
+fn stop_for_update(wf: &WorkFolder, tag: &str) -> Result<Option<DaemonInfo>, String> {
+    let running = wf
+        .read_daemon_info()
+        .filter(|i| is_pid_alive(i.pid) && http_get_json(&i.addr, "/health").is_ok());
+    if running.is_some() {
+        println!("Stopping running daemon before updating to {tag}...");
+        cmd_stop(wf)?;
+    }
+    Ok(running)
+}
 
-    let result = (|| -> Result<(), String> {
+/// A directory of its own under the system's temporary one, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A downloaded and unpacked release.
+struct ReleaseBundle(TempDir);
+
+impl ReleaseBundle {
+    fn download(url: &str, asset_name: &str) -> Result<Self, String> {
+        let tmp = TempDir::new("nucleation-update")?;
+        let dir = &tmp.0;
+        let archive_path = dir.join(asset_name);
         #[cfg(not(windows))]
         {
             let st = Command::new("curl")
@@ -1061,7 +1125,7 @@ fn install_release_archive(
                 .arg("-xzf")
                 .arg(&archive_path)
                 .arg("-C")
-                .arg(&tmp)
+                .arg(dir)
                 .status()
                 .map_err(|e| format!("extract tar.gz: {e}"))?;
             if !st.success() {
@@ -1075,10 +1139,10 @@ fn install_release_archive(
                     "-NoProfile",
                     "-Command",
                     &format!(
-                        "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{url}' -OutFile '{}' -UseBasicParsing; Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{url}' -OutFile '{}' -UseBasicParsing; Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
                         archive_path.display(),
                         archive_path.display(),
-                        tmp.display()
+                        dir.display()
                     ),
                 ])
                 .status()
@@ -1087,52 +1151,114 @@ fn install_release_archive(
                 return Err(format!("download/extract failed for {url}"));
             }
         }
+        let server = format!("nucleation-mcp{}", std::env::consts::EXE_SUFFIX);
+        if !dir.join(&server).is_file() {
+            return Err(format!("{asset_name} does not contain {server}"));
+        }
+        Ok(Self(tmp))
+    }
 
+    /// Replaces the installed files. On an error everything is as it was.
+    fn install(&self, wf: &WorkFolder, tag: &str) -> Result<Backup, String> {
         let bin_dir = wf.root().join("bin");
         std::fs::create_dir_all(&bin_dir).map_err(|e| format!("create bin dir: {e}"))?;
-        let exe_ext = if cfg!(windows) { ".exe" } else { "" };
 
-        for name in ["nucleation-mcp", "nucleation"] {
-            let file = format!("{name}{exe_ext}");
-            let src = tmp.join(&file);
-            if src.is_file() {
-                let dst = bin_dir.join(&file);
-                // On Windows a running exe cannot be overwritten in-place, but it CAN be renamed aside.
-                if cfg!(windows) && dst.exists() {
-                    let old = bin_dir.join(format!("{name}.old{exe_ext}"));
-                    let _ = std::fs::remove_file(&old);
-                    let _ = std::fs::rename(&dst, &old);
+        // Copy everything beside its target first: that is what can run out of space.
+        let mut staged = Vec::new();
+        let copied = (|| {
+            for name in ["nucleation-mcp", "nucleation"] {
+                let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+                let src = self.0 .0.join(&file);
+                if !src.is_file() {
+                    continue;
                 }
-                // Copy beside the target, then rename: writing into the binary that
-                // is running this update fails (Linux) or kills it (macOS).
-                let staged = bin_dir.join(format!("{name}.new{exe_ext}"));
-                std::fs::copy(&src, &staged)
-                    .map_err(|e| format!("install {}: {e}", staged.display()))?;
+                let new = bin_dir.join(format!("{file}.new"));
+                staged.push((new.clone(), bin_dir.join(&file)));
+                std::fs::copy(&src, &new).map_err(|e| format!("install {}: {e}", new.display()))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+                    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
+                        .map_err(|e| format!("install {}: {e}", new.display()))?;
                 }
-                std::fs::rename(&staged, &dst)
-                    .map_err(|e| format!("install {}: {e}", dst.display()))?;
+            }
+            let ui = self.0 .0.join("ui");
+            if ui.join("index.html").is_file() {
+                let new = wf.root().join("ui.new");
+                remove(&new);
+                staged.push((new.clone(), wf.root().join("ui")));
+                copy_dir_recursive(&ui, &new)?;
+            }
+            let version = wf.root().join("version.txt.new");
+            staged.push((version.clone(), wf.root().join("version.txt")));
+            std::fs::write(&version, format!("{tag}\n"))
+                .map_err(|e| format!("write version.txt: {e}"))
+        })();
+
+        // Then rename. The old files are moved, not overwritten: a running binary cannot
+        // be written to (Linux, Windows) or is killed for it (macOS).
+        let mut backup = Backup::default();
+        let result = copied.and_then(|()| {
+            staged
+                .iter()
+                .try_for_each(|(new, target)| backup.replace(new, target))
+        });
+        for (new, _) in &staged {
+            remove(new);
+        }
+        match result {
+            Ok(()) => Ok(backup),
+            Err(e) => {
+                backup.restore();
+                Err(e)
             }
         }
+    }
+}
 
-        let extracted_ui = tmp.join("ui");
-        if extracted_ui.join("index.html").is_file() {
-            let ui_dir = wf.root().join("ui");
-            let _ = std::fs::remove_dir_all(&ui_dir);
-            copy_dir_recursive(&extracted_ui, &ui_dir)?;
+/// The files an update has replaced. They are kept until the next update: on Windows the
+/// binary that is running this one cannot be deleted.
+#[derive(Default)]
+struct Backup(Vec<(PathBuf, Option<PathBuf>)>);
+
+impl Backup {
+    fn replace(&mut self, new: &Path, target: &Path) -> Result<(), String> {
+        let fail = |e: std::io::Error| format!("install {}: {e}", target.display());
+        let mut old = target.as_os_str().to_owned();
+        old.push(".old");
+        let old = PathBuf::from(old);
+        remove(&old);
+        let existed = target.exists();
+        if existed {
+            std::fs::rename(target, &old).map_err(fail)?;
         }
+        self.0.push((target.to_owned(), existed.then_some(old)));
+        std::fs::rename(new, target).map_err(fail)
+    }
 
-        std::fs::write(wf.root().join("version.txt"), format!("{tag}\n"))
-            .map_err(|e| format!("write version.txt: {e}"))?;
-        Ok(())
-    })();
+    fn restore(self) {
+        for (target, old) in self.0.into_iter().rev() {
+            remove(&target);
+            if let Some(old) = old {
+                if let Err(e) = std::fs::rename(&old, &target) {
+                    eprintln!(
+                        "could not restore {}: {e}; the old one is {}",
+                        target.display(),
+                        old.display()
+                    );
+                }
+            }
+        }
+    }
+}
 
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
+/// Removes a file or directory this updater made earlier, if it is there.
+fn remove(path: &Path) {
+    let _ = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
 }
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
@@ -1150,83 +1276,96 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
     Ok(())
 }
 
-fn run_platform_installer(wf: &WorkFolder, tag: &str, from_source: bool) -> Result<(), String> {
+/// The installer script, for releases without a bundle for this platform.
+struct InstallerScript {
+    path: PathBuf,
+    /// Holds the script if it had to be downloaded.
+    _download: Option<TempDir>,
+}
+
+impl InstallerScript {
     #[cfg(not(windows))]
-    {
-        let local_script = wf.root().join("install.sh");
-        let script = if local_script.is_file() {
-            local_script
-        } else {
-            let tmp = std::env::temp_dir().join(format!(
-                "nucleation-install-{}.sh",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let url = format!("https://raw.githubusercontent.com/{RELEASE_REPO}/master/deploy/install/install.sh");
-            let st = Command::new("curl")
-                .args(["-fsSL", "-o"])
-                .arg(&tmp)
-                .arg(&url)
-                .status()
-                .map_err(|e| format!("fetch install.sh: {e}"))?;
-            if !st.success() {
-                return Err(format!("failed to download {url}"));
-            }
-            tmp
-        };
-        let mut cmd = Command::new("bash");
-        cmd.arg(&script)
-            .arg("--work-dir")
-            .arg(wf.root())
-            .arg("--version")
-            .arg(tag)
-            .arg("--no-path");
-        if from_source {
-            cmd.arg("--from-source");
-        }
-        let st = cmd.status().map_err(|e| format!("run install.sh: {e}"))?;
-        if !st.success() {
-            return Err("install.sh exited with non-zero status".into());
-        }
-        Ok(())
-    }
+    const NAME: &'static str = "install.sh";
     #[cfg(windows)]
-    {
-        let local_script = wf.root().join("install.ps1");
-        let script = if local_script.is_file() {
-            local_script
-        } else {
-            let tmp = std::env::temp_dir().join(format!(
-                "nucleation-install-{}.ps1",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let url = format!("https://raw.githubusercontent.com/{RELEASE_REPO}/master/deploy/install/install.ps1");
-            let st = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!("Invoke-WebRequest -Uri '{url}' -OutFile '{}' -UseBasicParsing", tmp.display()),
-                ])
-                .status()
-                .map_err(|e| format!("fetch install.ps1: {e}"))?;
-            if !st.success() {
-                return Err(format!("failed to download {url}"));
-            }
-            tmp
-        };
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script)
-            .arg("-WorkDir")
-            .arg(wf.root())
-            .arg("-Version")
-            .arg(tag)
-            .arg("-NoPath");
-        if from_source {
-            cmd.arg("-FromSource");
+    const NAME: &'static str = "install.ps1";
+
+    fn locate(wf: &WorkFolder) -> Result<Self, String> {
+        let path = wf.root().join(Self::NAME);
+        if path.is_file() {
+            return Ok(Self { path, _download: None });
         }
-        let st = cmd.status().map_err(|e| format!("run install.ps1: {e}"))?;
+        let dir = TempDir::new("nucleation-install")?;
+        let path = dir.0.join(Self::NAME);
+        let url = format!(
+            "https://raw.githubusercontent.com/{RELEASE_REPO}/master/deploy/install/{}",
+            Self::NAME
+        );
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("curl");
+            cmd.args(["-fsSL", "-o"]).arg(&path).arg(&url);
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "$ErrorActionPreference='Stop'; Invoke-WebRequest -Uri '{url}' -OutFile '{}' -UseBasicParsing",
+                    path.display()
+                ),
+            ]);
+            cmd
+        };
+        let st = cmd
+            .status()
+            .map_err(|e| format!("fetch {}: {e}", Self::NAME))?;
         if !st.success() {
-            return Err("install.ps1 exited with non-zero status".into());
+            return Err(format!("failed to download {url}"));
+        }
+        Ok(Self { path, _download: Some(dir) })
+    }
+
+    fn run(&self, wf: &WorkFolder, tag: &str, from_source: bool) -> Result<(), String> {
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("bash");
+            cmd.arg(&self.path)
+                .arg("--work-dir")
+                .arg(wf.root())
+                .arg("--version")
+                .arg(tag)
+                .arg("--no-path");
+            if from_source {
+                cmd.arg("--from-source");
+            }
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&self.path)
+                .arg("-WorkDir")
+                .arg(wf.root())
+                .arg("-Version")
+                .arg(tag)
+                .arg("-NoPath");
+            if from_source {
+                cmd.arg("-FromSource");
+            }
+            cmd
+        };
+        // The script saves its address as the default, so give it the one in use.
+        if let Some(addr) = wf.load_config()?.addr {
+            cmd.arg(if cfg!(windows) { "-Addr" } else { "--addr" })
+                .arg(addr);
+        }
+        let st = cmd.status().map_err(|e| format!("run {}: {e}", Self::NAME))?;
+        if !st.success() {
+            return Err(format!("{} exited with non-zero status", Self::NAME));
         }
         Ok(())
     }

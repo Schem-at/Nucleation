@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+use crate::state_file::{State, StateFile};
+use crate::workfolder::atomic_write;
+
 /// Workspace mode determining which representation is authoritative for mutations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1054,8 +1057,7 @@ impl Workspace {
                 .write_auto(&schem_path.display().to_string(), &schem, None)
                 .map_err(|e| format!("encode schematic: {e:?}"))?
         };
-        std::fs::write(&schem_path, &encoded)
-            .map_err(|e| format!("write {}: {e}", schem_path.display()))?;
+        atomic_write(&schem_path, &encoded)?;
 
         let hdl_dump = self.hdl.as_ref().map(encode_hdl_state);
         let checkpoints = encode_checkpoints(&self.checkpoints)?;
@@ -1075,11 +1077,8 @@ impl Workspace {
             "checkpoints": checkpoints
         });
         let manifest_path = dir.join("session.json");
-        std::fs::write(
-            &manifest_path,
-            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
+        let manifest = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        atomic_write(&manifest_path, manifest.as_bytes())?;
         Ok(json!({
             "dir": dir.display().to_string(),
             "schematic": schem_path.display().to_string(),
@@ -1513,8 +1512,7 @@ pub struct SessionManager {
     generators: Arc<Mutex<BTreeMap<String, GeneratorDef>>>,
     started_at: Instant,
     state_dir: Option<PathBuf>,
-    save_lock: Arc<Mutex<()>>,
-    save_seq: Arc<AtomicU64>,
+    state_file: Option<Arc<Mutex<StateFile>>>,
 }
 
 struct LocalEdit {
@@ -1603,25 +1601,19 @@ impl SessionManager {
             next_note_id: Arc::new(AtomicU64::new(1)),
             generators: Arc::new(Mutex::new(BTreeMap::new())),
             started_at: Instant::now(),
+            state_file: state_dir
+                .clone()
+                .map(|dir| Arc::new(Mutex::new(StateFile::new(dir)))),
             state_dir,
-            save_lock: Arc::new(Mutex::new(())),
-            save_seq: Arc::new(AtomicU64::new(1)),
         };
         if let Some(dir) = mgr.state_dir.as_deref() {
             let state_file = dir.join("session.json");
             if state_file.is_file() {
                 if let Err(e) = mgr.load_state_from_dir(dir) {
-                    // The next save would overwrite the file we could not read,
-                    // so move it aside where it can still be recovered.
-                    let backup = dir.join(format!("session.unreadable-{}.json", now_unix_ms()));
-                    let kept = match std::fs::rename(&state_file, &backup) {
-                        Ok(()) => format!("kept as {}", backup.display()),
-                        Err(err) => format!("could not be moved aside: {err}"),
-                    };
-                    eprintln!(
-                        "nucleation-mcp warning: failed to restore state from {}: {e}; the file was {kept}",
-                        state_file.display()
-                    );
+                    // The next save would overwrite the file we could not read.
+                    if let Some(file) = &mgr.state_file {
+                        file.lock().set_aside(&e);
+                    }
                 }
             }
         }
@@ -1643,22 +1635,23 @@ impl SessionManager {
         }
     }
 
-    /// Atomically persist all workspaces, checkpoints, dependencies, and notes to
-    /// `<state_dir>/session.json` using a temp file + rename. No-op if `state_dir` is `None`.
+    /// Persist all workspaces, checkpoints, dependencies, and notes to
+    /// `<state_dir>/session.json`, merged with what other servers saved there.
+    /// No-op if `state_dir` is `None`.
     pub fn persist_state(&self) -> Result<(), String> {
-        let Some(dir) = self.state_dir.as_deref() else {
+        let Some(file) = &self.state_file else {
             return Ok(());
         };
         let _edit = self.edit_lock.lock();
-        let _guard = self.save_lock.lock();
+        let mut file = file.lock();
 
-        let serialized_workspaces: Vec<Value> = {
+        let workspaces = {
             let g = self.workspaces.lock();
-            let mut list = Vec::with_capacity(g.len());
-            for ws in g.values() {
-                list.push(ws.to_persisted_json()?);
+            let mut all = BTreeMap::new();
+            for (id, ws) in g.iter() {
+                all.insert(id.clone(), ws.to_persisted_json()?);
             }
-            list
+            all
         };
         let (notes, next_note_id) = {
             let n = self.notes.lock();
@@ -1669,35 +1662,22 @@ impl SessionManager {
             g.clone()
         };
 
-        let payload = json!({
-            "version": 1,
-            "savedAtMs": now_unix_ms(),
-            "nextNoteId": next_note_id,
-            "notes": notes,
-            "generators": generators,
-            "workspaces": serialized_workspaces
-        });
-        let bytes = serde_json::to_vec_pretty(&payload)
-            .map_err(|e| format!("serialize session state: {e}"))?;
-
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("create state dir {}: {e}", dir.display()))?;
-        let seq = self.save_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!(
-            ".session.json.tmp.{}.{seq}",
-            std::process::id()
-        ));
-        let target_path = dir.join("session.json");
-        std::fs::write(&tmp_path, &bytes)
-            .map_err(|e| format!("write temp state {}: {e}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!(
-                "rename {} -> {}: {e}",
-                tmp_path.display(),
-                target_path.display()
-            )
+        let to_json = |v: Result<Value, serde_json::Error>| {
+            v.map_err(|e| format!("serialize session state: {e}"))
+        };
+        let next_note_id = file.save(State {
+            workspaces,
+            notes: notes
+                .iter()
+                .map(|n| Ok((n.id, to_json(serde_json::to_value(n))?)))
+                .collect::<Result<_, String>>()?,
+            generators: generators
+                .iter()
+                .map(|(name, g)| Ok((name.clone(), to_json(serde_json::to_value(g))?)))
+                .collect::<Result<_, String>>()?,
+            next_note_id,
         })?;
+        self.next_note_id.fetch_max(next_note_id, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1765,6 +1745,12 @@ impl SessionManager {
             *gens = restored_generators;
         }
         self.next_note_id.store(next_note_id, Ordering::Relaxed);
+        if let Some(file) = &self.state_file {
+            let mut file = file.lock();
+            if file.dir() == dir {
+                file.loaded(&State::parse(&root));
+            }
+        }
         Ok(count)
     }
 

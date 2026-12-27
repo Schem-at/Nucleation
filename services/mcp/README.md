@@ -48,7 +48,7 @@ The `nuc.*` tools cover SDFs, voxelizing, recoloring, repeat detection and more.
 - **Code Execution with MCP (`exec`):** Sandboxed QuickJS runtime (`rquickjs`) bound directly to `nuc.scene.*`, `nuc.terrain.*`, `nuc.spatial.*`, `nuc.hdl.*`, `nuc.sim.*`, `nuc.sdf.*`, `nuc.building.*`, `nuc.voxelize.*`, `nuc.schematic.*`, `nuc.collab.*`, `nuc.export.*`, `nuc.render.*`, `nuc.blockpedia.*` with atomic rollback on error.
 - **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640)** & **Async MCP Tasks (`io.modelcontextprotocol/tasks`, 2026 GA)**.
 - **Dual Exposure:** `--exposure compact` (8 lean tools + progressive `catalog` discovery) or `--exposure flat` (ideal for `openai/mcpfs`).
-- **Workspace Persistence (`--state-dir`):** Atomically saves workspaces, dynamic JS generators, HDL boards, schematics, named checkpoints, cross-workspace dependencies, and coordination notes to `<state-dir>/session.json` and automatically restores them on restart.
+- **Workspace Persistence (`--state-dir`):** Atomically saves workspaces, dynamic JS generators, HDL boards, schematics, named checkpoints, cross-workspace dependencies, and coordination notes to `<state-dir>/session.json` and automatically restores them on restart. Several servers can share a state directory, such as the daemon and an agent's own stdio server: each save adds its changes to what the others wrote. If two servers changed the same workspace, the other one's version is kept as `<id>-conflict-<writer>`. A running server does not see the others' changes until it restarts.
 - **Progressive Live 3D Web UI (`@openschematic/renderer`):** Streams 16×16×16 chunk deltas over SSE `/events` directly into `SchematicViewer.applySimulationDiff`, with interactive `mc-tick` stepping, 3D block picking/poking, checkpoint time-scrubbing, cross-project lineage sync, DRC inspection, schematic/mesh import & export, and a live JS/SDF playground.
 
 ## Install & Uninstall (macOS, Linux, Windows)
@@ -88,6 +88,8 @@ nucleation-mcp update                # download latest GitHub Release bundle & r
 nucleation-mcp daemon restart        # flush state & restart
 nucleation-mcp daemon stop           # graceful flush & shutdown
 ```
+
+`update` downloads and unpacks the release before it stops the daemon. If the new version cannot be installed or does not start, the old one is put back and started again.
 
 The native macOS menu bar (`NSStatusItem`, monochrome Retina template icon, no Dock icon) and Windows system tray companion shows live daemon state, installed version, uptime, open windows submenu, one-click Studio/Settings/Workfolder/Logs access, copy MCP endpoint, GitHub Release update check & install, and start/stop/restart controls.
 

@@ -19,6 +19,7 @@ pub mod registry;
 pub mod server;
 pub mod session;
 pub mod skills;
+mod state_file;
 pub mod tasks;
 pub mod transport;
 pub mod tray;
