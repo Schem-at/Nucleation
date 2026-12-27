@@ -53,8 +53,8 @@ fn an_instruction_fits_the_clock() {
     }
     // The build refuses a clock that is too fast for its wires.
     let clock = ClockConfig {
-        exec: ClockConfig::CORE.exec - 100,
-        ..ClockConfig::CORE
+        exec: cpu.config.clock.exec - 20,
+        ..cpu.config.clock
     };
     let refused = build_cpu(CpuConfig {
         clock,
@@ -80,16 +80,17 @@ fn acceptance_names_every_mismatch() {
         }
         .insert(port.into(), pins);
     }
-    let good = t.clone().finish(44);
+    let mut good = t.clone().finish(imm.max_latency_gt);
+    good.dims = imm.envelope;
     assert_eq!(accept(imm, &good), Vec::<String>::new());
 
-    let mut bad = t.finish(46);
-    bad.dims.1 = 9;
+    let mut bad = t.finish(imm.max_latency_gt + 2);
+    bad.dims.1 = imm.envelope.1 + 1;
     let pin = bad.inputs["instr"][0];
     bad.inputs.insert("enable".into(), vec![pin]);
     bad.outputs.get_mut("imm").unwrap().pop();
     let problems = accept(imm, &bad).join("; ");
-    for part in ["imm: 31 pins", "enable", "46 gt", "does not fit"] {
+    for part in ["imm: 31 pins", "enable", "30 gt", "does not fit"] {
         assert!(problems.contains(part), "{part} missing in {problems}");
     }
 }

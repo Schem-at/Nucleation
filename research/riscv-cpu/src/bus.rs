@@ -76,6 +76,12 @@ impl Path {
         })
     }
 
+    /// Straight on, along z, until z has this value.
+    pub fn to(self, z: i32) -> Self {
+        let n = (z - self.pos.2) * self.flow.2;
+        self.ahead(n)
+    }
+
     /// Face another way; the next step goes there.
     pub fn turn(mut self, flow: P3) -> Self {
         self.flow = flow;

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use riscv_cpu::clock::{sequencer, ClockConfig};
 use riscv_cpu::contract::{add, neg, P3};
-use riscv_cpu::cpu::{build_cpu, plans_with, search, BuiltCpu, CpuConfig, Effort};
+use riscv_cpu::cpu::{build_cpu, plans_with, refit, search, BuiltCpu, CpuConfig, Effort};
 use riscv_cpu::machine::Machine;
 use riscv_cpu::{bus, dataloop, drc, logic, BuiltTile, TileSim};
 
@@ -118,7 +118,11 @@ fn plan(config: CpuConfig) -> Result<(), String> {
 /// Search for places, print what came of each plan, and keep the best machine in the table that
 /// `build_cpu` looks into.
 fn floorplan(config: CpuConfig, effort: Effort) -> Result<(), String> {
-    let cpu = search(config, effort, &|line| println!("{line}"))?;
+    store(&search(config, effort, &|line| println!("{line}"))?)
+}
+
+/// Keep the places of a machine in the table that `build_cpu` looks into.
+fn store(cpu: &BuiltCpu) -> Result<(), String> {
     let density = cpu.density();
     println!(
         "{:?}, {:.2} million, {:.2} % filled",
@@ -129,7 +133,7 @@ fn floorplan(config: CpuConfig, effort: Effort) -> Result<(), String> {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/floorplans.txt");
     let failed = |e| format!("{}: {e}", file.display());
     let plans = std::fs::read_to_string(&file).map_err(failed)?;
-    std::fs::write(&file, plans_with(&plans, &cpu)?).map_err(failed)
+    std::fs::write(&file, plans_with(&plans, cpu)?).map_err(failed)
 }
 
 fn rom(path: &Path) -> Result<Vec<u32>, String> {
@@ -198,7 +202,10 @@ fn save(cpu: &BuiltCpu, file: &Path) -> Result<(), String> {
     let saved = BuiltTile::import_schem(file, corner)?;
     let same =
         |((p, a), (q, b)): ((&P3, &String), (&P3, &String))| p == q && sorted(a) == sorted(b);
-    if saved.len() != cpu.tile.blocks.len() || !saved.iter().zip(&cpu.tile.blocks).all(same) {
+    if saved.blocks.len() != cpu.tile.blocks.len()
+        || !saved.blocks.iter().zip(&cpu.tile.blocks).all(same)
+        || saved.signals != cpu.tile.signals
+    {
         return Err(format!("{} does not hold what was built", file.display()));
     }
     let panel = [
@@ -234,15 +241,25 @@ fn main() -> ExitCode {
                 plan(CpuConfig::of(imem_words, dmem_words, args.len() == 4))
             })
         }
+        ["refit", imem, dmem, kind] => {
+            let number = |s: &str| s.parse::<usize>().map_err(|e| format!("{s}: {e}"));
+            number(imem)
+                .and_then(|i| refit(i, number(dmem)?, kind == "gpu"))
+                .and_then(|cpu| {
+                    println!("{:?}, {} gt", cpu.config, cpu.config.clock.period());
+                    store(&cpu)
+                })
+        }
         ["floorplan", imem, dmem, kind, first, seeds, steps, clearance] => {
             let number = |s: &str| s.parse::<usize>().map_err(|e| format!("{s}: {e}"));
             (|| {
-                let config = CpuConfig::of(number(imem)?, number(dmem)?, kind == "gpu");
+                let config = CpuConfig::slow(number(imem)?, number(dmem)?, kind == "gpu");
                 let effort = Effort {
                     first_seed: number(first)? as u64,
                     seeds: number(seeds)? as u64,
                     steps: number(steps)?,
                     clearance: number(clearance)? as i32,
+                    thorough: true,
                 };
                 floorplan(config, effort)
             })()
@@ -251,7 +268,7 @@ fn main() -> ExitCode {
         ["full", program, file] => full(program, Path::new(file)),
         ["export", dir] => export(Path::new(dir)),
         _ => Err(
-            "usage: riscv-cpu [check | plan [IMEM DMEM [gpu]] | floorplan IMEM DMEM core|gpu FIRST_SEED SEEDS STEPS CLEARANCE | core HEX FILE | full PROGRAM FILE | export DIR]"
+            "usage: riscv-cpu [check | plan [IMEM DMEM [gpu]] | floorplan IMEM DMEM core|gpu FIRST_SEED SEEDS STEPS CLEARANCE | refit IMEM DMEM core|gpu | core HEX FILE | full PROGRAM FILE | export DIR]"
                 .into(),
         ),
     };

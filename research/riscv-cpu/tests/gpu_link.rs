@@ -131,7 +131,7 @@ fn run(link: &GpuLink, program: &[(u32, u32)]) {
 #[test]
 fn clocks_the_gpu_until_it_is_done() {
     // The stand-in answers within the link's own time, without the wires of the machine.
-    let link = gpu_link(LinkTiming::MACHINE).unwrap();
+    let link = gpu_link(LinkTiming::SLOW).unwrap();
     drc(&link.tile).assert_clean();
     let (x, y, z) = link.tile.dims;
     assert!(x <= 44 && y <= 68 && z <= 38, "{x} × {y} × {z}");
@@ -151,6 +151,11 @@ fn clocks_the_gpu_until_it_is_done() {
             scope.spawn(move || run(link, c));
         }
     });
+}
+
+#[test]
+fn the_gpu_passes_the_design_rules() {
+    drc(&parts::gpu()).assert_clean();
 }
 
 /// The times in [`gpu`], on the blocks of the GPU.

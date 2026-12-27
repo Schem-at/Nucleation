@@ -83,6 +83,8 @@ pub struct Wall {
     columns: Vec<Column>,
     flow: P3,
     towers: Vec<Tower>,
+    /// Columns that something other than a wall reads or feeds, by name.
+    marks: Vec<(String, usize)>,
 }
 
 impl Wall {
@@ -101,6 +103,7 @@ impl Wall {
             columns: vec![first],
             flow,
             towers: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -197,6 +200,15 @@ impl Wall {
         (0..n).fold(self, |w, _| w.go(0, Want::Dust))
     }
 
+    /// One block of dust that something other than a wall reads or feeds. The delays of the parts
+    /// before and behind it are listed as `WALL until NAME` and `WALL after NAME`.
+    pub fn mark(self, name: &str) -> Self {
+        let mut w = self.open(1);
+        let last = w.columns.len() - 1;
+        w.marks.push((name.to_string(), last));
+        w
+    }
+
     /// End with a repeater, as pins and joins need it.
     pub fn finish(mut self) -> Self {
         let last = self.columns.len() - 1;
@@ -257,6 +269,15 @@ impl Wall {
         let bits = w.all();
         w.tower(name, side, bits, inverted);
         w.ahead(1)
+    }
+
+    /// A branch that is nothing but the gate of [`Wall::pass`]. Its last block drives what follows. The
+    /// tower's pin lies ahead.
+    pub(crate) fn pass_only(self, name: &str, side: P3) -> Self {
+        let mut w = self.go(0, Want::Gate);
+        let bits = w.all();
+        w.tower(name, side, bits, true);
+        w.pin_ahead()
     }
 
     /// A latch, open while `name` is high.
@@ -436,6 +457,11 @@ impl Walls {
             wall.place_repeaters()?;
             let all = 0..wall.columns.len();
             delays.insert(wall.name.clone(), wall.delay(all.clone()));
+            for (mark, at) in &wall.marks {
+                let name = &wall.name;
+                delays.insert(format!("{name} until {mark}"), wall.delay(0..*at));
+                delays.insert(format!("{name} after {mark}"), wall.delay(*at..all.end));
+            }
             for tower in &wall.towers {
                 let at = wall.columns.iter().position(|c| c.at == tower.at);
                 let rest = at.unwrap_or(0)..all.end;

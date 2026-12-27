@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use std::thread;
 
 use riscv_cpu::clock::{sequencer, ClockConfig, LEVELS, RELAUNCH_GT, STALL_SETUP_GT, STROBES};
+use riscv_cpu::cpu::CpuConfig;
 use riscv_cpu::{drc, BuiltTile, TileSim};
 
 static FAST: LazyLock<BuiltTile> = LazyLock::new(|| sequencer(&ClockConfig::FASTEST).unwrap());
@@ -103,6 +104,18 @@ fn every_tick(test: impl Fn(&mut Bench, u32) + Sync) {
     });
 }
 
+/// The clocks of the machines that are built.
+fn machines() -> [ClockConfig; 5] {
+    [
+        (64, 64, false),
+        (64, 2048, false),
+        (2048, 2048, false),
+        (512, 256, true),
+        (2048, 2048, true),
+    ]
+    .map(|(imem, dmem, gpu)| CpuConfig::of(imem, dmem, gpu).clock)
+}
+
 #[test]
 fn passes_the_design_rules() {
     drc(&FAST).assert_clean();
@@ -140,7 +153,10 @@ fn strobes_are_exact() {
             },
             ClockConfig::CORE,
             ClockConfig::WITH_GPU,
-        ] {
+        ]
+        .into_iter()
+        .chain(machines())
+        {
             scope.spawn(move || check_timing(cfg));
         }
     });
@@ -329,7 +345,7 @@ fn halt_freezes_until_reset() {
 fn bad_configurations_are_refused() {
     for bad in [
         ClockConfig {
-            fetch: 98,
+            fetch: ClockConfig::FASTEST.fetch - 2,
             ..ClockConfig::FASTEST
         },
         ClockConfig {
@@ -354,11 +370,7 @@ fn bad_configurations_are_refused() {
 #[test]
 fn stall_is_heard_in_time() {
     thread::scope(|scope| {
-        for cfg in [
-            ClockConfig::FASTEST,
-            ClockConfig::CORE,
-            ClockConfig::WITH_GPU,
-        ] {
+        for cfg in [ClockConfig::FASTEST].into_iter().chain(machines()) {
             scope.spawn(move || {
                 let held = |setup: u32| {
                     let mut b = Bench::new(&sequencer(&cfg).unwrap());

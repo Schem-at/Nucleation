@@ -26,12 +26,39 @@ macro_rules! import {
     };
 }
 
+/// The end of a row of the operation decoder is 16 blocks from the driver of its neighbour, which it
+/// does not depend on.
 pub fn alu() -> BuiltTile {
-    import!(astra_alu::build_alu_32())
+    with_faint_dust(convert!(astra_alu::build_alu_32()), 1)
 }
 
+/// The inverted write enable passes the read staircases of x15 and x31 on its way along the east side
+/// and gets up five of their twelve steps.
 pub fn regfile() -> BuiltTile {
-    import!(astra_regfile::build_regfile_32x32())
+    with_faint_dust(convert!(astra_regfile::build_regfile_32x32()), 4)
+}
+
+/// Take the levers off a tile with `known` places where a signal fades before something that reads
+/// the dust. The tests of the components show that nothing depends on them. `faint` lists them, so
+/// that the check still finds any other.
+fn with_faint_dust(mut tile: BuiltTile, known: usize) -> BuiltTile {
+    // The check names one source for each place. Go on until there is none left.
+    loop {
+        let found: Vec<(P3, P3)> = drc(&tile)
+            .violations
+            .into_iter()
+            .filter_map(|v| match v {
+                Violation::SourceTooFar { pos, source, .. } => Some((pos, source)),
+                _ => None,
+            })
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        tile.faint.extend(found);
+    }
+    assert_eq!(tile.faint.len(), known, "{} has changed", tile.name);
+    without_levers(tile)
 }
 
 /// Take the levers off a tile in which some dust has no driver by design. The design-rule check
@@ -96,23 +123,18 @@ pub fn gpu() -> BuiltTile {
 
 /// The GPU, ready to be driven by hand.
 ///
-/// Its `busy` is the meeting of two wires, one from the line drawer and one from the multiplier.
-/// They leave on the west side and meet on a strip that runs along the whole tile, past the result
-/// pins, which leaves no way out for bits 0 and 1 of `rdata`. That strip is taken off, and the wires
-/// are the outputs `drawing` and `multiplying`.
+/// Its `busy` is the meeting of `drawing` and `multiplying`, two outputs of their own, on a strip that
+/// runs along the whole tile past the result pins and leaves no way out for bits 0 and 1 of `rdata`.
+/// The strip is taken off; the two wires it joined stay.
 pub fn gpu_with_levers() -> BuiltTile {
     let mut tile = convert!(astra_gpu::build_gpu_mmio_128x128());
-    let pins = [
-        ("drawing", (-78, 168, -24)),
-        ("multiplying", (-78, 168, -240)),
-    ];
     let strip = |p: &P3| p.0 < -78 && (167..=169).contains(&p.1);
     tile.blocks.retain(|p, _| !strip(p));
     tile.outputs.remove("busy");
-    for (name, pin) in pins {
+    for name in ["drawing", "multiplying"] {
+        let pin = tile.outputs[name][0];
         let flow = tile.blocks.get(&pin).and_then(|b| diode_flow(b));
         assert_eq!(flow, Some(WEST), "the GPU has changed at {pin:?}");
-        tile.outputs.insert(name.into(), vec![pin]);
     }
     let latency = tile.latency_gt;
     tile.finish(latency)

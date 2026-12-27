@@ -6,7 +6,7 @@
 //! GPU is done:
 //!
 //! ```text
-//!  store ─► clock up ─► 250 gt ─► clock down, we down ─► 250 gt ─► busy? ─ yes ─► clock up
+//!  store ─► clock up ─► 260 gt ─► clock down, we down ─► 260 gt ─► busy? ─ yes ─► clock up
 //!                                                                    └──── no ──► stall down
 //! ```
 //!
@@ -76,12 +76,12 @@ pub fn from_the_bottom(index: u32, value: u32) -> u32 {
 /// What the GPU asks for, from its `DESIGN.md` and measured in `tests/gpu_link.rs`.
 pub mod gpu {
     /// Least length of either phase of the clock, and setup of the inputs before it rises.
-    pub const PHASE_GT: u32 = 248;
+    pub const PHASE_GT: u32 = 200;
     /// From the rising clock to a new value of `busy`, at the pin [`crate::parts::gpu`] gives it.
     /// A plot takes longest; lines and multiplications answer after 388.
     pub const BUSY_GT: u32 = 420;
     /// From a new address, and from a new `re`, to valid data.
-    pub const READ_GT: u32 = 450;
+    pub const READ_GT: u32 = 396;
     pub const ENABLE_GT: u32 = 376;
 }
 
@@ -93,11 +93,27 @@ pub struct LinkTiming {
 }
 
 impl LinkTiming {
-    /// For the wires of the machine; `build_cpu` checks it.
-    pub const MACHINE: Self = Self {
+    /// Leaves the wires of any machine room.
+    pub const SLOW: Self = Self {
         high: 212,
         low: 300,
     };
+
+    /// The shortest one if `margin` is what remains of the wait for `busy` and `spare` should.
+    ///
+    /// Only the sum of both phases counts for that. The low one gets no more than what a single row of
+    /// repeaters holds, if the high one can take the rest.
+    pub fn tightest(self, margin: i32, spare: i32) -> Self {
+        // With these the phases are 200 gt and a little more, since latches and arrays add to them.
+        const LEAST: u32 = gpu::PHASE_GT - 36;
+        let all = (self.high + self.low) as i32 - margin + spare;
+        let all = (all + all.rem_euclid(2)).max(2 * LEAST as i32) as u32;
+        let low = (all - LEAST).min(224);
+        Self {
+            high: all - low,
+            low,
+        }
+    }
 }
 
 pub struct GpuLink {
@@ -110,7 +126,8 @@ pub struct GpuLink {
     /// From `mem` to `stall` and to `gpu_clk`.
     pub stall_gt: u32,
     pub clock_gt: u32,
-    /// From `we` to `gpu_we`, from `a` and `re` to `flip_back` and to the GPU, and from data and address to `gpu_wdata`.
+    /// From `we` to `gpu_we`, from `a` and `re` to `flip_back` and to the GPU, and from data and
+    /// address to `gpu_wdata`.
     pub enable_gt: u32,
     pub flip_gt: u32,
     pub data_gt: u32,

@@ -8,12 +8,11 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use common::{firmware_path, flash_and_run, golden, registers, rom};
-use riscv_cpu::contract::P3;
 use riscv_cpu::cpu::{build_cpu, BuiltCpu, CpuConfig};
 use riscv_cpu::gpu_link::{from_the_bottom, index::*};
 use riscv_cpu::graphics::{pbm, SIZE};
 use riscv_cpu::machine::Machine;
-use riscv_cpu::{parts, BuiltTile};
+use riscv_cpu::BuiltTile;
 
 /// The computer that is shipped, with room for the teapot.
 fn full() -> BuiltCpu {
@@ -47,33 +46,25 @@ fn check_screen(m: &Machine, cpu: &BuiltCpu, name: &str, frame: usize) -> (Vec<u
     (shown, lit)
 }
 
-/// The wall is at the front of the machine, and nothing but the GPU's own electronics is between it
-/// and whoever looks at it.
+/// The wall is the north face of the machine: bulb beside bulb, column 0 on the left and row 0 on top for
+/// whoever stands before it, and not a single block further out than the bulbs.
 #[test]
-fn the_screen_faces_outwards() {
+fn the_screen_is_the_outside_face() {
     let cpu = full();
-    // A quarter of the 935 × 321 × 752 blocks of the flat layout.
-    assert!(cpu.density().volume <= 935 * 321 * 752 / 4);
-    let in_front = |tile: &BuiltTile, pixels: &[P3], north: bool| {
-        let range = |c: fn(&P3) -> i32| {
-            let all = pixels.iter().map(c);
-            (all.clone().min().unwrap(), all.max().unwrap())
-        };
-        let ((x0, x1), (y0, y1), (z, _)) = (range(|p| p.0), range(|p| p.1), range(|p| p.2));
-        let seen = |p: &&P3| {
-            let there = if north { p.2 < z } else { p.2 > z };
-            there && (x0..=x1).contains(&p.0) && (y0..=y1).contains(&p.1)
-        };
-        tile.blocks.keys().filter(seen).count()
-    };
-    let own: Vec<P3> = (0..SIZE * SIZE)
-        .map(|i| astra_gpu::gpu_bulb(i % SIZE, i / SIZE))
-        .collect();
-    let gpu = parts::gpu();
-    let alone = [true, false].map(|north| in_front(&gpu, &own, north));
-    let here = in_front(&cpu.tile, &cpu.probes.pixels, true);
-    println!("{here} blocks before the wall, {alone:?} on the sides of the GPU's");
-    assert!(alone.contains(&here));
+    let pixels = &cpu.probes.pixels;
+    assert_eq!(pixels.len() as i32, SIZE * SIZE);
+    let (x, y, z) = pixels[0];
+    for (i, &p) in pixels.iter().enumerate() {
+        let (column, row) = (i as i32 % SIZE, i as i32 / SIZE);
+        // Looking south, right is west.
+        assert_eq!(p, (x - column, y - row, z), "column {column}, row {row}");
+        let block = &cpu.tile.blocks[&p];
+        assert!(block.starts_with("minecraft:waxed_copper_bulb["), "{block}");
+    }
+    let before = cpu.tile.blocks.keys().filter(|p| p.2 < z).count();
+    assert_eq!(before, 0, "blocks stand out further than the wall");
+    // Less than three quarters of the machine of Stage 3A, 431 × 267 × 464.
+    assert!(cpu.density().volume <= 431 * 267 * 464 * 3 / 4);
 }
 
 #[test]
@@ -99,7 +90,8 @@ fn traced_stores(name: &str) -> Vec<(u32, u32)> {
     trace.lines().skip(1).filter_map(store).collect()
 }
 
-/// A complete rotation: every store the GPU is clocked with, every frame, all registers. The frames are saved as they were on the wall.
+/// A complete rotation: every store the GPU is clocked with, every frame, all registers. The frames
+/// are saved as they were on the wall.
 #[test]
 fn teapot_live() {
     let name = "teapot_live";
@@ -175,7 +167,9 @@ fn the_shipped_schematic_shows_a_frame_and_goes_on() {
     let mut cpu = full();
     let mut flashed = cpu.clone();
     flashed.flash_imem(&rom(name, "imem"));
-    let blocks = BuiltTile::import_schem(&file, cpu.tile.bounds().0).unwrap();
+    let BuiltTile {
+        blocks, signals, ..
+    } = BuiltTile::import_schem(&file, cpu.tile.bounds().0).unwrap();
     assert!(
         blocks.keys().eq(flashed.tile.blocks.keys()),
         "a stale export"
@@ -191,7 +185,7 @@ fn the_shipped_schematic_shows_a_frame_and_goes_on() {
         pbm(&shown) == std::fs::read(screen(0)).unwrap(),
         "the first frame"
     );
-    cpu.tile.blocks = blocks;
+    (cpu.tile.blocks, cpu.tile.signals) = (blocks, signals);
     let mut m = Machine::load(&cpu).unwrap();
     check_screen(&m, &cpu, name, 0);
     m.set_run(&cpu, true).unwrap();

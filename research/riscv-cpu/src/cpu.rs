@@ -5,26 +5,32 @@
 //! places found for the usual machines are kept in `floorplans.txt`; for any other machine, and when a
 //! component has changed, they are searched for again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::assembly::{flipped, Assembly, Flip};
 use crate::clock::ClockConfig;
 use crate::contract::{add, neg, scale, BuiltTile, DrcReport, P3, UP};
-use crate::floor::{Item, Link, Pin, Place, Puzzle, Rule};
+use crate::floor::{Item, Link, Pin, Place, Plan, Puzzle, Rule};
+use crate::gpu_link::LinkTiming;
 use crate::graphics::SIZE;
 use crate::kit::{bus_end, kit, pin_flow, Kit, PinRef};
 use crate::lsu::net;
 use crate::parts;
-use crate::plan::{budgets, Budget};
+use crate::plan::{budgets, tightest, tightest_link, Budget};
 use crate::route::Net;
 use crate::spine::{self, BusNet, End};
 use crate::wall::Wall;
 
 /// Free blocks around the tiles that wires may use.
 const MARGIN: i32 = 8;
-/// Seeds that are tried at the same time.
+/// A quarter turn that takes the wall of the GPU from the east to the north.
+const GPU_TURN: Flip = Flip::of(6);
+/// The least that should be left on every path. The delays are exact, so it need not be much.
+pub const SPARE: i32 = 4;
+/// Seeds that are placed at the same time, and machines that are wired, which takes a gigabyte each.
+const PLACERS: usize = 8;
 const WORKERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,39 +39,46 @@ pub struct CpuConfig {
     pub dmem_words: usize,
     pub include_gpu: bool,
     pub clock: ClockConfig,
+    /// The clock the GPU gets, if there is one.
+    pub link: LinkTiming,
 }
 
 impl Default for CpuConfig {
     fn default() -> Self {
-        Self {
-            imem_words: 64,
-            dmem_words: 64,
-            include_gpu: false,
-            clock: ClockConfig::CORE,
-        }
+        Self::of(64, 64, false)
     }
 }
 
 impl CpuConfig {
+    /// With the clock that is stored for this machine, or else a slow one.
     pub fn of(imem_words: usize, dmem_words: usize, include_gpu: bool) -> Self {
-        if include_gpu {
-            return Self::with_gpu(imem_words, dmem_words);
+        let slow = Self::slow(imem_words, dmem_words, include_gpu);
+        let (clock, link) = stored_clocks(&slow).unwrap_or((slow.clock, slow.link));
+        Self {
+            clock,
+            link,
+            ..slow
         }
+    }
+
+    /// With a clock that leaves the wires room, for the search for places.
+    pub fn slow(imem_words: usize, dmem_words: usize, include_gpu: bool) -> Self {
         Self {
             imem_words,
             dmem_words,
-            ..Self::default()
+            include_gpu,
+            clock: if include_gpu {
+                ClockConfig::WITH_GPU
+            } else {
+                ClockConfig::CORE
+            },
+            link: LinkTiming::SLOW,
         }
     }
 
     /// The computer with its GPU.
     pub fn with_gpu(imem_words: usize, dmem_words: usize) -> Self {
-        Self {
-            imem_words,
-            dmem_words,
-            include_gpu: true,
-            clock: ClockConfig::WITH_GPU,
-        }
+        Self::of(imem_words, dmem_words, true)
     }
 }
 
@@ -96,6 +109,8 @@ pub struct BuiltCpu {
     pub placed: BTreeMap<String, (P3, P3)>,
     /// Where the parts stand and how they are turned, in the order of the [`Kit`].
     pub places: Vec<Place>,
+    /// Blocks in and around the memory cells that were set by hand since the machine was at rest.
+    pub(crate) flashed: BTreeSet<P3>,
     imem: Bank,
     dmem: Bank,
 }
@@ -146,7 +161,9 @@ impl Bank {
         add(self.flip.point(p), self.shift)
     }
 
-    fn flash(&self, tile: &mut BuiltTile, data: &[u32]) {
+    /// Returns the cells that are different now.
+    fn flash(&self, tile: &mut BuiltTile, data: &[u32]) -> Vec<P3> {
+        let mut cells = Vec::new();
         assert!(data.len() <= self.words, "{} words do not fit", data.len());
         let bit = |i: usize| data.get(i / 32).copied().unwrap_or(0) >> (i % 32) & 1 == 1;
         let Some(ones) = &self.ones else {
@@ -154,10 +171,13 @@ impl Bank {
                 let cell = self.cell(i / 32, i % 32);
                 let block = tile.blocks.get_mut(&cell).expect("a memory cell");
                 let state = |on| format!("powered={on}");
-                *block = block.replace(&state(!bit(i)), &state(bit(i)));
+                if !block.contains(&state(bit(i))) {
+                    *block = block.replace(&state(!bit(i)), &state(bit(i)));
+                    cells.push(cell);
+                }
                 assert!(block.contains(&state(bit(i))), "{block} is no memory cell");
             }
-            return;
+            return cells;
         };
         let mut changed: Option<(P3, P3)> = None;
         for (i, blocks) in ones.iter().enumerate() {
@@ -165,6 +185,7 @@ impl Bank {
                 continue;
             }
             for (p, block) in blocks {
+                cells.push(*p);
                 match bit(i) {
                     true => tile.blocks.insert(*p, block.clone()),
                     false => tile.blocks.remove(p),
@@ -180,18 +201,35 @@ impl Bank {
         if let Some((lo, hi)) = changed {
             tile.reshape((add(lo, (-1, -1, -1)), add(hi, (1, 1, 1))));
         }
+        cells
     }
 }
 
 impl BuiltCpu {
     /// Set or remove the taps of the instruction memory. Unused words become 0.
     pub fn flash_imem(&mut self, data: &[u32]) {
-        self.imem.flash(&mut self.tile, data);
+        let changed = self.imem.flash(&mut self.tile, data);
+        self.touch(changed);
     }
 
     /// Set the locked repeaters of the data memory. Unused words become 0.
     pub fn flash_dmem(&mut self, data: &[u32]) {
-        self.dmem.flash(&mut self.tile, data);
+        let changed = self.dmem.flash(&mut self.tile, data);
+        self.touch(changed);
+    }
+
+    /// Whatever reads a changed cell is at most two blocks away.
+    fn touch(&mut self, changed: Vec<P3>) {
+        for p in changed {
+            for x in -2..=2_i32 {
+                for y in -2..=2_i32 {
+                    let left = 2 - x.abs() - y.abs();
+                    for z in -left..=left {
+                        self.flashed.insert(add(p, (x, y, z)));
+                    }
+                }
+            }
+        }
     }
 
     /// How much time every signal has and needs.
@@ -266,8 +304,41 @@ fn fingerprint(kit: &Kit) -> String {
 }
 
 fn known_places(kit: &Kit, config: &CpuConfig) -> Option<Vec<Place>> {
-    let wanted = format!("machine: {} {}", title(config), fingerprint(kit));
-    let mut lines = PLANS.lines().skip_while(|l| *l != wanted).skip(1);
+    stored_places(kit, config, true)
+}
+
+/// The lines behind the title of this machine, `exactly` for these parts or for any.
+fn stored<'a>(config: &CpuConfig, exactly: Option<&str>) -> impl Iterator<Item = &'a str> {
+    let wanted = format!("machine: {} {}", title(config), exactly.unwrap_or(""));
+    PLANS
+        .lines()
+        .skip_while(move |l| !l.starts_with(&wanted))
+        .skip(1)
+}
+
+fn stored_clocks(config: &CpuConfig) -> Option<(ClockConfig, LinkTiming)> {
+    let line = stored(config, None).next()?.strip_prefix("clock ")?;
+    let gt: Vec<u32> = line
+        .split_whitespace()
+        .map(|f| f.parse().ok())
+        .collect::<Option<_>>()?;
+    let [fetch, exec, mem, wb, tail, pulse, high, low] = gt[..] else {
+        return None;
+    };
+    let clock = ClockConfig {
+        fetch,
+        exec,
+        mem,
+        wb,
+        tail,
+        pulse,
+    };
+    Some((clock, LinkTiming { high, low }))
+}
+
+fn stored_places(kit: &Kit, config: &CpuConfig, exactly: bool) -> Option<Vec<Place>> {
+    let print = fingerprint(kit);
+    let mut lines = stored(config, exactly.then_some(&print)).skip(1);
     kit.parts
         .iter()
         .map(|part| {
@@ -285,7 +356,7 @@ fn known_places(kit: &Kit, config: &CpuConfig) -> Option<Vec<Place>> {
         .collect()
 }
 
-/// `plans`, the text of `floorplans.txt`, with the places of this machine in it.
+/// `plans`, the text of `floorplans.txt`, with the clock and the places of this machine in it.
 pub fn plans_with(plans: &str, cpu: &BuiltCpu) -> Result<String, String> {
     let kit = kit(&cpu.config)?;
     let mut out = String::new();
@@ -301,6 +372,11 @@ pub fn plans_with(plans: &str, cpu: &BuiltCpu) -> Result<String, String> {
         }
     }
     out += &format!("{own}{}\n", fingerprint(&kit));
+    let (c, link) = (&cpu.config.clock, &cpu.config.link);
+    let gt = [
+        c.fetch, c.exec, c.mem, c.wb, c.tail, c.pulse, link.high, link.low,
+    ];
+    out += &format!("clock {}\n", gt.map(|gt| gt.to_string()).join(" "));
     for (part, place) in kit.parts.iter().zip(&cpu.places) {
         let (x, y, z) = place.at;
         out += &format!("{} {} {x} {y} {z}\n", part.name, place.flip.code());
@@ -318,14 +394,8 @@ fn puzzle(kit: &Kit) -> (Vec<Item<'_>>, Vec<Link>) {
             tile: &part.tile,
             pins: Vec::new(),
             rule: match part.name {
-                // Reflected, so that its wall looks north and column 0 is on the left.
-                "gpu" => Rule::Screen(
-                    Flip::X.code(),
-                    (
-                        astra_gpu::gpu_bulb(0, 0),
-                        astra_gpu::gpu_bulb(SIZE - 1, SIZE - 1),
-                    ),
-                ),
+                // Turned, not reflected, so that its wall looks north and column 0 is on the left.
+                "gpu" => Rule::Front(GPU_TURN.code()),
                 "panel" => Rule::Outside,
                 _ => Rule::Free,
             },
@@ -372,6 +442,8 @@ pub struct Effort {
     pub steps: usize,
     /// Free space around the tiles in cells of the placer.
     pub clearance: i32,
+    /// Wire every plan and take the best machine, not the first.
+    pub thorough: bool,
 }
 
 /// Search for places from several seeds and return the smallest machine that can be wired and keeps
@@ -389,28 +461,40 @@ pub fn search(
     let puzzle = Puzzle::new(&items, &links, effort.clearance);
     let seeds: Vec<u64> = (effort.first_seed..effort.first_seed + effort.seeds).collect();
     let plans = Mutex::new(Vec::new());
-    in_parallel(&seeds, |&seed| {
+    in_parallel(PLACERS, &seeds, |&seed| {
         match puzzle.solve(seed, effort.steps) {
             Some(plan) => plans.lock().expect("a list").push((seed, plan)),
             None => report(format!("seed {seed}: tiles collide")),
         }
         true
     });
-    let mut plans = plans.into_inner().expect("a list");
+    let mut plans: Vec<(u64, Plan)> = plans.into_inner().expect("a list");
+    let sizes = plans
+        .iter()
+        .map(|(seed, p)| format!("{seed}: {:.2}", p.volume as f64 / 1e6));
+    report(format!(
+        "millions of blocks by seed: {}",
+        sizes.collect::<Vec<_>>().join(", ")
+    ));
     plans.sort_by_key(|(seed, plan)| (plan.volume, *seed));
     let best: Mutex<Option<((u64, u64), BuiltCpu)>> = Mutex::new(None);
     let problems = Mutex::new(Vec::new());
-    in_parallel(&plans, |(seed, plan)| {
-        match assemble(&kit, config, &plan.places) {
+    in_parallel(WORKERS, &plans, |(seed, plan)| {
+        match assemble_blocks(&kit, config, &plan.places) {
             Ok(cpu) => {
-                let size = (cpu.density().volume, *seed);
+                let clock = tightest(&config.clock, &cpu.budgets(), SPARE);
+                let volume = cpu.density().volume;
+                // A machine half the size and one twice as fast are worth the same.
+                let worth = (volume * u64::from(clock.period()), *seed);
                 report(format!(
-                    "seed {seed}: built, {:.2} million",
-                    size.0 as f64 / 1e6
+                    "seed {seed}: built, {:?}, {:.2} million, would do with {} gt: {clock:?}",
+                    cpu.tile.dims,
+                    volume as f64 / 1e6,
+                    clock.period()
                 ));
                 let mut best = best.lock().expect("a machine");
-                if best.as_ref().is_none_or(|b| size < b.0) {
-                    *best = Some((size, cpu));
+                if best.as_ref().is_none_or(|b| worth < b.0) {
+                    *best = Some((worth, cpu));
                 }
             }
             Err(e) => {
@@ -420,18 +504,20 @@ pub fn search(
                 problems.lock().expect("a list").push(e);
             }
         }
-        best.lock().expect("a machine").is_none()
+        effort.thorough || best.lock().expect("a machine").is_none()
     });
     let best = best.into_inner().expect("a machine");
     let problems = problems.into_inner().expect("a list");
-    best.map(|b| b.1).ok_or_else(|| problems.join("\n"))
+    let (_, mut cpu) = best.ok_or_else(|| problems.join("\n"))?;
+    at_rest(&kit, &mut cpu)?;
+    Ok(cpu)
 }
 
 /// Hand out the items in order to a few threads for as long as `work` says to go on.
-fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> bool + Sync) {
+fn in_parallel<T: Sync>(threads: usize, items: &[T], work: impl Fn(&T) -> bool + Sync) {
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..WORKERS {
+        for _ in 0..threads {
             scope.spawn(|| {
                 while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if !work(item) {
@@ -455,12 +541,64 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         seeds: 8,
         steps: 400_000,
         clearance: 2,
+        thorough: false,
     };
     search(config, effort, &|_| ())
 }
 
 /// Put all parts at their places and wire them.
 pub fn assemble(kit: &Kit, config: CpuConfig, places: &[Place]) -> Result<BuiltCpu, String> {
+    let mut cpu = assemble_blocks(kit, config, places)?;
+    at_rest(kit, &mut cpu)?;
+    Ok(cpu)
+}
+
+/// Wire the machine at its stored places again, with the fastest clock that its wires allow.
+///
+/// The delay line of the sequencer changes with the clock and some wires with it, so if a clock turns out
+/// too fast after all, the next one leaves a little more.
+pub fn refit(imem: usize, dmem: usize, gpu: bool) -> Result<BuiltCpu, String> {
+    let slow = CpuConfig::slow(imem, dmem, gpu);
+    let first = kit(&slow)?;
+    let places = stored_places(&first, &slow, false).ok_or("no places are stored")?;
+    let paths = assemble_blocks(&first, slow, &places)?.budgets();
+    let mut problems = Vec::new();
+    for spare in [SPARE, SPARE + 6, SPARE + 14, SPARE + 30] {
+        let config = CpuConfig {
+            clock: tightest(&slow.clock, &paths, spare),
+            link: tightest_link(slow.link, &paths, spare),
+            ..slow
+        };
+        let kit = kit(&config)?;
+        let built = assemble_blocks(&kit, config, &places).and_then(|cpu| {
+            let least = cpu.budgets().iter().map(Budget::margin).min();
+            if least < Some(SPARE) {
+                return Err(format!("only {least:?} gt to spare"));
+            }
+            Ok(cpu)
+        });
+        match built {
+            Ok(mut cpu) => {
+                at_rest(&kit, &mut cpu)?;
+                return Ok(cpu);
+            }
+            Err(e) => problems.push(format!("{:?}: {e}", config.clock)),
+        }
+    }
+    Err(problems.join("\n"))
+}
+
+/// Give the GPU, which has no reset, the state it has at rest.
+fn at_rest(kit: &Kit, cpu: &mut BuiltCpu) -> Result<(), String> {
+    if cpu.config.include_gpu {
+        crate::machine::settle(cpu, cpu.places[kit.part("gpu")].flip)?;
+        cpu.flashed.clear();
+    }
+    Ok(())
+}
+
+/// The machine as it is wired, with the blocks in the state they were drawn in.
+fn assemble_blocks(kit: &Kit, config: CpuConfig, places: &[Place]) -> Result<BuiltCpu, String> {
     let mut asm = Assembly::new("riscv_cpu");
     let mut placed = BTreeMap::new();
     let mut spots = Vec::new();
@@ -499,8 +637,10 @@ pub fn assemble(kit: &Kit, config: CpuConfig, places: &[Place]) -> Result<BuiltC
     }
     asm.check_overlaps()?;
     let (lo, hi) = asm.tile.bounds();
+    // The wall of the GPU is the front of the machine. No wire passes before it.
+    let front = if config.include_gpu { 0 } else { MARGIN };
     let (lo, hi) = (
-        add(lo, (-MARGIN, -MARGIN, -MARGIN)),
+        add(lo, (-MARGIN, -MARGIN, -front)),
         add(hi, (MARGIN, MARGIN, MARGIN)),
     );
 
@@ -726,24 +866,22 @@ pub fn assemble(kit: &Kit, config: CpuConfig, places: &[Place]) -> Result<BuiltC
         delays,
         placed,
         places: places.to_vec(),
+        flashed: BTreeSet::new(),
         imem: Bank::new(config.imem_words, Some(ones), &spots[kit.part("imem")]),
         dmem: Bank::new(config.dmem_words, None, &spots[kit.part("dmem")]),
     };
     // It was checked with every bit set.
     cpu.flash_imem(&[]);
-    if config.include_gpu {
-        crate::machine::settle(&mut cpu, spots[kit.part("gpu")].flip)?;
-    }
     Ok(cpu)
 }
 
 /// The locked repeaters that hold register `r` for the first read port, from the layout in the
-/// register file's `DESIGN.md`: rows of 16, seven blocks apart, x1 to x15 on the outer rail.
+/// register file's `DESIGN.md`: rows of 16, three blocks apart, x1 to x15 on the outer rail.
 fn register_cells(r: usize) -> Vec<P3> {
     if r == 0 {
         return Vec::new();
     }
-    let z = if r < 16 { 3 } else { 17 };
-    let x = 16 + 7 * (r as i32 % 16);
-    (0..32).map(|b| (x, 17 + 2 * b, z)).collect()
+    let z = if r < 16 { 5 } else { 17 };
+    let x = 3 + 3 * (r as i32 % 16);
+    (0..32).map(|b| (x, 15 + 2 * b, z)).collect()
 }

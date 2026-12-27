@@ -10,16 +10,22 @@ use crate::assembly::{after, Assembly};
 use crate::bus::{latch as wire_latch, Bus, Path};
 use crate::clock::sequencer;
 use crate::contract::{
-    add, diode_flow, neg, right_of, scale, BuiltTile, EAST, HORIZONTAL, P3, STONE, UP, WEST,
+    add, diode_flow, neg, right_of, scale, BuiltTile, EAST, GLASS, HORIZONTAL, NORTH, P3, SOUTH,
+    STONE, UP, WEST,
 };
 use crate::cpu::CpuConfig;
-use crate::gpu_link::{gpu_link, LinkTiming};
+use crate::gpu_link::gpu_link;
 use crate::logic::{operand_select, pc_select, pla, region_decoder, sr_latch, Literal, Sum};
 use crate::lsu::{load_aligner, stack, store_aligner};
 use crate::parts;
 use crate::select::{inverter, latch, select, Control};
 use crate::spine::End;
 
+/// Level at which the read addresses go under the register file.
+const WELL: i32 = -2;
+/// For each bit how far from the rail it turns towards it, outwards positive, how far it goes before
+/// it climbs, and how many blocks behind the pin it joins.
+const WELLS: [(i32, i32, i32); 5] = [(-3, 0, 1), (-6, 0, 1), (3, 0, 1), (6, 0, 1), (8, 2, 3)];
 const YES: bool = true;
 const NO: bool = false;
 
@@ -162,7 +168,8 @@ fn wrapped(asm: Assembly, name: &str, latency: u32) -> Result<BuiltTile, String>
 }
 
 /// Give a flat port a stacked one in its place, folded onto the tile, and return the delay of
-/// the fold. Signals climb in it either way, so the word enters below the tile and leaves above it. A port that is stacked already stays as it is.
+/// the fold. Signals climb in it either way, so the word enters below the tile and leaves above it.
+/// A port that is stacked already stays as it is.
 fn fold(tile: BuiltTile, port: &str) -> Result<(BuiltTile, u32), String> {
     let input = tile.inputs.contains_key(port);
     let pins = if input { &tile.inputs } else { &tile.outputs }[port].clone();
@@ -203,42 +210,75 @@ fn fold(tile: BuiltTile, port: &str) -> Result<(BuiltTile, u32), String> {
     Ok((wrapped(asm, "it", latency)?, delay))
 }
 
-/// The read address pins of the register file lie in folds that are open only below. Bring them out
-/// at the west side, if they are walled in.
+/// The read address pins of the register file lie behind its write lines, which leave no way to them.
+/// But the first slot of either address rail has no cells beside it, so there is a well on both of its
+/// sides, open below. The address goes under the tile, climbs there and joins the rail behind the pin.
 fn regfile() -> Result<(BuiltTile, u32), String> {
     let tile = parts::regfile();
-    let west = tile.bounds().0 .0;
-    let inner = |port: &str| tile.inputs[port][0].0 - west > 4;
-    if !inner("rs1_addr") && !inner("rs2_addr") {
-        return Ok((tile, 0));
-    }
     let mut asm = Assembly::new("regfile");
     asm.place(&tile, (0, 0, 0), "it");
-    let level = tile.bounds().0 .1 - 2;
     let mut slowest = 0;
-    for port in ["rs1_addr", "rs2_addr"] {
+    // The side with room for two columns lies outwards.
+    for (port, inwards) in [("rs1_addr", SOUTH), ("rs2_addr", NORTH)] {
         let mut starts = Vec::new();
-        for (b, &pin) in tile.inputs[port].iter().enumerate() {
-            let b = b as i32;
-            let start = (west - 1, level, pin.2 - 2 * b);
-            let riser = Path::new(start, EAST)
-                .ahead(pin.0 - 2 - start.0)
-                .tower(pin.1 - level)
-                .turn((0, 0, 1))
-                .ahead(2 * b)
-                .turn(EAST)
-                .ahead(1);
-            let label = format!("{port}[{b}]");
-            let delay = riser.min_delay().map_err(|e| format!("{label}: {e}"))?;
-            asm.claim(label, |t| riser.build(t, delay))?;
+        for (&pin, (far, more, lane)) in tile.inputs[port].iter().zip(WELLS) {
+            // `far` counts from the rail, and is negative on the inner side.
+            let flow = scale(inwards, far.signum());
+            let start = add((pin.0 - 3, WELL, pin.2), scale(inwards, -far));
+            let climb = Path::new(start, EAST)
+                .ahead(pin.0 + lane - start.0)
+                .turn(flow)
+                .ahead(more)
+                .tower(pin.1 - WELL);
+            let gap = far.abs() - more - 2;
+            let climb = climb.ahead(gap);
+            let label = format!("{port}{pin:?}");
+            let delay = climb.min_delay().map_err(|e| format!("{label}: {e}"))?;
+            asm.claim(label, |t| climb.build(t, delay))?;
             asm.contact(start);
-            asm.contact(pin);
+            asm.contact(add(climb.pos(), flow));
+            asm.contact(climb.pos());
             starts.push(start);
             slowest = slowest.max(delay);
         }
         asm.tile.inputs.insert(format!("it.{port}"), starts);
     }
     Ok((wrapped(asm, "it", tile.latency_gt)?, slowest))
+}
+
+/// The PC, always enabled, since it is clocked once per instruction, with pins that a wire can reach.
+///
+/// `pc_src` and `reset` feed the strips on several sides of their pins, so a repeater in the cell of
+/// the pin would not do. `reset` shares a strip with the enable, which must not come back through the
+/// pin: a solid block takes its place, powered through two torches from below.
+fn pc_unit() -> Result<BuiltTile, String> {
+    let mut tile = parts::pc_unit();
+    let enable = tile.inputs.remove("pc_we").ok_or("no pc_we")?[0];
+    tile.set(enable, "minecraft:redstone_block");
+
+    let src = tile.inputs["pc_src"][0];
+    tile.dust(src, GLASS);
+    let west = add(src, WEST);
+    tile.repeater(west, EAST, 1, STONE);
+    tile.inputs.insert("pc_src".into(), vec![west]);
+
+    let reset = tile.inputs["reset"][0];
+    let below = |n: i32| add(reset, (0, -n, 0));
+    tile.blocks.remove(&below(1));
+    for (n, block) in [
+        (0, STONE),
+        (1, "minecraft:redstone_torch[lit=false]"),
+        (2, STONE),
+        (3, "minecraft:redstone_torch[lit=true]"),
+        (4, STONE),
+    ] {
+        tile.set(below(n), block);
+    }
+    let start = add(below(4), WEST);
+    tile.repeater(start, EAST, 1, STONE);
+    tile.inputs.insert("reset".into(), vec![start]);
+    let latency = tile.latency_gt;
+    Ok(tile.finish(latency))
 }
 
 /// The levers and the lamp, on the outside of the machine.
@@ -300,11 +340,7 @@ pub fn kit(config: &CpuConfig) -> Result<Kit, String> {
     let (imm, back) = fold(imm, "imm")?;
     delays.insert("imm_gen fold".to_string(), gt + back);
     add_part("imm_gen", imm);
-    // The PC is clocked once per instruction, so it is always enabled.
-    let mut pc = parts::pc_unit();
-    let enable = pc.inputs.remove("pc_we").ok_or("no pc_we")?[0];
-    pc.set(enable, "minecraft:redstone_block");
-    add_part("pc", pc);
+    add_part("pc", pc_unit()?);
     add_part("load", load_aligner()?);
     add_part("store", store_aligner()?);
     add_part("seq", sequencer(&config.clock)?);
@@ -379,7 +415,7 @@ pub fn kit(config: &CpuConfig) -> Result<Kit, String> {
     add_part("taken", wire_latch(1).0);
     add_part("panel", panel());
     if gpu {
-        let link = gpu_link(LinkTiming::MACHINE)?;
+        let link = gpu_link(config.link)?;
         for (what, gt) in [
             ("link decodes", link.flip_gt),
             ("link enables", link.enable_gt),
@@ -387,6 +423,8 @@ pub fn kit(config: &CpuConfig) -> Result<Kit, String> {
             ("link raises stall", link.stall_gt),
             ("link raises clock", link.clock_gt),
             ("link waits for busy", link.busy_gt),
+            ("link clock high", link.high_gt),
+            ("link clock low", link.low_gt),
         ] {
             delays.insert(what.to_string(), gt);
         }
@@ -558,12 +596,10 @@ pub fn kit(config: &CpuConfig) -> Result<Kit, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::NORTH;
 
     /// The directions that `DESIGN.md` of the components gives in words.
     #[test]
     fn pins_know_their_direction() {
-        const SOUTH: P3 = (0, 0, 1);
         for (tile, port, flow) in [
             (parts::alu(), "a", SOUTH),
             (parts::alu(), "br_op", SOUTH),
@@ -575,14 +611,17 @@ mod tests {
             (parts::dmem(64), "rdata", WEST),
             (parts::imem(64), "addr", SOUTH),
             (parts::imem(64), "rdata", EAST),
-            (parts::regfile(), "rd_data", EAST),
-            (parts::regfile(), "rs1_addr", EAST),
-            (parts::regfile(), "clk", EAST),
+            (parts::regfile(), "rd_data", SOUTH),
+            (regfile().unwrap().0, "rs1_addr", EAST),
+            (regfile().unwrap().0, "rs2_addr", EAST),
+            (parts::regfile(), "clk", SOUTH),
+            (parts::regfile(), "rd_we", WEST),
             (parts::pc_unit(), "next_pc", EAST),
-            (parts::pc_unit(), "pc_src", SOUTH),
-            (parts::pc_unit(), "clk", SOUTH),
+            (parts::pc_unit(), "clk", WEST),
+            (parts::pc_unit(), "pc_we", WEST),
             (parts::pc_unit(), "pc_plus4", SOUTH),
-            (parts::decoder(), "instr", EAST),
+            (parts::decoder(), "instr", SOUTH),
+            (parts::imm_gen(), "instr", SOUTH),
             (sr_latch(false), "q", NORTH),
         ] {
             let ports = tile.inputs.get(port).or(tile.outputs.get(port));

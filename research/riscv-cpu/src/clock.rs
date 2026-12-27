@@ -35,7 +35,8 @@ pub struct ClockConfig {
 }
 
 impl ClockConfig {
-    /// The computer without GPU, with memories of up to 2,048 words, see [`crate::plan::budgets`].
+    /// Slow enough for any plan of the computer without GPU, with memories of up to 2,048 words. The
+    /// search for places starts with it; the machines have faster clocks, see [`crate::cpu::refit`].
     pub const CORE: Self = Self {
         fetch: 110,
         exec: 440,
@@ -52,7 +53,7 @@ impl ClockConfig {
     };
     /// The shortest cycle the sequencer itself supports.
     pub const FASTEST: Self = Self {
-        fetch: 100,
+        fetch: 40,
         exec: 40,
         mem: 80,
         wb: 40,

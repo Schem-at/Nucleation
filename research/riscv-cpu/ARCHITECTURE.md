@@ -9,24 +9,45 @@ programs in `mc-tick-jit` and ends with the registers, memory and screen of the 
 GPU it runs `teapot_live`: a complete rotation of the Utah teapot, 16 frames, each bit for bit the
 emulator's. Nothing is touched but the RUN and RESET levers. Section 8 lists its limits.
 
-| Machine (IMEM / DMEM words) | X × Y × Z | Volume | Filled | Blocks | Volume before Stage 3A |
-|---|---|---:|---:|---:|---:|
-| 64 / 64, shipped as `riscv_cpu_core.schem` with `dl01` in memory | 378 × 145 × 311 | 17.05 M | 4.49 % | 768,859 | 53.25 M (3.1 ×) |
-| 64 / 2,048 | 355 × 145 × 481 | 24.76 M | 12.49 % | 3,094,896 | 56.02 M (2.3 ×) |
-| 2,048 / 2,048 | 483 × 150 × 439 | 31.81 M | 10.88 % | 3,559,712 | 70.44 M (2.2 ×) |
-| 512 / 256 with GPU, shipped as `riscv_cpu_full_gpu.schem` | 431 × 267 × 464 | 53.40 M | 4.45 % | 2,399,090 | 225.70 M (4.2 ×) |
-| 2,048 / 2,048 with GPU | 495 × 267 × 491 | 64.89 M | 7.29 % | 4,827,925 | 231.73 M (3.6 ×) |
+### From a flat machine to a cube
+
+Volumes in millions of blocks. *Filled* is blocks per volume, air not counted; Stage 2B did not record it.
+
+| Machine (IMEM / DMEM words) | Stage 2B, flat | Stage 3A, three-dimensional | Stage 3B, dense bricks | 3A → 3B | 2B → 3B |
+|---|---:|---:|---:|---:|---:|
+| 64 / 64, `riscv_cpu_core.schem` | 53.25 M | 378 × 145 × 311, 17.05 M | **221 × 132 × 245, 7.15 M** | 2.39 × | 7.5 × |
+| 64 / 2,048 | 56.02 M | 355 × 145 × 481, 24.76 M | **352 × 132 × 335, 15.57 M** | 1.59 × | 3.6 × |
+| 2,048 / 2,048 | 70.44 M | 483 × 150 × 439, 31.81 M | **398 × 132 × 347, 18.23 M** | 1.74 × | 3.9 × |
+| 512 / 256 with GPU, `riscv_cpu_full_gpu.schem` | 225.70 M | 431 × 267 × 464, 53.40 M | **219 × 250 × 726, 39.75 M** | 1.34 × | 5.7 × |
+| 2,048 / 2,048 with GPU | 231.73 M | 495 × 267 × 491, 64.89 M | **418 × 250 × 559, 58.42 M** | 1.11 × | 4.0 × |
+
+| Machine | Filled 3A | Filled 3B | Blocks 3A | Blocks 3B | gt/instr 2B | gt/instr 3A | gt/instr 3B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 64 / 64 | 4.49 % | 6.71 % | 768,859 | 482,899 | 1,728 | 1,328 | **856** |
+| 64 / 2,048 | 12.49 % | 16.03 % | 3,094,896 | 2,498,897 | 1,728 | 1,328 | **944** |
+| 2,048 / 2,048 | 10.88 % | 15.55 % | 3,559,712 | 2,933,811 | 1,728 | 1,328 | **962** |
+| 512 / 256, GPU | 4.45 % | 8.23 % | 2,399,090 | 3,295,728 | 2,088 | 1,668 | **1,204** |
+| 2,048 / 2,048, GPU | 7.29 % | 9.20 % | 4,827,925 | 5,472,795 | 2,088 | 1,668 | **1,236** |
+
+A pixel of a line took 590 gt in Stage 3A; it takes **520 gt** now (522 in the large machine). Stage 2B did
+not record it. The wall itself shrank from one bulb every two blocks to bulb beside bulb.
 
 The two machines with 2,048 words of IMEM pass the design rules, the crosstalk check and the timing
 budgets, but no program has been run on them.
 
-The instruction memory is counted empty; every set bit adds a tap of one or two blocks.
+*Blocks* counts the instruction memory with every bit set, *Filled* with none; a set bit is one or two blocks.
 
 `riscv_cpu_full_gpu.schem` holds `teapot_live`, stopped behind its first frame: the picture is on the
-wall, the token is parked, and RUN goes on with the second frame. The wall looks north. Counted
-from the lowest corner of the file, its top left bulb is at (258, 265, 237) and its bottom right one at
-(4, 11, 237), two blocks apart each. The GPU's electronics begin 18 blocks in front of it, so a view of
-the picture has to be taken from that gap or with them cut away.
+wall, the token is parked, and RUN goes on with the second frame. **The wall is the north face of the
+machine**, 128 × 128 copper bulbs without a gap, and no block of the machine stands out further than
+they do. The computer is behind it. Counted from the lowest corner of the file, the top left bulb is at
+(131, 164, 0) and the bottom right one at (4, 37, 0).
+
+**Paste the machine with GPU without block updates**, as WorldEdit and Litematica can. A bulb turns over with
+each pulse, and a paste that updates every block sends pulses through the whole wall, after which the bulbs
+no longer agree with the memory behind them; clearing the screen does not repair that. The file holds
+every block at rest, with the strength each comparator puts out (`OutputSignal`), which the wall depends on. The core takes
+any paste. Neither file has been tried in a running game.
 
 ```rust
 let mut cpu = build_cpu(CpuConfig::default())?; // or CpuConfig::with_gpu(512, 256)
@@ -176,10 +197,10 @@ a second one or cut a strobe short.
   PC and registers, which reset synchronously. It works on a stopped machine as well.
 * **After pasting**, with all levers off, wait one period and tap `reset`. Placement sends a glitch
   through the line and the latches keep whatever they catch. The GPU has no reset, so the machine with
-  GPU is built in the state it has at rest (`machine::settle`) and pastes without a glitch.
+  GPU is built in the state it has at rest (`machine::settle`).
 
 The period is `fetch + exec + mem + wb + tail + 112` gt. The way from the end of the line back to its
-start varies by a few ticks with the length of the coil; the last segment makes up for it. The slots are free from 100/40/80/40/40 gt
+start varies by a few ticks with the length of the coil; the last segment makes up for it. The slots are free from 40/40/80/40/40 gt
 upwards in steps of 2, the strobe width from 8 to 24 gt.
 
 ## 5. Component contract
@@ -191,12 +212,12 @@ from the tile's own `inputs` and `outputs`, so a component may shrink or move it
 | Component | Inputs | Outputs | At most |
 |---|---|---|---:|
 | `imem` | `addr[11]` | `rdata[32]` | 122 gt |
-| `dmem` | `addr[11]` `wdata[32]` `we` `we_mask[4]` `clk` | `rdata[32]` | 158 gt |
-| `decoder` | `instr[32]` | `rs1_addr[5]` `rs2_addr[5]` `rd_addr[5]` `rf_we` `alu_op[4]` `alu_src_a` `alu_src_b` `br_op[3]` `is_branch` `is_jal` `is_jalr` `is_lui` `mem_read` `mem_write` `mem_size[2]` `mem_unsigned` `wb_sel[2]` `is_halt` | 44 gt |
-| `imm_gen` | `instr[32]` | `imm[32]` | 44 gt |
-| `regfile` | `rs1_addr[5]` `rs2_addr[5]` `rd_addr[5]` `rd_data[32]` `rd_we` `reset` `clk` | `rs1_data[32]` `rs2_data[32]` | 40 gt |
-| `pc_unit` | `next_pc[32]` `pc_src` `pc_we` `reset` `clk` | `pc[32]` `pc_plus4[32]` | 44 gt |
-| `alu` | `a[32]` `b[32]` `op[4]` `br_op[3]` | `y[32]` `br_taken` `zero` | 114 gt |
+| `dmem` | `addr[11]` `wdata[32]` `we` `we_mask[4]` `clk` | `rdata[32]` | 152 gt |
+| `decoder` | `instr[32]` | `rs1_addr[5]` `rs2_addr[5]` `rd_addr[5]` `rf_we` `alu_op[4]` `alu_src_a` `alu_src_b` `br_op[3]` `is_branch` `is_jal` `is_jalr` `is_lui` `mem_read` `mem_write` `mem_size[2]` `mem_unsigned` `wb_sel[2]` `is_halt` | 30 gt |
+| `imm_gen` | `instr[32]` | `imm[32]` | 28 gt |
+| `regfile` | `rs1_addr[5]` `rs2_addr[5]` `rd_addr[5]` `rd_data[32]` `rd_we` `reset` `clk` | `rs1_data[32]` `rs2_data[32]` | 34 gt |
+| `pc_unit` | `next_pc[32]` `pc_src` `pc_we` `reset` `clk` | `pc[32]` `pc_plus4[32]` | 34 gt |
+| `alu` | `a[32]` `b[32]` `op[4]` `br_op[3]` | `y[32]` `br_taken` `zero` | 72 gt |
 | `gpu` | `addr[5]` `wdata[32]` `we` `re` `clk` | `rdata[32]` `drawing` `multiplying` | 376 gt |
 
 All signals are active high. `alu_src_a`: 0 rs1, 1 PC. `alu_src_b`: 0 rs2, 1 immediate.
@@ -212,13 +233,23 @@ Findings about the tiles, all handled here without touching them:
 * A read line of the IMEM without a single 1 has no driver. The design rules are therefore checked
   with every bit set.
 * IMEM, DMEM and GPU carry unsettled wire shapes. `BuiltTile::finish` corrects them after placing.
-* The GPU's `busy` is the meeting of two wires, from the line drawer and the multiplier, on a strip
-  that blocks the way out for bits 0 and 1 of `rdata`. `parts::gpu` takes the strip off and offers the
-  two wires instead.
+* The GPU offers `drawing` and `multiplying`, and also `busy`, the meeting of both on a strip that blocks
+  the way out for bits 0 and 1 of `rdata`. `parts::gpu` takes the strip off and uses the other two.
 * The GPU counts rows from the bottom, the firmware from the top.
-* From a new address to valid data the GPU takes 450 gt. From the clock to `busy` it takes 388 gt for
-  a line or a multiplication, 410 for a clear and **420 for a plot** (`tests/gpu_link.rs`). Stage 2B had
-  measured only the first two and budgeted 400; its long wires hid that. The 376 gt it states are those from `re`.
+* From a new address to valid data the GPU takes 396 gt, from `re` 376. From the clock to `busy` it takes
+  388 gt for a line or a multiplication and **420 for a plot** (`tests/gpu_link.rs`). Either phase of its
+  clock needs 200 gt.
+* The last bulb changes up to 320 gt after `drawing` falls. A picture is read when the command that shows it
+  arrives, which is more than one instruction later.
+* The wall uses composters as constant sources of strength 8 and 2, so the design rules allow them now.
+* The read address pins of the register file lie behind its write lines. `kit::regfile` leads the address
+  under the tile and up through the wells beside the rails, in 6 gt.
+* `pc_src` and `reset` of the PC sit in the middle of dust strips. `kit::pc_unit` enters one from the west and
+  the other from below, through two torches, so that nothing comes back out.
+* Five pieces of dust, four in the register file and one in the ALU, are further than 15 blocks from a source on
+  the same net that they do not depend on. `parts` names them (`BuiltTile::faint`), and the check accepts
+  these pairs and no others. All 1,024 pairs of registers were read with either value of the write enable
+  that leaks there (`tests/registers.rs`).
 
 ## 6. Layout
 
@@ -230,8 +261,9 @@ check behind it, and every pin is looked up in `tile.inputs` and `tile.outputs`:
 2. **Places** (`floor.rs`): simulated annealing over position and all eight orientations of every
    part at once, for a small box, short buses and little climbing. Parts are packed by the cells
    they really fill, not by their boxes, so small ones go into the recesses of large ones, above and
-   below included. The GPU keeps its orientation and nothing may stand between its wall and a viewer
-   in the north; the levers lie on an outer side.
+   below included. The GPU stays where it is, with its wall to the north, and no other part may stand
+   out further, not even the way into a pin. The others start behind it, where its pins are. The levers
+   lie on an outer side.
 3. **Buses** (`spine.rs`): a stack of 32 bits is routed as one object in three dimensions. It turns,
    climbs and passes through other stacks. A word that several parts need is one tree: `y` runs
    through the machine once and is tapped on its way, which makes it the spine of the machine. Buses
@@ -239,44 +271,43 @@ check behind it, and every pin is looked up in `tile.inputs` and `tile.outputs`:
 4. **Wires** (`route.rs`): single signals, by the same method.
 
 The seeds are fixed, so the result is always the same. `src/floorplans.txt` keeps the places that
-were found, by a fingerprint of all sizes and pins. `build_cpu` takes them from there and wires the
-machine again. If a part has changed, the fingerprint does not match and it searches, which takes minutes:
+were found, by a fingerprint of all sizes and pins, and the clocks that the wires of each machine allow.
+`build_cpu` takes them from there and wires the machine again. If a part has changed, the fingerprint does
+not match and it searches, which takes minutes:
 
 ```text
-cargo run --release -- floorplan 512 256 gpu FIRST_SEED SEEDS STEPS CLEARANCE   # e.g. 1 24 600000 2
+cargo run --release -- floorplan 512 256 gpu FIRST_SEED SEEDS STEPS CLEARANCE   # e.g. 1 24 400000 2
+cargo run --release -- refit 512 256 gpu
 ```
 
-prints what became of each seed and stores the smallest machine that can be wired, keeps its clock and
-passes every check. Of the seeds tried here about four in ten worked for the core and one in six with
-the GPU. This is the step to repeat after Stage 3B has merged smaller tiles. It has only been run with
-today's: if no seed works, try more of them or a clearance of 3, and if all fail on the same path of
-section 7, give that slot of `ClockConfig` more time.
+The first wires every plan with a slow clock, prints what became of each, and stores the one with the
+smallest product of volume and time per instruction. The second wires that one again with the fastest clock its paths allow, 4 gt to
+spare. Of the last seeds tried about half worked for the cores and 7 of 32 for the
+small machine with GPU; the others fail in the wiring. If no seed works after a change, try more of them or a clearance of 3.
 
-The brief for this stage asked for fixed decks, with DMEM directly above or beside IMEM. The search is
-free to choose instead. In the machine with GPU it puts both memories behind the GPU side by side,
-and the ALU, PC, sequencer, link and aligners in the space between and around them.
-
-* **Load and store aligners** (`lsu.rs`, 35 × 73 × 173 and 23 × 73 × 151; before 54 × 77 × 197 and
-  42 × 77 × 151). A store repeats its byte or half in every lane and writes the lanes of the mask. A
-  load shifts the addressed lanes down and extends them. Their length is that of the ramps: 32 levels
-  take 76 blocks. The logic lies under the walls.
+* **Load and store aligners** (`lsu.rs`, 34 × 73 × 85 and 23 × 73 × 80; in Stage 3A 35 × 73 × 173 and
+  23 × 73 × 151). A store repeats its byte or half in every lane and writes the lanes of the mask. A
+  load shifts the addressed lanes down and extends them. Their length is that of the ramps. Bits stacked
+  two levels apart can climb only one level every two blocks; with the even and the odd ones in a row of
+  their own there are four levels between them, and a ramp is half as long. A load used to take 158 gt, since the
+  sign was picked after both shifts. Now it is picked from the shifted half while the byte is on its way:
+  70 gt. A store takes 72 instead of 108. The logic lies under the walls.
 * **GPU link** (`gpu_link.rs`, 44 × 67 × 37; before 91 × 79 × 86). The GPU has all the registers
   itself. Address and data reach it as the CPU computes them. A store raises `stall` 34 gt after `MEM`
-  and then clocks the GPU until neither `drawing` nor `multiplying` is on: 252 gt high, 338 gt low, so
-  **590 gt per pixel of a line** and per step of a multiplication. The CPU stands still meanwhile and
+  and then clocks the GPU until neither `drawing` nor `multiplying` is on: 258 gt high, 262 gt low, so
+  **520 gt per pixel of a line** and per step of a multiplication. The CPU stands still meanwhile and
   never sees the GPU busy. Loads need no clock.
 * **Rows.** The link inverts the row numbers in what is stored to `FB_Y0`, `FB_Y1`, `FB_PLOT_PACKED`
   and `FB_LINE_PACKED`, and those of `FB_Y0` and `FB_Y1` again when they are read. The three fields
   are inverted at the same place, one above the other.
-* **GPU.** It is reflected, so that column 0 is on the left of whoever looks at the wall.
+* **GPU.** It is turned, not reflected. Column 0 is on the left of whoever looks at the wall.
 
 The build fails if two parts want the same cell, if a signal passes from one part to another
 anywhere but at a declared pin, if a tile input has no driver, or if any design rule is broken.
 
-**What is left.** The box of today's GPU tile alone, 348 × 267 × 253, takes 44 % of the machine with
-GPU and sets its height; it is itself 5 % filled. The load aligner, DMEM, ALU and ImmGen fold are
-filled to 5–8 %. So the rest of the way to 10–20 % is in the tiles: with those of Stage 3B the search has
-smaller parts to pack, and nothing here has to be drawn again.
+**What is left.** The box of the GPU tile alone, 219 × 250 × 482, is 26.4 M, 66 % of the machine with GPU, and
+sets its width and height. In the core the folds of the ImmGen and the decoder, which turn a flat word into a stacked one, are
+filled to 3 and 6 %, and the empty corners of the wiring decide the box.
 
 ## 7. Timing
 
@@ -284,33 +315,38 @@ Redstone delays are exact, so `plan::budgets` adds up the delays of the wires as
 and the stated latencies of the tiles. `build_cpu` refuses a machine in which any path is late.
 `cargo run -- plan [IMEM DMEM [gpu]]` prints the paths piece by piece.
 
-| `ClockConfig` | fetch | exec | mem | wb | tail | one instruction | before Stage 3A |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `CORE` | 110 | 440 | 440 | 186 | 40 | **1,328 gt** | 1,728 gt (−23 %) |
-| `WITH_GPU` | 110 | 440 | 780 | 186 | 40 | **1,668 gt** | 2,088 gt (−20 %) |
+Each machine has a clock of its own, stored with its places. `tail` is 40 gt and a strobe 8 gt everywhere.
 
-Both fit the machines in the table above. `mem` is longer with the GPU because a load of its
-registers takes that long. Spare game ticks:
+| Machine | fetch | exec | mem | wb | one instruction | Stage 3A |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 / 64 | 40 | 316 | 228 | 120 | **856 gt** | 1,328 gt (−36 %) |
+| 64 / 2,048 | 40 | 278 | 294 | 180 | **944 gt** | 1,328 gt (−29 %) |
+| 2,048 / 2,048 | 62 | 258 | 318 | 172 | **962 gt** | 1,328 gt (−28 %) |
+| 512 / 256, GPU | 40 | 318 | 574 | 120 | **1,204 gt** | 1,668 gt (−28 %) |
+| 2,048 / 2,048, GPU | 62 | 282 | 578 | 162 | **1,236 gt** | 1,668 gt (−26 %) |
 
-| Path | 64 / 64 | 2,048 / 2,048 | 512 / 256, GPU |
-|---|---:|---:|---:|
-| `WB` → `FETCH`: PC, IMEM, instruction latch | 106 | 58 | 78 |
-| `FETCH` → `EXEC`: `halt_req` | 266 | 232 | 250 |
-| `FETCH` → `EXEC`: comparison at the branch latch | 18 | 46 | 62 |
-| `FETCH` → `MEM`: load data at the result latch | 106 | 42 | 380 |
-| `FETCH` → `MEM`: address, data, write enables at the DMEM | 386 | 342 | 692 |
-| `EXEC` → `WB`: branch target at the PC | 334 | 382 | 702 |
-| `MEM` → `WB`: result at the register file | 144 | 134 | 138 |
-| `WB` → `FETCH`: register hold | 160 | 188 | 182 |
-| `MEM` → `WB`: store hold | 10 | 14 | 40 |
-| `FETCH` → `MEM`: load data of the GPU at the result latch | | | 44 |
-| `FETCH` → `MEM`: write enable at the GPU link | | | 770 |
-| `FETCH` → GPU clock: address, data, write enable | | | 514 |
-| GPU clock → link: `busy` | | | 50 |
-| `MEM` → launch: `stall` at the sequencer | | | 116 |
+`mem` is longer with the GPU because a load of its registers takes that long. Spare game ticks:
 
-The delays of buses are those of the way to each sink, exact to the tick; the ALU counts with 114 gt.
-At 20 ticks per second an instruction takes 66 s, with GPU 83 s, so the machine is meant for
+| Path | 64 / 64 | 64 / 2,048 | 2,048 / 2,048 | 512 / 256, GPU | 2,048 / 2,048, GPU |
+|---|---:|---:|---:|---:|---:|
+| `WB` → `FETCH`: PC, IMEM, instruction latch | 26 | 10 | 4 | 8 | 4 |
+| `FETCH` → `EXEC`: `halt_req` | 196 | 106 | 140 | 160 | 146 |
+| `FETCH` → `EXEC`: comparison at the branch latch | 4 | 4 | 4 | 4 | 4 |
+| `FETCH` → `MEM`: load data at the result latch | 4 | 4 | 4 | 342 | 234 |
+| `FETCH` → `MEM`: address, data, write enables at the DMEM | 138 | 224 | 240 | 466 | 484 |
+| `EXEC` → `WB`: branch target at the PC | 122 | 254 | 306 | 506 | 566 |
+| `MEM` → `WB`: result at the register file | 58 | 130 | 126 | 76 | 118 |
+| `WB` → `FETCH`: register hold | 118 | 118 | 142 | 108 | 138 |
+| `MEM` → `WB`: store hold | 4 | 4 | 4 | 4 | 4 |
+| `FETCH` → `MEM`: load data of the GPU at the result latch |  |  |  | 4 | 4 |
+| `FETCH` → `MEM`: write enable at the GPU link |  |  |  | 524 | 538 |
+| `FETCH` → GPU clock: address, data, write enable |  |  |  | 316 | 336 |
+| GPU clock → link: `busy` |  |  |  | 6 | 6 |
+| GPU clock: shorter phase |  |  |  | 58 | 60 |
+| `MEM` → launch: `stall` at the sequencer |  |  |  | 74 | 92 |
+
+The delays of buses are those of the way to each sink, exact to the tick; the ALU counts with 72 gt.
+At 20 ticks per second an instruction takes 43 s, with GPU 60 s, so the machine is meant for
 `mc-tick-jit`. It needs the
 `live-wire-plans` feature of `mc-tick`.
 
@@ -329,7 +365,7 @@ What differs from the emulator:
 * `dl03` writes word 2,047 of DMEM, so it does not fit 64 / 64. The test builds a machine for it.
 * Reset clears PC and registers. It leaves DMEM, the GPU's registers and the screen alone, and must
   not be used while the GPU draws.
-* A multiplication by a negative number takes 42 clocks of the GPU, 24,780 gt.
+* A multiplication by a negative number takes 42 clocks of the GPU, 21,840 gt.
 * Of the larger programs only `teapot_live` has been run on the blocks, not `selftest`, `life`,
   `bouncing_cube`, `teapot` and `teapot_fast`.
 
@@ -340,40 +376,41 @@ anything switched, every gate of the native graph is compared with its block in 
 
 | Test | Shows |
 |---|---|
-| `contract` | the design-rule check refuses floating parts, long wires, undriven dust, wrong shapes, foreign blocks, shorted pins |
+| `contract` | the design-rule check refuses floating parts, long wires, undriven dust, wrong shapes, foreign blocks, shorted pins; a saved machine keeps the strengths of its comparators, in a `.schem` too |
 | `bus`, `select` | all 32 bits arrive in the same tick through runs, corners, lifts, twists, multiplexers and latches |
 | `logic` | every input combination of the decoders; exact delay lines; no crosstalk between twelve crossed wires |
-| `clock` | strobes exact to the tick for six configurations; `stall` heard up to its setup time; `run`, `stall` and `reset` flipped at every tick of a cycle without a broken cycle; halt and restart |
+| `clock` | strobes exact to the tick for eleven configurations, those of the five machines among them; `stall` heard up to its setup time; `run`, `stall` and `reset` flipped at every tick of a cycle without a broken cycle; halt and restart |
 | `dataloop` | a 32-bit loop of 35,505 blocks makes 65 correct steps, freezes on halt, clears on reset, restarts |
 | `wall`, `lsu` | towers, crossings; every load and store size at every address |
+| `registers` | every pair of registers through both read ports; the PC steps, jumps and resets |
 | `stacked` | selectors, latches and folds of stacked buses; a tile works in all eight orientations |
 | `spine` | two 32-bit buses, one of them forked, find their way through each other with the delays that are promised; places keep their rules and a seed repeats itself |
 | `gpu_link` | the link against a stand-in that insists on the GPU's setup and phase times; the times the link relies on, measured on the GPU itself |
 | `assembly` | shorts, overlaps and open pins are refused |
 | `plan` | the real tiles keep the contract; the routed core has time to spare on every path; a clock that is too fast is refused |
 | `cpu_dataloop` | `dl01`, `dl02`, `dl03` and the shipped file on the core: PC, x1–x31, all of DMEM and the HALT lamp as in `firmware/golden`. `dl05` runs program A, changes only IMEM taps of that schematic, and runs B |
-| `cpu_gpu` | `dl04`: the same, and all 16,384 pixels. `teapot_live`: see below. Nothing but the GPU's own electronics is in front of the wall. The shipped file with GPU shows frame 0, and RUN draws frame 1 |
+| `cpu_gpu` | `dl04`: the same, and all 16,384 pixels. `teapot_live`: see below. The wall is 128 × 128 bulbs side by side, and not one block stands before it. The shipped file with GPU shows frame 0, and RUN draws frame 1 |
 
-**The teapot.** `teapot_live` runs from reset on 2,399,090 blocks, about 460,000 gates in `mc-tick-jit`. At
+**The teapot.** `teapot_live` runs from reset on 3,295,728 blocks, about 1.2 million gates in `mc-tick-jit`. At
 every `FB_CMD` ← 2 the test reads the 16,384 bulbs `waxed_copper_bulb[lit=…]` off the wall. All 16
 frames equal `firmware/golden/teapot_live/frame_XX.pbm` in every bit, and so do x0–x31 at each of them.
 All 1,241 stores to the GPU are logged at its pins; the first 356 are compared with the emulator's trace,
 which ends there, and lines and angles are counted to the end. The frames as captured are in
 `captures/teapot_live/`.
 
-| | Game ticks | Before Stage 3A | Instructions |
-|---|---:|---:|---:|
-| `dl01` / `dl02` / `dl03`, core | 68,724 / 371,508 / 149,732 | 89,424 / 483,408 / 194,832 | 52 / 280 / 113 |
-| `dl04`, 488 line pixels | 468,708 | 470,322 | 71 |
-| `teapot_live`, 16 frames, 12,817 line pixels | 32.6 million | 38.0 million | 14,264 |
-| per frame | 1.78 to 2.23 million | 2.05 to 2.60 million | 750 to 970 |
+| | Game ticks | Stage 3A | Stage 2B | Instructions |
+|---|---:|---:|---:|---:|
+| `dl01` / `dl02` / `dl03`, core | 44,298 / 239,466 / 106,436 | 68,724 / 371,508 / 149,732 | 89,424 / 483,408 / 194,832 | 52 / 280 / 113 |
+| `dl04`, 488 line pixels | 396,116 | 468,708 | 470,322 | 71 |
+| `teapot_live`, 16 frames, 12,817 line pixels | 25.0 million | 32.6 million | 38.0 million | 14,264 |
+| per frame | 1.37 to 1.71 million | 1.78 to 2.23 million | 2.05 to 2.60 million | 750 to 970 |
 
-That is 2,285 gt per instruction with drawing, 1,668 without, and 19 days for a rotation at 20 ticks
-per second; in `mc-tick-jit` it takes half a minute. Wiring the machine with GPU takes about a minute,
-the core 20 s. These times are from an Apple computer with ten cores and 16 GB of memory.
+That is 1,752 gt per instruction with drawing (2,285 in Stage 3A), 1,204 without, and 14 days for a rotation
+at 20 ticks per second; in `mc-tick-jit` it takes half a minute. Wiring the machine with GPU takes about a
+minute, the core 10 s. These times are from an Apple computer with ten cores and 16 GB of memory.
 
 The assembled machine runs in `mc-tick-jit` alone. For `dl01` the whole run is repeated in
-`mc-tick` afterwards, and all 72,583 gates agree.
+`mc-tick` afterwards, and all 62,034 gates agree.
 
 `cargo run -- check` rebuilds and checks every tile; `cargo run -- export DIR` saves them as `.schem`.
 `cargo run -- core firmware/roms/dl01_alu_loop.imem.hex riscv_cpu_core.schem` and

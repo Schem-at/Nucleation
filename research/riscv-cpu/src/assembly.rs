@@ -116,6 +116,12 @@ pub fn flipped(tile: BuiltTile, flip: Flip) -> BuiltTile {
         inputs: ports(tile.inputs),
         outputs: ports(tile.outputs),
         always_zero: tile.always_zero.into_iter().map(to).collect(),
+        faint: tile
+            .faint
+            .into_iter()
+            .map(|(p, q)| (to(p), to(q)))
+            .collect(),
+        signals: tile.signals.into_iter().map(|(p, n)| (to(p), n)).collect(),
         dims: if flip.turn {
             (dims.2, dims.1, dims.0)
         } else {

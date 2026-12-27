@@ -36,12 +36,7 @@ impl Drop for Space {
 }
 
 fn build(imem_words: usize, dmem_words: usize) -> BuiltCpu {
-    let cpu = build_cpu(CpuConfig {
-        imem_words,
-        dmem_words,
-        ..CpuConfig::default()
-    })
-    .unwrap();
+    let cpu = build_cpu(CpuConfig::of(imem_words, dmem_words, false)).unwrap();
     cpu.report.assert_clean();
     cpu
 }
@@ -51,8 +46,8 @@ fn small() -> BuiltCpu {
     static CPU: OnceLock<BuiltCpu> = OnceLock::new();
     CPU.get_or_init(|| {
         let cpu = build(64, 64);
-        // A third of the 480 × 161 × 689 blocks of the flat layout.
-        assert!(cpu.density().volume <= 480 * 161 * 689 / 3);
+        // Less than half of the 378 × 145 × 311 blocks of Stage 3A.
+        assert!(cpu.density().volume <= 378 * 145 * 311 / 2);
         cpu
     })
     .clone()
@@ -74,7 +69,9 @@ fn the_shipped_schematic_runs() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("riscv_cpu_core.schem");
     let mut cpu = small();
     cpu.flash_imem(&rom("dl01_alu_loop", "imem"));
-    let blocks = BuiltTile::import_schem(&file, cpu.tile.bounds().0).unwrap();
+    let blocks = BuiltTile::import_schem(&file, cpu.tile.bounds().0)
+        .unwrap()
+        .blocks;
     assert!(blocks.keys().eq(cpu.tile.blocks.keys()), "a stale export");
     cpu.tile.blocks = blocks;
     run(&cpu, "dl01_alu_loop", &mut [0; 64]);

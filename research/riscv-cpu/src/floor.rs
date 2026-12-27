@@ -13,7 +13,9 @@ use crate::contract::{add, neg, scale, BuiltTile, P3};
 /// Side of a cell in blocks.
 pub const CELL: i32 = 4;
 /// The space searched, in cells.
-const SPACE: P3 = (150, 90, 170);
+const SPACE: P3 = (170, 90, 230);
+/// Where the front item stands in it, with room on either side and most of it behind.
+const FRONT: (i32, i32) = (50, 8);
 /// What a block of bus or of wire is worth, in cells of volume.
 const BUS: f64 = 70.0;
 const WIRE: f64 = 8.0;
@@ -39,9 +41,9 @@ pub struct Pin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     Free,
-    /// Always in this orientation. Nothing may stand between its screen, a box in its own
-    /// coordinates, and whoever looks at it from the north.
-    Screen(u8, (P3, P3)),
+    /// Always in this orientation, in which its north side is the front of the machine. Nothing else
+    /// may stand out beyond it, not even the way into a pin.
+    Front(u8),
     /// On an outer side of the machine, its own west side outermost.
     Outside,
 }
@@ -88,8 +90,6 @@ struct Shape {
     pins: Vec<P3>,
     /// Moves the pins to the levels at which their buses run.
     lift: i32,
-    /// Column of the screen, with one block of sight.
-    view: Option<(P3, P3)>,
     outer: P3,
 }
 
@@ -199,16 +199,6 @@ fn shape(item: &Item, flip: Flip, clearance: i32) -> Shape {
     let hi = solid.iter().fold((0, 0, 0), |m: P3, c| {
         (m.0.max(c.0), m.1.max(c.1), m.2.max(c.2))
     });
-    let view = match item.rule {
-        Rule::Screen(_, (a, b)) => {
-            let (a, b) = (cell(place(a)), cell(place(b)));
-            Some((
-                (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2)),
-                (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2)),
-            ))
-        }
-        _ => None,
-    };
     Shape {
         solid: solid.into_iter().collect(),
         halo,
@@ -216,7 +206,6 @@ fn shape(item: &Item, flip: Flip, clearance: i32) -> Shape {
         reach,
         pins,
         lift,
-        view,
         outer: flip.point((-1, 0, 0)),
     }
 }
@@ -299,17 +288,14 @@ impl Search<'_> {
         }
         n -= own;
         for (j, rule) in self.rules.iter().enumerate() {
-            let (screen, other) = match (rule, self.rules[i]) {
-                (Rule::Screen(..), _) if j != i => (j, i),
-                (_, Rule::Screen(..)) if j != i => (i, j),
+            let (front, other) = match (rule, self.rules[i]) {
+                (Rule::Front(_), _) if j != i => (j, i),
+                (_, Rule::Front(_)) if j != i => (i, j),
                 _ => continue,
             };
-            let (lo, hi) = self.shape(screen).view.unwrap_or_default();
-            let (lo, hi) = (add(lo, self.at[screen]), add(hi, self.at[screen]));
-            let (a, s) = (self.at[other], self.shape(other).size);
-            let cut = |l: i32, h: i32, a: i32, s: i32| (h.min(a + s - 1) - l.max(a) + 1).max(0);
-            let across = cut(lo.0, hi.0, a.0, s.0) * cut(lo.1, hi.1, a.1, s.1);
-            n += (across * cut(0, hi.2, a.2, s.2)) as u32;
+            let shape = self.shape(other);
+            let beyond = self.at[front].2 - self.at[other].2 - shape.reach.0 .2;
+            n += (beyond.max(0) * shape.size.0 * shape.size.1) as u32;
         }
         f64::from(n)
     }
@@ -407,22 +393,31 @@ fn anneal(
         at: vec![(0, 0, 0); n],
         turn: vec![0; n],
     };
+    // The others start behind the front item, in the middle of what it covers.
+    let front = items.iter().zip(shapes).find_map(|(i, of)| match i.rule {
+        Rule::Front(code) => Some(of[code as usize].size),
+        _ => None,
+    });
+    let (middle, depth) = match front {
+        Some(size) => (FRONT.0 + size.0 / 2, FRONT.1 + size.2 + 25),
+        None => (SPACE.0 / 2, 80),
+    };
     for i in 0..n {
         s.turn[i] = match items[i].rule {
-            Rule::Screen(code, _) => code as usize,
+            Rule::Front(code) => code as usize,
             _ => rng.below(8),
         };
         let size = s.shape(i).size;
         // The large ones start in the middle, one behind the other.
         let spread = 20;
         s.at[i] = (
-            (SPACE.0 - size.0) / 2 + rng.within(spread),
+            middle - size.0 / 2 + rng.within(spread),
             (SPACE.1 - size.1) / 2 + rng.within(8),
-            match items[i].rule {
-                Rule::Screen(..) => 8,
-                _ => (80 + rng.within(spread) - size.2 / 2).max(6),
-            },
+            (depth + rng.within(spread) - size.2 / 2).max(6),
         );
+        if let Rule::Front(_) = items[i].rule {
+            s.at[i] = (FRONT.0, (SPACE.1 - size.1) / 2, FRONT.1);
+        }
         while !s.inside(i) {
             s.at[i] = (
                 6 + rng.below((SPACE.0 - size.0 - 11).max(1) as usize) as i32,
@@ -432,8 +427,12 @@ fn anneal(
         }
         s.put(i, true);
     }
+    // Only where they stand to each other counts, so the front one, by far the largest, stays.
     let weight: Vec<f64> = (0..n)
-        .map(|i| (s.shape(i).solid.len() as f64).powf(0.25).max(3.0))
+        .map(|i| match items[i].rule {
+            Rule::Front(_) => 0.0,
+            _ => (s.shape(i).solid.len() as f64).powf(0.25).max(3.0),
+        })
         .collect();
     let total: f64 = weight.iter().sum();
     let (hot, cold) = (30_000.0_f64, 60.0_f64);
@@ -445,14 +444,11 @@ fn anneal(
         let i = (0..n)
             .find(|&i| {
                 pick -= weight[i];
-                pick < 0.0
+                pick < 0.0 && weight[i] > 0.0
             })
             .unwrap_or(n - 1);
         let j = rng.below(n);
-        let swap = rng.below(20) == 0
-            && i != j
-            && !matches!(items[i].rule, Rule::Screen(..))
-            && !matches!(items[j].rule, Rule::Screen(..));
+        let swap = rng.below(20) == 0 && i != j && !matches!(items[j].rule, Rule::Front(_));
         let moved: &[usize] = if swap { &[i, j] } else { &[i] };
         let before = (s.at[i], s.turn[i], s.at[j], s.turn[j]);
         let old_shape = s.lengths(moved) + s.frame();
@@ -465,7 +461,7 @@ fn anneal(
         } else {
             let reach = 1 + (24.0 * (1.0 - t).powi(2)) as i32;
             match rng.below(10) {
-                0 | 1 if !matches!(items[i].rule, Rule::Screen(..)) => {
+                0 | 1 => {
                     let old = s.shape(i).size;
                     s.turn[i] = rng.below(8);
                     let new = s.shape(i).size;

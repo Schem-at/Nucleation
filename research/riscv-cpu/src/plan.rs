@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::clock::{ClockConfig, RELAUNCH_GT, STALL_SETUP_GT};
 use crate::contract::{check_ports, BuiltTile, BusSpec, P3};
-use crate::gpu_link::gpu;
+use crate::gpu_link::{gpu, LinkTiming};
 use crate::lsu::LOAD_LEAD;
 use crate::wall::{INVERTED_GT, TOWER_GT};
 
@@ -26,14 +26,14 @@ pub const COMPONENTS: [Component; 8] = [
     Component {
         name: "imem",
         max_latency_gt: 122,
-        envelope: (196, 88, 184),
+        envelope: (194, 84, 166),
         inputs: &[("addr", 11)],
         outputs: &[("rdata", 32)],
     },
     Component {
         name: "dmem",
-        max_latency_gt: 158,
-        envelope: (243, 125, 317),
+        max_latency_gt: 152,
+        envelope: (202, 112, 311),
         inputs: &[
             ("addr", 11),
             ("wdata", 32),
@@ -45,8 +45,8 @@ pub const COMPONENTS: [Component; 8] = [
     },
     Component {
         name: "decoder",
-        max_latency_gt: 44,
-        envelope: (120, 8, 136),
+        max_latency_gt: 30,
+        envelope: (66, 18, 52),
         inputs: &[("instr", 32)],
         outputs: &[
             ("rs1_addr", 5),
@@ -71,15 +71,15 @@ pub const COMPONENTS: [Component; 8] = [
     },
     Component {
         name: "imm_gen",
-        max_latency_gt: 44,
-        envelope: (102, 8, 152),
+        max_latency_gt: 28,
+        envelope: (64, 14, 44),
         inputs: &[("instr", 32)],
         outputs: &[("imm", 32)],
     },
     Component {
         name: "regfile",
-        max_latency_gt: 40,
-        envelope: (127, 80, 41),
+        max_latency_gt: 34,
+        envelope: (55, 78, 36),
         inputs: &[
             ("rs1_addr", 5),
             ("rs2_addr", 5),
@@ -93,8 +93,8 @@ pub const COMPONENTS: [Component; 8] = [
     },
     Component {
         name: "pc_unit",
-        max_latency_gt: 44,
-        envelope: (36, 66, 28),
+        max_latency_gt: 34,
+        envelope: (17, 66, 18),
         inputs: &[
             ("next_pc", 32),
             ("pc_src", 1),
@@ -106,15 +106,15 @@ pub const COMPONENTS: [Component; 8] = [
     },
     Component {
         name: "alu",
-        max_latency_gt: 114,
-        envelope: (148, 97, 182),
+        max_latency_gt: 72,
+        envelope: (71, 70, 76),
         inputs: &[("a", 32), ("b", 32), ("op", 4), ("br_op", 3)],
         outputs: &[("y", 32), ("br_taken", 1), ("zero", 1)],
     },
     Component {
         name: "gpu",
         max_latency_gt: 376,
-        envelope: (348, 267, 253),
+        envelope: (482, 250, 219),
         inputs: &[("addr", 5), ("wdata", 32), ("we", 1), ("re", 1), ("clk", 1)],
         outputs: &[("rdata", 32), ("drawing", 1), ("multiplying", 1)],
     },
@@ -179,7 +179,7 @@ impl Budget {
 /// Setup of the registers and the PC before their clock, and hold after it, from the register
 /// file's `DESIGN.md`.
 const REGISTER_SETUP: u32 = 12;
-const REGISTER_HOLD: u32 = 48;
+const REGISTER_HOLD: u32 = 42;
 /// The same for the data memory: setup before the clock, and how long after the read delay the
 /// address has to stay.
 const MEMORY_SETUP: u32 = 8;
@@ -606,6 +606,11 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
                 has: d.get("link waits for busy"),
             },
             Budget {
+                path: "The GPU's clock: length of its shorter phase",
+                needs: hold("gpu phase", gpu::PHASE_GT),
+                has: d.get("link clock high").min(d.get("link clock low")),
+            },
+            Budget {
                 path: "MEM to launch: stall at the sequencer",
                 needs: [
                     d.strobe("mem", "mem_link"),
@@ -619,4 +624,39 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
         ]);
     }
     all
+}
+
+/// The shortest clock that would leave `spare` game ticks on every one of these paths, as far as the
+/// sequencer allows. Its delay line changes with it, so the machine has to be wired again.
+pub fn tightest(clock: &ClockConfig, budgets: &[Budget], spare: i32) -> ClockConfig {
+    let even = |gt: i32| (gt + gt.rem_euclid(2)).max(0) as u32;
+    let least = |paths: &[&str], now: u32, floor: u32| {
+        let of = budgets
+            .iter()
+            .filter(|b| paths.iter().any(|p| b.path.starts_with(p)));
+        let margin = of.map(Budget::margin).min().unwrap_or(0);
+        even(now as i32 - margin + spare).max(floor)
+    };
+    let floor = ClockConfig::FASTEST;
+    let fetch = least(&["WB to FETCH"], clock.fetch, floor.fetch);
+    let exec = least(&["FETCH to EXEC"], clock.exec, floor.exec);
+    let loaded = ["FETCH to MEM", "FETCH to the GPU's clock"];
+    let mem = least(&loaded, clock.exec + clock.mem, 0).saturating_sub(exec);
+    let wb = least(&["MEM to WB", "MEM to launch"], clock.wb, floor.wb);
+    // A branch has both slots; the later one is the cheaper place for what is missing.
+    let turned = least(&["EXEC to WB"], clock.mem + clock.wb, 0);
+    ClockConfig {
+        fetch,
+        exec,
+        mem: mem.max(turned.saturating_sub(wb)).max(floor.mem),
+        wb,
+        tail: clock.tail,
+        pulse: clock.pulse,
+    }
+}
+
+/// The same for the clock of the GPU, if there is one.
+pub fn tightest_link(link: LinkTiming, budgets: &[Budget], spare: i32) -> LinkTiming {
+    let busy = budgets.iter().find(|b| b.path.ends_with("busy"));
+    busy.map_or(link, |b| link.tightest(b.margin(), spare))
 }

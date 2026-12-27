@@ -102,7 +102,7 @@ fn boxed(tile: &BuiltTile, place: Place) -> (P3, P3) {
     (add(low, shift), add(high, shift))
 }
 
-/// Tiles stay apart, the panel lies outside, the screen can be seen, and a seed always gives the
+/// Tiles stay apart, the panel lies outside, nothing stands out before the front, and a seed always gives the
 /// same plan.
 #[test]
 fn places_keep_the_rules() {
@@ -114,7 +114,7 @@ fn places_keep_the_rules() {
     ];
     let away = [SOUTH, NORTH, EAST, EAST];
     let rules = [
-        Rule::Screen(Flip::of(0).code(), ((4, 4, 0), (55, 35, 0))),
+        Rule::Front(Flip::of(0).code()),
         Rule::Free,
         Rule::Free,
         Rule::Outside,
@@ -160,9 +160,7 @@ fn places_keep_the_rules() {
             );
         }
     }
-    let (lo, hi) = boxes[0];
     for b in &boxes[1..] {
-        let beside = b.1 .0 < lo.0 || b.0 .0 > hi.0 || b.1 .1 < lo.1 || b.0 .1 > hi.1;
-        assert!(beside || b.0 .2 > lo.2, "{b:?} stands before the screen");
+        assert!(b.0 .2 >= boxes[0].0 .2, "{b:?} stands before the front");
     }
 }

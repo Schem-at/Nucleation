@@ -4,7 +4,7 @@
 //! anything switched, each gate of the native graph is compared with the block in `mc-tick`; the
 //! first difference ends the test. A result from [`TileSim`] is therefore a result from both engines.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mc_tick::vanilla::{
     fluid_tables, has_dynamic_shape, is_collision_full_cube, physics_tables, rail_tables,
@@ -312,6 +312,7 @@ impl TileSim {
                 *block = d.to_string();
             }
         }
+        out.signals = signals(&self.sim, self.origin);
         out
     }
 }
@@ -350,14 +351,38 @@ fn driver_cell(blocks: &BTreeMap<P3, String>, pin: P3, lo: P3, hi: P3) -> Option
 
 /// Place the blocks the way a schematic is pasted and run until nothing is scheduled.
 pub(crate) fn load(blocks: &BTreeMap<P3, String>, origin: P3) -> Result<Simulation, String> {
-    load_by_section(blocks, origin, SECTION)
+    load_by_section(blocks, origin, SECTION, None)
 }
 
-/// As [`load`], with square sections of the given width.
+/// Place the blocks as they are, the way a saved world is loaded or a schematic is pasted without block
+/// updates. Only those in `changed` hear that they were put down.
+pub(crate) fn resume(
+    tile: &BuiltTile,
+    origin: P3,
+    changed: &BTreeSet<P3>,
+) -> Result<Simulation, String> {
+    load_by_section(
+        &tile.blocks,
+        origin,
+        SECTION,
+        Some((&tile.signals, changed)),
+    )
+}
+
+/// What the comparators of `sim` put out, if it is more than 0.
+pub(crate) fn signals(sim: &Simulation, origin: P3) -> BTreeMap<P3, u8> {
+    let all = sim.comparator_outputs().iter();
+    all.filter(|(_, &n)| n > 0)
+        .map(|(p, &n)| (add((p.x, p.y, p.z), origin), n))
+        .collect()
+}
+
+/// As [`load`], with square sections of the given width, or as [`resume`].
 fn load_by_section(
     blocks: &BTreeMap<P3, String>,
     origin: P3,
     section: i32,
+    rest: Option<(&BTreeMap<P3, u8>, &BTreeSet<P3>)>,
 ) -> Result<Simulation, String> {
     let mut palette: Vec<String> = Vec::new();
     let mut index: HashMap<&str, usize> = HashMap::new();
@@ -406,7 +431,14 @@ fn load_by_section(
     sim.set_fluid_tables(water, bubbles);
     let (rails, conductors) = rail_tables(sim.registry());
     sim.set_rail_tables(rails, conductors);
-    let order = structure.placement_order(is_collision_full_cube, has_dynamic_shape);
+    let mut order = structure.placement_order(is_collision_full_cube, has_dynamic_shape);
+    if let Some((signals, changed)) = rest {
+        for (&p, &strength) in signals {
+            let (x, y, z) = add(p, neg(origin));
+            sim.set_comparator_output(Pos::new(x, y, z), strength);
+        }
+        order.retain(|p| changed.contains(&add((p.x, p.y, p.z), origin)));
+    }
     sim.place_on_place(&order);
     // `mc-tick` walks the whole box around the blocks it is given, air included.
     let mut sections: BTreeMap<(i32, i32), Vec<Pos>> = BTreeMap::new();
@@ -419,7 +451,11 @@ fn load_by_section(
     for order in sections.values() {
         sim.settle_with_order(order);
     }
+    // Pasting the wall of the GPU sends a pulse through every pixel. For each of them the compiled engine of
+    // `mc-tick` searches all that is scheduled, which takes minutes; the ordinary scheduler does not.
+    sim.set_compiled_tick_suppressed(true);
     sim.run_until_quiescent(SETTLE_GT);
+    sim.set_compiled_tick_suppressed(false);
     Ok(sim)
 }
 
@@ -432,7 +468,7 @@ mod tests {
     fn sections_settle_like_the_whole() {
         let tile = crate::lsu::load_aligner().unwrap();
         let origin = tile.bounds().0;
-        let whole = load_by_section(&tile.blocks, origin, i32::MAX).unwrap();
+        let whole = load_by_section(&tile.blocks, origin, i32::MAX, None).unwrap();
         let parts = load(&tile.blocks, origin).unwrap();
         assert!(whole.is_quiescent() && parts.is_quiescent());
         let state = |sim: &Simulation, p: P3| {

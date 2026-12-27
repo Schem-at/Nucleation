@@ -13,6 +13,10 @@ use mc_tick::{
     StateRegistry, VanillaRules, World,
 };
 
+use nucleation::block_entity::BlockEntity;
+use nucleation::block_position::BlockPosition;
+use nucleation::nbt::NbtValue;
+
 use crate::hash::{Map, Set};
 
 pub type P3 = (i32, i32, i32);
@@ -96,6 +100,12 @@ pub struct BuiltTile {
     /// Dust that is 0 by design and that nothing drives, see [`crate::parts::pc_unit`]. The
     /// design-rule check counts it instead of calling it dead.
     pub always_zero: Vec<P3>,
+    /// Dust and a source on the same net that fades before it gets there, by design, see
+    /// [`crate::parts`]. The design-rule check counts these pairs and reports any other.
+    pub faint: Vec<(P3, P3)>,
+    /// What comparators put out in a tile that was saved at rest, if it is more than 0. The state of the
+    /// block says only that it is.
+    pub signals: BTreeMap<P3, u8>,
     /// Cells filled since the caller last emptied it, for [`crate::assembly`]. `None`: not kept.
     pub(crate) log: Option<Vec<P3>>,
     /// With a log, cells wanted twice are collected here instead of stopping at the first one.
@@ -189,6 +199,8 @@ impl BuiltTile {
         }
         self.always_zero
             .extend(other.always_zero.iter().map(|&p| add(p, offset)));
+        let moved = |&(p, q): &(P3, P3)| (add(p, offset), add(q, offset));
+        self.faint.extend(other.faint.iter().map(moved));
         for (from, to) in [
             (&other.inputs, &mut self.inputs),
             (&other.outputs, &mut self.outputs),
@@ -282,14 +294,21 @@ impl BuiltTile {
                 .set_block_from_string(x, y, z, block)
                 .map_err(|e| format!("{block} at {:?}: {e}", (x, y, z)))?;
         }
+        for (&(x, y, z), &strength) in &self.signals {
+            let mut comparator = BlockEntity::new("minecraft:comparator".into(), (x, y, z));
+            comparator
+                .nbt_mut()
+                .insert("OutputSignal".into(), NbtValue::Int(strength.into()));
+            schem.set_block_entity(BlockPosition { x, y, z }, comparator);
+        }
         let bytes = nucleation::formats::schematic::to_schematic(&schem)
             .map_err(|e| format!("write {}: {e}", self.name))?;
         std::fs::write(path, &bytes).map_err(|e| format!("save {}: {e}", path.display()))?;
         Ok(bytes.len())
     }
 
-    /// Read the blocks of a `.schem`, its lowest corner at `corner`.
-    pub fn import_schem(path: &Path, corner: P3) -> Result<BTreeMap<P3, String>, String> {
+    /// Read a `.schem`, its lowest corner at `corner`: a tile without ports.
+    pub fn import_schem(path: &Path, corner: P3) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let schem = nucleation::formats::schematic::from_schematic(&bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -304,9 +323,19 @@ impl BuiltTile {
             .reduce(low)
             .ok_or("an empty schematic")?;
         let shift = add(corner, neg(lowest));
-        Ok(solid()
-            .map(|(p, b)| (add((p.x, p.y, p.z), shift), b.to_string()))
-            .collect())
+        let mut tile = Self::new(&path.to_string_lossy());
+        for (p, block) in solid() {
+            let to = add((p.x, p.y, p.z), shift);
+            tile.blocks.insert(to, block.to_string());
+            if block.get_name() != "minecraft:comparator" {
+                continue;
+            }
+            let entity = schem.get_block_entity(p);
+            if let Some(NbtValue::Int(n)) = entity.and_then(|e| e.nbt.get("OutputSignal")) {
+                tile.signals.insert(to, *n as u8);
+            }
+        }
+        Ok(tile)
     }
 }
 
@@ -433,6 +462,8 @@ pub struct DrcReport {
     pub nets: usize,
     /// Dust without a driver that the tile declares as 0 by design.
     pub always_zero: usize,
+    /// Sources too far away that the tile declares as such by design.
+    pub faint: usize,
 }
 
 impl DrcReport {
@@ -809,6 +840,8 @@ fn is_legal(d: &Descriptor, block: &str) -> bool {
     n == "redstone_wire"
         || n == "redstone_block"
         || n == "target"
+        // A comparator reads its level, which nothing in the machine changes: a constant source.
+        || n == "composter"
         || n.ends_with("_button")
         || GATES.iter().any(|g| n.ends_with(g))
         || n.ends_with("_slab") && matches!(d.get("type"), Some("top" | "double"))
@@ -927,6 +960,7 @@ fn check(tile: &BuiltTile, geo: &Geometry) -> DrcReport {
 
     let mut best: Map<P3, i32> = Map::default();
     let mut far: Map<P3, (P3, i32)> = Map::default();
+    let faint: Set<(P3, P3)> = tile.faint.iter().copied().collect();
     for (&source, first) in &entries {
         let mut reach: Map<P3, i32> = Map::default();
         let mut queue: VecDeque<P3> = VecDeque::new();
@@ -947,7 +981,11 @@ fn check(tile: &BuiltTile, geo: &Geometry) -> DrcReport {
             let b = best.entry(p).or_insert(n);
             *b = (*b).min(n);
             if n > 15 && geo.is_read(p) {
-                far.entry(p).or_insert((source, n));
+                if faint.contains(&(p, source)) {
+                    report.faint += 1;
+                } else {
+                    far.entry(p).or_insert((source, n));
+                }
             }
         }
     }

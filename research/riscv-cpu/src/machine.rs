@@ -3,7 +3,7 @@
 //! `mc-tick` places the blocks and lets them settle, `mc-tick-jit` compiles the world it finds.
 //! Registers, PC and memory are read from the blocks that hold them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 
 use mc_tick::{Pos, Simulation};
@@ -14,13 +14,19 @@ use crate::contract::{add, neg, BuiltTile, P3};
 use crate::cpu::BuiltCpu;
 use crate::gpu_link::{gpu::PHASE_GT, index::FB_CMD, CMD_SWAP};
 use crate::parts;
-use crate::verify::{load, with_levers, Levers};
+use crate::verify::{load, resume, signals, with_levers, Levers};
 
 /// The registers a program left behind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     pub pc: u32,
     pub registers: [u32; 32],
+}
+
+fn lowest(blocks: &BTreeMap<P3, String>) -> Result<P3, String> {
+    let first = *blocks.keys().next().ok_or("no blocks")?;
+    let low = |a: P3, b: &P3| (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2));
+    Ok(blocks.keys().fold(first, low))
 }
 
 /// Blocks running in `mc-tick-jit`.
@@ -35,10 +41,17 @@ pub struct Engine {
 impl Engine {
     /// Place the blocks and wait for them to settle.
     pub fn load(blocks: &BTreeMap<P3, String>) -> Result<Self, String> {
-        let first = *blocks.keys().next().ok_or("no blocks")?;
-        let low = |a: P3, b: &P3| (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2));
-        let origin = blocks.keys().fold(first, low);
-        let sim = load(blocks, origin)?;
+        let origin = lowest(blocks)?;
+        Self::start(load(blocks, origin)?, origin)
+    }
+
+    /// Go on from the state the blocks are in. Only those in `changed` were touched since.
+    pub fn resume(tile: &BuiltTile, changed: &BTreeSet<P3>) -> Result<Self, String> {
+        let origin = lowest(&tile.blocks)?;
+        Self::start(resume(tile, origin, changed)?, origin)
+    }
+
+    fn start(sim: Simulation, origin: P3) -> Result<Self, String> {
         if !sim.is_quiescent() {
             return Err("the blocks did not settle".into());
         }
@@ -127,9 +140,10 @@ impl Engine {
     }
 
     /// Write the state of all blocks back.
-    pub fn save(&mut self, blocks: &mut BTreeMap<P3, String>) {
+    pub fn save(&mut self, tile: &mut BuiltTile) {
         self.jit.sync_to_sim(&mut self.sim);
-        for (&p, block) in blocks {
+        tile.signals = signals(&self.sim, self.origin);
+        for (&p, block) in &mut tile.blocks {
             let id = self.sim.world().get(self.local(p));
             if let Some(d) = self.sim.registry().descriptor(id) {
                 if block != d {
@@ -192,13 +206,18 @@ impl DerefMut for TileRun {
 /// Give all blocks of a machine with GPU the state they have at rest.
 ///
 /// Blocks that are pasted in some other state send pulses around until they agree. The CPU forgets
-/// them at the first reset, but the GPU has none, and may have been clocked by then. So it gets the
-/// state of a GPU on its own that sees the same inputs, and never saw a clock.
+/// them at the first reset, but the GPU has none, and may have been clocked by then. And each pulse that
+/// reaches a bulb of the wall turns it over, while the memory behind it stays as it was. So the GPU gets
+/// the state of one on its own, as its builder drew it, that sees the same inputs and never saw a clock.
 pub(crate) fn settle(cpu: &mut BuiltCpu, flip: Flip) -> Result<(), String> {
-    let mut m = Machine::load(cpu)?;
+    let mut m = Machine {
+        engine: Engine::load(&cpu.tile.blocks)?,
+        run: false,
+        reset: false,
+    };
     m.save(cpu);
-    let mut gpu = flipped(parts::gpu_with_levers(), flip);
-    let corner = cpu.placed["gpu"].0;
+    // Which pulses there are depends on the order of the blocks, so it is turned only afterwards.
+    let mut gpu = parts::gpu_with_levers();
     let mut alone = TileRun::load(&gpu)?;
     for (signal, port) in [
         ("gpu_addr", "addr"),
@@ -213,15 +232,33 @@ pub(crate) fn settle(cpu: &mut BuiltCpu, flip: Flip) -> Result<(), String> {
     }
     drop(m);
     alone.tick(2_000);
-    alone.save(&mut gpu.blocks);
+    alone.save(&mut gpu);
+    drop(alone);
+    let corner = cpu.placed["gpu"].0;
+    let gpu = flipped(gpu, flip);
     for (p, block) in gpu.blocks {
-        if let Some(b) = cpu.tile.blocks.get_mut(&add(p, corner)) {
-            if !block.contains("lever") {
-                *b = block;
-            }
+        // Where the levers stood the wires of the machine end.
+        if block.contains("lever") {
+            continue;
         }
+        let kind = |b: &str| b.split('[').next().map(str::to_string);
+        let at = add(p, corner);
+        match cpu.tile.blocks.get_mut(&at) {
+            Some(b) if kind(b) == kind(&block) => *b = block,
+            other => return Err(format!("{block} of the GPU at {p:?} is {other:?} here")),
+        }
+        match gpu.signals.get(&p) {
+            Some(&n) => cpu.tile.signals.insert(at, n),
+            None => cpu.tile.signals.remove(&at),
+        };
     }
-    Ok(())
+    let lit = |p: &&P3| cpu.tile.blocks[p].contains("lit=true");
+    match cpu.probes.pixels.iter().filter(lit).count() {
+        0 => Ok(()),
+        lit => Err(format!(
+            "{lit} pixels are lit on a wall that nothing was drawn on"
+        )),
+    }
 }
 
 /// The computer.
@@ -246,9 +283,16 @@ impl DerefMut for Machine {
 
 impl Machine {
     /// Paste the schematic and wait for it to settle.
+    ///
+    /// The core takes any paste. The machine with GPU is at rest already and has to be pasted without
+    /// block updates, or the wall would show its pulses; only what was flashed is updated.
     pub fn load(cpu: &BuiltCpu) -> Result<Self, String> {
         Ok(Self {
-            engine: Engine::load(&cpu.tile.blocks)?,
+            engine: if cpu.config.include_gpu {
+                Engine::resume(&cpu.tile, &cpu.flashed)?
+            } else {
+                Engine::load(&cpu.tile.blocks)?
+            },
             run: false,
             reset: false,
         })
@@ -351,6 +395,7 @@ impl Machine {
 
     /// Write the state of all blocks back into the schematic.
     pub fn save(&mut self, cpu: &mut BuiltCpu) {
-        self.engine.save(&mut cpu.tile.blocks);
+        self.engine.save(&mut cpu.tile);
+        cpu.flashed.clear();
     }
 }
