@@ -1,6 +1,5 @@
-use crate::building::{palette_by_name, BuildingTool, Cuboid, SolidBrush, Sphere};
+use crate::building::palette_by_name;
 use crate::formats::manager::get_manager;
-use crate::BlockState;
 use crate::UniversalSchematic;
 
 // -- Palettes (engine-agnostic; both Lua and JS register thin wrappers) --
@@ -107,18 +106,22 @@ impl ScriptingSchematic {
 
     // -- Building --
 
-    pub fn fill_cuboid(&mut self, min: (i32, i32, i32), max: (i32, i32, i32), block_name: &str) {
-        let shape = Cuboid::new(min, max);
-        let brush = SolidBrush::new(BlockState::new(block_name.to_string()));
-        let mut tool = BuildingTool::new(&mut self.inner);
-        tool.fill(&shape, &brush);
+    pub fn fill_cuboid(
+        &mut self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        block: &str,
+    ) -> Result<(), String> {
+        self.inner.try_fill_cuboid_str(min, max, block)
     }
 
-    pub fn fill_sphere(&mut self, center: (i32, i32, i32), radius: f64, block_name: &str) {
-        let shape = Sphere::new(center, radius);
-        let brush = SolidBrush::new(BlockState::new(block_name.to_string()));
-        let mut tool = BuildingTool::new(&mut self.inner);
-        tool.fill(&shape, &brush);
+    pub fn fill_sphere(
+        &mut self,
+        center: (i32, i32, i32),
+        radius: f64,
+        block: &str,
+    ) -> Result<(), String> {
+        self.inner.try_fill_sphere_str(center, radius, block)
     }
 
     // -- Info --

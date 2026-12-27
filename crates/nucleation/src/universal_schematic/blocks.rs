@@ -1,6 +1,8 @@
 use super::{is_opaque, SimpleBlockMapping, UniversalSchematic};
+use crate::block_entity::BlockEntity;
 use crate::block_position::BlockPosition;
 use crate::bounding_box::BoundingBox;
+use crate::building::{Shape, Sphere};
 use crate::region::Region;
 use crate::BlockState;
 use smol_str::SmolStr;
@@ -100,18 +102,77 @@ impl UniversalSchematic {
     }
 
 
-    /// Fill an axis-aligned cuboid with a plain block id using the region's
-    /// contiguous row layout. Unlike the generic shape/brush engine, this
-    /// performs one palette lookup and one bounds expansion for the complete
-    /// operation.
-    pub fn fill_cuboid_str(&mut self, p1: (i32, i32, i32), p2: (i32, i32, i32), block_name: &str) {
+    /// [`Self::try_fill_cuboid_str`] for callers that need no parse error:
+    /// `false` means `block_name` is malformed and nothing was filled.
+    pub fn fill_cuboid_str(
+        &mut self,
+        p1: (i32, i32, i32),
+        p2: (i32, i32, i32),
+        block_name: &str,
+    ) -> bool {
+        self.try_fill_cuboid_str(p1, p2, block_name).is_ok()
+    }
+
+
+    /// Fill the cuboid between two corners, both included, with a block string:
+    /// an id with optional `[properties]` and `{nbt}`, read as
+    /// [`Self::set_block_from_string`] reads it. Uses the region's contiguous
+    /// row layout: unlike the generic shape/brush engine, this performs one
+    /// palette lookup and one bounds expansion for the complete operation.
+    pub fn try_fill_cuboid_str(
+        &mut self,
+        p1: (i32, i32, i32),
+        p2: (i32, i32, i32),
+        block_name: &str,
+    ) -> Result<(), String> {
+        // Parse first: a malformed string must leave the schematic alone.
+        let (state, nbt) =
+            Self::cached_block_string(&mut self.block_string_cache, block_name)?.clone();
         let min = (p1.0.min(p2.0), p1.1.min(p2.1), p1.2.min(p2.2));
         let max = (p1.0.max(p2.0), p1.1.max(p2.1), p1.2.max(p2.2));
         self.ensure_bounds(min, max);
-        let palette_index = self
-            .default_region
-            .get_or_insert_palette_by_name(block_name);
-        self.default_region.fill_uniform(min, max, palette_index);
+        let region = &mut self.default_region;
+        let palette_index = region.get_or_insert_palette_by_state(&state);
+        region.fill_uniform(min, max, palette_index);
+        // As with single placement, the old block's entity goes with it.
+        if !region.block_entities.is_empty() {
+            let filled = BoundingBox::new(min, max);
+            region.block_entities.retain(|at, _| !filled.contains(at));
+        }
+        if let Some(nbt) = nbt {
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    for x in min.0..=max.0 {
+                        region.block_entities.set(
+                            (x, y, z),
+                            BlockEntity {
+                                id: state.name.clone(),
+                                position: (x, y, z),
+                                nbt: std::sync::Arc::clone(&nbt),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+
+    /// Fill a sphere with a block string, read as
+    /// [`Self::try_fill_cuboid_str`] reads it.
+    pub fn try_fill_sphere_str(
+        &mut self,
+        center: (i32, i32, i32),
+        radius: f64,
+        block_name: &str,
+    ) -> Result<(), String> {
+        Self::cached_block_string(&mut self.block_string_cache, block_name)?;
+        let sphere = Sphere::new(center, radius);
+        let (x0, y0, z0, x1, y1, z1) = sphere.bounds();
+        self.ensure_bounds((x0, y0, z0), (x1, y1, z1));
+        self.set_blocks_from_string(&sphere.points(), block_name)?;
+        Ok(())
     }
 
 

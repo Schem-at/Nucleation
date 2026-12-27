@@ -41,7 +41,8 @@ fn js_set_blocks(n: i32) {
 /// Scenario 2: Fill a cuboid of size NxNxN
 fn rust_fill_cuboid(n: i32) {
     let mut s = nucleation::scripting::ScriptingSchematic::new(Some("bench".into()));
-    s.fill_cuboid((0, 0, 0), (n - 1, n - 1, n - 1), "minecraft:stone");
+    s.fill_cuboid((0, 0, 0), (n - 1, n - 1, n - 1), "minecraft:stone")
+        .unwrap();
 }
 
 fn lua_fill_cuboid(n: i32) {
@@ -73,7 +74,8 @@ fn js_fill_cuboid(n: i32) {
 /// Scenario 3: Fill cuboid + export to .schem bytes
 fn rust_fill_and_export(n: i32) {
     let mut s = nucleation::scripting::ScriptingSchematic::new(Some("bench".into()));
-    s.fill_cuboid((0, 0, 0), (n - 1, n - 1, n - 1), "minecraft:stone");
+    s.fill_cuboid((0, 0, 0), (n - 1, n - 1, n - 1), "minecraft:stone")
+        .unwrap();
     let _ = s.to_schematic().unwrap();
 }
 

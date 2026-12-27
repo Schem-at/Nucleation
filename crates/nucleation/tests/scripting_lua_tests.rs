@@ -237,3 +237,14 @@ fn test_lua_palette_unknown_name_errors() {
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("Unknown palette"));
 }
+
+#[test]
+fn test_lua_malformed_fill_is_an_error() {
+    let result = run_lua_code(
+        r#"
+        local s = Schematic.new("Malformed")
+        s:fill_sphere(0, 0, 0, 2.0, "minecraft:oak_stairs[facing")
+    "#,
+    );
+    assert!(result.is_err());
+}

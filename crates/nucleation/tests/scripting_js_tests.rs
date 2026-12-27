@@ -216,3 +216,14 @@ fn test_js_palette_unknown_name_errors() {
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("Unknown palette"));
 }
+
+#[test]
+fn test_js_malformed_fill_is_an_error() {
+    let result = run_js_code(
+        r#"
+        let s = new Schematic("Malformed");
+        s.fill_cuboid(0, 0, 0, 1, 1, 1, "minecraft:oak_stairs[facing");
+    "#,
+    );
+    assert!(result.is_err());
+}

@@ -53,12 +53,10 @@ impl LuaUserData for LuaSchematic {
                 i32,
                 String,
             )| {
-                this.0.borrow_mut().fill_cuboid(
-                    (min_x, min_y, min_z),
-                    (max_x, max_y, max_z),
-                    &block,
-                );
-                Ok(())
+                this.0
+                    .borrow_mut()
+                    .fill_cuboid((min_x, min_y, min_z), (max_x, max_y, max_z), &block)
+                    .map_err(LuaError::external)
             },
         );
         methods.add_method_mut(
@@ -66,8 +64,8 @@ impl LuaUserData for LuaSchematic {
             |_, this, (cx, cy, cz, radius, block): (i32, i32, i32, f64, String)| {
                 this.0
                     .borrow_mut()
-                    .fill_sphere((cx, cy, cz), radius, &block);
-                Ok(())
+                    .fill_sphere((cx, cy, cz), radius, &block)
+                    .map_err(LuaError::external)
             },
         );
 
