@@ -138,6 +138,8 @@ public final class VanillaOracle {
         Long seed;
         long horizon;
         JsonArray actions;
+        /** Entities authored in an unseeded plot or added by its actions so far. */
+        int entities;
 
         Frame first;
         Frame last;
@@ -304,6 +306,7 @@ public final class VanillaOracle {
         // LegacyRandomSource matches mc-tick's JavaRandom draw-for-draw.
         for (Plot plot : seeded) {
             level.getRandom().setSeed(plot.seed);
+            alignEntityIds(level, entitiesIn(level, plot));
             if (viaDatapack) {
                 command(server, "function oracle:" + plot.id + "/start");
             }
@@ -327,8 +330,10 @@ public final class VanillaOracle {
         }
 
         if (!unseeded.isEmpty()) {
+            alignEntityIds(level, 0);
             long end = 0;
             for (Plot plot : unseeded) {
+                plot.entities = entitiesIn(level, plot);
                 end = Math.max(end, plot.setup + plot.horizon);
                 if (viaDatapack) {
                     command(server, "function oracle:" + plot.id + "/start");
@@ -353,6 +358,35 @@ public final class VanillaOracle {
                 }
                 tick(server);
             }
+        }
+    }
+
+    /**
+     * Burn entity ids until the next one is `count` modulo four.
+     *
+     * An item at rest only looks about it every fourth tick, counted from its
+     * entity id. Ids come from one counter for the whole server, so without
+     * this a plot's items would depend on how many entities ran before it. With
+     * `count` the entities a plot already has, they act as if it were alone.
+     */
+    private static void alignEntityIds(ServerLevel level, int count) {
+        player(level);
+        while (Math.floorMod(level.getNextEntityId() + 1 - count, 4) != 0) {
+            // Every call takes one id.
+        }
+    }
+
+    private static int entitiesIn(ServerLevel level, Plot plot) {
+        return level.getEntitiesOfClass(Entity.class, plot.box, e -> !(e instanceof Player)).size();
+    }
+
+    /**
+     * Ready the id of an entity an action is about to add. A seeded plot has
+     * the counter to itself, so there the ids simply run on.
+     */
+    private static void nextEntityOf(ServerLevel level, Plot plot) {
+        if (plot.seed == null) {
+            alignEntityIds(level, plot.entities++);
         }
     }
 
@@ -455,6 +489,7 @@ public final class VanillaOracle {
             } else if (action.has("drop")) {
                 JsonObject drop = action.getAsJsonObject("drop");
                 JsonArray at = drop.getAsJsonArray("at");
+                nextEntityOf(level, plot);
                 ItemEntity item = new ItemEntity(level,
                         plot.origin.getX() + at.get(0).getAsDouble(),
                         plot.origin.getY() + at.get(1).getAsDouble(),
@@ -464,6 +499,7 @@ public final class VanillaOracle {
                 level.addFreshEntity(item);
             } else if (action.has("stand")) {
                 BlockPos at = plot.origin.offset(pos(action.getAsJsonArray("stand")));
+                nextEntityOf(level, plot);
                 ArmorStand stand = new ArmorStand(level, at.getX() + 0.5, at.getY(), at.getZ() + 0.5);
                 stand.setNoGravity(true);
                 level.addFreshEntity(stand);
@@ -471,6 +507,7 @@ public final class VanillaOracle {
                 JsonObject spec = action.getAsJsonObject("arrow");
                 JsonArray at = spec.getAsJsonArray("at");
                 JsonArray motion = spec.has("motion") ? spec.getAsJsonArray("motion") : null;
+                nextEntityOf(level, plot);
                 Arrow arrow = new Arrow(EntityTypes.ARROW, level);
                 arrow.setPos(
                         plot.origin.getX() + at.get(0).getAsDouble(),
@@ -496,6 +533,7 @@ public final class VanillaOracle {
                 JsonArray at = spec.getAsJsonArray("at");
                 JsonArray motion = spec.has("motion") ? spec.getAsJsonArray("motion") : null;
                 String kind = spec.has("kind") ? spec.get("kind").getAsString() : "minecraft:wind_charge";
+                nextEntityOf(level, plot);
                 AbstractWindCharge wc;
                 if ("breeze_wind_charge".equals(kind) || "minecraft:breeze_wind_charge".equals(kind)) {
                     wc = new BreezeWindCharge(EntityTypes.BREEZE_WIND_CHARGE, level);
@@ -533,8 +571,8 @@ public final class VanillaOracle {
     private static ServerLevel cachedPlayerLevel;
     private static Player cachedPlayer;
 
-    /** `GameTestHelper.useBlock`: a creative player's empty hand, facing north. */
-    private static void click(ServerLevel level, BlockPos pos) {
+    /** The player that does the clicking. Creating it takes an entity id. */
+    private static Player player(ServerLevel level) {
         if (cachedPlayer == null || cachedPlayerLevel != level) {
             cachedPlayerLevel = level;
             cachedPlayer = new Player(level, new GameProfile(new UUID(0, 0), "oracle")) {
@@ -549,7 +587,12 @@ public final class VanillaOracle {
                 }
             };
         }
-        Player player = cachedPlayer;
+        return cachedPlayer;
+    }
+
+    /** `GameTestHelper.useBlock`: a creative player's empty hand, facing north. */
+    private static void click(ServerLevel level, BlockPos pos) {
+        Player player = player(level);
         // A new entity faces a random way, and which way a fence gate swings
         // depends on it. South, always.
         player.setYRot(0);

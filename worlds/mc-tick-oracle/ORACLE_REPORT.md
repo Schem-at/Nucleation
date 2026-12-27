@@ -1,21 +1,23 @@
 # mc-tick Against Vanilla Minecraft 26.2
 
-Tick-by-tick parity audit of `mc-tick` against real **Minecraft 26.2** (data version `4903`) over all **330 plots** of the oracle world ([README.md](README.md)). See [PARITY.md](PARITY.md) for the complete per-plot table and [parity.html](parity.html) for the interactive tick-level diff viewer.
+Tick-by-tick parity audit of `mc-tick` against real **Minecraft 26.2** (data version `4903`) over all **418 plots** of the oracle world ([README.md](README.md)). See [PARITY.md](PARITY.md) for the complete per-plot table and [parity.html](parity.html) for the interactive tick-level diff viewer.
 
 ## Parity Progression
 
-| Metric | Baseline (`af65dbcf`) | Sprint Integration | Corpus v2 (284) | Current Dataset (330) |
-|---|---:|---:|---:|---:|
-| Books holding in real Vanilla 26.2 | 140 / 140 | 140 / 140 | 284 / 284 | **330 / 330 (100%)** |
-| Plots runnable by `mc-tick` | 138 / 140 | 138 / 140 | 284 / 284 | **330 / 330 (100%)** |
-| `interpreted` exact match (every tick) | 99 / 138 (71.7%) | 138 / 138 (100%) | 279 / 284 (98.2%) | **327 / 330 (99.1%)** |
-| `compiled` exact match (every tick) | 22 / 22 (100%) | 22 / 22 (100%) | 50 / 50 (100%) | **58 / 58 (100.0%)** |
-| `jit` exact match (every tick) | 25 / 27 (92.6%) | 26 / 26 (100%) | 37 / 37 (100%) | **47 / 47 (100.0%)** |
-| Refused plots | 4 | 2 | **0** | **0** |
-| Real simulator divergences | 41 | 0 | 0 | **0** |
-| Vanilla server-harness artifacts | 0 | 0 | 5 | **3** |
+| Metric | Baseline (`af65dbcf`) | Sprint Integration | Corpus v2 (284) | Corpus v3 (330) | Current Dataset (418) |
+|---|---:|---:|---:|---:|---:|
+| Books holding in real Vanilla 26.2 | 140 / 140 | 140 / 140 | 284 / 284 | 330 / 330 | **418 / 418 (100%)** |
+| Plots runnable by `mc-tick` | 138 / 140 | 138 / 140 | 284 / 284 | 330 / 330 | **417 / 418** |
+| `interpreted` exact match (every tick) | 99 / 138 (71.7%) | 138 / 138 (100%) | 279 / 284 (98.2%) | 327 / 330 (99.1%) | **387 / 418 (92.6%)** |
+| `compiled` exact match (every tick) | 22 / 22 (100%) | 22 / 22 (100%) | 50 / 50 (100%) | 58 / 58 (100%) | **66 / 67 (98.5%)** |
+| `jit` exact match (every tick) | 25 / 27 (92.6%) | 26 / 26 (100%) | 37 / 37 (100%) | 47 / 47 (100%) | **48 / 48 (100.0%)** |
+| Refused plots | 4 | 2 | 0 | 0 | **1** |
+| Real simulator divergences | 41 | 0 | 0 | 0 | **29** |
+| Vanilla server-harness artifacts | 0 | 0 | 5 | 3 | **1** |
 
-## What Was Proven & Fixed Across the 330-Plot Expansion
+The match rate fell because the corpus got harder, not because the engine changed: `mc-tick` is untouched since the 330-plot corpus, and those 330 plots went from 327 to 329 exact.
+
+## What Was Proven & Fixed Across the 330-Plot Expansion (Corpus v3)
 
 Expanding from 140 → 330 plots surfaced and permanently resolved real engine gaps across every major subsystem of Minecraft physics and redstone:
 
@@ -26,15 +28,94 @@ Expanding from 140 → 330 plots surfaced and permanently resolved real engine g
 - **Fluids & Falling Blocks:** Full lava flow + cobblestone/obsidian/stone reactions, waterlogged stairs/slabs/trapdoors, falling anvil/sand/gravel/concrete powder, cobweb falling-block slowdown, and soul-sand/magma bubble columns.
 - **Bit-for-Bit Seeded RNG:** Wired `#seed=<N>` end-to-end into `oracle-world export` and `VanillaOracle.java` (`level.getRandom().setSeed(seed)` while all other plots rest), proving `mc-tick`'s `JavaRandom` matches Vanilla 26.2's `LegacyRandomSource` draw-for-draw on multi-slot dropper selection (`rng_seeded_dropper_slots`) and `DefaultDispenseItemBehavior.spawnItem` 3D item trajectories (`rng_seeded_dispenser_item_vel`).
 
-## Remaining Ledger Entries (3 Vanilla Server-Harness Artifacts, 0 Engine Bugs)
+## What the 88 Advanced Plots Cover
 
-Every entry in [`known-divergences.json`](known-divergences.json) is a proven artifact of running 330 plots inside one shared Vanilla server world rather than a simulator bug:
+- **Seeded RNG (18 plots):** dropper cascades and interleaved droppers, throws in every direction, wind charges, composter odds, and blast rays through five materials. The TNT *cart* blasts match block for block, so the ray march and its 1352 draws are right; what is off for a TNT *block* is only what comes before them.
+- **Update detectors and instant wires (12):** comparators left stale by a removed block and the things that wake them, five-stage instant repeaters, dust uncut by a moving block, powered-rail and bubble-column wires.
+- **Shulker boxes (7), honey, slime and flying machines (7).**
+- **Sculk (25):** a rig that reads each frequency on a plain sensor and on calibrated ones tuned to it and beside it, plus range, priority, amethyst, wool and carpet, strong power and retuning in flight.
+- **Hex comparator logic (8) and waterlogging, leaves, bell, target and lightning rod (11).**
 
-| Plot | Engine | Root Cause |
-|---|---|---|
-| `mob_chicken_egg_hopper` | `interpreted` | `VanillaOracle.java` ticks `REST_TICKS=40` (plus chunk-load ticks) before tick 0, advancing the chicken's `EggLayTime` before recording begins. |
-| `phys_item_magma_vs_soul_column` | `interpreted` | Vanilla's global `ENTITY_COUNTER % 4` item resting phase differs from an isolated plot's entity ID, causing a 2-tick `0.015`-block floor pop offset. |
-| `phys_wind_charge_chain_openables` | `interpreted` | Same global `ENTITY_COUNTER % 4` resting phase wakes the falling iron ingot 1 tick earlier in Vanilla. |
+Every one of these was played in vanilla before it was accepted, and those with a random in them were played several times to make sure vanilla agrees with itself.
+
+## Harness Fix: Entity Ids
+
+An item at rest only looks about it when `(tickCount + id) % 4 == 0`, and ids come from one counter shared by the whole server. `VanillaOracle.java` now lines the counter up before each entity it adds, as if the plot were alone. That retired two of the three artifacts of the 330-plot ledger (`phys_item_magma_vs_soul_column`, `phys_wind_charge_chain_openables`), which now match on every tick.
+
+## Open Divergences
+
+30 plots fail for reasons in `mc-tick`, from fewer root causes than that. The reasons below are the ones in [`known-divergences.json`](known-divergences.json), which also lists every cell and tick.
+
+### Seeded random draw order
+
+| Plot | Root cause |
+|---|---|
+| `rng_piston_break_draws` | pop_item takes five draws from the level random; Block.popResource takes three, for the position. The throw comes from the item entity's own unseeded random. The piston's sound draw is missing as well (see rng_piston_sound_draw) |
+| `rng_piston_sound_draw` | mc-tick draws nothing for a piston's sound; vanilla takes one nextFloat from the level random for its pitch on each stroke, which moves every later draw |
+| `rng_door_sound_draw` | mc-tick draws nothing for a door's sound; vanilla takes one nextFloat from the level random for its pitch, which moves every later draw by one |
+| `rng_wind_burst_draws` | mc-tick skips the shuffle of the blocks a burst hit: ServerExplosion.interactWithBlocks runs Util.shuffle with the level random, one nextInt for each block but one. Replaying Java's generator with a shuffle of 61 positions per burst gives vanilla's slot picks, and without it mc-tick's. Any explosion that breaks or triggers blocks does the same |
+
+### TNT
+
+| Plot | Root cause |
+|---|---|
+| `tnt_prime_hop_seeded` | mc-tick lights TNT at rest; the PrimedTnt constructor gives it velocity (-sin a * 0.02, 0.2, -cos a * 0.02) with a = nextDouble() * 2 pi from the level random |
+| `rng_tnt_block_rays` | mc-tick skips the nextDouble PrimedTnt draws for the angle of its hop, and the hop itself (see tnt_prime_hop_seeded), so all 1352 ray rolls are off. The same blast from a TNT cart, which draws nothing first, is exact |
+| `tnt_chain_random_fuse` | mc-tick destroys TNT caught in a blast; TntBlock.wasExploded must light it instead, with a fuse of nextInt(fuse / 4) + fuse / 8 (10 to 29 ticks) |
+
+### Sculk vibrations never emitted
+
+| Plot | Root cause |
+|---|---|
+| `sculk_freq2_item_lands` | mc-tick emits no vibration for this: HIT_GROUND (2) when an item lands. Items tagged as dampening vibrations, wool among them, stay silent |
+| `sculk_freq2_falling_sand` | mc-tick emits no vibration for this: HIT_GROUND (2) when a falling block lands |
+| `sculk_freq3_arrow_then_2` | mc-tick emits no vibration for this: PROJECTILE_SHOOT (3) on an arrow's first tick and PROJECTILE_LAND (2) when it sticks |
+| `sculk_freq11_composter` | mc-tick emits no vibration for this: BLOCK_CHANGE (11) when a hopper raises a composter's level |
+| `sculk_freq11_jukebox` | mc-tick emits no vibration for this: BLOCK_CHANGE (11) when a hopper puts a record in a jukebox |
+| `sculk_freq12_water_taken` | mc-tick emits no vibration for this: FLUID_PICKUP (12) when a dispenser fills a bucket |
+| `sculk_freq13_water_placed` | mc-tick emits no vibration for this: FLUID_PLACE (13) when a dispenser empties a bucket |
+| `sculk_freq13_shulker_placed` | mc-tick emits no vibration for this: BLOCK_PLACE (13) when a dispenser sets down a shulker box |
+
+### Entities on moving blocks
+
+| Plot | Root cause |
+|---|---|
+| `honey_carries_items` | two gaps: moveStuckEntities is not applied to items, so honey does not carry them; and an item resting on a block a piston takes away falls at once, where vanilla leaves it until its next every-fourth-tick look |
+| `honey_carries_stands` | two gaps: moveStuckEntities is not applied to armor stands, so honey does not carry them; and an armor stand whose floor a piston takes away hangs in the air instead of falling |
+| `flyer_honey_cargo` | mc-tick runs PistonMovingBlockEntity.moveStuckEntities only for carts (and lit TNT): an item on moving honey must be carried 0.5 a tick, where mc-tick lets it slide off |
+| `slime_lift_items` | an item riding honey or stone pushed upward sinks into the block in mc-tick instead of being raised with it and set down on top; the slime launch beside it is exact |
+
+### Comparators
+
+| Plot | Root cause |
+|---|---|
+| `cud_observer_latch` | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it |
+| `cud_piston_moves_composter` | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it; here the block arrives by piston |
+| `comparator_click_mode` | mc-tick's Comparator has no on_used: a right click must toggle compare/subtract and re-read the output (ComparatorBlock.useWithoutItem) |
+
+### Waterlogging and dispenser buckets
+
+| Plot | Root cause |
+|---|---|
+| `dispenser_waterlogs_slab` | mc-tick's dispenser empties a water bucket only into air: a waterloggable block in front must take the water (LiquidBlockContainer.placeLiquid) and leave an empty bucket, where mc-tick throws the bucket out |
+| `dispenser_drains_slab` | mc-tick refuses it: an empty bucket fired at a waterlogged block (SimpleWaterloggedBlock.pickupBlock) panics as unmeasured. Vanilla sets waterlogged=false and fills the bucket |
+| `waterlogged_chest_works` | mc-tick's waterlogged chest does not schedule its water when a neighbour changes (ChestBlock.updateShape), so nothing flows out of it |
+| `waterlogged_rail_washed_off` | mc-tick's waterlogged rail does not schedule its water when a neighbour changes (BaseRailBlock.updateShape), so nothing flows until the rail breaks |
+
+### Block and item rules
+
+| Plot | Root cause |
+|---|---|
+| `lever_on_piston` | mc-tick never re-checks a lever's support: LeverBlock.updateShape must drop it when the face behind stops being sturdy, as the side of an extending piston does |
+| `target_pushed_while_lit` | mc-tick has no TargetBlock.onPlace: a target that arrives with power and no pending tick must reset to 0 at once; mc-tick leaves it lit for good |
+| `shulker_refuses_shulker` | mc-tick lets a hopper and a dropper put a shulker box into a shulker box; ShulkerBoxBlockEntity.canPlaceItemThroughFace refuses any item that does not fit inside container items |
+| `rng_dispenser_down_shaft` | merge_neighbours keeps the ticking stack when both counts are equal; ItemEntity.tryToMerge keeps the other one, so the merged stack must lie where the newer item was. Every throw before that is bit-exact |
+
+### Harness artifact, not an engine gap
+
+| Plot | Root cause |
+|---|---|
+| `mob_chicken_egg_hopper` | VanillaOracle ticks REST_TICKS=40 before tick 0, laying the EggLayTime=20 egg before recording starts |
 
 ---
 

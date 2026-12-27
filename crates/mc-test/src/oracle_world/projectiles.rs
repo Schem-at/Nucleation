@@ -531,9 +531,9 @@ fn dispenser_projectiles() -> Vec<Draft> {
     )
     .doc(
         "Two dispensers fired by levers launch a wind charge into a close lever wall and an arrow \
-         into a close target block, tracking block changes, inventories, and projectile motion.",
+         into a close stone one. Each leaves the dispenser one item short.",
     )
-    .tags(&["dispenser", "wind-charge", "arrow", "target"])
+    .tags(&["dispenser", "wind-charge", "arrow"])
     .row([0, 1, 1], "stone*2")
     .row([0, 2, 1], "lever dispenser:east")
     .items([1, 2, 1], &[(0, "wind_charge", 4)])
@@ -541,19 +541,19 @@ fn dispenser_projectiles() -> Vec<Draft> {
     .row([5, 2, 1], "lamp")
     .row([0, 1, 5], "stone*2")
     .row([0, 2, 5], "lever dispenser:east")
-    .items([1, 2, 5], &[(0, "arrow", 4)])
-    .row([5, 2, 5], "lamp");
+    .items([1, 2, 5], &[(0, "arrow", 4)]);
     plot = wall_3x3(plot, 4, 0);
     plot = wall_3x3(plot, 4, 4);
     vec![plot
-        .row([4, 2, 5], "target")
-        // Watch blocks/signals/inventories (dispenser shot trajectories carry
-        // per-run Gaussian spread in vanilla, while block impacts are deterministic).
+        // Vanilla scatters each shot with the projectile's own random, so
+        // neither the flight nor the ring of a target it hits is repeatable.
         .watch_fields(&["blocks", "signals", "inventories"])
         .click([0, 2, 1], &[2])
         .click([0, 2, 5], &[2])
         .is(14, [3, 2, 1], "lever[powered=true]")
         .is(14, [5, 2, 1], "redstone_lamp[lit=true]")
-        .is(14, [5, 2, 5], "redstone_lamp[lit=true]")
+        .check(
+            r#"{"tick":14,"expect":"items","region":[[1,2,5],[1,2,5]],"items":{"minecraft:arrow":3}}"#,
+        )
         .horizon(36)]
 }

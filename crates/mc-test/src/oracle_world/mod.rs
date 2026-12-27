@@ -11,6 +11,7 @@
 //! carries it forward: when a new version opens the save, its own data fixers
 //! upgrade blocks, block entities and books together.
 
+mod advanced_mechanics;
 pub mod anvil;
 pub mod book;
 pub mod capture;

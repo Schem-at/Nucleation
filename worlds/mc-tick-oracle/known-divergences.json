@@ -1,31 +1,513 @@
 {
   "plots": {
+    "comparator_click_mode": {
+      "why": "mc-tick's Comparator has no on_used: a right click must toggle compare/subtract and re-read the output (ComparatorBlock.useWithoutItem)",
+      "checks": [
+        "tick 12: at 3,1,1: expected minecraft:redstone_wire[power=5], got minecraft:redstone_wire[east=side,north=none,power=8,south=none,west=side]"
+      ],
+      "cells": [
+        "5-14 | block | 2,1,1 | comparator[mode=subtract] | comparator[mode=compare]",
+        "5-14 | block | 3,1,1 | redstone_wire[power=5] | redstone_wire[power=8]",
+        "5-14 | block | 4,1,1 | redstone_wire[power=4] | redstone_wire[power=7]",
+        "5-14 | signal | 2,1,1 | 5 | 8"
+      ]
+    },
+    "cud_observer_latch": {
+      "why": "mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it",
+      "checks": [
+        "tick 46: at 6,1,2: expected minecraft:sticky_piston[extended=true], got minecraft:sticky_piston[extended=false,facing=east]"
+      ],
+      "cells": [
+        "36-48 | block | 3,1,2 | comparator[powered=true] | comparator[powered=false]",
+        "36-48 | block | 4,1,2 | redstone_wire[power=8] | redstone_wire[power=0]",
+        "36-48 | signal | 3,1,2 | 8 | 0",
+        "38-48 | block | 5,1,2 | repeater[powered=true] | repeater[powered=false]",
+        "38-48 | block | 6,1,2 | sticky_piston[extended=true] | sticky_piston[extended=false]",
+        "38-39 | block | 7,1,2 | moving_piston[facing=east,type=sticky] | stone",
+        "38-39 | block | 8,1,2 | moving_piston[facing=east,type=normal] | air",
+        "40-48 | block | 7,1,2 | piston_head[facing=east,short=false,type=sticky] | stone",
+        "40-48 | block | 8,1,2 | stone | air"
+      ]
+    },
+    "cud_piston_moves_composter": {
+      "why": "mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it; here the block arrives by piston",
+      "checks": [
+        "tick 40: at 4,1,2: expected minecraft:redstone_wire[power=8], got minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"
+      ],
+      "cells": [
+        "33-44 | block | 3,1,2 | comparator[powered=true] | comparator[powered=false]",
+        "33-44 | block | 4,1,2 | redstone_wire[power=8] | redstone_wire[power=0]",
+        "33-44 | block | 5,1,2 | redstone_wire[power=7] | redstone_wire[power=0]",
+        "33-44 | block | 6,1,2 | redstone_lamp[lit=true] | redstone_lamp[lit=false]",
+        "33-44 | signal | 3,1,2 | 8 | 0"
+      ]
+    },
+    "dispenser_drains_slab": {
+      "why": "mc-tick refuses it: an empty bucket fired at a waterlogged block (SimpleWaterloggedBlock.pickupBlock) panics as unmeasured. Vanilla sets waterlogged=false and fills the bucket",
+      "refused": "panicked: dispenser at Pos { x: 1, y: 1, z: 2 } fires an empty bucket at minecraft:smooth_stone_slab[type=bottom,waterlogged=true], a BucketPickup block whose pickup this engine has not measured — capture it before trusting this run"
+    },
+    "dispenser_waterlogs_slab": {
+      "why": "mc-tick's dispenser empties a water bucket only into air: a waterloggable block in front must take the water (LiquidBlockContainer.placeLiquid) and leave an empty bucket, where mc-tick throws the bucket out",
+      "checks": [
+        "tick 12: at 2,1,2: expected minecraft:smooth_stone_slab[waterlogged=true], got minecraft:smooth_stone_slab[type=bottom,waterlogged=false]"
+      ],
+      "cells": [
+        "8-30 | block | 2,1,2 | smooth_stone_slab[waterlogged=true] | smooth_stone_slab[waterlogged=false]",
+        "8-30 | slot | 1,1,2#0 | 1x minecraft:bucket | (empty)"
+      ]
+    },
+    "flyer_honey_cargo": {
+      "why": "mc-tick runs PistonMovingBlockEntity.moveStuckEntities only for carts (and lit TNT): an item on moving honey must be carried 0.5 a tick, where mc-tick lets it slide off",
+      "cells": [
+        "5-5 | item | diamond#0 | 3.000,2.938,1.500 1x minecraft:diamond | 2.635,2.858,1.500 1x minecraft:diamond",
+        "6-6 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,2.739,1.500 1x minecraft:diamond",
+        "7-7 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,2.583,1.500 1x minecraft:diamond",
+        "8-8 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,2.390,1.500 1x minecraft:diamond",
+        "9-9 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,2.161,1.500 1x minecraft:diamond",
+        "10-10 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,1.897,1.500 1x minecraft:diamond",
+        "11-11 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,1.597,1.500 1x minecraft:diamond",
+        "12-12 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,1.264,1.500 1x minecraft:diamond",
+        "13-14 | item | diamond#0 | 3.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "15-15 | item | diamond#0 | 4.000,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "16-24 | item | diamond#0 | 4.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "25-25 | item | diamond#0 | 5.000,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "26-34 | item | diamond#0 | 5.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "35-35 | item | diamond#0 | 6.000,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "36-44 | item | diamond#0 | 6.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "45-45 | item | diamond#0 | 7.000,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "46-54 | item | diamond#0 | 7.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "55-55 | item | diamond#0 | 8.000,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "56-64 | item | diamond#0 | 8.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "65-65 | item | diamond#0 | 9.000,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "66-74 | item | diamond#0 | 9.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "75-75 | item | diamond#0 | 10.000,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond",
+        "76-90 | item | diamond#0 | 10.500,2.938,1.500 1x minecraft:diamond | 2.938,1.000,1.500 1x minecraft:diamond"
+      ]
+    },
+    "honey_carries_items": {
+      "why": "two gaps: moveStuckEntities is not applied to items, so honey does not carry them; and an item resting on a block a piston takes away falls at once, where vanilla leaves it until its next every-fourth-tick look",
+      "cells": [
+        "15-15 | item | iron_ingot#0 | 4.000,2.938,1.500 1x minecraft:iron_ingot | 3.635,2.938,1.500 1x minecraft:iron_ingot",
+        "16-16 | item | iron_ingot#0 | 4.500,2.938,1.500 1x minecraft:iron_ingot | 3.938,2.858,1.500 1x minecraft:iron_ingot",
+        "16-16 | item | iron_ingot#2 | 5.500,3.000,7.500 1x minecraft:iron_ingot | 5.875,2.840,7.500 1x minecraft:iron_ingot",
+        "17-17 | item | iron_ingot#0 | 4.500,2.938,1.500 1x minecraft:iron_ingot | 3.938,2.739,1.500 1x minecraft:iron_ingot",
+        "17-17 | item | iron_ingot#1 | 4.500,2.891,4.500 1x minecraft:iron_ingot | 4.500,2.906,4.500 1x minecraft:iron_ingot",
+        "17-17 | item | iron_ingot#2 | 5.500,3.000,7.500 1x minecraft:iron_ingot | 5.875,2.643,7.500 1x minecraft:iron_ingot",
+        "18-50 | item | iron_ingot#0 | 4.500,2.938,1.500 1x minecraft:iron_ingot | 3.938,2.625,1.500 1x minecraft:iron_ingot",
+        "18-18 | item | iron_ingot#1 | 4.500,2.743,4.500 1x minecraft:iron_ingot | 4.500,2.773,4.500 1x minecraft:iron_ingot",
+        "18-19 | item | iron_ingot#2 | 5.500,3.000,7.500 1x minecraft:iron_ingot | 5.875,2.625,7.500 1x minecraft:iron_ingot",
+        "20-20 | item | iron_ingot#2 | 5.500,2.840,7.500 1x minecraft:iron_ingot | 5.875,2.625,7.500 1x minecraft:iron_ingot",
+        "21-21 | item | iron_ingot#2 | 5.500,2.643,7.500 1x minecraft:iron_ingot | 5.875,2.625,7.500 1x minecraft:iron_ingot",
+        "22-50 | item | iron_ingot#2 | 5.500,2.625,7.500 1x minecraft:iron_ingot | 5.875,2.625,7.500 1x minecraft:iron_ingot"
+      ]
+    },
+    "honey_carries_stands": {
+      "why": "two gaps: moveStuckEntities is not applied to armor stands, so honey does not carry them; and an armor stand whose floor a piston takes away hangs in the air instead of falling",
+      "cells": [
+        "15-15 | body | armor_stand#0 | 4.000,2.938,1.500 | 3.760,2.938,1.500",
+        "16-30 | body | armor_stand#0 | 4.500,2.938,1.500 | 4.260,2.938,1.500",
+        "17-17 | body | armor_stand#1 | 4.500,2.922,4.500 | 4.500,3.000,4.500",
+        "17-17 | body | armor_stand#2 | 5.500,2.922,7.500 | 5.500,3.000,7.500",
+        "18-18 | body | armor_stand#1 | 4.500,2.766,4.500 | 4.500,3.000,4.500",
+        "18-18 | body | armor_stand#2 | 5.500,2.766,7.500 | 5.500,3.000,7.500",
+        "19-30 | body | armor_stand#1 | 4.500,2.625,4.500 | 4.500,3.000,4.500",
+        "19-30 | body | armor_stand#2 | 5.500,2.625,7.500 | 5.500,3.000,7.500",
+        "31-31 | body | armor_stand#0 | 4.000,2.938,1.500 | 4.260,2.938,1.500",
+        "31-31 | body | armor_stand#1 | 4.240,2.625,4.500 | 4.500,3.000,4.500",
+        "31-31 | body | armor_stand#2 | 5.240,2.625,7.500 | 5.500,3.000,7.500",
+        "32-50 | body | armor_stand#0 | 3.500,2.938,1.500 | 4.260,2.938,1.500",
+        "32-32 | body | armor_stand#1 | 4.250,2.625,4.500 | 4.500,3.000,4.500",
+        "32-32 | body | armor_stand#2 | 5.250,2.625,7.500 | 5.500,3.000,7.500",
+        "33-33 | body | armor_stand#1 | 4.250,2.547,4.500 | 4.500,3.000,4.500",
+        "33-33 | body | armor_stand#2 | 5.250,2.547,7.500 | 5.500,3.000,7.500",
+        "34-34 | body | armor_stand#1 | 4.250,2.391,4.500 | 4.500,3.000,4.500",
+        "34-34 | body | armor_stand#2 | 5.250,2.391,7.500 | 5.500,3.000,7.500",
+        "35-35 | body | armor_stand#1 | 4.250,2.161,4.500 | 4.500,3.000,4.500",
+        "35-35 | body | armor_stand#2 | 5.250,2.161,7.500 | 5.500,3.000,7.500",
+        "36-36 | body | armor_stand#1 | 4.250,1.857,4.500 | 4.500,3.000,4.500",
+        "36-36 | body | armor_stand#2 | 5.250,1.857,7.500 | 5.500,3.000,7.500",
+        "37-37 | body | armor_stand#1 | 4.250,1.480,4.500 | 4.500,3.000,4.500",
+        "37-37 | body | armor_stand#2 | 5.250,1.480,7.500 | 5.500,3.000,7.500",
+        "38-38 | body | armor_stand#1 | 4.250,1.032,4.500 | 4.500,3.000,4.500",
+        "38-38 | body | armor_stand#2 | 5.250,1.032,7.500 | 5.500,3.000,7.500",
+        "39-50 | body | armor_stand#1 | 4.250,1.000,4.500 | 4.500,3.000,4.500",
+        "39-50 | body | armor_stand#2 | 5.250,1.000,7.500 | 5.500,3.000,7.500"
+      ]
+    },
+    "lever_on_piston": {
+      "why": "mc-tick never re-checks a lever's support: LeverBlock.updateShape must drop it when the face behind stops being sturdy, as the side of an extending piston does",
+      "checks": [
+        "tick 30: at 2,1,1: expected minecraft:air, got minecraft:lever[face=wall,facing=north,powered=true]"
+      ],
+      "cells": [
+        "5-34 | block | 2,1,1 | air | lever[face=wall,facing=north,powered=true]",
+        "5-6 | block | 2,1,2 | moving_piston[facing=east,type=sticky] | sticky_piston[extended=true,facing=east]",
+        "5-6 | block | 3,1,2 | air | moving_piston[facing=east,type=sticky]",
+        "5-6 | block | 4,1,2 | stone | moving_piston[facing=east,type=normal]",
+        "7-34 | block | 2,1,2 | sticky_piston[extended=false] | sticky_piston[extended=true]",
+        "7-34 | block | 3,1,2 | air | piston_head[facing=east,short=false,type=sticky]"
+      ]
+    },
     "mob_chicken_egg_hopper": {
       "why": "VanillaOracle ticks REST_TICKS=40 before tick 0, laying the EggLayTime=20 egg before recording starts",
       "cells": [
         "0-59 | slot | 2,1,2#0 | 1x minecraft:egg | (empty)"
       ]
     },
-    "phys_item_magma_vs_soul_column": {
-      "why": "vanilla global server ENTITY_COUNTER % 4 item resting phase causes a 2-tick 0.015-block floor pop difference",
+    "rng_dispenser_down_shaft": {
+      "why": "merge_neighbours keeps the ticking stack when both counts are equal; ItemEntity.tryToMerge keeps the other one, so the merged stack must lie where the newer item was. Every throw before that is bit-exact",
       "cells": [
-        "23-23 | item | gold_ingot#0 | 6.500,2.000,1.500 1x minecraft:gold_ingot | 6.500,2.015,1.500 1x minecraft:gold_ingot",
-        "24-24 | item | gold_ingot#0 | 6.500,2.000,1.500 1x minecraft:gold_ingot | 6.500,2.001,1.500 1x minecraft:gold_ingot"
+        "47-47 | item | iron_ingot#0 | 3.033,1.000,2.775 2x minecraft:iron_ingot | 2.544,1.000,2.931 2x minecraft:iron_ingot",
+        "48-48 | item | iron_ingot#0 | 3.043,1.000,2.781 2x minecraft:iron_ingot | 2.544,1.000,2.931 2x minecraft:iron_ingot",
+        "49-49 | item | iron_ingot#0 | 3.049,1.000,2.784 2x minecraft:iron_ingot | 2.544,1.000,2.931 2x minecraft:iron_ingot",
+        "50-52 | item | iron_ingot#0 | 3.053,1.000,2.786 2x minecraft:iron_ingot | 2.544,1.000,2.931 2x minecraft:iron_ingot",
+        "53-56 | item | iron_ingot#0 | 3.055,1.000,2.787 2x minecraft:iron_ingot | 2.544,1.000,2.931 2x minecraft:iron_ingot",
+        "57-60 | item | iron_ingot#0 | 3.056,1.000,2.787 2x minecraft:iron_ingot | 2.544,1.000,2.931 2x minecraft:iron_ingot"
       ]
     },
-    "phys_wind_charge_chain_openables": {
-      "why": "vanilla global server ENTITY_COUNTER % 4 item resting phase wakes the falling ingot 1 tick earlier in vanilla",
+    "rng_door_sound_draw": {
+      "why": "mc-tick draws nothing for a door's sound; vanilla takes one nextFloat from the level random for its pitch, which moves every later draw by one",
       "cells": [
-        "12-12 | item | iron_ingot#0 | 5.500,3.840,2.500 1x minecraft:iron_ingot | 5.500,4.000,2.500 1x minecraft:iron_ingot",
-        "13-13 | item | iron_ingot#0 | 5.500,3.643,2.500 1x minecraft:iron_ingot | 5.500,3.840,2.500 1x minecraft:iron_ingot",
-        "14-14 | item | iron_ingot#0 | 5.500,3.410,2.500 1x minecraft:iron_ingot | 5.500,3.643,2.500 1x minecraft:iron_ingot",
-        "15-15 | item | iron_ingot#0 | 5.500,3.142,2.500 1x minecraft:iron_ingot | 5.500,3.410,2.500 1x minecraft:iron_ingot",
-        "16-16 | item | iron_ingot#0 | 5.500,2.839,2.500 1x minecraft:iron_ingot | 5.500,3.142,2.500 1x minecraft:iron_ingot",
-        "17-17 | item | iron_ingot#0 | 5.500,2.503,2.500 1x minecraft:iron_ingot | 5.500,2.839,2.500 1x minecraft:iron_ingot",
-        "18-18 | item | iron_ingot#0 | 5.500,2.132,2.500 1x minecraft:iron_ingot | 5.500,2.503,2.500 1x minecraft:iron_ingot",
-        "19-19 | item | iron_ingot#0 | 5.500,1.730,2.500 1x minecraft:iron_ingot | 5.500,2.132,2.500 1x minecraft:iron_ingot",
-        "20-20 | item | iron_ingot#0 | 5.500,1.295,2.500 1x minecraft:iron_ingot | 5.500,1.730,2.500 1x minecraft:iron_ingot",
-        "21-21 | item | iron_ingot#0 | 5.500,1.000,2.500 1x minecraft:iron_ingot | 5.500,1.295,2.500 1x minecraft:iron_ingot"
+        "12-27 | slot | 2,1,1#0 | 1x minecraft:iron_ingot | (empty)",
+        "12-43 | slot | 2,1,1#5 | (empty) | 1x minecraft:coal",
+        "12-60 | slot | 3,1,1#0 | 1x minecraft:coal | 1x minecraft:iron_ingot",
+        "20-51 | slot | 2,1,1#3 | (empty) | 1x minecraft:emerald",
+        "20-51 | slot | 2,1,1#8 | 1x minecraft:redstone | (empty)",
+        "20-60 | slot | 3,1,1#1 | 1x minecraft:emerald | 1x minecraft:redstone",
+        "28-60 | slot | 2,1,1#1 | 1x minecraft:gold_ingot | (empty)",
+        "28-60 | slot | 3,1,1#2 | 1x minecraft:iron_ingot | 1x minecraft:gold_ingot",
+        "36-60 | slot | 2,1,1#4 | (empty) | 1x minecraft:copper_ingot",
+        "36-43 | slot | 2,1,1#6 | 1x minecraft:quartz | (empty)",
+        "36-60 | slot | 3,1,1#3 | 1x minecraft:copper_ingot | 1x minecraft:quartz",
+        "44-60 | slot | 3,1,1#4 | 1x minecraft:quartz | 1x minecraft:coal",
+        "52-60 | slot | 3,1,1#5 | 1x minecraft:redstone | 1x minecraft:emerald"
+      ]
+    },
+    "rng_piston_break_draws": {
+      "why": "pop_item takes five draws from the level random; Block.popResource takes three, for the position. The throw comes from the item entity's own unseeded random. The piston's sound draw is missing as well (see rng_piston_sound_draw)",
+      "cells": [
+        "16-31 | slot | 2,1,5#1 | (empty) | 1x minecraft:gold_ingot",
+        "16-39 | slot | 2,1,5#5 | 1x minecraft:coal | (empty)",
+        "16-60 | slot | 3,1,5#0 | 1x minecraft:gold_ingot | 1x minecraft:coal",
+        "24-55 | slot | 2,1,5#2 | 1x minecraft:diamond | (empty)",
+        "24-60 | slot | 2,1,5#6 | (empty) | 1x minecraft:quartz",
+        "24-60 | slot | 3,1,5#1 | 1x minecraft:quartz | 1x minecraft:diamond",
+        "32-47 | slot | 2,1,5#0 | (empty) | 1x minecraft:iron_ingot",
+        "32-60 | slot | 3,1,5#2 | 1x minecraft:iron_ingot | 1x minecraft:gold_ingot",
+        "40-60 | slot | 2,1,5#8 | 1x minecraft:redstone | (empty)",
+        "40-60 | slot | 3,1,5#3 | 1x minecraft:coal | 1x minecraft:redstone",
+        "48-55 | slot | 2,1,5#4 | (empty) | 1x minecraft:copper_ingot",
+        "48-60 | slot | 3,1,5#4 | 1x minecraft:copper_ingot | 1x minecraft:iron_ingot",
+        "56-60 | slot | 3,1,5#5 | 1x minecraft:diamond | 1x minecraft:copper_ingot"
+      ]
+    },
+    "rng_piston_sound_draw": {
+      "why": "mc-tick draws nothing for a piston's sound; vanilla takes one nextFloat from the level random for its pitch on each stroke, which moves every later draw",
+      "cells": [
+        "12-27 | slot | 2,1,1#0 | (empty) | 1x minecraft:iron_ingot",
+        "12-43 | slot | 2,1,1#3 | 1x minecraft:emerald | (empty)",
+        "12-60 | slot | 3,1,1#0 | 1x minecraft:iron_ingot | 1x minecraft:emerald",
+        "20-35 | slot | 2,1,1#2 | 1x minecraft:diamond | (empty)",
+        "20-51 | slot | 2,1,1#5 | (empty) | 1x minecraft:coal",
+        "20-60 | slot | 3,1,1#1 | 1x minecraft:coal | 1x minecraft:diamond",
+        "28-60 | slot | 2,1,1#4 | (empty) | 1x minecraft:copper_ingot",
+        "28-60 | slot | 3,1,1#2 | 1x minecraft:copper_ingot | 1x minecraft:iron_ingot",
+        "36-60 | slot | 2,1,1#8 | 1x minecraft:redstone | (empty)",
+        "36-60 | slot | 3,1,1#3 | 1x minecraft:diamond | 1x minecraft:redstone",
+        "44-60 | slot | 2,1,1#1 | 1x minecraft:gold_ingot | (empty)",
+        "44-60 | slot | 3,1,1#4 | 1x minecraft:emerald | 1x minecraft:gold_ingot",
+        "52-60 | slot | 2,1,1#6 | (empty) | 1x minecraft:quartz",
+        "52-60 | slot | 3,1,1#5 | 1x minecraft:quartz | 1x minecraft:coal"
+      ]
+    },
+    "rng_tnt_block_rays": {
+      "why": "mc-tick skips the nextDouble PrimedTnt draws for the angle of its hop, and the hop itself (see tnt_prime_hop_seeded), so all 1352 ray rolls are off. The same blast from a TNT cart, which draws nothing first, is exact",
+      "cells": [
+        "84-96 | block | 3,1,7 | cobblestone | air",
+        "84-96 | block | 3,2,1 | cobblestone | air",
+        "84-96 | block | 3,2,7 | cobblestone | air"
+      ]
+    },
+    "rng_wind_burst_draws": {
+      "why": "mc-tick skips the shuffle of the blocks a burst hit: ServerExplosion.interactWithBlocks runs Util.shuffle with the level random, one nextInt for each block but one. Replaying Java's generator with a shuffle of 61 positions per burst gives vanilla's slot picks, and without it mc-tick's. Any explosion that breaks or triggers blocks does the same",
+      "cells": [
+        "36-51 | slot | 2,1,8#2 | (empty) | 1x minecraft:diamond",
+        "36-84 | slot | 2,1,8#8 | 1x minecraft:redstone | (empty)",
+        "36-84 | slot | 3,1,8#0 | 1x minecraft:diamond | 1x minecraft:redstone",
+        "44-84 | slot | 2,1,8#0 | (empty) | 1x minecraft:iron_ingot",
+        "44-84 | slot | 2,1,8#4 | 1x minecraft:copper_ingot | (empty)",
+        "44-84 | slot | 3,1,8#1 | 1x minecraft:iron_ingot | 1x minecraft:copper_ingot",
+        "52-59 | slot | 2,1,8#6 | (empty) | 1x minecraft:quartz",
+        "52-84 | slot | 3,1,8#2 | 1x minecraft:quartz | 1x minecraft:diamond",
+        "60-75 | slot | 2,1,8#5 | (empty) | 1x minecraft:coal",
+        "60-84 | slot | 3,1,8#3 | 1x minecraft:coal | 1x minecraft:quartz",
+        "68-75 | slot | 2,1,8#1 | 1x minecraft:gold_ingot | (empty)",
+        "68-84 | slot | 2,1,8#7 | (empty) | 1x minecraft:lapis_lazuli",
+        "68-84 | slot | 3,1,8#4 | 1x minecraft:lapis_lazuli | 1x minecraft:gold_ingot",
+        "76-84 | slot | 3,1,8#5 | 1x minecraft:gold_ingot | 1x minecraft:coal"
+      ]
+    },
+    "sculk_freq11_composter": {
+      "why": "mc-tick emits no vibration for this: BLOCK_CHANGE (11) when a hopper raises a composter's level",
+      "checks": [
+        "tick 20: at 7,1,3: expected minecraft:redstone_wire[power=11], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "14-23 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "14-43 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "16-45 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "16-45 | block | 7,1,3 | redstone_wire[north=none,power=11,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "16-45 | signal | 6,1,3 | 11 | 0",
+        "24-33 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "44-53 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "46-60 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "sculk_freq11_jukebox": {
+      "why": "mc-tick emits no vibration for this: BLOCK_CHANGE (11) when a hopper puts a record in a jukebox",
+      "checks": [
+        "tick 20: at 7,1,3: expected minecraft:redstone_wire[power=11], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "14-23 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "14-43 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "16-45 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "16-45 | block | 7,1,3 | redstone_wire[north=none,power=11,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "16-45 | signal | 6,1,3 | 11 | 0",
+        "24-33 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "44-53 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "46-110 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "sculk_freq12_water_taken": {
+      "why": "mc-tick emits no vibration for this: FLUID_PICKUP (12) when a dispenser fills a bucket",
+      "checks": [
+        "tick 21: at 5,1,2: expected minecraft:calibrated_sculk_sensor[sculk_sensor_phase=active], got minecraft:calibrated_sculk_sensor[facing=west,power=0,sculk_sensor_phase=inactive,waterlogged=false]",
+        "tick 21: at 7,1,3: expected minecraft:redstone_wire[power=12], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "17-26 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "17-46 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "19-48 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "19-48 | block | 7,1,3 | redstone_wire[north=none,power=12,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "19-48 | signal | 6,1,3 | 12 | 0",
+        "27-36 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "47-56 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "49-60 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "sculk_freq13_shulker_placed": {
+      "why": "mc-tick emits no vibration for this: BLOCK_PLACE (13) when a dispenser sets down a shulker box",
+      "checks": [
+        "tick 21: at 5,1,2: expected minecraft:calibrated_sculk_sensor[sculk_sensor_phase=active], got minecraft:calibrated_sculk_sensor[facing=west,power=0,sculk_sensor_phase=inactive,waterlogged=false]",
+        "tick 21: at 7,1,3: expected minecraft:redstone_wire[power=13], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "17-26 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "17-46 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "19-48 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "19-48 | block | 7,1,3 | redstone_wire[north=none,power=13,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "19-48 | signal | 6,1,3 | 13 | 0",
+        "27-36 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "47-56 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "49-60 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "sculk_freq13_water_placed": {
+      "why": "mc-tick emits no vibration for this: FLUID_PLACE (13) when a dispenser empties a bucket",
+      "checks": [
+        "tick 21: at 5,1,2: expected minecraft:calibrated_sculk_sensor[sculk_sensor_phase=active], got minecraft:calibrated_sculk_sensor[facing=west,power=0,sculk_sensor_phase=inactive,waterlogged=false]",
+        "tick 21: at 7,1,3: expected minecraft:redstone_wire[power=13], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "17-26 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "17-46 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "19-48 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "19-48 | block | 7,1,3 | redstone_wire[north=none,power=13,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "19-48 | signal | 6,1,3 | 13 | 0",
+        "27-36 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "47-56 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "49-60 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "sculk_freq2_falling_sand": {
+      "why": "mc-tick emits no vibration for this: HIT_GROUND (2) when a falling block lands",
+      "checks": [
+        "tick 30: at 7,1,3: expected minecraft:redstone_wire[power=2], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "24-33 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "24-53 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "26-55 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "26-55 | block | 7,1,3 | redstone_wire[north=none,power=2,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "26-55 | signal | 6,1,3 | 2 | 0",
+        "34-43 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "54-63 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "56-70 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "sculk_freq2_item_lands": {
+      "why": "mc-tick emits no vibration for this: HIT_GROUND (2) when an item lands. Items tagged as dampening vibrations, wool among them, stay silent",
+      "checks": [
+        "tick 26: at 5,1,2: expected minecraft:calibrated_sculk_sensor[sculk_sensor_phase=active], got minecraft:calibrated_sculk_sensor[facing=west,power=0,sculk_sensor_phase=inactive,waterlogged=false]",
+        "tick 26: at 7,1,3: expected minecraft:redstone_wire[power=2], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "23-32 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "23-52 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "25-54 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "25-54 | block | 7,1,3 | redstone_wire[north=none,power=2,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "25-54 | signal | 6,1,3 | 2 | 0",
+        "33-42 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "53-62 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "55-70 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "sculk_freq3_arrow_then_2": {
+      "why": "mc-tick emits no vibration for this: PROJECTILE_SHOOT (3) on an arrow's first tick and PROJECTILE_LAND (2) when it sticks",
+      "checks": [
+        "tick 22: at 5,1,2: expected minecraft:calibrated_sculk_sensor[sculk_sensor_phase=active], got minecraft:calibrated_sculk_sensor[facing=west,power=0,sculk_sensor_phase=inactive,waterlogged=false]",
+        "tick 22: at 7,1,3: expected minecraft:redstone_wire[power=3], got minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+      ],
+      "cells": [
+        "14-43 | block | 5,1,3 | sculk_sensor[power=10,sculk_sensor_phase=active] | sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "16-25 | block | 5,1,2 | calibrated_sculk_sensor[power=13,sculk_sensor_phase=active] | calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive]",
+        "16-45 | block | 6,1,3 | comparator[powered=true] | comparator[powered=false]",
+        "16-45 | block | 7,1,3 | redstone_wire[north=none,power=3,south=none] | redstone_wire[north=side,power=0,south=side]",
+        "16-45 | signal | 6,1,3 | 3 | 0",
+        "26-35 | block | 5,1,2 | calibrated_sculk_sensor[sculk_sensor_phase=cooldown] | calibrated_sculk_sensor[sculk_sensor_phase=inactive]",
+        "44-53 | block | 5,1,3 | sculk_sensor[sculk_sensor_phase=cooldown] | sculk_sensor[sculk_sensor_phase=inactive]",
+        "46-60 | block | 7,1,3 | redstone_wire[north=none,south=none] | redstone_wire[north=side,south=side]"
+      ]
+    },
+    "shulker_refuses_shulker": {
+      "why": "mc-tick lets a hopper and a dropper put a shulker box into a shulker box; ShulkerBoxBlockEntity.canPlaceItemThroughFace refuses any item that does not fit inside container items",
+      "checks": [
+        "tick 76: expected items {\"minecraft:diamond\": 1, \"minecraft:stone\": 3}, got {\"minecraft:blue_shulker_box\": 1, \"minecraft:diamond\": 1, \"minecraft:red_shulker_box\": 1, \"minecraft:stone\": 3}"
+      ],
+      "cells": [
+        "8-15 | slot | 2,1,1#0 | 1x minecraft:stone | 1x minecraft:red_shulker_box",
+        "8-78 | slot | 2,2,1#0 | 1x minecraft:red_shulker_box | (empty)",
+        "8-15 | slot | 2,2,1#1 | 2x minecraft:stone | 3x minecraft:stone",
+        "16-23 | slot | 2,1,1#0 | 2x minecraft:stone | 1x minecraft:red_shulker_box",
+        "16-23 | slot | 2,1,1#1 | (empty) | 1x minecraft:stone",
+        "16-23 | slot | 2,2,1#1 | 1x minecraft:stone | 2x minecraft:stone",
+        "24-78 | slot | 2,1,1#0 | 3x minecraft:stone | 1x minecraft:red_shulker_box",
+        "24-31 | slot | 2,1,1#1 | (empty) | 2x minecraft:stone",
+        "24-31 | slot | 2,2,1#1 | (empty) | 1x minecraft:stone",
+        "32-67 | slot | 2,1,1#1 | (empty) | 3x minecraft:stone",
+        "54-78 | slot | 2,1,1#2 | (empty) | 1x minecraft:blue_shulker_box",
+        "54-60 | slot | 3,1,1#0 | 1x minecraft:blue_shulker_box | (empty)",
+        "68-78 | slot | 2,1,1#1 | 1x minecraft:diamond | 3x minecraft:stone",
+        "68-78 | slot | 2,1,1#3 | (empty) | 1x minecraft:diamond"
+      ]
+    },
+    "slime_lift_items": {
+      "why": "an item riding honey or stone pushed upward sinks into the block in mc-tick instead of being raised with it and set down on top; the slime launch beside it is exact",
+      "cells": [
+        "17-17 | item | gold_ingot#1 | 4.500,3.448,1.500 1x minecraft:gold_ingot | 4.500,3.288,1.500 1x minecraft:gold_ingot",
+        "18-18 | item | gold_ingot#1 | 4.500,3.948,1.500 1x minecraft:gold_ingot | 4.500,3.091,1.500 1x minecraft:gold_ingot",
+        "18-18 | item | gold_ingot#2 | 7.500,4.010,1.500 1x minecraft:gold_ingot | 7.500,3.940,1.500 1x minecraft:gold_ingot",
+        "19-19 | item | gold_ingot#1 | 4.500,3.938,1.500 1x minecraft:gold_ingot | 4.500,2.858,1.500 1x minecraft:gold_ingot",
+        "19-19 | item | gold_ingot#2 | 7.500,4.000,1.500 1x minecraft:gold_ingot | 7.500,3.822,1.500 1x minecraft:gold_ingot",
+        "20-29 | item | gold_ingot#1 | 4.500,3.938,1.500 1x minecraft:gold_ingot | 4.500,2.750,1.500 1x minecraft:gold_ingot",
+        "20-20 | item | gold_ingot#2 | 7.500,4.000,1.500 1x minecraft:gold_ingot | 7.500,3.666,1.500 1x minecraft:gold_ingot",
+        "21-21 | item | gold_ingot#2 | 7.500,4.000,1.500 1x minecraft:gold_ingot | 7.500,3.473,1.500 1x minecraft:gold_ingot",
+        "22-22 | item | gold_ingot#2 | 7.500,4.000,1.500 1x minecraft:gold_ingot | 7.500,3.244,1.500 1x minecraft:gold_ingot",
+        "23-29 | item | gold_ingot#2 | 7.500,4.000,1.500 1x minecraft:gold_ingot | 7.500,3.000,1.500 1x minecraft:gold_ingot",
+        "30-34 | item | gold_ingot#0 | 4.500,3.938,1.500 1x minecraft:gold_ingot | 4.500,2.750,1.500 1x minecraft:gold_ingot",
+        "30-35 | item | gold_ingot#1 | 7.500,4.000,1.500 1x minecraft:gold_ingot | 7.500,3.000,1.500 1x minecraft:gold_ingot",
+        "35-35 | item | gold_ingot#0 | 4.500,3.938,1.500 1x minecraft:gold_ingot | 4.500,2.240,1.500 1x minecraft:gold_ingot",
+        "36-36 | item | gold_ingot#0 | 4.500,3.938,1.500 1x minecraft:gold_ingot | 4.500,2.000,1.500 1x minecraft:gold_ingot",
+        "36-36 | item | gold_ingot#1 | 7.500,3.840,1.500 1x minecraft:gold_ingot | 7.500,2.840,1.500 1x minecraft:gold_ingot",
+        "37-37 | item | gold_ingot#0 | 4.500,3.778,1.500 1x minecraft:gold_ingot | 4.500,1.842,1.500 1x minecraft:gold_ingot",
+        "37-37 | item | gold_ingot#1 | 7.500,3.643,1.500 1x minecraft:gold_ingot | 7.500,2.643,1.500 1x minecraft:gold_ingot",
+        "38-38 | item | gold_ingot#0 | 4.500,3.581,1.500 1x minecraft:gold_ingot | 4.500,1.648,1.500 1x minecraft:gold_ingot",
+        "38-38 | item | gold_ingot#1 | 7.500,3.410,1.500 1x minecraft:gold_ingot | 7.500,2.410,1.500 1x minecraft:gold_ingot",
+        "39-39 | item | gold_ingot#0 | 4.500,3.348,1.500 1x minecraft:gold_ingot | 4.500,1.417,1.500 1x minecraft:gold_ingot",
+        "39-39 | item | gold_ingot#1 | 7.500,3.142,1.500 1x minecraft:gold_ingot | 7.500,2.142,1.500 1x minecraft:gold_ingot",
+        "40-40 | item | gold_ingot#0 | 4.500,3.080,1.500 1x minecraft:gold_ingot | 4.500,1.151,1.500 1x minecraft:gold_ingot",
+        "40-44 | item | gold_ingot#1 | 7.500,3.000,1.500 1x minecraft:gold_ingot | 7.500,2.000,1.500 1x minecraft:gold_ingot",
+        "41-44 | item | gold_ingot#0 | 4.500,2.938,1.500 1x minecraft:gold_ingot | 4.500,1.000,1.500 1x minecraft:gold_ingot",
+        "45-60 | item | gold_ingot#1 | 4.500,2.938,1.500 1x minecraft:gold_ingot | 4.500,1.000,1.500 1x minecraft:gold_ingot",
+        "45-60 | item | gold_ingot#2 | 7.500,3.000,1.500 1x minecraft:gold_ingot | 7.500,2.000,1.500 1x minecraft:gold_ingot"
+      ]
+    },
+    "target_pushed_while_lit": {
+      "why": "mc-tick has no TargetBlock.onPlace: a target that arrives with power and no pending tick must reset to 0 at once; mc-tick leaves it lit for good",
+      "checks": [
+        "tick 30: at 4,1,2: expected minecraft:target[power=0], got minecraft:target[power=15]"
+      ],
+      "cells": [
+        "13-50 | block | 4,1,1 | redstone_wire[east=side,power=0,west=side] | redstone_wire[east=none,power=15,west=none]",
+        "13-50 | block | 4,1,2 | target[power=0] | target[power=15]",
+        "13-50 | block | 4,1,3 | redstone_lamp[lit=false] | redstone_lamp[lit=true]"
+      ]
+    },
+    "tnt_chain_random_fuse": {
+      "why": "mc-tick destroys TNT caught in a blast; TntBlock.wasExploded must light it instead, with a fuse of nextInt(fuse / 4) + fuse / 8 (10 to 29 ticks)",
+      "cells": [
+        "107-125 | block | 9,1,4 | air | glass",
+        "107-125 | block | 9,2,4 | air | glass"
+      ]
+    },
+    "tnt_prime_hop_seeded": {
+      "why": "mc-tick lights TNT at rest; the PrimedTnt constructor gives it velocity (-sin a * 0.02, 0.2, -cos a * 0.02) with a = nextDouble() * 2 pi from the level random",
+      "cells": [
+        "5-5 | body | tnt#0 | 5.520,1.160,4.503 | 5.500,1.000,4.500",
+        "6-6 | body | tnt#0 | 5.539,1.277,4.507 | 5.500,1.000,4.500",
+        "7-7 | body | tnt#0 | 5.558,1.351,4.510 | 5.500,1.000,4.500",
+        "8-8 | body | tnt#0 | 5.576,1.384,4.513 | 5.500,1.000,4.500",
+        "9-9 | body | tnt#0 | 5.595,1.377,4.517 | 5.500,1.000,4.500",
+        "10-10 | body | tnt#0 | 5.612,1.329,4.520 | 5.500,1.000,4.500",
+        "11-11 | body | tnt#0 | 5.630,1.242,4.523 | 5.500,1.000,4.500",
+        "12-12 | body | tnt#0 | 5.647,1.118,4.526 | 5.500,1.000,4.500",
+        "13-13 | body | tnt#0 | 5.664,1.000,4.529 | 5.500,1.000,4.500",
+        "14-14 | body | tnt#0 | 5.675,1.000,4.531 | 5.500,1.000,4.500",
+        "15-15 | body | tnt#0 | 5.683,1.000,4.532 | 5.500,1.000,4.500",
+        "16-16 | body | tnt#0 | 5.689,1.000,4.533 | 5.500,1.000,4.500",
+        "17-17 | body | tnt#0 | 5.692,1.000,4.534 | 5.500,1.000,4.500",
+        "18-18 | body | tnt#0 | 5.695,1.000,4.534 | 5.500,1.000,4.500",
+        "19-19 | body | tnt#0 | 5.697,1.000,4.534 | 5.500,1.000,4.500",
+        "20-20 | body | tnt#0 | 5.698,1.000,4.535 | 5.500,1.000,4.500",
+        "21-22 | body | tnt#0 | 5.699,1.000,4.535 | 5.500,1.000,4.500",
+        "23-83 | body | tnt#0 | 5.700,1.000,4.535 | 5.500,1.000,4.500"
+      ]
+    },
+    "waterlogged_chest_works": {
+      "why": "mc-tick's waterlogged chest does not schedule its water when a neighbour changes (ChestBlock.updateShape), so nothing flows out of it",
+      "cells": [
+        "15-60 | block | 1,1,2 | water[level=1] | air",
+        "15-60 | block | 3,1,2 | water[level=1] | air",
+        "20-60 | block | 4,1,2 | water[level=2] | air",
+        "25-60 | block | 1,1,4 | water[level=3] | air",
+        "25-60 | block | 3,1,4 | water[level=3] | redstone_wire[east=side,north=side,power=0,south=side,west=side]",
+        "25-60 | block | 5,1,2 | water[level=3] | air",
+        "30-60 | block | 0,1,4 | water[level=4] | air",
+        "30-60 | block | 4,1,4 | water[level=4] | air",
+        "30-60 | block | 6,1,2 | water[level=4] | air",
+        "35-60 | block | 5,1,4 | water[level=5] | air",
+        "35-60 | block | 7,1,2 | water[level=5] | air",
+        "40-60 | block | 6,1,4 | water[level=6] | air",
+        "40-60 | block | 8,1,2 | water[level=6] | air",
+        "45-60 | block | 7,1,4 | water[level=7] | air"
+      ]
+    },
+    "waterlogged_rail_washed_off": {
+      "why": "mc-tick's waterlogged rail does not schedule its water when a neighbour changes (BaseRailBlock.updateShape), so nothing flows until the rail breaks",
+      "checks": [
+        "tick 48: at 5,1,2: expected minecraft:water[level=1], got minecraft:air"
+      ],
+      "cells": [
+        "13-110 | block | 3,1,2 | water[level=1] | air",
+        "13-110 | block | 5,1,2 | water[level=1] | air",
+        "18-110 | block | 2,1,2 | water[level=2] | air",
+        "18-110 | block | 6,1,2 | water[level=2] | air",
+        "23-110 | block | 1,1,2 | water[level=3] | air",
+        "23-110 | block | 7,1,2 | water[level=3] | air",
+        "28-110 | block | 8,1,2 | water[level=4] | air",
+        "61-110 | block | 4,1,2 | water[level=0] | air",
+        "65-110 | block | 4,0,2 | water[level=8] | air"
       ]
     }
   },
@@ -38,6 +520,7 @@
       "arrow_water_drag",
       "arrow_wooden_button_hold",
       "arrow_wooden_pressure_plate",
+      "bell_powered_edges",
       "boat_pressure_plate",
       "boat_water_buoyancy",
       "bookshelf_last_slot",
@@ -58,6 +541,7 @@
       "comp_dropper_item_elevator",
       "comp_etho_clock_4_item",
       "comp_minecart_call_station",
+      "comparator_click_mode",
       "comparator_clock",
       "comparator_compare",
       "comparator_fader",
@@ -69,8 +553,16 @@
       "crafter_compact",
       "crafter_disabled_slots",
       "crafter_planks",
+      "cud_chest_insert",
+      "cud_hopper_passes_item",
+      "cud_observer_latch",
+      "cud_piston_moves_composter",
+      "cud_subtract_side",
+      "cud_through_block",
+      "dispenser_drains_slab",
       "dispenser_shoots_wind_charge",
       "dispenser_water",
+      "dispenser_waterlogs_slab",
       "dropper_barrel",
       "dropper_qc",
       "dust_decay",
@@ -105,11 +597,19 @@
       "fluid_water_shortest_path",
       "fluid_waterlog_stairs",
       "fluid_waterlog_trapdoor",
+      "flyer_dock_counts_arrival",
+      "flyer_docks_at_barrels",
       "flyer_honey",
+      "flyer_honey_cargo",
       "flyer_long",
       "flyer_slime",
       "furnace_feed",
       "gravel_fall",
+      "hex_fill_thresholds",
+      "hex_inverter",
+      "honey_carries_items",
+      "honey_carries_stands",
+      "honey_pushes_items",
       "hopper_cart_lock",
       "hopper_chain_east",
       "hopper_chain_west",
@@ -118,6 +618,9 @@
       "hopper_pickup",
       "hopper_tie",
       "hopper_timer",
+      "instant_bubble_column",
+      "instant_dust_uncut",
+      "instant_repeater_falling_edge",
       "item_blue_ice_slide",
       "item_bubble_column_up",
       "item_cactus_destroy",
@@ -136,6 +639,8 @@
       "jukebox_discs",
       "lamp_off_delay",
       "lava_flow",
+      "lever_on_piston",
+      "lightning_rod_inert_and_wet",
       "mach_auto_crafter_iron_block",
       "mach_cobble_generator_pusher",
       "mach_dropper_hopper_tff",
@@ -232,8 +737,23 @@
       "rail_switch",
       "rail_unsupported",
       "repeater_tie",
+      "rng_composter_odds",
+      "rng_dispenser_compass",
+      "rng_dispenser_down_shaft",
+      "rng_dispenser_wind_charges",
+      "rng_door_sound_draw",
+      "rng_dropper_cascade",
+      "rng_dropper_lanes_reversed",
+      "rng_dropper_nine_slots",
+      "rng_dropper_up_fountain",
+      "rng_piston_break_draws",
+      "rng_piston_sound_draw",
       "rng_seeded_dispenser_item_vel",
       "rng_seeded_dropper_slots",
+      "rng_tnt_block_rays",
+      "rng_tnt_cart_rays_glass",
+      "rng_tnt_cart_rays_layers",
+      "rng_tnt_cart_rays_mixed",
       "rs_chiseled_bookshelf_hopper_slots",
       "rs_comp_decorated_pot",
       "rs_copper_bulb_comparator_lit",
@@ -264,26 +784,62 @@
       "scaffolding_collapse",
       "scaffolding_distance_signal",
       "scaffolding_reach",
+      "sculk_amethyst_relay",
+      "sculk_broken_while_active",
       "sculk_button_press_and_release",
       "sculk_calibrated",
+      "sculk_carpet_breaks_silent",
+      "sculk_carpet_does_not_muffle",
       "sculk_cooldown_deaf_window",
+      "sculk_diagonal_wool_gap",
       "sculk_distance_delay_and_power",
       "sculk_door_trapdoor_gate_freq",
+      "sculk_equal_distance_highest",
+      "sculk_freq10_bulbless_note",
+      "sculk_freq10_dispenser_empty",
+      "sculk_freq10_fence_gate",
+      "sculk_freq10_plate",
+      "sculk_freq11_composter",
+      "sculk_freq11_jukebox",
+      "sculk_freq12_piston_breaks",
+      "sculk_freq12_water_taken",
+      "sculk_freq13_shulker_placed",
+      "sculk_freq13_water_placed",
+      "sculk_freq2_falling_sand",
+      "sculk_freq2_item_lands",
+      "sculk_freq3_arrow_then_2",
       "sculk_lever",
+      "sculk_nearest_wins",
       "sculk_noteblock_freq6",
       "sculk_piston_extend_retract_freq",
+      "sculk_radius_limits",
+      "sculk_retuned_in_flight",
+      "sculk_silent_components",
+      "sculk_strong_power_down",
       "sculk_waterlogged_sensor",
       "sculk_wool",
+      "sculk_wool_item_lands_silent",
       "sculk_wool_piston_occlusion",
+      "shulker_dispense_blocked",
+      "shulker_dispense_facing",
+      "shulker_pack_and_ship",
+      "shulker_piston_break",
+      "shulker_refuses_shulker",
+      "shulker_sticky_piston_leaves_it",
+      "shulker_two_colours_seeded",
       "slime_carries_power",
+      "slime_lift_items",
       "slime_overload",
       "stand_plate_piston_push",
       "stand_trapdoor_drop",
       "target_block",
+      "target_pushed_while_lit",
+      "tnt_chain_random_fuse",
       "tnt_fall_into_pit",
       "tnt_fuse_and_obsidian_shield",
       "tnt_ignites_sculk_freq15",
       "tnt_minecart_activator_rail",
+      "tnt_prime_hop_seeded",
       "tnt_water_absorbs_blast",
       "tnt_water_flow_push",
       "torch_burnout",
@@ -298,6 +854,11 @@
       "water_breaks_dust",
       "water_drain",
       "water_flow",
+      "waterlogged_chest_works",
+      "waterlogged_leaves_hold_water",
+      "waterlogged_piston_strips",
+      "waterlogged_rail_washed_off",
+      "waterlogged_scaffolding_falls",
       "wind_charge_copper_bulb",
       "wind_charge_lever_toggle",
       "wind_charge_stone_button",
@@ -313,6 +874,7 @@
       "arrow_water_drag",
       "arrow_wooden_button_hold",
       "arrow_wooden_pressure_plate",
+      "bell_powered_edges",
       "boat_pressure_plate",
       "boat_water_buoyancy",
       "bookshelf_last_slot",
@@ -336,6 +898,7 @@
       "comp_dropper_item_elevator",
       "comp_etho_clock_4_item",
       "comp_minecart_call_station",
+      "comparator_click_mode",
       "comparator_compare",
       "comparator_pulses",
       "comparator_reads_blocks",
@@ -348,8 +911,16 @@
       "crafter_compact",
       "crafter_disabled_slots",
       "crafter_planks",
+      "cud_chest_insert",
+      "cud_hopper_passes_item",
+      "cud_observer_latch",
+      "cud_piston_moves_composter",
+      "cud_subtract_side",
+      "cud_through_block",
+      "dispenser_drains_slab",
       "dispenser_shoots_wind_charge",
       "dispenser_water",
+      "dispenser_waterlogs_slab",
       "dropper_barrel",
       "dropper_qc",
       "dust_dot_cross",
@@ -382,11 +953,24 @@
       "fluid_water_spares_lever_button",
       "fluid_waterlog_stairs",
       "fluid_waterlog_trapdoor",
+      "flyer_dock_counts_arrival",
+      "flyer_docks_at_barrels",
       "flyer_honey",
+      "flyer_honey_cargo",
       "flyer_long",
       "flyer_slime",
       "furnace_feed",
       "gravel_fall",
+      "hex_compare_subtract_table",
+      "hex_decay_ring",
+      "hex_fill_thresholds",
+      "hex_inverter",
+      "hex_one_hot_digit",
+      "hex_peak_hold_ring",
+      "hex_thermometer_decoder",
+      "honey_carries_items",
+      "honey_carries_stands",
+      "honey_pushes_items",
       "hopper_cart_lock",
       "hopper_chain_east",
       "hopper_chain_west",
@@ -395,6 +979,10 @@
       "hopper_pickup",
       "hopper_tie",
       "hopper_timer",
+      "instant_bubble_column",
+      "instant_dust_uncut",
+      "instant_rail_wire",
+      "instant_repeater_falling_edge",
       "item_blue_ice_slide",
       "item_bubble_column_up",
       "item_cactus_destroy",
@@ -412,7 +1000,10 @@
       "item_weighted_plate_light",
       "jukebox_discs",
       "lava_flow",
+      "leaves_distance_wire",
       "lectern_pages",
+      "lever_on_piston",
+      "lightning_rod_inert_and_wet",
       "mach_auto_crafter_iron_block",
       "mach_cobble_generator_pusher",
       "mach_dropper_hopper_tff",
@@ -513,8 +1104,24 @@
       "repeater_priority",
       "repeater_pulse_extend",
       "repeater_tie",
+      "rng_composter_odds",
+      "rng_dispenser_compass",
+      "rng_dispenser_down_shaft",
+      "rng_dispenser_wind_charges",
+      "rng_door_sound_draw",
+      "rng_dropper_cascade",
+      "rng_dropper_lanes_reversed",
+      "rng_dropper_nine_slots",
+      "rng_dropper_up_fountain",
+      "rng_piston_break_draws",
+      "rng_piston_sound_draw",
       "rng_seeded_dispenser_item_vel",
       "rng_seeded_dropper_slots",
+      "rng_tnt_block_rays",
+      "rng_tnt_cart_rays_glass",
+      "rng_tnt_cart_rays_layers",
+      "rng_tnt_cart_rays_mixed",
+      "rng_wind_burst_draws",
       "rs_chiseled_bookshelf_hopper_slots",
       "rs_comp_cake_bites",
       "rs_comp_decorated_pot",
@@ -551,26 +1158,62 @@
       "scaffolding_collapse",
       "scaffolding_distance_signal",
       "scaffolding_reach",
+      "sculk_amethyst_relay",
+      "sculk_broken_while_active",
       "sculk_button_press_and_release",
       "sculk_calibrated",
+      "sculk_carpet_breaks_silent",
+      "sculk_carpet_does_not_muffle",
       "sculk_cooldown_deaf_window",
+      "sculk_diagonal_wool_gap",
       "sculk_distance_delay_and_power",
       "sculk_door_trapdoor_gate_freq",
+      "sculk_equal_distance_highest",
+      "sculk_freq10_bulbless_note",
+      "sculk_freq10_dispenser_empty",
+      "sculk_freq10_fence_gate",
+      "sculk_freq10_plate",
+      "sculk_freq11_composter",
+      "sculk_freq11_jukebox",
+      "sculk_freq12_piston_breaks",
+      "sculk_freq12_water_taken",
+      "sculk_freq13_shulker_placed",
+      "sculk_freq13_water_placed",
+      "sculk_freq2_falling_sand",
+      "sculk_freq2_item_lands",
+      "sculk_freq3_arrow_then_2",
       "sculk_lever",
+      "sculk_nearest_wins",
       "sculk_noteblock_freq6",
       "sculk_piston_extend_retract_freq",
+      "sculk_radius_limits",
+      "sculk_retuned_in_flight",
+      "sculk_silent_components",
+      "sculk_strong_power_down",
       "sculk_waterlogged_sensor",
       "sculk_wool",
+      "sculk_wool_item_lands_silent",
       "sculk_wool_piston_occlusion",
+      "shulker_dispense_blocked",
+      "shulker_dispense_facing",
+      "shulker_pack_and_ship",
+      "shulker_piston_break",
+      "shulker_refuses_shulker",
+      "shulker_sticky_piston_leaves_it",
+      "shulker_two_colours_seeded",
       "slime_carries_power",
+      "slime_lift_items",
       "slime_overload",
       "stand_plate_piston_push",
       "stand_trapdoor_drop",
       "target_block",
+      "target_pushed_while_lit",
+      "tnt_chain_random_fuse",
       "tnt_fall_into_pit",
       "tnt_fuse_and_obsidian_shield",
       "tnt_ignites_sculk_freq15",
       "tnt_minecart_activator_rail",
+      "tnt_prime_hop_seeded",
       "tnt_water_absorbs_blast",
       "tnt_water_flow_push",
       "torch_tie",
@@ -581,6 +1224,11 @@
       "water_drain",
       "water_flow",
       "water_flush",
+      "waterlogged_chest_works",
+      "waterlogged_leaves_hold_water",
+      "waterlogged_piston_strips",
+      "waterlogged_rail_washed_off",
+      "waterlogged_scaffolding_falls",
       "wind_charge_bell_ring",
       "wind_charge_burst_radius",
       "wind_charge_copper_bulb",
