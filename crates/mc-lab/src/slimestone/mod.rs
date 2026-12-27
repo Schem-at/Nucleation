@@ -1,6 +1,6 @@
 //! Slimestone: represent, analyse, debug, and build Minecraft flying machines.
 //!
-//! Seven layers, each usable alone, all sharing one [`BlockMap`]:
+//! Eight layers, each usable alone, all sharing one [`BlockMap`]:
 //!
 //! | Module | Question it answers |
 //! |---|---|
@@ -11,6 +11,7 @@
 //! | [`modules`] | Give me an engine, elevator, dock, or starter known to work. |
 //! | [`optimizer`] | It sticks together and is too heavy: which blocks should be honey? |
 //! | [`docking`] | Where do the docks and triggers go, so it parks and comes home? |
+//! | [`mod@analyze`] | Here is a schematic: what machines are in it, and what is wrong with them? |
 //!
 //! ```
 //! use mc_lab::slimestone::{analyze, FlightConfig, Material, ModuleKind, SlimeIr, Verdict};
@@ -36,6 +37,7 @@
 //! read from [`mc_tick::VanillaRules`] rather than restated.
 
 pub mod adhesion;
+pub mod analyze;
 pub mod blocks;
 pub mod docking;
 pub mod ir;
@@ -46,6 +48,10 @@ pub mod push_preview;
 
 pub use adhesion::{
     AdhesionReport, Boundary, BoundaryKind, Cluster, Island, IslandKind, PistonLink, RiskLevel,
+};
+pub use analyze::{
+    analyze_schematic, BlockCensus, Dock, Finding, FindingKind, Machine, PistonAudit, PistonState,
+    Recolor, Severity, SlimestoneAudit,
 };
 pub use blocks::{canonical_descriptor, BlockMap, Cell, Frame, SlimestoneError};
 pub use docking::{dock_solver, DockPlan, Station, Trigger, TriggerKind};

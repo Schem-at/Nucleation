@@ -316,6 +316,15 @@ impl<S: AsRef<str>> FromIterator<(Cell, S)> for BlockMap {
     }
 }
 
+impl<'a> IntoIterator for &'a BlockMap {
+    type Item = (Cell, &'a str);
+    type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
 impl Serialize for BlockMap {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.iter())

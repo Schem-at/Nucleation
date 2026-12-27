@@ -135,6 +135,19 @@ pub fn optimize_adhesion_with(
     })
 }
 
+/// What every piston of a build moves as it is, given time to take its turn, and
+/// each stroke that is refused even then: the piston, the load, and the reason.
+pub(crate) fn strokes_as_built(
+    blocks: &BlockMap,
+) -> Result<(Vec<PlannedStroke>, Vec<Refusal>), SlimestoneError> {
+    let problem = Problem::new(blocks, MAX_PUSH_DEPTH, &[])?;
+    let score = problem.score(&problem.original);
+    Ok((score.strokes, score.refused))
+}
+
+/// A piston, the load it was refused with, and why.
+pub(crate) type Refusal = (Cell, usize, PushFailure);
+
 /// Lower is better, first field first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Cost {
@@ -151,6 +164,8 @@ struct Score {
     cost: Cost,
     heaviest: usize,
     strokes: Vec<PlannedStroke>,
+    /// Strokes refused whatever else had moved first.
+    refused: Vec<Refusal>,
     /// The worst offender: a piston, or a block of an undriven island.
     worst: Option<(Cell, usize)>,
 }
@@ -428,6 +443,14 @@ impl Problem {
             },
             heaviest,
             strokes: done.into_iter().flatten().collect(),
+            refused: self
+                .pistons
+                .iter()
+                .zip(refused)
+                .filter_map(|(piston, refusal)| {
+                    refusal.map(|(load, why)| (cell(piston.at), load, why))
+                })
+                .collect(),
             worst,
         }
     }

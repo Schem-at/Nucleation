@@ -2,13 +2,18 @@
 
 Two slimestone machines, each a schematic that carries its own test: a [cruiser](#the-cruiser) that crosses 48 blocks of open water and comes back, and an [elevator](#the-elevator) that stops where it is called.
 
+**The cruiser is proven in the real game.** All 72 blocks made the round trip in vanilla Minecraft 26.2, and `mc-tick` matched it on every one of 1,100 ticks. [Details below](#proven-in-minecraft-262).
+
+| Cruiser | Elevator |
+|---|---|
+| ![The cruiser leaves its dock, crosses to the far one, turns round and carries its minecart home](flagship_cruiser.gif) | ![The car rides from the bottom floor to the top, then to the middle, then home, with a minecart on its deck; the copper bulb on each floor lights when it arrives](flagship_elevator.gif) |
+| Out, docks, turns round, home. Flown in vanilla 26.2 | Floor 0, 2, 1, 0, with a passenger. Run in `mc-tick` |
+
 Paste either one **without block updates**; in WorldEdit, `//perf` controls them. A paste that updates blocks fires every observer at once.
 
 ## The cruiser
 
 A 72-block reversible flying machine with a dock at each end. Let go of the lever and it flies 48 blocks, docks, turns round by itself, and comes home.
-
-![The cruiser leaves its dock, crosses to the far one, turns round and carries its minecart home](flagship_cruiser.gif)
 
 | | |
 |---|---|
@@ -19,7 +24,7 @@ A 72-block reversible flying machine with a dock at each end. Let go of the leve
 | Cargo | A minecart in the open bay, carried by the honey deck |
 | Whole build | `flagship_cruiser.schem`, with its own test inside |
 
-The GIF is one round trip in `mc-tick`, about six times as fast as the game. [A still of the whole build](flagship_cruiser.png) shows both docks.
+The GIF above is one round trip, about six times as fast as the game. [A still of the whole build](flagship_cruiser.png) shows both docks.
 
 ### Fly it
 
@@ -45,9 +50,17 @@ south lane   slime stern | honey engine room | slime bow
 
 **The docks.** Obsidian stops the ship. A copper bulb remembers whether it is in, and a comparator reads the bulb. Two seconds later an observer sends a two-tick pulse through obsidian into the ship's piston. Westbound, the bow piston gets a second pulse 8 ticks after the first.
 
-### What is proven
+### Proven in Minecraft 26.2
 
-All of it in `mc-tick`, not in the game itself.
+The whole build was flown on a real vanilla 26.2 server, as the plot `flagship_cruiser_round_trip` of the [oracle world](../../worlds/mc-tick-oracle/README.md), and every tick was recorded.
+
+- The ship goes 48 blocks out at one block every 10 ticks, docks, turns round by itself and comes home.
+- All 72 blocks are in place at the far dock and again at home. The minecart rides there and back.
+- `mc-tick`'s interpreter agrees with the game on every block, comparator and cart position, on all 1,100 ticks.
+
+The plot is this schematic, block for block. An earlier version of the file held three pieces of redstone dust as dots, which the game turns into lines at the first signal; it made the same trip. [The oracle report](../../worlds/mc-tick-oracle/ORACLE_REPORT.md#the-flagship-cruiser-in-the-real-game) has the rest, including what `mc-tick`'s JIT still gets wrong at the far dock.
+
+### Also checked in `mc-tick`
 
 - No block is left behind, over a round trip or two and a half laps of the shuttle.
 - No stroke fails under way. A docking ship does try its next stroke and is refused by the obsidian, which is how it stops: two refusals at the far dock and four at home per trip.
@@ -62,6 +75,8 @@ There is no room for more cargo blocks: every segment is at the limit. Only hone
 Three floors, a call button on each, and a 15-block slime and honey car.
 
 ![The elevator from the front, with its car at the bottom floor, and from behind, with the wiring of each floor](flagship_elevator.png)
+
+[The GIF](flagship_elevator.gif) is one ride from the bottom floor to the top, to the middle and home, about three and a half times as fast as the game.
 
 | | |
 |---|---|
@@ -92,7 +107,7 @@ Calls made within about half a second of each other are all served, the lowest f
 
 ### What is proven
 
-Again in `mc-tick`, not in the game itself.
+In `mc-tick`. Unlike the cruiser, the elevator has not been run in the game itself yet.
 
 - From every floor to every other, the car arrives whole, the right bulb is lit, and nothing is pending. Back at the bottom, every block of the build is in its first state.
 - A second call, from any floor, was tried at 31 moments of each of the six trips. The car always came to rest whole at one of the two floors, and answered the next call.
@@ -100,6 +115,20 @@ Again in `mc-tick`, not in the game itself.
 - The minecart rides the same tour and ends where it began.
 
 A player riding the deck has not been tested, and neither has a cart that is still rolling. Keep the shaft clear: anything solid in the car's way can break it up.
+
+## Audit your own
+
+[`analyze_schematic`](../../crates/mc-lab/src/slimestone/analyze.rs) takes the blocks of any schematic and finds the machines in it: what sticks to what, what each piston has to move out of twelve, which pistons are overloaded, and which slime to turn to honey. Given only these two files, it answers:
+
+| | Cruiser | Elevator |
+|---|---|---|
+| Machine | 72 of 1,130 blocks | 15 of 1,667 blocks |
+| Islands | 3 slime, 3 honey | 1 slime, 1 honey |
+| Piston loads | six at 12/12 | 8/12 and 7/12, and six stops at 0/12 |
+| Mean load | 100% of the limit | 62.5% |
+| Findings | none | none |
+
+With all its honey turned to slime, the cruiser is reported as overloaded, along with a set of blocks to turn to honey that mends it. The audit weighs a machine and does not fly it, so it cannot tell whether the observers fire in the right order.
 
 ## Files
 
@@ -109,9 +138,9 @@ A player riding the deck has not been tested, and neither has a cart that is sti
 | `flagship_*.slime` | The same blocks as [slime IR](../../crates/mc-lab/src/slimestone/ir.rs) text |
 | `flagship_*.test.json` | The test, readable |
 | `build.sh` | Rebuilds all of these from [`flagship_cruiser.rs`](../../crates/mc-lab/tests/flagship_cruiser.rs) and [`flagship_elevator.rs`](../../crates/mc-lab/tests/flagship_elevator.rs), and runs the tests |
-| `film.sh` | Renders `flagship_cruiser.gif` and `flagship_elevator.png` from the schematics |
+| `film.sh` | Renders the two GIFs and `flagship_elevator.png` from the schematics |
 
 ```bash
 nucleation test research/slimestone-cruiser/*.schem
-cargo test -p mc-lab --test flagship_cruiser --test flagship_elevator
+cargo test -p mc-lab --test flagship_cruiser --test flagship_elevator --test flagship_audit
 ```
