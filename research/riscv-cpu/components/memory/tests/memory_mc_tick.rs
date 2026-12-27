@@ -30,18 +30,18 @@ fn probe(s: &TickEngine, k: Point) -> &str {
 }
 struct Bench<'a> {
     t: &'a BuiltTile,
-    mc: Option<TickEngine>,
+    mc: TickEngine,
     jit: JitSim,
     drive: std::collections::BTreeMap<String, u32>,
 }
 impl<'a> Bench<'a> {
-    fn new(t: &'a BuiltTile, full: bool) -> Self {
+    fn new(t: &'a BuiltTile, lazy: bool) -> Self {
         drc::check(t, t.name.starts_with("imem"));
         let mc = world(t);
         eprintln!("settled");
         let tg = TickGraph::compile(&mc).unwrap();
         eprintln!("{} nodes", tg.node_count());
-        let budget = if full {
+        let budget = if lazy {
             mc_tick_jit::NATIVE_JIT_NODE_THRESHOLD
         } else {
             usize::MAX
@@ -57,7 +57,7 @@ impl<'a> Bench<'a> {
         );
         Self {
             t,
-            mc: (!full).then_some(mc),
+            mc,
             jit,
             drive: Default::default(),
         }
@@ -66,27 +66,27 @@ impl<'a> Bench<'a> {
         let diff = self.drive.insert(name.into(), value).unwrap_or(0) ^ value;
         for (i, &o) in self.t.inputs[name].iter().enumerate() {
             if diff >> i & 1 != 0 {
-                if let Some(mc) = &mut self.mc {
-                    mc.use_block(p(o));
-                }
+                self.mc.use_block(p(o));
                 self.jit.use_block(p(o)).unwrap();
             }
         }
+    }
+    fn step(&mut self) {
+        self.mc.step();
+        self.jit.step();
     }
     fn sample(&self) -> u32 {
         let mut v = 0u32;
         for (i, &o) in self.t.outputs["rdata"].iter().enumerate() {
             let power = self.jit.read_pos(p(o)).unwrap();
             assert!(power == 0 || power == 15);
-            if let Some(mc) = &self.mc {
-                assert_eq!(
-                    probe(mc, o).contains("powered=true"),
-                    power == 15,
-                    "bit {i}, tick {}, {:?}",
-                    self.jit.tick_count(),
-                    self.drive
-                );
-            }
+            assert_eq!(
+                probe(&self.mc, o).contains("powered=true"),
+                power == 15,
+                "bit {i}, tick {}, {:?}",
+                self.jit.tick_count(),
+                self.drive
+            );
             if power == 15 {
                 v |= 1 << i;
             }
@@ -95,10 +95,7 @@ impl<'a> Bench<'a> {
     }
     fn wait(&mut self, n: u32, before: u32, after: u32) {
         for i in 1..=n {
-            if let Some(mc) = &mut self.mc {
-                mc.step();
-            }
-            self.jit.step();
+            self.step();
             let got = self.sample();
             let want = if i == n { after } else { before };
             assert_eq!(
@@ -125,10 +122,7 @@ impl<'a> Bench<'a> {
             if tick % cycle == 0 && tick / cycle < 64 {
                 self.set("addr", word(tick / cycle) as u32);
             }
-            if let Some(mc) = &mut self.mc {
-                mc.step();
-            }
-            self.jit.step();
+            self.step();
             let expected = if tick + 1 < latency {
                 old
             } else {
@@ -304,7 +298,7 @@ fn full_banks_every_address() {
             // Cross all 64 row selects and all 32 columns before scanning
             // every address, including those which must remain unchanged.
             for r in 0..64 {
-                let a = 64 * ((r * 13) % 32) + r;
+                let a = 512 * (r / 16) + 16 * ((r * 13) % 32) + r % 16;
                 let next = !data[a];
                 bench.store(&mut data, a, next, 15);
             }
@@ -326,5 +320,48 @@ fn teapot_fast_capacity() {
     bench.store(&mut data, 1500, 0xc0de_3355, 12);
     for a in [0, 1024, 1499, 1500, 1501, 1502, 1535, 2047] {
         bench.read(a, data.get(a).copied().unwrap_or_default());
+    }
+}
+
+#[test]
+fn teapot_live_images() {
+    for (mut tile, hex) in [
+        (
+            build_imem(512),
+            include_str!("../../../firmware/roms/teapot_live.imem.hex"),
+        ),
+        (
+            build_dmem(256),
+            include_str!("../../../firmware/roms/teapot_live.dmem.hex"),
+        ),
+    ] {
+        let ram = tile.name.starts_with("dmem");
+        let n = if ram { 256 } else { 512 };
+        let mut data: Vec<_> = hex
+            .lines()
+            .map(|s| u32::from_str_radix(s, 16).unwrap())
+            .collect();
+        let flash = if ram { flash_dmem } else { flash_imem };
+        flash(&mut tile.blocks, &vec![!0; n]);
+        drc::check(&tile, false);
+        flash(&mut tile.blocks, &data);
+        data.resize(n, 0);
+        let mut bench = Bench::new(&tile, true);
+        bench.burst(&data);
+        for (a, &v) in data.iter().enumerate() {
+            bench.read(a, v);
+        }
+        for a in [n, 512, 1024, 2047] {
+            bench.read(a, 0);
+        }
+        if ram {
+            for (a, mask) in [(15, 1), (16, 3), (127, 4), (128, 12), (255, 15)] {
+                let value = !data[a];
+                bench.store(&mut data, a, value, mask);
+            }
+            for (a, &v) in data.iter().enumerate() {
+                bench.read(a, v);
+            }
+        }
     }
 }
