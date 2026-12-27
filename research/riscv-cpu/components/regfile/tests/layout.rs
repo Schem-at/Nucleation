@@ -53,16 +53,16 @@ fn check(t: BuiltTile, dims: Point, count: usize, latency: u32, bytes: &[u8]) {
 fn physical_layout_and_exports() {
     check(
         build_regfile_32x32(),
-        (379, 80, 25),
-        161_566,
-        88,
+        (127, 80, 41),
+        128_974,
+        40,
         include_bytes!("../regfile32x32.schem"),
     );
     check(
         build_pc_unit_32(),
-        (36, 66, 29),
-        9_846,
-        52,
+        (36, 66, 28),
+        9_784,
+        44,
         include_bytes!("../pc_unit32.schem"),
     );
 }

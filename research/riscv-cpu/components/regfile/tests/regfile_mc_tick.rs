@@ -102,7 +102,7 @@ impl Rig {
         self.set("rd_data", data);
         self.set("rd_we", en as u32);
         self.set("reset", reset as u32);
-        self.rf_wait(SETUP_GT, old);
+        self.rf_wait(RF_SETUP_GT, old);
         self.set("clk", 1);
         self.rf_wait(CLOCK_HIGH_GT, old);
         self.set("clk", 0);
@@ -145,13 +145,46 @@ fn regfile_mc_tick_and_native() {
             r.select(&regs, i, (i + offset) % 32);
         }
     }
+    // Change both addresses and write simultaneously, with no quiet
+    // ticks between cycles. Toggle bit 4 to test lines sharing an OR tap.
+    for n in 0..64 {
+        let dst = (n / 2 % 16) + 16 * (n % 2);
+        let peer = dst ^ 16;
+        let old = ["rs1_data", "rs2_data"].map(|name| r.read(name));
+        let data = !regs[dst];
+        r.set("rs1_addr", dst as u32);
+        r.set("rs2_addr", peer as u32);
+        r.set("rd_addr", dst as u32);
+        r.set("rd_data", data);
+        r.set("rd_we", 1);
+        for gt in 1..=RF_PERIOD_GT {
+            if gt == RF_SETUP_GT + 1 {
+                r.set("clk", 1);
+            }
+            if gt == RF_SETUP_GT + CLOCK_HIGH_GT + 1 {
+                r.set("clk", 0);
+            }
+            if gt == RF_SETUP_GT + RF_CLOCK_TO_READ_GT && dst != 0 {
+                regs[dst] = data;
+            }
+            r.tick();
+            let want = if gt < RF_READ_GT {
+                old
+            } else {
+                [regs[dst], regs[peer]]
+            };
+            r.check(["rs1_data", "rs2_data"], want);
+        }
+    }
     r.select(&regs, 5, 5);
+    let start = r.time;
     for _ in 0..10 {
         let next = (!r.read("rs1_data"))
             .rotate_left(7)
             .wrapping_add(0x4bbe_c311);
         r.write(&mut regs, 5, next, true, false);
     }
+    assert_eq!(r.time - start, 10 * RF_PERIOD_GT);
     r.write(&mut regs, 5, 0, false, false);
     for i in 0..32 {
         r.select(&regs, i, (i + 7) % 32);
@@ -174,7 +207,10 @@ fn pc_mc_tick_and_native() {
     let mut r = Rig::new(build_pc_unit_32());
     let mut pc = 0u32;
     let names = ["pc", "pc_plus4"];
+    let mut previous_sum = 4;
     let mut cycle = |target: u32, src: bool, we: bool, reset: bool| {
+        // Stage the next inputs before the previous sum reaches the pin.
+        // Neither output may change when just the controls change.
         r.set("next_pc", target);
         r.set("pc_src", src as u32);
         r.set("pc_we", we as u32);
@@ -188,23 +224,20 @@ fn pc_mc_tick_and_native() {
         } else {
             pc.wrapping_add(4)
         };
-        for _ in 0..SETUP_GT {
+        for gt in 1..=PC_SETUP_GT {
             r.tick();
-            r.check(names, [pc, pc.wrapping_add(4)]);
+            if gt == PC_SETUP_GT {
+                previous_sum = pc.wrapping_add(4);
+            }
+            r.check(names, [pc, previous_sum]);
         }
         r.set("clk", 1);
-        for gt in 1..=PC_PLUS4_GT {
+        for gt in 1..=PC_HOLD_GT {
             if gt == CLOCK_HIGH_GT + 1 {
                 r.set("clk", 0);
             }
             r.tick();
-            r.check(
-                names,
-                [
-                    if gt < PC_Q_GT { pc } else { next },
-                    if gt < PC_PLUS4_GT { pc } else { next }.wrapping_add(4),
-                ],
-            );
+            r.check(names, [if gt < PC_Q_GT { pc } else { next }, previous_sum]);
         }
         pc = next;
     };
@@ -239,7 +272,27 @@ fn pc_mc_tick_and_native() {
         v = v.wrapping_mul(1664525).wrapping_add(1013904223);
         cycle(v, true, true, false);
     }
+    // Exercise the short period with all controls changing.
+    for i in 0..128 {
+        v = v.wrapping_mul(1664525).wrapping_add(1013904223);
+        cycle(v, v & 1 != 0, v & 2 != 0, i % 13 == 0);
+    }
     cycle(u32::MAX, true, false, true);
     cycle(0, false, true, false);
     cycle(u32::MAX, true, true, true);
+    // Drain the final sum, including the tick before its arrival.
+    for gt in 1..=PC_SETUP_GT {
+        r.tick();
+        r.check(
+            names,
+            [
+                pc,
+                if gt == PC_SETUP_GT {
+                    pc.wrapping_add(4)
+                } else {
+                    previous_sum
+                },
+            ],
+        );
+    }
 }

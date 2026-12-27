@@ -11,8 +11,8 @@ pub use pc::*;
 pub use regfile::*;
 use tower::{tower, trim};
 
-/// Verified input setup time before the rising edge.
-pub const SETUP_GT: u32 = 32;
+/// Common setup interval for both tiles.
+pub const SETUP_GT: u32 = 12;
 /// Width of the clock strobe for the level-sensitive latches.
 pub const CLOCK_HIGH_GT: u32 = 8;
 

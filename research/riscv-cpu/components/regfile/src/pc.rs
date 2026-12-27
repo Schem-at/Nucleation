@@ -2,8 +2,13 @@ use super::*;
 
 const SOUTH: &str = "north";
 const NORTH: &str = "south";
-pub const PC_Q_GT: u32 = 2 * (2 + 7 + 1 + 1 + 1);
-pub const PC_PLUS4_GT: u32 = PC_Q_GT + 2 * (10 + 2 + 2);
+pub const PC_Q_GT: u32 = 2 * (1 + 7 + 1 + 1);
+pub const PC_PLUS4_GT: u32 = PC_Q_GT + 2 * (9 + 2 + 1);
+pub const PC_SETUP_GT: u32 = SETUP_GT;
+/// Stage the next operands after PC_HOLD_GT while the current
+/// increment propagates. It arrives at the next rising edge.
+pub const PC_PERIOD_GT: u32 = PC_PLUS4_GT;
+pub const PC_HOLD_GT: u32 = PC_PERIOD_GT - PC_SETUP_GT;
 
 fn controls(t: &mut BuiltTile) {
     let p = |x, z| (x, 1, z);
@@ -44,10 +49,11 @@ fn controls(t: &mut BuiltTile) {
         t.wire(p(x, -3));
     }
     t.rep(p(15, -3), EAST, 1);
-    t.rep(p(16, -6), SOUTH, 1);
+    t.wire(p(16, -6));
     t.put(p(16, -5), SOLID);
     t.torch(p(16, -4), "south");
     t.wire(p(16, -3));
+    t.wire(p(17, -3));
 }
 
 // !carry[b] is a prefix OR of !Q[2..b]. Glass steps let a zero kill
@@ -68,13 +74,13 @@ fn increment(t: &mut BuiltTile, b: i32, y: i32) {
         let x = if b % 6 == 5 { 18 } else { 20 };
         // At a group boundary inject after the boost. Pad each local
         // injection to match the arrival of the prefix from below.
-        t.rep(p(x, 1), SOUTH, 1);
-        t.rep(p(x, 2), SOUTH, (1 + next).min(4));
+        t.rep(p(x, 1), SOUTH, (1 + next).min(4));
         if next >= 4 {
-            t.rep(p(x, 3), SOUTH, next - 3);
+            t.rep(p(x, 2), SOUTH, next - 3);
         } else {
-            t.wire(p(x, 3));
+            t.wire(p(x, 2));
         }
+        t.wire(p(x, 3));
         // The booster return and five further stairs consume all 15
         // dust positions. Drive its first dust directly at the boundary.
         let base = if x == 18 { 8 } else { 6 };
@@ -94,7 +100,7 @@ fn increment(t: &mut BuiltTile, b: i32, y: i32) {
     }
 
     // !Q, aligned with the trimmed prefix.
-    t.rep(p(32, 1), SOUTH, 2);
+    t.rep(p(32, 1), SOUTH, 1);
     t.put(p(32, 2), SOLID);
     t.torch(p(32, 3), "south");
     t.rep(p(32, 4), SOUTH, 4);
@@ -117,23 +123,26 @@ fn increment(t: &mut BuiltTile, b: i32, y: i32) {
         t.rep(p(28 + 2 * s, 17), inward, 1);
         t.rep(p(28 + s, 16), SOUTH, 1);
         t.sub(p(28 + s, 17), SOUTH);
-        t.rep(p(28 + s, 18), SOUTH, 1);
+        t.wire(p(28 + s, 18));
     }
-    for x in 4..=29 {
+    // Merge just the two comparator outputs. Keep the return track
+    // one block further south to clear the XOR side-input dust.
+    t.wire(p(28, 18));
+    for x in 4..=27 {
         if x == 23 || x == 11 {
             t.rep(p(x, 19), WEST, 1);
         } else {
             t.wire(p(x, 19));
         }
     }
-    t.output("pc_plus4", p(28, 20), SOUTH);
+    t.output("pc_plus4", p(28, 19), SOUTH);
 }
 
 fn slice(t: &mut BuiltTile, b: i32) {
     let y = 3 + 2 * b;
     let p = |x, z| (x, y, z);
-    for x in [0, 9, 16] {
-        tower(t, p(x, -3), NORTH, if x == 16 { -1 } else { 1 }, b);
+    for x in [0, 9, 17] {
+        tower(t, p(x, -3), NORTH, if x == 17 { -1 } else { 1 }, b);
         trim(t, p(x, -2), p(x, -1), SOUTH, b);
     }
     tower(t, p(1, 5), WEST, 1, b);
@@ -144,7 +153,7 @@ fn slice(t: &mut BuiltTile, b: i32) {
     for x in 1..=32 {
         match x {
             9 => t.sub(p(x, 0), EAST),
-            16 | 17 => t.rep(p(x, 0), EAST, 1),
+            17 => t.rep(p(x, 0), EAST, 1),
             _ => t.wire(p(x, 0)),
         }
     }
