@@ -161,9 +161,11 @@ pub mod ffi {
         }
 
         /// Set a block at absolute world coordinates inside this chunk view.
-        /// `block_name` must be a valid Minecraft block identifier (e.g.
-        /// `minecraft:stone`). Errors with `InvalidArgument` if (x, z) is outside
-        /// this chunk's column.
+        /// `block_name` is a block string: an id with optional `[properties]`
+        /// (e.g. `minecraft:oak_stairs[facing=north]`). Errors with
+        /// `InvalidArgument`, leaving the chunk alone, if the string is
+        /// malformed or carries `{nbt}`, or if (x, z) is outside this chunk's
+        /// column.
         pub fn set_block(
             &mut self,
             x: i32,
@@ -173,8 +175,9 @@ pub mod ffi {
         ) -> Result<(), NucleationError> {
             let name =
                 std::str::from_utf8(block_name).map_err(|_| NucleationError::InvalidArgument)?;
-            let state = crate::BlockState::new(name.to_owned());
-            if self.0.set_block(x, y, z, &state) {
+            let (state, nbt) = crate::UniversalSchematic::parse_block_string(name)
+                .map_err(|_| NucleationError::InvalidArgument)?;
+            if nbt.is_none() && self.0.set_block(x, y, z, &state) {
                 Ok(())
             } else {
                 Err(NucleationError::InvalidArgument)
@@ -267,5 +270,78 @@ pub mod ffi {
             let sink = self.0.take().ok_or(NucleationError::AlreadyConsumed)?;
             sink.finish().map_err(|_| NucleationError::Io)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ffi::WorldChunkView;
+    use crate::bridge::schematic::ffi::Schematic;
+
+    /// `set_block` used to store the whole string as the block id.
+    #[test]
+    fn set_block_keeps_block_properties() {
+        // Negative chunk coordinates and Y, to cover the section lookup too.
+        let mut chunk = WorldChunkView::create(-1, 2);
+        let stairs = "minecraft:oak_stairs[facing=north,half=top]";
+        chunk.set_block(-1, -5, 33, stairs.as_bytes()).unwrap();
+        chunk.set_block(-2, -5, 33, b"minecraft:stone").unwrap();
+
+        let placed = chunk.0.get_block(-1, -5, 33).unwrap();
+        assert_eq!(placed.name, "minecraft:oak_stairs");
+        assert_eq!(placed.get_property("facing").unwrap(), "north");
+        assert_eq!(placed.get_property("half").unwrap(), "top");
+        let plain = chunk.0.get_block(-2, -5, 33).unwrap();
+        assert_eq!((plain.name.as_str(), plain.properties.len()), ("minecraft:stone", 0));
+
+        // The same string means the same block in a schematic and in a chunk.
+        let mut schematic = Schematic::create(b"same");
+        schematic.set_block(-1, -5, 33, stairs.as_bytes()).unwrap();
+        assert_eq!(schematic.0.get_block(-1, -5, 33), Some(placed));
+        assert_eq!(chunk.to_schematic().0.get_block(-1, -5, 33), Some(placed));
+    }
+
+    #[test]
+    fn equal_states_share_one_palette_entry() {
+        let mut chunk = WorldChunkView::create(0, 0);
+        chunk.set_block(0, 0, 0, b"minecraft:oak_stairs[half=top,facing=north]").unwrap();
+        chunk.set_block(1, 0, 0, b"minecraft:oak_stairs[facing=north,half=top]").unwrap();
+        assert_eq!(chunk.0.data.sections[0].palette.len(), 2, "air and stairs");
+    }
+
+    #[test]
+    fn set_block_rejects_bad_input_and_changes_nothing() {
+        let mut chunk = WorldChunkView::create(0, 0);
+        for block in [
+            &b"minecraft:oak_stairs[facing=north"[..],
+            b"minecraft:oak_stairs[facing]",
+            b"minecraft:barrel{signal=3}",
+            b"\xff",
+        ] {
+            assert!(chunk.set_block(0, 0, 0, block).is_err());
+        }
+        assert!(chunk.set_block(16, 0, 0, b"minecraft:stone").is_err());
+        assert!(chunk.0.data.sections.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn properties_reach_the_written_world() {
+        use super::ffi::{WorldSink, WorldStream};
+        let dir = std::env::temp_dir().join(format!("chunk_view_props_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.to_str().unwrap().as_bytes();
+
+        let mut chunk = WorldChunkView::create(0, 0);
+        chunk.set_block(3, 70, 4, b"minecraft:redstone_wire[power=15]").unwrap();
+        let mut sink = WorldSink::create(path, b"").unwrap();
+        sink.write_chunk(&chunk).unwrap();
+        sink.finish().unwrap();
+
+        let read = WorldStream::open_dir(path).unwrap().next().unwrap();
+        let block = read.0.get_block(3, 70, 4).unwrap().clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(block.name, "minecraft:redstone_wire");
+        assert_eq!(block.get_property("power").unwrap(), "15");
     }
 }
