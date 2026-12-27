@@ -3,8 +3,7 @@
 // ship and across it, between two docks that send it back by themselves. The design and its proof
 // are in research/slimestone-cruiser; a test keeps this copy equal to it.
 
-// Set a path, such as "flagship.gif", to film the launch as well. This needs exec: a panel button
-// reaches only nuc.sim.*, so "Render flight GIF" hands out the finished slime.render_flight call.
+// Set a file name, such as "flagship.gif", to press "Render flight GIF" right away.
 const film = null;
 
 // Shared by every simulation action.
@@ -174,7 +173,7 @@ const panel = {
       { label: "Slime and honey", value: "both" }, { label: "All slime, which jams", value: "slime" },
     ] },
     { id: "run", label: "Ticks after launch", kind: "range", min: 1, max: 1200, default: 600 },
-    { id: "film", label: "Film to", kind: "text", default: "flagship-cruiser.gif" },
+    { id: "film", label: "Film file", kind: "text", default: "flagship-cruiser.gif" },
     { id: "film_ticks", label: "Ticks to film", kind: "range", min: 20, max: 300, default: 160 },
   ],
   presets: [
@@ -317,12 +316,13 @@ const panel = {
       return { ...r, status: r.clear ? "no segment is over 12 blocks" : "jammed: one piston would have to move " + r.load + " blocks" };
     ` },
     { id: "film", label: "Render flight GIF", mode: "simulation", code: kit + `
-      const call = {
+      // The film starts from the build, with the ship at the home pier, wherever it is now.
+      const { path } = nuc.slime.render_flight({
         path: params.film, ticks: params.film_ticks,
         trigger: { kind: "use", pos: HOME, tick: 1 },
         camera: [{ tick: 0, yaw: 30, pitch: 25 }, { tick: params.film_ticks, yaw: 60 }],
-      };
-      return { ...report("ready to film: run slime.render_flight with the arguments shown"), film: JSON.stringify(call) };
+      });
+      return { ...report("filmed the launch"), film: path };
     ` },
     { id: "reset", label: "Reset", mode: "simulation", code: kit + `seat(); return report("back at the home pier");` },
   ],
@@ -336,11 +336,10 @@ const panel = {
     { id: "load", kind: "value", label: "Heaviest segment of 12", color: "#dd8014" },
     { id: "clear", kind: "flag", label: "No segment over the limit", color: "#2fa84f" },
     { id: "audit", kind: "value", label: "Pistons" },
-    { id: "film", kind: "value", label: "slime.render_flight arguments" },
+    { id: "film", kind: "value", label: "Film" },
   ],
 };
 nuc.ui.define(panel);
 const built = nuc.ui.build({ id: panel.id, action: "rebuild" });
 if (!film) return built;
-const call = JSON.parse(nuc.ui.simulate({ id: panel.id, action: "film", values: { film } }).outputs.film);
-return { ...built, film: nuc.slime.render_flight(call) };
+return { ...built, film: nuc.ui.simulate({ id: panel.id, action: "film", values: { film } }).film };

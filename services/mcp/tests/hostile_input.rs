@@ -288,3 +288,157 @@ async fn corrupted_messages_are_answered() {
     }
     assert!(parsed > 500, "only {parsed} messages got past the parser");
 }
+
+/// Every file and folder below `dir`, as paths relative to it.
+fn files(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(at) = open.pop() {
+        for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            out.push(entry.path().strip_prefix(dir).unwrap().display().to_string());
+            if entry.file_type().unwrap().is_dir() {
+                open.push(entry.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A panel with an engine to film. `film` takes its path from the form, `raw` its whole request.
+async fn film_panel(tmp: &TempDir) -> McpServer {
+    let server = McpServer::new(ServerConfig { state_dir: Some(tmp.0.join("state")), ..Default::default() });
+    tool(&server, "workspace", json!({"action":"create","id":"w","kind":"schematic"})).await.unwrap();
+    let steps = json!([
+        {"op":"slime.from_layers","args":{"view":"front","layers":[["<O >S S S","S S <S >O"]]}},
+        {"op":"ui.define","args":{"id":"p","title":"P",
+            "controls":[{"id":"path","kind":"text","label":"Path","default":"a.gif"}],
+            "actions":[
+                {"id":"film","mode":"simulation","label":"Film","code":"
+                    const shot = {ticks:4, width:64, height:64, fps:5, trigger:{pos:[-1,1,0]}};
+                    return {out: nuc.slime.render_flight({...shot, path:params.path}).path};"},
+                {"id":"raw","mode":"simulation","label":"Raw","code":"
+                    try { nuc.slime.render_flight(JSON.parse(params.path)); } catch (e) {}
+                    return {out:'caught'};"},
+                {"id":"twice","mode":"simulation","label":"Twice","code":"
+                    nuc.slime.render_flight({path:'one.gif'}); nuc.slime.render_flight({path:'two.gif'});"},
+                {"id":"escape","mode":"simulation","label":"Escape","code":"nuc.call(params.path, {path:'x.gif'});"},
+                {"id":"built","mode":"build","label":"Built","code":"nuc.call('slime.render_flight', {path:'x.gif'});"}],
+            "outputs":[{"id":"out","kind":"value","label":"Out"}]}}
+    ]);
+    tool(&server, "batch", json!({"workspace":"w","steps":steps})).await.unwrap();
+    server
+}
+
+async fn click(server: &McpServer, action: &str, path: &str) -> Result<Value, String> {
+    let op = if action == "built" { "ui.build" } else { "ui.simulate" };
+    let args = json!({"id":"p","action":action,"values":{"path":path}});
+    tool(server, "run", json!({"workspace":"w","op":op,"args":args})).await
+}
+
+/// A panel button writes films, and nothing it is given may make it write anywhere but in the
+/// session's render folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_cannot_film_outside_the_render_folder() {
+    let tmp = TempDir::new("panel-paths");
+    let server = film_panel(&tmp).await;
+    let renders = tmp.0.join("exports/renders");
+    std::fs::create_dir_all(renders.join("folder.gif")).unwrap();
+    std::fs::write(renders.join("file"), "mine").unwrap();
+    std::fs::write(tmp.0.join("victim.gif"), "mine").unwrap();
+    let inside = |rest: &str| format!("{}/{rest}", renders.display());
+    let mut paths: Vec<String> = [
+        "", ".", "./", "/", "..", "../a.gif", "../../victim.gif", "a/../../a.gif", "a/../b.gif", "./../a.gif",
+        "//a.gif", "/a.gif", "/etc/a.gif", "~/../../a.gif", "..\\a.gif", "a\\..\\..\\a.gif", "C:\\a.gif", "C:a.gif",
+        "a.gif:stream", "\\\\host\\share\\a.gif", "a\0.gif", "a\n.gif", "folder.gif", "file/a.gif",
+    ]
+    .map(String::from)
+    .to_vec();
+    paths.extend([
+        tmp.file("victim.gif"),
+        tmp.file("exports/a.gif"),
+        tmp.file("exports/renders-not/a.gif"),
+        renders.display().to_string(),
+        inside("../a.gif"),
+        inside("../../victim.gif"),
+        inside("x/../../a.gif"),
+        std::env::temp_dir().join("a.gif").display().to_string(),
+        std::env::temp_dir().join("nucleation-renders/../a.gif").display().to_string(),
+    ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&tmp.0, renders.join("out")).unwrap();
+        symlink(tmp.0.join("victim.gif"), renders.join("link.gif")).unwrap();
+        symlink(tmp.0.join("nowhere.gif"), renders.join("dangling.gif")).unwrap();
+        paths.extend(["out/victim.gif", "out/new.gif", "link.gif", "dangling.gif"].map(String::from));
+        paths.push(inside("out/victim.gif"));
+    }
+    server.sessions.persist_state().unwrap();
+    let before = files(&tmp.0);
+    for path in &paths {
+        let e = click(&server, "film", path).await.expect_err(path);
+        assert!(e.contains("a panel may not write") || e.contains("a panel cannot write"), "{path:?}: {e}");
+        // Swallowing the error in the action does not turn it into a success.
+        let raw = json!({"path":path,"ticks":4}).to_string();
+        assert!(click(&server, "raw", &raw).await.is_err(), "{path:?}");
+    }
+    for raw in [json!({}), json!({"path":null}), json!({"path":7}), json!({"path":["a.gif"]}), json!([])] {
+        assert!(click(&server, "raw", &raw.to_string()).await.is_err(), "{raw}");
+    }
+    assert_eq!(files(&tmp.0), before);
+    assert_eq!(std::fs::read(tmp.0.join("victim.gif")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(renders.join("file")).unwrap(), b"mine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_films_once_and_reaches_no_other_writer() {
+    let tmp = TempDir::new("panel-writers");
+    let server = film_panel(&tmp).await;
+    server.sessions.persist_state().unwrap();
+    let before = files(&tmp.0);
+    let e = click(&server, "twice", "").await.unwrap_err();
+    assert!(e.contains("one flight"), "{e}");
+    let writers = ["export.schematic", "export.mesh", "export.render", "render.screenshot", "schematic.load", "slime.from_layers", "ui.simulate"];
+    for op in writers {
+        let e = click(&server, "escape", op).await.unwrap_err();
+        assert!(e.contains("unknown op"), "{op}: {e}");
+    }
+    assert!(click(&server, "built", "").await.unwrap_err().contains("unknown op"));
+    assert_eq!(files(&tmp.0), before);
+}
+
+#[cfg(feature = "render")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_films_inside_the_render_folder() {
+    let tmp = TempDir::new("panel-films");
+    let server = film_panel(&tmp).await;
+    let renders = tmp.0.join("exports/renders");
+    let absolute = renders.join("sub/b.gif");
+    // Clicking again replaces the film.
+    for (path, at) in [
+        ("a.gif", "a.gif"),
+        ("./a.gif", "a.gif"),
+        ("sub/dir/c.gif", "sub/dir/c.gif"),
+        (absolute.to_str().unwrap(), "sub/b.gif"),
+    ] {
+        let r = click(&server, "film", path).await.unwrap();
+        assert_eq!((&r["outputs"]["out"], &r["film"]["path"]), (&json!(renders.join(at)), &json!(renders.join(at))));
+        assert!(std::fs::read(renders.join(at)).unwrap().starts_with(b"GIF89a"));
+    }
+    let films = ["a.gif", "sub", "sub/b.gif", "sub/dir", "sub/dir/c.gif"];
+    assert_eq!(files(&renders), films);
+    // What cannot be filmed leaves the film from before, and no draft.
+    let old = std::fs::read(renders.join("a.gif")).unwrap();
+    for (request, needle) in [
+        (json!({"path":"a.gif","ticks":0}), "ticks"),
+        (json!({"path":"a.gif","trigger":{"kind":"use","pos":[0,9,0]}}), "nothing to use"),
+        (json!({"path":"a.txt"}), ".gif"),
+        (json!({"path":"noextension"}), ".gif"),
+    ] {
+        let e = click(&server, "raw", &request.to_string()).await.unwrap_err();
+        assert!(e.contains(needle), "{request}: {e}");
+    }
+    assert_eq!(files(&renders), films);
+    assert_eq!(std::fs::read(renders.join("a.gif")).unwrap(), old);
+}

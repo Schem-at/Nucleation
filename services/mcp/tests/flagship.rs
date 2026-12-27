@@ -5,7 +5,9 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{tool, TempDir};
+use common::tool;
+#[cfg(feature = "render")]
+use common::TempDir;
 use nucleation_mcp::{McpServer, ServerConfig};
 use serde_json::{json, Value};
 
@@ -338,25 +340,28 @@ async fn the_panel_works_at_every_distance() {
     }
 }
 
-/// A button cannot write files, so it hands out the finished call. Run as it is, that call films
-/// the launch. Run through exec, the script films by itself.
+/// One click on the panel films the launch. So does the script, when it is given a file name.
 #[cfg(feature = "render")]
 #[tokio::test]
-async fn the_panel_films_the_launch() {
-    let (s, tmp) = (server().await, TempDir::new("flagship-film"));
+async fn one_click_films_the_launch() {
+    let tmp = TempDir::new("flagship-film");
+    let s = McpServer::new(ServerConfig { state_dir: Some(tmp.0.join("state")), ..Default::default() });
+    tool(&s, "workspace", json!({"action":"create","id":"w","kind":"schematic"})).await.unwrap();
+    let renders = tmp.0.join("exports/renders");
     js(&s, PANEL).await;
-    let v = json!({"distance":16,"film":tmp.file("button.gif"),"film_ticks":70});
+    let v = json!({"distance":16,"film":"button.gif","film_ticks":70});
     build(&s, v.clone()).await;
-    let shown = press(&s, "film", v).await;
-    let mut call: Value = serde_json::from_str(shown["film"].as_str().unwrap()).unwrap();
-    call.as_object_mut().unwrap().extend(json!({"width":96,"height":64,"fps":5}).as_object().unwrap().clone());
-    let f = ok(&s, "slime.render_flight", call).await;
-    assert!(f["displacement"][0].as_i64() > Some(0) && f["ticks"] == 70, "{f}");
-    assert!(std::fs::read(tmp.file("button.gif")).unwrap().starts_with(b"GIF89a"));
+    let r = ok(&s, "ui.simulate", json!({"id":"flagship","action":"film","values":v})).await;
+    let path = renders.join("button.gif");
+    assert_eq!((&r["outputs"]["film"], &r["film"]["path"], &r["film"]["ticks"]), (&json!(path), &json!(path), &json!(70)), "{r}");
+    assert!(r["outputs"]["status"].as_str().unwrap().starts_with("filmed"), "{r}");
+    assert!(r["film"]["displacement"][0].as_i64() > Some(0), "{r}");
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.starts_with(b"GIF89a") && r["film"]["bytes"] == bytes.len(), "{r}");
 
     let script = PANEL
-        .replace("const film = null", &format!("const film = {}", json!(tmp.file("exec.gif"))))
+        .replace("const film = null", "const film = \"exec.gif\"")
         .replace("max: 300, default: 160", "max: 300, default: 20");
     assert_eq!(js(&s, &script).await["film"]["ticks"], 20);
-    assert!(std::fs::read(tmp.file("exec.gif")).unwrap().starts_with(b"GIF89a"));
+    assert!(std::fs::read(renders.join("exec.gif")).unwrap().starts_with(b"GIF89a"));
 }

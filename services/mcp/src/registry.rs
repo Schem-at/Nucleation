@@ -47,7 +47,7 @@ impl OpSpec {
             && match self.name {
                 "sim.read" | "sim.read_bus" | "sim.trace_net" | "sim.machine_graph"
                 | "sim.eval_settled" | "sim.test_cycles" => true,
-                "ui.simulate" | "render.screenshot" | "collab.post_note" | "slime.test_flight"
+                "ui.simulate" | "render.screenshot" | "collab.post_note" | "slime.test_flight" | "slime.render_flight"
                 | "hdl.register_generator" | "hdl.remove_generator" => false,
                 _ => !matches!(self.domain, "sim" | "export"),
             }

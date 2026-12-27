@@ -8,13 +8,16 @@
 //! - Deterministic memory cap (32 MB) and wall-clock timeout guard
 //! - Automatic atomic workspace snapshot & rollback on any JS exception or layout collision!
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::sync::{atomic::AtomicBool, Arc};
+#[cfg(feature = "code-js")]
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
 };
-use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+#[cfg(feature = "code-js")]
+use serde_json::json;
+use serde_json::Value;
 
 use crate::registry::OpRegistry;
 use crate::session::SessionManager;

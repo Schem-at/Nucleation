@@ -280,7 +280,7 @@ async fn hints_do_not_call_a_writing_tool_read_only() {
         t.annotations.as_ref().unwrap()["readOnlyHint"] == true
     };
     for name in ["export", "export_schematic", "export_mesh", "export_render", "render_screenshot", "hdl_register_generator",
-        "hdl_remove_generator", "collab_post_note", "sim_poke", "sim_step", "schematic_fill", "live_action", "ui_simulate"] {
+        "hdl_remove_generator", "collab_post_note", "sim_poke", "sim_step", "schematic_fill", "live_action", "ui_simulate", "slime_render_flight"] {
         assert!(!read_only(name), "{name} changes something");
     }
     for name in ["inspect", "schematic_palette", "sim_read", "hdl_drc", "catalog", "live_health"] {
