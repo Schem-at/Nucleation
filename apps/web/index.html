@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0d1117">
   <title>Nucleation Mesh Viewer</title>
-  <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/3.3.0/model-viewer.min.js"></script>
+  <script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.185.1/build/three.module.min.js" } }</script>
   <style>
     :root {
       --bg: #0d1117; --panel: #161b22; --raised: #21262d; --edge: #30363d; --control: #6e7681;
@@ -97,14 +97,15 @@
     button:disabled, fieldset:disabled { opacity: 0.5; }
     button:disabled { cursor: not-allowed; }
     :is(button, select, input):focus-visible, .file:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-    /* The canvas is a tab stop inside the viewer; the ring goes around the whole stage. */
-    model-viewer:focus-within { box-shadow: inset 0 0 0 2px var(--accent); }
-    model-viewer::part(default-progress-bar) { display: none; }
 
     .actions { display: grid; gap: 10px; }
 
     .stage { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
-    model-viewer { flex: 1; width: 100%; min-height: 0; background: #0a0d12; --poster-color: transparent; }
+    /* Out of the flow, so that the picture's size never props the stage open. */
+    .picture { position: relative; flex: 1; min-height: 0; background: #0a0d12; }
+    #viewer { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+    #viewer:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    #viewer.held { cursor: grabbing; }
     /* Over the picture, which can be any colour: each badge brings its own ground. */
     .hud {
       position: absolute;
@@ -127,6 +128,7 @@
       white-space: nowrap;
     }
     .hud span:empty { display: none; }
+    .hud #progress { border-color: var(--accent); }
     .bar {
       display: flex;
       flex-wrap: wrap;
@@ -306,7 +308,7 @@
             <select id="meshMode">
               <option value="single">One mesh</option>
               <option value="region">One mesh per region</option>
-              <option value="chunk">One mesh per 16×16×16 chunk</option>
+              <option value="chunk">One mesh per 32×32×32 chunk</option>
             </select></label>
           <button id="resetBtn" type="button">Reset options</button>
         </fieldset>
@@ -319,9 +321,11 @@
     </div>
 
     <div class="stage">
-      <model-viewer id="viewer" camera-controls interaction-prompt="none" min-camera-orbit="auto 0deg 2m" max-camera-orbit="auto 180deg auto" min-field-of-view="30deg" shadow-intensity="1" environment-image="neutral" exposure="1" alt="Generated schematic mesh"></model-viewer>
-      <div class="hud" id="hud" hidden>
-        <span id="hudPart"></span><span id="hudSize"></span><span id="hudBlocks"></span><span id="hudView"></span><span id="hudZoom"></span>
+      <div class="picture">
+        <canvas id="viewer" tabindex="0" role="application" aria-roledescription="3D view" aria-label="Generated schematic mesh. Arrow keys orbit, shift and arrows move, plus and minus zoom, 1 to 5 choose a view."></canvas>
+        <div class="hud" id="hud" hidden>
+          <span id="progress"></span><span id="hudPart"></span><span id="hudSize"></span><span id="hudBlocks"></span><span id="hudView"></span><span id="hudZoom"></span>
+        </div>
       </div>
       <div class="state" id="state" role="status">
         <div class="spinner" id="stateSpinner"></div>
@@ -332,9 +336,9 @@
       <div class="bar" id="bar" hidden>
         <span class="stats" id="meshStats"></span>
         <div class="parts" id="parts" hidden>
-          <button id="prevPart" type="button" aria-label="Previous part" title="Previous part ([)">←</button>
+          <button id="prevPart" type="button" aria-label="Previous part" title="Show the previous part alone ([)">←</button>
           <select id="partSelect" aria-label="Part shown"></select>
-          <button id="nextPart" type="button" aria-label="Next part" title="Next part (])">→</button>
+          <button id="nextPart" type="button" aria-label="Next part" title="Show the next part alone (])">→</button>
         </div>
         <div class="views" id="views" role="group" aria-label="Camera"></div>
         <button id="spinBtn" type="button" aria-pressed="false">Auto-rotate</button>
@@ -353,17 +357,19 @@
     <h3>Mesh</h3>
     <dl>
       <dt><kbd>G</kbd></dt><dd>Generate mesh</dd>
-      <dt><kbd>D</kbd></dt><dd>Download GLB</dd>
-      <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous or next region or chunk</dd>
+      <dt><kbd>S</kbd></dt><dd>Download GLB of what is shown</dd>
+      <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous or next region or chunk, alone</dd>
+      <dt><kbd>W</kbd></dt><dd>Whole build, or back to the last part alone</dd>
     </dl>
     <h3>Camera</h3>
     <dl>
       <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Isometric, front, top or side view</dd>
       <dt><kbd>2</kbd> or <kbd>4</kbd> again</dt><dd>The same view from the far side</dd>
+      <dt><kbd>5</kbd> or <kbd>D</kbd></dt><dd>Straight on to the display, whichever side its lamps are on</dd>
       <dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>Closer or further away; the wheel works too</dd>
-      <dt><kbd>Shift</kbd> + arrows</dt><dd>Move along the build</dd>
+      <dt><kbd>Shift</kbd> + arrows</dt><dd>Move along the build; or drag with <kbd>Shift</kbd></dd>
       <dt><kbd>R</kbd></dt><dd>Start or stop rotating</dd>
-      <dt><kbd>5</kbd> or <kbd>0</kbd></dt><dd>Fit the whole build again</dd>
+      <dt><kbd>0</kbd></dt><dd>Fit the whole build again</dd>
     </dl>
     <h3>Help</h3>
     <dl><dt><kbd>?</kbd></dt><dd>Show or hide this list</dd></dl>
@@ -371,32 +377,28 @@
 
   <script type="module">
     const $ = (id) => document.getElementById(id);
-    const viewer = $('viewer');
     const reason = (e) => String(e?.message ?? e).replace(/^Error:\s*/, '');
     const plural = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
-    /** Two frames: one to commit the new text, one so it is on screen before the engine blocks the page. */
-    const painted = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
 
-    let engine = null;
-    let pack = null;
+    /** The picture, once three.js has loaded; and what it needs from the same files. */
+    let viewer = null, axes, FIELD_OF_VIEW, toGlb;
+    let engine = false;
+    /** The chosen files' own bytes, to hand to a new engine if this one stops. */
+    const files = { pack: null, schematic: null };
+    /** What was read from the schematic: { size, blocks, bounds, display }. */
     let schematic = null;
-    let baseName = 'mesh';
-    /** What was read from the file: [x, y, z] and how many blocks. */
-    let size = [1, 1, 1], blocks = 0;
-    /** The same for the mesh on the stage, which outlives a newly chosen file. */
+    /** The schematic the mesh on the stage was made from, which outlives a newly chosen file. */
     let shown = null;
     /** Beyond this many blocks a schematic starts out split into chunks: one mesh can stop the engine. */
     const LARGE = 250_000;
-    const usualSplit = () => blocks > LARGE ? 'chunk' : 'single';
-    /** What is on the stage: [{ label, mesh, glb }]. */
-    let parts = [];
-    let current = 0;
-    let shownUrl = null;
+    const usualSplit = () => schematic?.blocks > LARGE ? 'chunk' : 'single';
+    /** What is on the stage, all of it at once: [{ label, pieces, bounds }], and the images they use. */
+    let parts = [], images = [];
+    /** The part shown alone, or -1 for the whole build; and the last one that was. */
+    let current = -1, alone = 0;
     let busy = false;
     /** The options or inputs changed since the mesh on the stage was made. */
     let stale = false;
-    /** What to do with the camera once the mesh being shown has loaded, when its size is known. */
-    let onLoaded = null;
 
     // ---- messages ----------------------------------------------------------
 
@@ -437,8 +439,10 @@
       $('meshBtn').disabled = busy || !engine || missing;
       $('meshBtn').textContent = parts.length ? 'Regenerate mesh' : 'Generate mesh';
       $('meshHint').textContent = !engine || busy ? '' : missing ? 'Add a schematic to begin.'
-        : blocks > LARGE && $('meshMode').value === 'single' ? 'This build may be too large for one mesh.'
-        : parts.length && stale ? 'Something changed. Regenerate to see it.' : '';
+        : schematic.blocks > LARGE && (stale || !parts.length) && $('meshMode').value === 'single' ? 'This build may be too large for one mesh.'
+
+        : parts.length && stale ? 'Something changed. Regenerate to see it.'
+        : parts.length && shown.missing?.length ? `Not drawn, for lack of a texture: ${shown.missing.slice(0, 6).join(', ')}${shown.missing.length > 6 ? ` and ${shown.missing.length - 6} more` : ''}. A resource pack that has them helps.` : '';
       $('resourcePack').disabled = $('schematic').disabled = busy || !engine;
       if (engine && !busy && !parts.length) {
         stage(missing ? 'Nothing to show yet' : 'Ready', missing ? 'Choose a schematic, or drop one anywhere on this page.' : 'Generate the mesh to see it here.');
@@ -447,15 +451,56 @@
 
     // ---- engine ------------------------------------------------------------
 
-    async function loadEngine() {
+    let worker, asked = 0;
+    const waiting = new Map();
+    /** Have the engine do something. It answers in its own time, and the page stays live meanwhile. */
+    function ask(call, args = [], update = null) {
+      return new Promise((done, failed) => {
+        waiting.set(++asked, { done, failed, update });
+        worker.postMessage({ id: asked, call, args });
+      });
+    }
+    function startEngine() {
+      worker?.terminate();
+      worker = new Worker(new URL('mesher.js', location.href), { type: 'module' });
+      worker.onmessage = ({ data }) => {
+        const { done, failed, update } = waiting.get(data.id);
+        if ('done' in data) { update(data); return; }
+        waiting.delete(data.id);
+        if ('error' in data) failed(Object.assign(new Error(data.error), { engine: data.engine, crashed: data.crashed })); else done(data.value);
+      };
+      // Out of memory can end the whole worker, which then answers nothing.
+      worker.onerror = (e) => {
+        e.preventDefault();
+        for (const { failed } of waiting.values()) failed(Object.assign(new Error(e.message || 'The engine stopped.'), { crashed: true }));
+        waiting.clear();
+      };
+      return ask('load', [new URL('/engine/index.mjs', location.href).href]);
+    }
+    /** A new engine with the same files, after one has stopped. */
+    async function restartEngine() {
+      await startEngine();
+      if (files.pack) await ask('pack', [files.pack]);
+      if (files.schematic) await ask('schematic', [files.schematic]);
+    }
+
+    async function load() {
       stage('Loading the engine', 'Meshing runs in this page. Your files are not uploaded.', 'busy');
       try {
-        // A failed import is remembered by URL, so a retry needs a new one.
-        const module = await import(`/engine/index.mjs?t=${Date.now()}`);
-        if (!module.MeshResult || !module.ResourcePack) throw new Error('This engine was built without the meshing feature.');
-        engine = module;
-        // Drawn by the engine itself, so a schematic is all anyone needs to start.
-        pack ??= engine.ResourcePack.builtinProcedural();
+        const [picture, glb] = await Promise.all([import('./stage.js'), import('./glb.js')])
+          .catch((e) => { throw new Error(`The 3D view needs three.js from cdn.jsdelivr.net. ${reason(e)}`); });
+        ({ axes, FIELD_OF_VIEW } = picture);
+        toGlb = glb.toGlb;
+        viewer = new picture.Stage($('viewer'));
+        viewer.onframe = hud;
+      } catch (e) {
+        console.error('The viewer failed to load:', e);
+        stage('The viewer did not load', reason(e), 'fatal');
+        return;
+      }
+      try {
+        await startEngine();
+        engine = true;
         refresh();
       } catch (e) {
         console.error('Engine failed to load:', e);
@@ -474,13 +519,14 @@
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (!bytes.length) throw new Error('The file is empty.');
-        await painted();
-        card(id, 'ready', file.name, parse(bytes));
+        card(id, 'ready', file.name, await parse(bytes));
+        files[id] = bytes;
         stale = true;
       } catch (e) {
         console.error(`Failed to load ${file.name}:`, e);
         const kept = id === 'pack' || schematic;
-        const why = /NucleationError/.test(e) ? 'it may be damaged or another format.' : reason(e);
+        if (e.crashed) await restartEngine().catch((e) => console.error('The engine did not restart:', e));
+        const why = e.engine || e.crashed ? 'it may be damaged or another format.' : reason(e);
         card(id, 'error', null, `Could not read ${file.name}: ${why}${kept ? ' The previous one is still loaded.' : ''}`);
         toast(`${file.name} could not be read.`, 'error');
       }
@@ -488,24 +534,21 @@
       refresh();
     }
 
-    const openPack = (file) => open('pack', file, (bytes) => {
-      // Blocks the pack leaves out still get a built-in look.
-      pack = engine.ResourcePack.fromBytesWithFallback(bytes);
-      return `${plural(pack.blockstateCount(), 'blockstate')}, ${plural(pack.modelCount(), 'model')}, ${plural(pack.textureCount(), 'texture')}`;
+    const openPack = (file) => open('pack', file, async (bytes) => {
+      const { states, models, textures } = await ask('pack', [bytes]);
+      return `${plural(states, 'blockstate')}, ${plural(models, 'model')}, ${plural(textures, 'texture')}`;
     });
-    const openSchematic = (file) => open('schematic', file, (bytes) => {
-      schematic = engine.Schematic.fromData(bytes);
-      baseName = file.name.replace(/\.[^/.]+$/, '');
-      const { x, y, z } = schematic.dimensions(), before = usualSplit();
-      size = [x, y, z]; blocks = schematic.blockCount();
+    const openSchematic = (file) => open('schematic', file, async (bytes) => {
+      const read = await ask('schematic', [bytes]), before = usualSplit();
+      schematic = { ...read, name: file.name.replace(/\.[^/.]+$/, '') };
       // A split someone chose stays; one that was only the usual one follows the size.
       if ($('meshMode').value === before) $('meshMode').value = usualSplit();
-      return `${x} × ${y} × ${z}, ${plural(blocks, 'block')}`;
+      return `${read.size.join(' × ')}, ${plural(read.blocks, 'block')}`;
     });
 
-    for (const [id, load] of [['resourcePack', openPack], ['schematic', openSchematic]]) {
+    for (const [id, use] of [['resourcePack', openPack], ['schematic', openSchematic]]) {
       $(id).addEventListener('change', async (e) => {
-        if (e.target.files[0]) await load(e.target.files[0]);
+        if (e.target.files[0]) await use(e.target.files[0]);
         e.target.value = ''; // so an edited file can be chosen again
       });
     }
@@ -521,10 +564,10 @@
       e.preventDefault();
       veil(0);
       if (!engine || busy) { toast('Not ready for files yet. Try again in a moment.', 'error'); return; }
-      const files = [...e.dataTransfer.files];
-      const zip = files.find((f) => /\.zip$/i.test(f.name));
-      const other = files.find((f) => !/\.zip$/i.test(f.name));
-      if (files.length > [zip, other].filter(Boolean).length) toast('Only one pack and one schematic are used at a time.', 'error');
+      const dropped = [...e.dataTransfer.files];
+      const zip = dropped.find((f) => /\.zip$/i.test(f.name));
+      const other = dropped.find((f) => !/\.zip$/i.test(f.name));
+      if (dropped.length > [zip, other].filter(Boolean).length) toast('Only one pack and one schematic are used at a time.', 'error');
       if (zip) await openPack(zip);
       if (other) await openSchematic(other);
     });
@@ -548,159 +591,160 @@
 
     // ---- meshing -----------------------------------------------------------
 
-    function glbOf(mesh) {
-      const text = atob(mesh.glbDataB64());
-      const bytes = new Uint8Array(text.length);
-      for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
-      return bytes;
-    }
-
-    /** Mesh with the chosen options. A split keeps the engine's result and only
-        serialises the part being looked at. */
-    function build() {
-      const config = engine.MeshConfig.create();
-      config.setCullHiddenFaces($('optCulling').checked);
-      config.setAmbientOcclusion($('optAO').checked);
-      config.setAoIntensity($('optAoIntensity').value / 100);
-      if ($('optBiome').value) config.setBiome($('optBiome').value);
-
-      const mode = $('meshMode').value;
-      if (mode === 'region') {
-        const result = engine.MultiMeshResult.create(schematic, pack, config);
-        return JSON.parse(result.regionNamesJson()).sort((a, b) => a.localeCompare(b))
-          .map((name) => ({ label: name || 'Unnamed region', mesh: result.getMesh(name) }));
-      }
-      if (mode === 'chunk') {
-        const result = engine.ChunkMeshResult.create(schematic, pack, config);
-        return Array.from({ length: result.chunkCount() }, (_, i) => result.chunkCoordinateAt(i))
-          .sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x)
-          .map(({ x, y, z }) => ({ label: `Chunk ${x}, ${y}, ${z}`, mesh: result.getMesh(x, y, z) }));
-      }
-      return [{ label: '', mesh: engine.MeshResult.create(schematic, pack, config) }];
-    }
+    const NOUN = { chunk: 'chunk', region: 'region', single: 'part' };
 
     async function generate() {
       if ($('meshBtn').disabled) return;
-      const before = $('state').hidden;
+      const mode = $('meshMode').value, source = schematic;
+      const options = { mode, culling: $('optCulling').checked, occlusion: $('optAO').checked, strength: $('optAoIntensity').value / 100, biome: $('optBiome').value };
+      // Remeshing the same build keeps the view someone has set up.
+      const keep = shown === source && current < 0;
       busy = true;
+      stale = false;
       refresh();
-      stage('Generating the mesh', 'A large schematic can take a while. The page may not respond until it is done.', 'busy');
-      await painted();
+      if (!parts.length) stage('Generating the mesh', 'The first of it appears in a moment.', 'busy');
+      let begun = false, finished = 0, total = 0;
+      /** One part after another, in order: their images take a moment to decode. */
+      let adding = Promise.resolve();
+      const add = async (update) => {
+        if (update.part && !begun) {
+          // The mesh before stays up until there is something to put in its place.
+          begun = true;
+          viewer.clear();
+          parts = []; images = [];
+          current = -1; alone = 0;
+          shown = source;
+          $('partSelect').replaceChildren(new Option('', -1));
+          $('state').hidden = true;
+          $('bar').hidden = $('hud').hidden = false;
+          if (!keep) look('reset', true);
+        }
+        images.push(...update.images);
+        await viewer.addImages(update.images);
+        ({ done: finished, total } = update);
+        if (update.part) {
+          update.part.bounds = viewer.add(update.part);
+          parts.push(update.part);
+          $('partSelect').append(new Option(update.part.label, parts.length - 1));
+          if (current >= 0) viewer.only(current);
+          describe(mode);
+        }
+        $('progress').textContent = finished >= total ? '' : total > 1 ? `Meshing ${finished + 1}/${total} ${NOUN[mode]}s…` : 'Meshing…';
+        $('hud').hidden = false;
+      };
       try {
-        const made = build();
-        if (!made.length || !made.some((part) => part.mesh.triangleCount())) throw new Error('This schematic has no visible blocks.');
-        parts = made;
-        stale = false;
-        const same = before && shown?.size === size && shown.mode === $('meshMode').value;
-        shown = { size, blocks, mode: $('meshMode').value };
-        $('partSelect').replaceChildren(...parts.map((part, i) => new Option(part.label, i)));
-        $('parts').hidden = parts.length < 2;
-        $('bar').hidden = $('hud').hidden = false;
-        show(0);
-        // Remeshing the same build keeps the view someone has set up.
-        if (!same) onLoaded = () => { look('reset'); viewer.jumpCameraToGoal(); };
-        toast(parts.length > 1 ? `Mesh ready, in ${parts.length} parts.` : 'Mesh ready.');
+        const missing = await ask('mesh', [options], (update) => { adding = adding.then(() => add(update)); });
+        await adding;
+        if (!begun) throw new Error('This schematic has no visible blocks.');
+        shown.missing = missing.map((name) => name.replace(/^minecraft:/, '').replaceAll('_', ' '));
+        toast(parts.length > 1 ? `Mesh ready, in ${parts.length} ${NOUN[mode]}s.` : 'Mesh ready.');
       } catch (e) {
         console.error('Meshing failed:', e);
-        // A build too large for one mesh stops the engine with a bare "unreachable",
-        // and the memory it had taken is gone until the page is loaded again.
-        const crashed = e instanceof WebAssembly.RuntimeError;
-        toast(crashed ? `The engine stopped. Reload the page${blocks > LARGE && $('meshMode').value === 'single' ? ' and split this build into chunks' : ' to go on'}.` : `Meshing failed: ${reason(e)}`, 'error');
-        // An earlier mesh is still good to look at.
-        if (before && parts.length) $('state').hidden = true;
+        await adding.catch(() => {});
+        const partly = begun && finished < total ? ` What is shown is ${finished} of ${total} ${NOUN[mode]}s.` : '';
+        if (e.crashed) {
+          // Usually a build too large for one mesh. The files are still here, so nobody has to choose them again.
+          const again = await restartEngine().then(() => true, () => false);
+          if (!again) engine = false;
+          toast(`The engine ran out of room and stopped.${again ? '' : ' Reload the page to go on.'}${mode === 'chunk' ? partly : ' Try splitting this build into chunks.'}`, 'error');
+        } else toast(`Meshing failed: ${reason(e)}${partly}`, 'error');
+        stale = true;
       }
+      $('progress').textContent = '';
       busy = false;
+      if (!parts.length) $('hud').hidden = true;
       refresh();
     }
 
-    function show(index) {
-      if (!parts[index]) return;
-      if (viewer.loaded && parts.length > 1 && index !== current) {
-        // Each part is somewhere else and its own size: look at the next one from the same side, as closely.
-        const { theta, phi } = here(), closeness = zoom(here());
-        onLoaded = () => { send({ theta, phi, radius: fitted(theta, phi) / closeness, target: bounds().middle }); viewer.jumpCameraToGoal(); };
+    /** The line under the picture, and the list of parts beside it. */
+    function describe(mode = $('meshMode').value) {
+      const visible = current < 0 ? parts : [parts[current]];
+      let triangles = 0, vertices = 0, bytes = 0, clear = false;
+      for (const { pieces } of visible) for (const { position, normal, uv, color, index, material } of pieces) {
+        triangles += index.length / 3; vertices += position.length / 4;
+        bytes += position.byteLength + normal.byteLength + uv.byteLength + color.byteLength + index.byteLength;
+        clear ||= material.alphaMode === 'BLEND';
       }
-      current = index;
-      const part = parts[index];
-      part.glb ??= glbOf(part.mesh);
-      const url = URL.createObjectURL(new Blob([part.glb], { type: 'model/gltf-binary' }));
-      viewer.src = url;
-      if (shownUrl) URL.revokeObjectURL(shownUrl);
-      shownUrl = url;
-      $('state').hidden = true;
-      $('partSelect').value = index;
-      $('prevPart').disabled = index === 0;
-      $('nextPart').disabled = index === parts.length - 1;
-      const size = part.glb.length < 1048576 ? `${Math.ceil(part.glb.length / 1024)} KB` : `${(part.glb.length / 1048576).toFixed(1)} MB`;
+      $('parts').hidden = parts.length < 2;
+      $('partSelect').options[0].textContent = `Whole build, ${plural(parts.length, 'part')}`;
+      $('partSelect').value = current;
+      $('prevPart').disabled = current < 0;
+      $('nextPart').disabled = current === parts.length - 1;
       $('meshStats').textContent = [
-        parts.length > 1 && `Part ${index + 1} of ${parts.length}`,
-        plural(part.mesh.triangleCount(), 'triangle'), `${part.mesh.vertexCount().toLocaleString()} vertices`,
-        size, part.mesh.hasTransparency() && 'transparent blocks',
+        plural(triangles, 'triangle'), `${vertices.toLocaleString()} vertices`,
+        bytes < 1048576 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`, clear && 'transparent blocks',
       ].filter(Boolean).join(' · ');
     }
 
+    /** One part alone, or the whole build for -1, seen from the same side and as closely. */
+    function show(index) {
+      if (index < -1 || index >= parts.length || index === current || parts.length < 2) return;
+      const { theta, phi } = here(), closeness = zoom(here());
+      current = index;
+      if (index >= 0) alone = index;
+      viewer.only(index);
+      send({ theta, phi, radius: fitted(theta, phi) / closeness, target: bounds().middle }, true);
+      describe();
+    }
+
     function download() {
-      const part = parts[current];
-      if (!part) return;
-      const link = document.createElement('a');
-      const url = URL.createObjectURL(new Blob([part.glb], { type: 'model/gltf-binary' }));
+      if (!parts.length || busy) return;
+      const part = parts[current], link = document.createElement('a');
+      const url = URL.createObjectURL(toGlb(part ? [part] : parts, images));
       link.href = url;
-      link.download = `${[baseName, part.label].filter(Boolean).join(' ').replace(/[\\/:*?"<>|]+/g, '-')}.glb`;
+      link.download = `${[shown.name, part?.label].filter(Boolean).join(' ').replace(/[\\/:*?"<>|]+/g, '-')}.glb`;
       link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
     }
 
     // ---- camera ------------------------------------------------------------
 
-    /** In key order: 1 to 5. Angles are model-viewer's: around from the south, then down from overhead. */
+    /** In key order: 1 to 5, then 0. Angles go around from the south, then down from overhead. */
     const QUARTER = Math.PI / 2, ISO = { theta: -Math.PI / 4, phi: Math.atan(Math.SQRT2) };
     const VIEWS = [
       { id: 'iso', label: 'Isometric', ...ISO },
       { id: 'front', label: 'Front', theta: 0, phi: QUARTER },
       { id: 'top', label: 'Top', theta: 0, phi: 0 },
       { id: 'side', label: 'Side', theta: QUARTER, phi: QUARTER },
+      { id: 'display', label: 'Display' },
       { id: 'reset', label: 'Reset', ...ISO },
     ];
+    const keyOf = (i) => VIEWS[i].id === 'reset' ? 0 : i + 1;
     const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
-    /** Where the camera was last sent, which it takes a moment to reach. Null once a hand has moved it. */
-    let goal = null;
     /** Which named view that was, and whether from its far side. */
     let facing = null, far = false;
 
-    function here() {
-      if (goal) return goal;
-      const { theta, phi, radius } = viewer.getCameraOrbit(), { x, y, z } = viewer.getCameraTarget();
-      return { theta, phi, radius, target: [x, y, z] };
-    }
-    function send(change) {
-      goal = { ...here(), ...change };
-      viewer.cameraOrbit = `${goal.theta}rad ${goal.phi}rad ${goal.radius}m`;
-      viewer.cameraTarget = goal.target.map((v) => `${v}m`).join(' ');
-      if (reducedMotion.matches) viewer.jumpCameraToGoal();
-      hud();
-    }
+    /** Where the camera is, or will be once it gets there. */
+    const here = () => viewer.goal ?? viewer.at;
+    const send = (change, jump = reducedMotion.matches) => viewer.send({ ...here(), ...change }, jump);
 
     /** The picture's own axes in the world, and how much of it one unit of distance shows. */
     function lens(theta, phi) {
-      const tall = Math.tan(viewer.getFieldOfView() * Math.PI / 360);
-      return {
-        right: [Math.cos(theta), 0, -Math.sin(theta)],
-        up: [-Math.cos(phi) * Math.sin(theta), Math.sin(phi), -Math.cos(phi) * Math.cos(theta)],
-        back: [Math.sin(phi) * Math.sin(theta), Math.cos(phi), Math.sin(phi) * Math.cos(theta)],
-        tall, wide: tall * viewer.clientWidth / viewer.clientHeight,
-      };
+      const tall = Math.tan(FIELD_OF_VIEW / 2);
+      return { ...axes(theta, phi), tall, wide: tall * viewer.aspect };
     }
-    function bounds() {
-      const size = viewer.getDimensions(), middle = viewer.getBoundingBoxCenter();
-      return { half: [size.x / 2, size.y / 2, size.z / 2], middle: [middle.x, middle.y, middle.z] };
+    /** A box as its middle and half its size. */
+    const boxed = ([low, high]) => ({ half: low.map((v, a) => (high[a] - v) / 2), middle: low.map((v, a) => (high[a] + v) / 2) });
+    /** The box around what is shown. The whole build's is known before its parts are. */
+    const bounds = () => boxed(parts[current]?.bounds ?? shown.bounds);
+
+    /** The lit face to square up on, and the side it is seen from. Without
+        lamps, or with one part alone, that is the south face of what there is. */
+    function display() {
+      const found = current < 0 && shown.display;
+      if (!found) {
+        const { half, middle } = bounds();
+        return { theta: 0, phi: QUARTER, half: [half[0], half[1], 0], middle: [middle[0], middle[1], middle[2] + half[2]] };
+      }
+      const { axis, way, low, high } = found;
+      return { ...boxed([low, high]), theta: axis === 0 ? way * QUARTER : axis === 2 && way < 0 ? Math.PI : 0, phi: axis === 1 ? (way > 0 ? 0 : Math.PI) : QUARTER };
     }
 
-    /** How far back to stand for the mesh to fill the stage from this side.
-        model-viewer fits a sphere around it, and in one of those a 60-block
-        track or a wall of lamps is small. */
-    function fitted(theta, phi) {
-      const { half } = bounds(), { right, up, back, tall, wide } = lens(theta, phi);
+    /** How far back to stand for a box to fill the stage from this side. By its
+        corners: in a sphere around it, a 60-block track or a wall of lamps is small. */
+    function fitted(theta, phi, { half } = bounds()) {
+      const { right, up, back, tall, wide } = lens(theta, phi);
       let distance = NEAREST;
       for (let corner = 0; corner < 8; corner++) {
         const along = (way) => way.reduce((sum, w, axis) => sum + w * half[axis] * (corner >> axis & 1 ? 1 : -1), 0);
@@ -711,44 +755,53 @@
     const NEAREST = 2, MARGIN = 1.08;
     const zoom = ({ theta, phi, radius }) => fitted(theta, phi) / radius;
 
-    /** Turn to a named view. The first four keep the zoom; Reset also undoes zooming and panning. */
-    function look(id) {
-      if (!parts.length || !viewer.loaded) return;
+    /** Turn to a named view. The first four keep the zoom; Display and Reset also undo zooming and panning. */
+    function look(id, jump) {
+      if (!parts.length && !jump) return;
       spin(false);
-      viewer.resetTurntableRotation(0);
-      const reset = id === 'reset', { theta, phi } = VIEWS.find((v) => v.id === id);
+      const whole = id === 'display' ? display() : bounds(), { theta, phi } = id === 'display' ? whole : VIEWS.find((v) => v.id === id);
+      const anew = id === 'reset' || id === 'display';
       // A display is lit on one side only, and that may be the back.
-      far = facing === id && phi === QUARTER && !far;
-      facing = reset ? 'iso' : id;
-      const turned = theta + (far ? Math.PI : 0), fit = fitted(turned, phi);
-      if (reset) viewer.fieldOfView = 'auto';
-      send({ theta: turned, phi, ...(reset ? { radius: fit, target: bounds().middle } : { radius: fit / zoom(here()) }) });
+      far = !anew && facing === id && phi === QUARTER && !far;
+      facing = id === 'reset' ? 'iso' : id;
+      const facingTo = theta + (far ? Math.PI : 0), from = here();
+      // The short way round, however many turns have been made.
+      const turned = facingTo + Math.round((from.theta - facingTo) / (4 * QUARTER)) * 4 * QUARTER;
+      send({ theta: turned, phi, ...(anew ? { radius: fitted(turned, phi, whole), target: whole.middle } : { radius: fitted(turned, phi) / zoom(from) }) }, jump);
       markView(facing);
     }
 
     /** Slide along the build by fractions of what is in view, no further than its edge. */
-    function pan(across, along) {
-      if (!parts.length || !viewer.loaded) return;
+    function pan(across, along, jump) {
+      if (!parts.length) return;
       const { theta, phi, radius, target } = here(), { right, up, tall, wide } = lens(theta, phi), { half, middle } = bounds();
       send({ target: target.map((v, axis) => {
         const moved = v + 2 * radius * (right[axis] * across * wide + up[axis] * along * tall);
         return Math.max(middle[axis] - half[axis], Math.min(middle[axis] + half[axis], moved));
-      }) });
+      }) }, jump);
     }
-    function closer(factor) {
-      if (!parts.length || !viewer.loaded) return;
+    function closer(factor, jump) {
+      if (!parts.length) return;
       const at = here(), fit = fitted(at.theta, at.phi);
-      send({ radius: Math.max(NEAREST, Math.min(fit * 2, at.radius / factor)) });
+      send({ radius: Math.max(NEAREST, Math.min(fit * 2, at.radius / factor)) }, jump);
+    }
+    /** Turn by hand, which leaves whatever named view the camera was in. */
+    function turn(around, over, jump) {
+      if (!parts.length) return;
+      const { theta, phi } = here();
+      facing = null;
+      markView(null);
+      send({ theta: theta + around, phi: Math.max(0, Math.min(Math.PI, phi + over)) }, jump);
     }
 
     /** The badges over the picture. */
     function hud() {
-      if (!shown || !viewer.loaded) return;
+      if (!shown || !parts.length) return;
       const at = here(), down = at.phi * 180 / Math.PI, side = ((Math.round(at.theta / QUARTER) % 4) + 4) % 4;
-      $('hudPart').textContent = parts[current].label;
+      $('hudPart').textContent = parts[current]?.label ?? '';
       $('hudSize').textContent = shown.size.join(' × ');
       $('hudBlocks').textContent = plural(shown.blocks, 'block');
-      $('hudView').textContent = viewer.hasAttribute('auto-rotate') ? 'Rotating' : down < 20 ? 'Looking down' : down > 160 ? 'Looking up' : `Looking ${['north', 'west', 'south', 'east'][side]}`;
+      $('hudView').textContent = viewer.spinning ? 'Rotating' : down < 20 ? 'Looking down' : down > 160 ? 'Looking up' : `Looking ${['north', 'west', 'south', 'east'][side]}`;
       $('hudZoom').textContent = `${zoom(at).toFixed(1)}× zoom`;
     }
 
@@ -760,50 +813,63 @@
       const key = document.createElement('kbd');
       node.type = 'button';
       node.dataset.view = id;
-      node.title = `${label} view (${i + 1})`;
-      node.setAttribute('aria-keyshortcuts', String(i + 1));
+      node.title = `${label} view (${keyOf(i)}${id === 'display' ? ' or D' : ''})`;
+      node.setAttribute('aria-keyshortcuts', id === 'display' ? '5 D' : String(keyOf(i)));
       if (id !== 'reset') node.setAttribute('aria-pressed', 'false');
-      key.textContent = i + 1;
+      key.textContent = keyOf(i);
       key.setAttribute('aria-hidden', 'true');
       node.append(label, key);
       node.addEventListener('click', () => look(id));
       return node;
     }));
-    viewer.addEventListener('camera-change', (e) => {
-      if (e.detail.source === 'user-interaction') { goal = facing = null; markView(null); }
-      hud();
+
+    // ---- by hand -------------------------------------------------------------
+
+    /** Every finger or button down, by where it last was. Two fingers pinch and slide. */
+    const held = new Map(), canvas = $('viewer');
+    canvas.addEventListener('pointerdown', (e) => {
+      if (!parts.length) return;
+      canvas.setPointerCapture(e.pointerId);
+      held.set(e.pointerId, [e.clientX, e.clientY]);
+      canvas.classList.add('held');
+      if (viewer.spinning) spin(false);
+      // Whatever it was easing towards, the hand has it now.
+      viewer.send(viewer.at, true);
     });
-    // A new mesh has no size until it has loaded, so its first fit waits for that.
-    viewer.addEventListener('load', () => {
-      onLoaded?.();
-      onLoaded = null;
-      hud();
+    const release = (e) => { held.delete(e.pointerId); canvas.classList.toggle('held', held.size > 0); };
+    canvas.addEventListener('pointerup', release);
+    canvas.addEventListener('pointercancel', release);
+    canvas.addEventListener('pointermove', (e) => {
+      const last = held.get(e.pointerId);
+      if (!last) return;
+      const [dx, dy] = [e.clientX - last[0], e.clientY - last[1]], { clientWidth: w, clientHeight: h } = canvas;
+      const spread = () => { const [a, b] = [...held.values()]; return Math.max(1, Math.hypot(a[0] - b[0], a[1] - b[1])); };
+      const before = held.size === 2 && spread();
+      held.set(e.pointerId, [e.clientX, e.clientY]);
+      if (before) { closer(spread() / before, true); pan(-dx / w / 2, dy / h / 2, true); }
+      else if (e.shiftKey || e.buttons & 6) pan(-dx / w, dy / h, true);
+      else turn(-dx / h * Math.PI, -dy / h * Math.PI, true);
     });
-    // The viewer's own wheel narrows the lens as well as moving in, which
-    // flattens the picture and leaves a big build out of reach.
-    viewer.addEventListener('wheel', (e) => {
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); toast('The graphics card dropped the picture. It comes back by itself if there is room.', 'error'); });
+    canvas.addEventListener('wheel', (e) => {
       if (!parts.length) return;
       e.preventDefault();
-      e.stopPropagation();
       const pixels = e.deltaY * (e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? 300 : 1);
       closer(Math.exp(-pixels * (e.ctrlKey ? 0.01 : 0.0015)));
-    }, { capture: true, passive: false });
-    new ResizeObserver(hud).observe(viewer);
+    }, { passive: false });
 
-    function spin(on = !viewer.hasAttribute('auto-rotate')) {
-      viewer.toggleAttribute('auto-rotate', on);
+    function spin(on = !viewer.spinning) {
+      viewer.spin(on);
       if (on) { facing = null; markView(null); }
-      hud();
       $('spinBtn').setAttribute('aria-pressed', String(on));
       $('spinBtn').textContent = on ? 'Stop rotating' : 'Auto-rotate';
     }
 
-    viewer.addEventListener('error', () => {
-      if (parts.length) toast('The viewer could not display this mesh. The GLB can still be downloaded.', 'error');
-    });
     $('meshBtn').addEventListener('click', generate);
     $('downloadBtn').addEventListener('click', download);
-    $('retryBtn').addEventListener('click', loadEngine);
+    // A failed import is remembered until the page is loaded again.
+    $('retryBtn').addEventListener('click', () => location.reload());
     $('partSelect').addEventListener('change', (e) => show(Number(e.target.value)));
     $('prevPart').addEventListener('click', () => show(current - 1));
     $('nextPart').addEventListener('click', () => show(current + 1));
@@ -815,28 +881,30 @@
       if (e.target === $('help') && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) $('help').close();
     });
 
-    const PAN = { ArrowLeft: [-0.2, 0], ArrowRight: [0.2, 0], ArrowUp: [0, 0.2], ArrowDown: [0, -0.2] };
-    // Ahead of the viewer, which would take the arrows for orbiting.
+    const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
     addEventListener('keydown', (e) => {
-      if (!e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || !PAN[e.key] || $('help').open || e.target.closest('input, select')) return;
+      const [x, y] = ARROWS[e.key] ?? [];
+      if (x === undefined || e.metaKey || e.ctrlKey || e.altKey || $('help').open || e.target.closest('input, select')) return;
+      // Plain arrows scroll the page unless the picture has the focus.
+      if (!e.shiftKey && e.target !== canvas) return;
       e.preventDefault();
-      e.stopPropagation();
-      pan(...PAN[e.key]);
-    }, true);
+      if (e.shiftKey) pan(x * 0.2, y * 0.2); else turn(x * 0.2, -y * 0.12);
+    });
     addEventListener('keydown', (e) => {
       if (e.key === '?' && $('help').open) { e.preventDefault(); $('help').close(); return; }
       if (e.metaKey || e.ctrlKey || e.altKey || $('help').open || e.target.closest('input, select')) return;
       const action = {
         '+': () => closer(1.25), '=': () => closer(1.25), '-': () => closer(0.8),
-        g: generate, d: download, r: () => parts.length && spin(), 0: () => look('reset'),
-        ...Object.fromEntries(VIEWS.map(({ id }, i) => [i + 1, () => look(id)])),
+        g: generate, s: download, r: () => parts.length && spin(), d: () => look('display'),
+        w: () => show(current < 0 ? alone : -1),
+        ...Object.fromEntries(VIEWS.map(({ id }, i) => [keyOf(i), () => look(id)])),
         '[': () => show(current - 1), ']': () => show(current + 1), '?': () => $('help').showModal(),
       }[e.key.toLowerCase()];
-      if (action && !busy) { e.preventDefault(); action(); }
+      if (action) { e.preventDefault(); action(); }
     });
 
     syncOptions();
-    loadEngine();
+    load();
   </script>
 </body>
 </html>
