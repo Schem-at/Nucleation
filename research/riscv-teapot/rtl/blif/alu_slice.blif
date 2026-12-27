@@ -1,0 +1,37 @@
+# 1-bit RV32I ALU slice (Full Adder + XOR/OR/AND mux) compiled through nucleation-hdl
+.model alu_slice
+.inputs a b cin inv_b op0 op1
+.outputs sum cout y
+# b_eff = b XOR inv_b (supports SUB when inv_b=1, cin=1)
+.names b inv_b b_eff
+01 1
+10 1
+# Full adder: sum = a ^ b_eff ^ cin
+.names a b_eff cin sum
+001 1
+010 1
+100 1
+111 1
+# cout = majority(a, b_eff, cin)
+.names a b_eff cin cout
+011 1
+101 1
+110 1
+111 1
+# Bitwise XOR, OR, AND
+.names a b x_or
+01 1
+10 1
+.names a b b_or
+01 1
+10 1
+11 1
+.names a b b_and
+11 1
+# Output select: op1:op0 = 00->sum, 01->xor, 10->or, 11->and
+.names op1 op0 sum x_or b_or b_and y
+001--- 1
+01-1-- 1
+10--1- 1
+11---1 1
+.end

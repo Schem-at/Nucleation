@@ -1,0 +1,19 @@
+# RV32I Branch Condition Evaluator (BEQ/BNE/BLT/BGE/BLTU/BGEU)
+# Inputs: eq (rs1 == rs2), lt_s (signed rs1 < rs2), lt_u (unsigned rs1 < rs2), f2..f0 = funct3
+.model branch_eval
+.inputs eq lt_s lt_u f2 f1 f0
+.outputs taken
+# 000 BEQ:  eq
+# 001 BNE:  !eq
+# 100 BLT:  lt_s
+# 101 BGE:  !lt_s
+# 110 BLTU: lt_u
+# 111 BGEU: !lt_u
+.names eq lt_s lt_u f2 f1 f0 taken
+1--000 1
+0--001 1
+-1-100 1
+-0-101 1
+--1110 1
+--0111 1
+.end

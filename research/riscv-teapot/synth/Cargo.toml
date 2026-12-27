@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "riscv-teapot-synth"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nucleation = { path = "../../../crates/nucleation" }
+nucleation-hdl = { path = "../../../crates/nucleation-hdl", features = ["mc-tick"] }
+mc-tick = { path = "../../../crates/mc-tick" }
+mc-tick-jit = { path = "../../../crates/mc-tick-jit", features = ["native"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+opt-level = 2
+lto = false
