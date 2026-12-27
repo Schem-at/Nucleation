@@ -2,7 +2,7 @@
 
 # mc-tick Vanilla Oracle World
 
-**A 469-plot Minecraft world that is its own redstone & physics parity test suite.**
+**A 471-plot Minecraft world that is its own redstone & physics parity test suite.**
 
 [Quickstart](#quickstart) · [Parity Scoreboard](#vanilla-262-parity-scoreboard) · [15 Categories](#dataset-categories) · [Showcase Schematics](#standalone-showcase-schematics) · [Opt-In 3D Rendering](#opt-in-3d-test-rendering) · [Insign Book Format](#insign-book-format) · [Seeded RNG](#bit-for-bit-seeded-rng-parity) · [Adding Plots](#adding-a-plot)
 
@@ -20,7 +20,7 @@ Every plot in this save is one self-contained build, a sign naming what it tests
 ## Quickstart
 
 ```sh
-# 1. Run all 469 oracle plots directly through the Nucleation CLI
+# 1. Run all 471 oracle plots directly through the Nucleation CLI
 nucleation test worlds/mc-tick-oracle
 
 # 2. Run and render opt-in 3D GIFs/videos with custom camera angles
@@ -46,15 +46,17 @@ oracle-world export --plan plan.json --datapack worlds/mc-tick-oracle
 
 ## Vanilla 26.2 Parity Scoreboard
 
-Measured tick-by-tick against real **Minecraft 26.2** (data version `4903`) over all **469 plots** (469/469 Insign books hold in Vanilla 26.2 with zero contradictions). See [PARITY.md](PARITY.md) for the complete plot matrix, [parity.html](parity.html) for the interactive per-tick explorer, and [ORACLE_REPORT.md](ORACLE_REPORT.md) for engineering notes.
+Measured tick-by-tick against real **Minecraft 26.2** (data version `4903`) over all **471 plots** (471/471 Insign books hold in Vanilla 26.2 with zero contradictions). See [PARITY.md](PARITY.md) for the complete plot matrix, [parity.html](parity.html) for the interactive per-tick explorer, and [ORACLE_REPORT.md](ORACLE_REPORT.md) for engineering notes.
 
 | Engine | Exact Match (Every Tick) | Known Divergences | New Divergences | Not Run |
 |---|---:|---:|---:|---:|
-| **`interpreted`** | **434 / 469 (92.5%)** | 34 | **0** | 1 |
-| **`compiled`** | **144 / 152 (94.7%)** | 8 | **0** | 317 |
-| **`jit`** | **69 / 69 (100.0%)** | 0 | **0** | 400 |
+| **`interpreted`** | **463 / 471 (98.3%)** | 8 | **0** | 0 |
+| **`compiled`** | **148 / 153 (96.7%)** | 5 | **0** | 318 |
+| **`jit`** | **70 / 71 (98.6%)** | 1 | **0** | 400 |
 
-The 418 plots of the previous corpus stand at **389 / 418**, two more than before, since `mc-tick` now gives lit TNT its hop. The 51 slimestone and technical plots added after them stand at **45 / 51**. One of the 34 differences is a harness artifact (`mob_chicken_egg_hopper` lays its egg in the `REST_TICKS=40` before recording starts), and `dispenser_drains_slab` is a build `mc-tick` refuses to run. The rest of [`known-divergences.json`](known-divergences.json) are **real `mc-tick` gaps**, three of them in the `compiled` engine alone (`@compiled`). Each says what vanilla does that `mc-tick` does not. [ORACLE_REPORT.md](ORACLE_REPORT.md#open-divergences) groups them by root cause.
+The first 418 plots stand at **416 / 418**, the 51 slimestone and technical ones after them at **46 / 51**, and the two newest at **1 / 2**. `mc-tick` now runs every plot. One of the 8 differences is a harness artifact (`mob_chicken_egg_hopper` lays its egg in the `REST_TICKS=40` before recording starts). The other entries of [`known-divergences.json`](known-divergences.json) are **real gaps**, three of them in the `compiled` engine alone (`@compiled`) and one in the JIT alone (`@jit`). Each says what vanilla does that the engine does not. [ORACLE_REPORT.md](ORACLE_REPORT.md#open-divergences) lists them all.
+
+**The flagship cruiser flies in the real game.** `flagship_cruiser_round_trip` is the full 72-block ship of [`research/slimestone-cruiser`](../../research/slimestone-cruiser/README.md): interleaved slime and honey, obsidian docks and automatic return. In Minecraft 26.2 it goes 48 blocks out, docks, turns round and comes home whole with its minecart, and `mc-tick`'s interpreter matches it on all 1100 ticks. [The report](ORACLE_REPORT.md#the-flagship-cruiser-in-the-real-game) has the details.
 
 ## What Lives in This Directory
 
@@ -71,26 +73,26 @@ The save is a pure function of the Rust catalog in [`crates/mc-test/src/oracle_w
 
 ## Dataset Categories
 
-Plots sit on chunk-aligned `16×16` cells (up to `32` blocks tall, `y = 64..96`), laid out along `+X` with one colour-coded row along `+Z` per category:
+Plots sit on chunk-aligned `16×16` cells (up to `32` blocks tall, `y = 64..96`), laid out along `+X` with one colour-coded row along `+Z` per category. A plot more than 10 blocks deep gets a row of its own past the last category, so that adding one moves no other:
 
 | Row | Category | Floor Colour | Plots | `interpreted` | `compiled` | `jit` | Representative Coverage |
 |--:|---|---|--:|--:|--:|--:|---|
-| 1 | **Dust & power** | Red | 19 | 19/19 | 11 | 7 | Decay, glass/glowstone/slab diodes, locational & 4-way order, dot/cross, copper grates, target redirection |
-| 2 | **Repeaters & comparators** | Orange | 41 | 38/41 | 36/39 | 8 | Locking mid-pulse, subtraction clocks/faders, cake/cauldron/composter/pot/anchor/lectern/frame/bulb reads, 1-2-3-4 race, comparator update detectors, hex comparator tables |
+| 1 | **Dust & power** | Red | 20 | 19/20 | 11/12 | 8 | Decay, glass/glowstone/slab diodes, locational & 4-way order, dot/cross, dots out of a schematic, copper grates, target redirection |
+| 2 | **Repeaters & comparators** | Orange | 41 | 41/41 | 39 | 8 | Locking mid-pulse, subtraction clocks/faders, cake/cauldron/composter/pot/anchor/lectern/frame/bulb reads, 1-2-3-4 race, comparator update detectors, hex comparator tables |
 | 3 | **Torches** | Yellow | 12 | 12/12 | 12 | 11 | Burnout & recovery, short-circuit, strong-up, wall vs floor power, AND/XOR gates, vertical towers, RS-NOR latch |
 | 4 | **Observers** | Lime | 19 | 19/19 | 15 | 5 | Chains, clocks, dust/water/fence/composter/noteblock/crafter/rail-shape detection, vertical wall instant-wire, bubble-column & powered-rail instant wires |
-| 5 | **Pistons** | Light Blue | 57 | 55/57 | 4 | 4 | BUDs, diagonal QC, zero-tick & block spitting, 1/2/3-tick pulses, double extender, slime/honey flyers, glazed terracotta, instant repeaters, flying-machine docks, **shuttles, multi-lane slime/honey flyers, elevators, obstacles**, zero-tick and long instant lines |
-| 6 | **Containers & items** | Blue | 49 | 42/49 | 4/7 | — | Hopper ties/chains/locks/push-vs-pull, furnace feed, crafter recipes & disabled slots, chiseled bookshelf, jukebox, **seeded RNG**, shulker box placement & breaking, seeded cascades, shulker feed, loader & drain edge cases, **tiled sorters, two-speed unloading** |
-| 7 | **Inputs, outputs & physics** | Purple | 33 | 32/33 | 15 | 6 | Copper bulbs, buttons, plates, tripwire, note blocks, scaffolding collapse & distance wire, concrete powder, lava/water basics, leaf distance wire, bell, moved target, bulbs moved on and off power |
+| 5 | **Pistons** | Light Blue | 58 | 58/58 | 4 | 4/5 | BUDs, diagonal QC, zero-tick & block spitting, 1/2/3-tick pulses, double extender, slime/honey flyers, glazed terracotta, instant repeaters, flying-machine docks, shuttles, multi-lane slime/honey flyers, elevators, obstacles, **the 72-block flagship cruiser**, zero-tick and long instant lines |
+| 6 | **Containers & items** | Blue | 49 | 47/49 | 4/7 | — | Hopper ties/chains/locks/push-vs-pull, furnace feed, crafter recipes & disabled slots, chiseled bookshelf, jukebox, **seeded RNG**, shulker box placement & breaking, seeded cascades, shulker feed, loader & drain edge cases, **tiled sorters, two-speed unloading** |
+| 7 | **Inputs, outputs & physics** | Purple | 33 | 33/33 | 15 | 6 | Copper bulbs, buttons, plates, tripwire, note blocks, scaffolding collapse & distance wire, concrete powder, lava/water basics, leaf distance wire, bell, moved target, bulbs moved on and off power |
 | 8 | **Composite machines** | Pink | 20 | 20/20 | 16 | 10 | 2-bit adder, 3-bit bulb counter, 4-bit shift register & priority encoder, dropper elevator, Etho clock, monostable, cart station, hex decoder, peak hold, countdown ring, moving-bulb shift registers |
 | 9 | **Rails & minecarts** | Brown | 45 | 45/45 | — | — | Curves, slopes, junctions, 3-car chains, cactus break, dispenser launches, off-rail ice/water/soul-sand, container drag, waterlogged rails, slime bounce, carts carried by and starting flyers, rails on lifts |
-| 10 | **Sculk** | Cyan | 37 | 29/37 | — | — | Wool-isolated frequency filtering (piston/door/trapdoor/button/noteblock/lever), distance travel delay & power, cooldown deaf window, waterlogged sensor, dynamic wool occlusion, frequencies 2, 3, 9–13, amethyst relay, vibration priority |
-| 11 | **Projectiles & Breeze** | Magenta | 34 | 33/34 | 14/15 | 1 | Arrow arcs, water/cobweb drag, target rings, buttons/plates/tripwire, honey/slime/door/slab collisions, `NoAI` Breeze deflection, wind charge bursts & candles, seeded wind charges, arrow- and wind-charge-started flyers |
-| 12 | **Items, Mobs & Bodies** | Green | 29 | 24/29 | — | 3 | Blue-ice highways, bubble columns, honey alignment, carpet/slab/soul-sand hopper pickup, item merging, weighted plates, boats, armor stands, confined chicken, honey vs slime vs stone transport, riders of honey elevators |
-| 13 | **Fluids & Falling Blocks** | Black | 30 | 26/30 | 3/4 | 1 | Infinite water, shortest path, downhill reset, waterlogged stairs/slabs/trapdoors, lava+water cobble/obsidian/stone, falling sand/anvil/cobweb/slime bounce, dispenser & piston waterlogging, chests, rails, scaffolding |
-| 14 | **Doors & Contraptions** | White | 28 | 27/28 | 13 | 12 | 2×2 Jeb door, horizontal triple extender, vertical double extender, ABBA switch, ImpulseSV item sorter, shulker & cart unloaders, 4-to-1 MUX, two-way flyer, slime/honey curtain, flush sidestep, feed-tape ring, bulb ring drum |
-| 15 | **TNT & Explosions** | Light Gray | 16 | 13/16 | 1 | 1 | 80-tick TNT fuse & obsidian shielding, water blast absorption, drop pit, explosion sculk freq 15, TNT minecart activator rail, water-current TNT push, seeded blast rays, TNT hop & chain ignition, TNT delivered by a flyer, launched by slime, dispensed under water |
-| | **Total** | | **469** | **434/469** | **144/152** | **69/69** | |
+| 10 | **Sculk** | Cyan | 37 | 37/37 | — | — | Wool-isolated frequency filtering (piston/door/trapdoor/button/noteblock/lever), distance travel delay & power, cooldown deaf window, waterlogged sensor, dynamic wool occlusion, frequencies 2, 3, 9–13, amethyst relay, vibration priority |
+| 11 | **Projectiles & Breeze** | Magenta | 34 | 34/34 | 15 | 1 | Arrow arcs, water/cobweb drag, target rings, buttons/plates/tripwire, honey/slime/door/slab collisions, `NoAI` Breeze deflection, wind charge bursts & candles, seeded wind charges, arrow- and wind-charge-started flyers |
+| 12 | **Items, Mobs & Bodies** | Green | 29 | 27/29 | — | 3 | Blue-ice highways, bubble columns, honey alignment, carpet/slab/soul-sand hopper pickup, item merging, weighted plates, boats, armor stands, confined chicken, honey vs slime vs stone transport, riders of honey elevators |
+| 13 | **Fluids & Falling Blocks** | Black | 30 | 29/30 | 3/4 | 1 | Infinite water, shortest path, downhill reset, waterlogged stairs/slabs/trapdoors, lava+water cobble/obsidian/stone, falling sand/anvil/cobweb/slime bounce, dispenser & piston waterlogging, chests, rails, scaffolding |
+| 14 | **Doors & Contraptions** | White | 28 | 28/28 | 13 | 12 | 2×2 Jeb door, horizontal triple extender, vertical double extender, ABBA switch, ImpulseSV item sorter, shulker & cart unloaders, 4-to-1 MUX, two-way flyer, slime/honey curtain, flush sidestep, feed-tape ring, bulb ring drum |
+| 15 | **TNT & Explosions** | Light Gray | 16 | 14/16 | 1 | 1 | 80-tick TNT fuse & obsidian shielding, water blast absorption, drop pit, explosion sculk freq 15, TNT minecart activator rail, water-current TNT push, seeded blast rays, TNT hop & chain ignition, TNT delivered by a flyer, launched by slime, dispensed under water |
+| | **Total** | | **471** | **463/471** | **148/153** | **70/71** | |
 
 ## Standalone Showcase Schematics
 
@@ -105,7 +107,7 @@ Plots sit on chunk-aligned `16×16` cells (up to `32` blocks tall, `y = 64..96`)
 | [`composites/comp_3bit_copper_bulb_counter.schem`](showcase/composites/comp_3bit_copper_bulb_counter.schem) | Composite machines | 3-stage copper bulb binary up-counter with typed `@io.count` (`unsigned:3`) port |
 | [`containers/rng_seeded_dispenser_item_vel.schem`](showcase/containers/rng_seeded_dispenser_item_vel.schem) | Containers & items | Bit-for-bit seeded `LegacyRandomSource` (`#seed=42`) slot pick + 3D item trajectory |
 
-Export all 469 plots into a standalone folder of `.schem` or `.litematic` files anytime:
+Export all 471 plots into a standalone folder of `.schem` or `.litematic` files anytime:
 
 ```sh
 nucleation port --format schem --out ./all-oracle-schems worlds/mc-tick-oracle
@@ -148,7 +150,8 @@ nucleation test worlds/mc-tick-oracle/showcase --render renders/ --json
 - **Unseeded plots** use distribution means (deterministic, no jitter).
 - **Seeded plots (`#seed=<N>`)** drive both `mc-tick` (`Simulation::set_rng_seed(seed)`) and `VanillaOracle.java` (`level.getRandom().setSeed(seed)` in isolation while all other plots sit at rest).
 - **Exact, draw for draw:** slot picks through nine-slot, cascaded and interleaved droppers (`rng_dropper_*`), item throws in all six directions (`rng_dispenser_compass`, `rng_dropper_up_fountain`, `rng_seeded_dispenser_item_vel`), dispenser wind charges (`rng_dispenser_wind_charges`), composter odds (`rng_composter_odds`), and the 1352 rays of a TNT cart or TNT block blast through glass, planks, cobblestone, dirt and stone (`rng_tnt_cart_rays_*`, `rng_tnt_block_rays`).
-- **Known gaps:** the draws vanilla spends on door and piston sounds, on the place of a dropped block, on shuffling the blocks an explosion hit, and on a hopper looking for a container minecart above it (`rng_door_sound_draw`, `rng_piston_sound_draw`, `rng_piston_break_draws`, `rng_wind_burst_draws`, `rng_hopper_under_cart`).
+- **Also exact:** the draws vanilla spends on door and piston sounds, on the place of a dropped block, and on shuffling the blocks an explosion hit (`rng_door_sound_draw`, `rng_piston_sound_draw`, `rng_piston_break_draws`, `rng_wind_burst_draws`).
+- **Known gap:** the draw of a hopper looking for a container minecart above it (`rng_hopper_under_cart`).
 - **Nothing at rest may draw.** An enabled hopper under a container minecart draws on every tick, and one such plot would shift every seeded plot. `VanillaOracle.java` stops if the resting world draws at all; keep such a hopper locked until its plot starts.
 - **What a seed cannot fix:** every entity also has a random of its own, seeded from the clock. How a broken block's drop is thrown, the final spread of a dispensed projectile, and the way an item is squeezed out of a block differ from run to run in vanilla itself, so no plot watches them.
 - **Entity ids** decide on which ticks a resting item looks about it (`(tickCount + id) % 4`). The driver lines them up with an isolated plot, so a seeded plot is also the right home for a test that follows a resting item.
@@ -213,6 +216,7 @@ Catalog modules live in [`crates/mc-test/src/oracle_world/`](../../crates/mc-tes
 - `redstone_deep.rs`, `physics_deep.rs`, `explosions_sculk.rs`, `circuits_deep.rs` — deep edge cases, TNT, sculk, walls, circuits, seeded RNG
 - `advanced_mechanics.rs` — more seeded RNG, update detectors, instant wires, shulker boxes, honey & slime transport, sculk frequencies, hex comparator logic, waterlogging
 - `slimestone.rs` — shuttles, flyers, elevators, instant lines, door parts, shulker loaders, sorters, moving-bulb registers, carts and TNT on machines
+- `cruiser.rs` — the flagship cruiser of `research/slimestone-cruiser`, from a copy of its layout (`flagship_cruiser.slime`)
 
 Write assertions from what **real Minecraft** does (`run_oracle.py` checks every book against Vanilla before accepting anything):
 
