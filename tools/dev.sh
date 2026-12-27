@@ -4,6 +4,7 @@
 #   tools/dev.sh fast [crate]          seconds   — the edit/compile loop
 #   tools/dev.sh workspace [core|apps|all]       — workspace crate suites + clippy
 #   tools/dev.sh studio-wasm                     — wasm32 checks + Studio build/verify
+#   tools/dev.sh smoke [firmware|slimestone|all] — RISC-V firmware + flagship schematics
 #   tools/dev.sh pre-land-tests                  — canonical root tests + python smoke
 #   tools/dev.sh pre-land              minutes   — run before you hand work over
 #   tools/dev.sh full                  the merge gate — everything, exhaustive
@@ -153,6 +154,46 @@ tier_workspace() {
   esac
 }
 
+# ---------------------------------------------------------------- tier: smoke
+# The Phase 3 showcases: the RISC-V firmware, and the two slimestone flagships.
+# `nucleation test` exits 0 for a file that carries no test, so count as well.
+slimestone_flagships() {
+  cargo run --locked -q -p nucleation-cli -- test --json \
+    research/slimestone-cruiser/{flagship_cruiser,flagship_elevator}.schem | python3 -c '
+import json, sys
+files = json.load(sys.stdin)["files"]
+passed = len(files) == 2
+for file in files:
+    cases = file.get("cases", [])
+    passed = passed and bool(cases) and all(case["ok"] for case in cases)
+    print(file["path"], file["status"], file.get("error", ""))
+    for case in cases:
+        print("  ok    " if case["ok"] else "  FAILED", case["name"])
+        print("".join("    " + line + "\n" for line in case.get("report", "").splitlines()[:6]), end="")
+sys.exit(not passed)'
+}
+
+tier_smoke() {
+  local group="${1:-all}"
+  case "$group" in
+    # Standard library only. Compares with the RTL model too where rustc exists.
+    firmware)
+      step "riscv-teapot: firmware tests" python3 research/riscv-teapot/firmware/run_tests.py || true
+      ;;
+    slimestone)
+      step "slimestone: flagship cruiser + elevator" slimestone_flagships || true
+      ;;
+    all)
+      tier_smoke firmware
+      tier_smoke slimestone
+      ;;
+    *)
+      echo "usage: tools/dev.sh smoke [firmware|slimestone|all]" >&2
+      exit 2
+      ;;
+  esac
+}
+
 # ---------------------------------------------------------- tier: studio-wasm
 # WASM compatibility checks, npm EDA engine bundle, and headless Studio verify.
 tier_studio_wasm() {
@@ -219,6 +260,7 @@ tier_pre_land() {
   step "test: mc-tick (live-wire-plans, --lib)" \
     cargo test -p mc-tick --features live-wire-plans --lib || true
 
+  tier_smoke
   tier_studio_wasm
 }
 
@@ -290,13 +332,14 @@ oracle() {
   esac
 }
 
-usage() { sed -n '4,15p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//'; }
 
 TIER="${1:-fast}"
 shift || true
 case "$TIER" in
   fast)           tier_fast "${1:-}" ;;
   workspace)      tier_workspace "${1:-all}" ;;
+  smoke)          tier_smoke "${1:-all}" ;;
   studio-wasm)    tier_studio_wasm ;;
   pre-land-tests) tier_pre_land_tests ;;
   pre-land)       tier_pre_land ;;
