@@ -125,11 +125,23 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command {
         name: "init",
         summary: "scaffold a self-testing schematic you can run right away",
-        usage: "<name> [--force]",
+        usage: "<name> [--template TEMPLATE] [--force]",
         positional: Positional::Text,
-        options: &[switch(&["--force"], "overwrite files that already exist")],
+        options: &[
+            opt(
+                &["--template"],
+                "TEMPLATE",
+                Kind::OneOf(&["redstone", "slimestone", "circuit"]),
+                "what to start from (default redstone)",
+            ),
+            switch(&["--force"], "overwrite files that already exist"),
+        ],
         needs: "a name for the new build",
-        examples: &["nucleation init my-lamp && nucleation test my-lamp"],
+        examples: &[
+            "nucleation init my-lamp && nucleation test my-lamp",
+            "nucleation init my-flyer --template slimestone",
+            "nucleation init my-adder --template circuit",
+        ],
         own_help: false,
     },
     Command {
@@ -1566,6 +1578,7 @@ mod tests {
             ("test", "--Json", "--json"),
             ("port", "--formt", "--format"),
             ("convert", "--output", "--out"),
+            ("init", "--templte", "--template"),
             ("fuzz", "--seds", "--seeds"),
         ] {
             assert_eq!(
@@ -1613,6 +1626,10 @@ mod tests {
         assert_eq!(
             explained("port", &["a", "--out", "b", "--format", "litmatic"]),
             "`--format` cannot be `litmatic`, did you mean `litematic`?"
+        );
+        assert_eq!(
+            explained("init", &["x", "--template", "slime"]),
+            "`--template` cannot be `slime`, did you mean `slimestone`?"
         );
         assert!(explained("test", &["--json"]).starts_with("needs at least one file"));
         assert!(explained("completions", &["fsh"]).ends_with("did you mean `fish`?"));
