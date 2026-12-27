@@ -894,3 +894,505 @@ fn a_primed_tnt_cart_keeps_its_fuse() {
         plot.to(91).is([0, 2, 0], "air");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Clicks, supports and comparator readings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_click_switches_a_comparator_between_comparing_and_subtracting() {
+    let mut plot = Plot::new(
+        "0 1 0 composter[level=8]
+         1 1 0 comparator[facing=west,mode=compare,powered=false]
+         1 1 1 comp:south
+         1 1 2 composter[level=3]
+         2 1 0 dust:we",
+    );
+    plot.to(6).is([2, 1, 0], "redstone_wire[power=8]");
+    plot.click([1, 1, 0]);
+    plot.is([1, 1, 0], "comparator[mode=subtract,powered=true]");
+    plot.to(7).is([2, 1, 0], "redstone_wire[power=5]");
+    plot.to(16).click([1, 1, 0]).to(17);
+    plot.is([1, 1, 0], "comparator[mode=compare,powered=true]");
+    plot.is([2, 1, 0], "redstone_wire[power=8]");
+}
+
+/// `Level.updateNeighbourForOutputSignal` reaches a comparator through a solid
+/// block when what it reads arrives, but nothing tells it when that leaves.
+#[test]
+fn a_comparator_hears_a_composter_come_home_through_a_block() {
+    let mut plot = Plot::new(
+        "0 1 3 lever
+         1 1 1 air
+         1 1 2 composter[level=8]
+         1 1 3 sticky_piston[extended=false,facing=north]
+         2 1 2 stone
+         3 1 2 comp:west
+         3 1 3 barrel[facing=up,open=false]
+         4 1 2 dust:w",
+    );
+    plot.to(4).is([4, 1, 2], "redstone_wire[power=8]").click([0, 1, 3]);
+    plot.to(16).is([1, 1, 1], "composter").is([4, 1, 2], "redstone_wire[power=8]");
+    plot.put([3, 1, 3], 0, "stone", 1);
+    plot.to(18).is([4, 1, 2], "redstone_wire[power=0]");
+    plot.to(28).click([0, 1, 3]);
+    plot.to(31).is([1, 1, 2], "composter").is([4, 1, 2], "redstone_wire[power=0]");
+    plot.to(33).is([4, 1, 2], "redstone_wire[power=8]");
+}
+
+#[test]
+fn a_comparator_hears_a_composter_set_down_behind_a_block() {
+    let mut plot = Plot::with(
+        "0 1 0 air
+         1 1 0 stone
+         2 1 0 comp:west
+         3 1 0 dust:w",
+        "",
+        &["composter[level=8]"],
+    );
+    plot.to(4).place([0, 1, 0], "composter[level=8]");
+    plot.to(5).is([3, 1, 0], "redstone_wire[power=0]");
+    plot.to(6).is([3, 1, 0], "redstone_wire[power=8]");
+}
+
+#[test]
+fn a_lever_comes_off_the_side_of_an_extending_piston_but_not_its_back() {
+    let mut plot = Plot::new(
+        "2 1 0 lever[face=wall,facing=north,powered=false]
+         2 1 1 sticky_piston[extended=false,facing=east]
+         3 1 1 stone
+         5 1 1 air
+         1 1 4 lever[face=wall,facing=west,powered=false]
+         2 1 4 sticky_piston[extended=false,facing=east]
+         3 1 4 stone",
+    );
+    plot.to(4).click([2, 1, 0]).click([1, 1, 4]).to(5).is([2, 1, 0], "air");
+    plot.to(12).is([1, 1, 4], "lever[powered=true]").is([4, 1, 4], "stone");
+    plot.to(16).click([1, 1, 4]);
+    plot.to(20).is([1, 1, 4], "lever[powered=false]").is([3, 1, 4], "stone");
+}
+
+/// `TargetBlock.onPlace` puts out a target that arrives lit with no tick due.
+#[test]
+fn a_target_pushed_while_lit_goes_out_on_arrival() {
+    let mut plot = Plot::new(
+        "0 1 0 lever
+         1 1 0 sticky_piston[extended=false,facing=east]
+         2 1 0 target[power=0]
+         3 3 0 air",
+    );
+    plot.to(4).sim.spawn_arrow([2.5, 3.5, 0.5], [0.0, -0.9, 0.0], None);
+    plot.to(6).is([2, 1, 0], "target[power=15]");
+    plot.to(10).click([0, 1, 0]).to(13).is([3, 1, 0], "target[power=0]");
+}
+
+// ---------------------------------------------------------------------------
+// Containers and water
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_shulker_box_takes_no_shulker_box() {
+    let mut plot = Plot::new(
+        "0 1 0 shulker_box[facing=up]
+         0 2 0 hopper[enabled=true,facing=down]
+         1 1 0 dropper[facing=west,triggered=false]
+         2 1 0 lever",
+    );
+    plot.put([0, 2, 0], 0, "red_shulker_box", 1).put([0, 2, 0], 1, "stone", 2);
+    plot.put([1, 1, 0], 0, "blue_shulker_box", 1);
+    plot.to(4).click([2, 1, 0]).to(40);
+    assert_eq!(plot.items([0, 1, 0]), [(0, "minecraft:stone".to_string(), 2)]);
+    assert_eq!(plot.items([0, 2, 0]), [(0, "minecraft:red_shulker_box".to_string(), 1)]);
+    assert_eq!(plot.items([1, 1, 0]), [(0, "minecraft:blue_shulker_box".to_string(), 1)]);
+}
+
+/// `ChestBlock.updateShape` sets the water flowing when the comparator beside
+/// it changes.
+#[test]
+fn water_runs_from_a_waterlogged_chest() {
+    let chest = "chest[facing=north,type=single,waterlogged=true]";
+    // Five cells from every edge, so that no drop is near enough to run to.
+    let mut plot = Plot::with("5 1 6 comp:north\n10 1 10 air", "", &[chest]);
+    plot.to(4).place([5, 1, 5], chest).to(8).put([5, 1, 5], 0, "stone", 3);
+    plot.to(10).is([5, 1, 6], "comparator[powered=true]");
+    plot.to(14).is([4, 1, 5], "air");
+    plot.to(15).is([5, 1, 5], "chest[waterlogged=true]");
+    for side in [[4, 1, 5], [6, 1, 5], [5, 1, 4], [5, 1, 6]] {
+        plot.is(side, "water[level=1]");
+    }
+}
+
+#[test]
+fn a_waterlogged_rail_runs_and_leaves_its_water() {
+    let rail = "rail[shape=east_west,waterlogged=true]";
+    let mut plot = Plot::with("10 1 10 air", "", &[rail, "glass"]);
+    plot.to(4).place([5, 1, 5], rail).to(8).place([5, 0, 5], "glass");
+    plot.to(12).is([4, 1, 5], "air").to(13).is([4, 1, 5], "water[level=1]");
+    plot.is([5, 1, 5], "rail[waterlogged=true]");
+    plot.to(30).place([5, 0, 5], "air").to(31).is([5, 1, 5], "water[level=0]");
+    assert_eq!(plot.sim.item_entities()[0].item.0, "minecraft:rail");
+}
+
+/// `SimpleWaterloggedBlock`: a slab takes the water of a bucket, and gives it
+/// back.
+#[test]
+fn a_dispenser_waterlogs_a_slab_and_drains_it_again() {
+    let mut plot = Plot::new(
+        "0 1 0 lever
+         1 1 0 dispenser[facing=east,triggered=false] \
+         {Items:[{Slot:0b,id:\"minecraft:water_bucket\",count:1}]}
+         2 1 0 smooth_stone_slab[type=bottom,waterlogged=false]",
+    );
+    plot.to(4).click([0, 1, 0]);
+    plot.to(8).is([2, 1, 0], "smooth_stone_slab[type=bottom,waterlogged=true]");
+    assert_eq!(plot.items([1, 1, 0]), [(0, "minecraft:bucket".to_string(), 1)]);
+    plot.click([0, 1, 0]).to(12).click([0, 1, 0]);
+    plot.to(16).is([2, 1, 0], "smooth_stone_slab[type=bottom,waterlogged=false]");
+    assert_eq!(plot.items([1, 1, 0]), [(0, "minecraft:water_bucket".to_string(), 1)]);
+    assert!(plot.sim.item_entities().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Riding pistons
+// ---------------------------------------------------------------------------
+
+/// A sticky piston at each of z 1, 4 and 7, pushing honey, slime and stone east.
+const LANES: &str = "0 1 1 lever
+     1 1 1 sticky_piston[extended=false,facing=east]
+     2 1 1 honey_block
+     0 1 4 lever
+     1 1 4 sticky_piston[extended=false,facing=east]
+     2 1 4 slime_block
+     0 1 7 lever
+     1 1 7 sticky_piston[extended=false,facing=east]
+     2 1 7 stone
+     5 1 8 air";
+
+#[track_caller]
+fn near(got: [f64; 3], want: [f64; 3]) {
+    let close = (0..3).all(|axis| (got[axis] - want[axis]).abs() < 6e-4);
+    assert!(close, "{got:?} is not {want:?}");
+}
+
+/// `PistonMovingBlockEntity.moveStuckEntities` is for honey alone. The others
+/// fall once their floor has gone, each at its next look.
+#[test]
+fn honey_carries_an_item_and_slime_and_stone_leave_it() {
+    let mut plot = Plot::new(LANES);
+    plot.to(2);
+    for z in [1.5, 4.5, 7.5] {
+        plot.sim.spawn_item(("minecraft:iron_ingot".into(), 1), [2.5, 2.0, z], [0.0; 3], 10);
+    }
+    plot.to(14).click([0, 1, 1]).click([0, 1, 4]).click([0, 1, 7]);
+    for (tick, x) in [(15, 3.0), (16, 3.5), (17, 3.5)] {
+        plot.to(tick);
+        near(plot.sim.item_entities()[0].pos, [x, 1.9375, 1.5]);
+    }
+    plot.to(30);
+    for (index, z) in [(1, 4.5), (2, 7.5)] {
+        near(plot.sim.item_entities()[index].pos, [2.5, 1.625, z]);
+    }
+}
+
+#[test]
+fn honey_carries_an_armor_stand_and_slime_and_stone_drop_it() {
+    let stand = |y: f64, z: f64| {
+        format!(
+            "{{pos:[2.5d,{y}d,{z}d],blockPos:[2,{},{}],nbt:{{id:\"minecraft:armor_stand\",\
+             OnGround:1b,Motion:[0.0d,0.0d,0.0d],NoGravity:0b}}}}",
+            y.floor(),
+            z.floor()
+        )
+    };
+    let stands = [stand(1.9375, 1.5), stand(2.0, 4.5), stand(2.0, 7.5)].join(",");
+    let mut plot = Plot::with(LANES, &stands, &[]);
+    let feet = |plot: &Plot, index: usize| {
+        let body = &plot.sim.entity_bodies()[index];
+        [(body.min[0] + body.max[0]) / 2.0, body.min[1], (body.min[2] + body.max[2]) / 2.0]
+    };
+    plot.to(14).click([0, 1, 1]).click([0, 1, 4]).click([0, 1, 7]);
+    plot.to(15);
+    near(feet(&plot, 0), [3.0, 1.9375, 1.5]);
+    plot.to(16);
+    near(feet(&plot, 0), [3.5, 1.9375, 1.5]);
+    near(feet(&plot, 1), [2.5, 2.0, 4.5]);
+    for (tick, y) in [(17, 1.9216), (18, 1.76637), (19, 1.625)] {
+        plot.to(tick);
+        near(feet(&plot, 1), [2.5, y, 4.5]);
+        near(feet(&plot, 2), [2.5, y, 7.5]);
+    }
+    near(feet(&plot, 0), [3.5, 1.9375, 1.5]);
+}
+
+/// An item on a block going up stays on top of it: slime throws it, honey and
+/// stone set it down one higher.
+#[test]
+fn an_item_rides_up_on_honey_and_stone_and_flies_off_slime() {
+    let mut blocks = String::new();
+    for (x, block) in [(0, "slime_block"), (2, "honey_block"), (4, "stone")] {
+        blocks += &format!(
+            "{x} 1 0 sticky_piston[extended=false,facing=up]\n{x} 2 0 {block}\n{x} 1 1 lever\n"
+        );
+    }
+    let mut plot = Plot::new(&(blocks + "4 9 1 air"));
+    plot.to(2);
+    for x in [0.5, 2.5, 4.5] {
+        plot.sim.spawn_item(("minecraft:gold_ingot".into(), 1), [x, 3.0, 0.5], [0.0; 3], 10);
+    }
+    plot.to(16).click([0, 1, 1]).click([2, 1, 1]).click([4, 1, 1]);
+    for (tick, slime, honey, stone) in
+        [(17, 3.51, 3.4475, 3.51), (18, 4.47, 3.9475, 4.01), (19, 5.3708, 3.9375, 4.0)]
+    {
+        plot.to(tick);
+        for (index, y) in [slime, honey, stone].into_iter().enumerate() {
+            let x = 0.5 + 2.0 * index as f64;
+            near(plot.sim.item_entities()[index].pos, [x, y, 0.5]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lit TNT and the draws of the seeded world random
+// ---------------------------------------------------------------------------
+
+/// An obsidian room, 11 by 7 by 9, around `inside`.
+fn blast_room(inside: &str) -> String {
+    let mut blocks = String::new();
+    for (x, y, z) in (0..11).flat_map(|x| (0..7).flat_map(move |y| (0..9).map(move |z| (x, y, z)))) {
+        if [0, 10].contains(&x) || [0, 6].contains(&y) || [0, 8].contains(&z) {
+            blocks += &format!("{x} {y} {z} obsidian\n");
+        }
+    }
+    blocks + inside
+}
+
+/// The `PrimedTnt` constructor takes the angle of its hop from the world random.
+#[test]
+fn lit_tnt_hops_the_way_the_seed_says() {
+    let blocks = blast_room("5 1 4 tnt[unstable=false]");
+    let mut plot = Plot::with(&blocks, "", &["redstone_block"]);
+    plot.sim.set_rng_seed(99);
+    plot.to(4).place([5, 0, 4], "redstone_block");
+    let path = [
+        [5.520, 1.160, 4.503],
+        [5.539, 1.277, 4.507],
+        [5.558, 1.351, 4.510],
+        [5.576, 1.384, 4.513],
+    ];
+    for (tick, at) in (5..).zip(path) {
+        plot.to(tick);
+        near(plot.sim.primed_tnts()[0].pos, at);
+    }
+}
+
+/// `TntBlock.wasExploded` lights TNT with a fuse of `nextInt(20) + 10`.
+#[test]
+fn tnt_in_a_blast_is_lit_with_a_random_fuse() {
+    let mut inside = "2 1 4 tnt[unstable=false]\n6 1 4 tnt[unstable=false]\n\
+                      9 1 4 glass\n9 2 4 glass\n"
+        .to_string();
+    for (x, y) in (1..10).flat_map(|x| [(x, 1), (x, 2)]) {
+        inside += &format!("{x} {y} 1 obsidian\n{x} {y} 7 obsidian\n");
+    }
+    let mut plot = Plot::with(&blast_room(&inside), "", &["redstone_block"]);
+    // Where vanilla ran it: the order of a blast's blocks hangs on that.
+    plot.sim.set_physics_origin(Pos::new(177, 64, 225));
+    plot.sim.set_rng_seed(101);
+    plot.to(4).place([2, 0, 4], "redstone_block");
+    plot.to(83).is([6, 1, 4], "tnt").to(84).is([6, 1, 4], "air");
+    assert_eq!(plot.sim.primed_tnts().iter().filter(|tnt| !tnt.removed).count(), 1);
+    assert!(plot.sim.item_entities().iter().all(|item| item.item.0 != "minecraft:tnt"));
+    plot.to(106).is([9, 1, 4], "glass");
+    plot.to(107).is([9, 1, 4], "air").is([9, 2, 4], "air");
+}
+
+const NINE: [&str; 9] = [
+    "iron_ingot",
+    "gold_ingot",
+    "diamond",
+    "emerald",
+    "copper_ingot",
+    "coal",
+    "quartz",
+    "lapis_lazuli",
+    "redstone",
+];
+
+/// Fire the dropper beside `lever` every eight ticks from `from`, and name what
+/// it picks. The barrel at `into` fills up in that order.
+fn picks(plot: &mut Plot, lever: [i32; 3], from: u64, count: u64) -> Vec<String> {
+    let [x, y, z] = lever;
+    for shot in 0..count {
+        let at = from + 8 * shot;
+        plot.to(at).click(lever).to(at + 4).click(lever);
+    }
+    plot.to(from + 8 * count);
+    let picked = plot.items([x + 2, y, z]);
+    picked.into_iter().map(|(_, id, _)| id.replace("minecraft:", "")).collect()
+}
+
+/// A lever, a dropper with nine different items, and a barrel, from x 0.
+fn lottery(rest: &str, seed: i64, z: i32) -> Plot {
+    let mut plot = Plot::new(&format!(
+        "0 1 {z} lever
+         1 1 {z} dropper[facing=east,triggered=false]
+         2 1 {z} barrel[facing=up,open=false]
+         {rest}"
+    ));
+    for (slot, item) in (0..).zip(NINE) {
+        plot.put([1, 1, z], slot, item, 1);
+    }
+    plot.sim.set_rng_seed(seed);
+    plot
+}
+
+#[test]
+fn the_sound_of_a_door_takes_one_draw() {
+    let mut plot = lottery(
+        "4 1 2 oak_door[facing=east,half=lower,hinge=left,open=false,powered=false]
+         4 2 2 oak_door[facing=east,half=upper,hinge=left,open=false,powered=false]",
+        66,
+        0,
+    );
+    plot.to(4).click([4, 1, 2]);
+    assert_eq!(picks(&mut plot, [0, 1, 0], 8, 1), ["coal"]);
+    plot.click([4, 1, 2]);
+    assert_eq!(picks(&mut plot, [0, 1, 0], 16, 1), ["coal", "emerald"]);
+}
+
+/// Three draws for where a broken torch drops and one for the piston's sound.
+#[test]
+fn a_drop_takes_three_draws_and_a_piston_stroke_one() {
+    let mut plot = lottery(
+        "0 1 0 lever
+         1 1 0 piston[extended=false,facing=east]
+         2 1 0 redstone_torch[lit=true]",
+        12,
+        4,
+    );
+    plot.to(4).click([0, 1, 0]);
+    assert_eq!(picks(&mut plot, [0, 1, 4], 12, 2), ["gold_ingot", "quartz"]);
+}
+
+/// `ServerExplosion.interactWithBlocks` shuffles what each burst reached.
+#[test]
+fn a_wind_burst_shuffles_the_blocks_it_reached() {
+    let mut levers = "8 4 8 air\n".to_string();
+    for (x, z) in (2..7).flat_map(|x| [(x, 2), (x, 3), (x, 5), (x, 6)]) {
+        levers += &format!("{x} 1 {z} lever\n");
+    }
+    for x in [1, 2, 3, 5, 6, 7] {
+        levers += &format!("{x} 1 4 lever\n");
+    }
+    let mut plot = Plot::new(&(levers + "1 1 8 lever
+         2 1 8 dropper[facing=east,triggered=false]
+         3 1 8 barrel[facing=up,open=false]"));
+    for (slot, item) in (0..).zip(NINE) {
+        plot.put([2, 1, 8], slot, item, 1);
+    }
+    plot.sim.set_physics_origin(Pos::new(513, 64, 161));
+    plot.sim.set_rng_seed(4242);
+    for tick in [4, 20] {
+        plot.to(tick);
+        plot.sim.spawn_wind_charge("minecraft:wind_charge", [4.5, 3.5, 4.5], [0.0, -0.8, 0.0], None);
+    }
+    let picked = picks(&mut plot, [1, 1, 8], 32, 6);
+    let want = ["diamond", "iron_ingot", "quartz", "coal", "lapis_lazuli", "gold_ingot"];
+    assert_eq!(picked, want);
+}
+
+/// `ItemEntity.tryToMerge` keeps the other stack when both are the same size.
+#[test]
+fn equal_stacks_merge_into_the_other_one() {
+    let mut plot = Plot::new("4 1 4 air");
+    for x in [1.5, 1.9] {
+        plot.sim.spawn_item(("minecraft:coal".into(), 1), [x, 1.0, 1.5], [0.0; 3], 10);
+    }
+    plot.to(45);
+    let left: Vec<_> = plot.sim.item_entities().iter().filter(|item| !item.removed).collect();
+    assert_eq!((left.len(), left[0].item.1), (1, 2));
+    near(left[0].pos, [1.9, 1.0, 1.5]);
+}
+
+// ---------------------------------------------------------------------------
+// What a sculk sensor hears
+// ---------------------------------------------------------------------------
+
+/// A sensor at x 5 with a comparator that tells the frequency, and `source` at
+/// x 2 or so.
+fn listening(source: &str, extra: &[&str]) -> Plot {
+    let sensor = "sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]";
+    let blocks = format!("5 1 2 {sensor}\n6 1 2 comp:west\n7 1 2 dust:w\n2 5 4 air\n{source}");
+    Plot::with(&blocks, "", extra)
+}
+
+/// The sensor goes off during tick `tick`, having heard `frequency` from three
+/// blocks away.
+#[track_caller]
+fn hears(mut plot: Plot, tick: u64, frequency: u8) {
+    plot.to(tick).is([5, 1, 2], "sculk_sensor[sculk_sensor_phase=inactive]");
+    plot.to(tick + 1).is([5, 1, 2], "sculk_sensor[power=10,sculk_sensor_phase=active]");
+    plot.to(tick + 4).is([7, 1, 2], &format!("redstone_wire[power={frequency}]"));
+}
+
+#[test]
+fn a_sensor_hears_sand_land_at_2() {
+    let mut plot = listening("2 3 2 air", &["sand"]);
+    plot.to(10).place([2, 3, 2], "sand");
+    hears(plot, 23, 2);
+}
+
+#[test]
+fn a_sensor_hears_an_item_land_at_2_unless_it_is_wool() {
+    for item in ["iron_ingot", "white_wool"] {
+        let mut plot = listening("2 3 2 air", &[]);
+        plot.to(10);
+        plot.sim.spawn_item((format!("minecraft:{item}"), 1), [2.5, 3.0, 2.5], [0.0; 3], 10);
+        if item == "iron_ingot" {
+            hears(plot, 22, 2);
+        } else {
+            plot.to(40).is([5, 1, 2], "sculk_sensor[sculk_sensor_phase=inactive]");
+        }
+    }
+}
+
+/// The shot is heard from where the first tick took the arrow, not from where
+/// it began.
+#[test]
+fn a_sensor_hears_an_arrow_shot_at_3() {
+    let mut plot = listening("2 1 2 stone", &[]);
+    plot.to(10).sim.spawn_arrow([2.5, 3.5, 2.5], [0.0, -0.6, 0.0], None);
+    hears(plot, 13, 3);
+}
+
+#[test]
+fn a_sensor_hears_a_composter_fill_and_a_jukebox_load_at_11() {
+    for (block, item) in
+        [("composter[level=0]", "pumpkin_pie"), ("jukebox[has_record=false]", "music_disc_cat")]
+    {
+        let source = format!("2 1 2 {block}\n2 2 2 hopper[enabled=true,facing=down]");
+        let mut plot = listening(&source, &[]);
+        plot.to(10).put([2, 2, 2], 0, item, 1);
+        hears(plot, 13, 11);
+    }
+}
+
+#[test]
+fn a_sensor_hears_what_a_dispenser_sets_down_at_13_and_takes_at_12() {
+    for (block, item, frequency) in [
+        ("air", "white_shulker_box", 13),
+        ("air", "water_bucket", 13),
+        ("water[level=0]", "bucket", 12),
+    ] {
+        // Glass keeps the water in.
+        let source = format!(
+            "2 1 2 {block}\n2 1 1 glass\n2 1 3 glass\n3 1 2 glass\n\
+             1 1 2 dispenser[facing=east,triggered=false] \
+             {{Items:[{{Slot:0b,id:\"minecraft:{item}\",count:1}}]}}\n1 2 2 air"
+        );
+        let mut plot = listening(&source, &["redstone_block"]);
+        plot.to(10).place([1, 2, 2], "redstone_block");
+        plot.to(12).place([1, 2, 2], "air");
+        hears(plot, 16, frequency);
+    }
+}

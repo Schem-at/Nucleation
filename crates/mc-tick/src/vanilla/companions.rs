@@ -384,6 +384,9 @@ pub enum BucketPickupOutcome {
     /// `pickupBlock` writes air (flags 11 — neighbour updates included, so the
     /// observers fire) and yields this item.
     Yields(&'static str),
+    /// `SimpleWaterloggedBlock.pickupBlock`: the block stays, dry, and the
+    /// bucket fills with water.
+    Drains,
     /// A `BucketPickup` whose pickup this engine has not measured. Named, not
     /// guessed.
     Unmeasured,
@@ -412,11 +415,8 @@ pub fn bucket_pickup(descriptor: &str) -> BucketPickupOutcome {
         "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column" => {
             BucketPickupOutcome::Unmeasured
         }
-        // `SimpleWaterloggedBlock.pickupBlock` drains the block rather than
-        // removing it, and re-checks `canSurvive` afterwards. Unmeasured.
-        // `waterlogged=false` is a plain empty return and ejects, which is the
-        // measured shape.
-        _ if crate::state::prop(descriptor, "waterlogged") == Some("true") => BucketPickupOutcome::Unmeasured,
+        // `waterlogged=false` is a plain empty return and ejects.
+        _ if crate::state::prop(descriptor, "waterlogged") == Some("true") => BucketPickupOutcome::Drains,
         _ => BucketPickupOutcome::Ejects,
     }
 }
@@ -459,6 +459,10 @@ pub fn intern_companions(registry: &mut StateRegistry) {
     let mut repeater_facings = HashSet::new();
     let mut note_instruments_done = HashSet::new();
     let mut composter_done = false;
+    // A dispenser can empty a water bucket into whatever stands before it. The
+    // bucket is an item, but `dispensable_states` has interned its water.
+    let soakable = registry.get("minecraft:water[level=0]").is_some()
+        && existing.iter().any(|text| crate::state::block_name(text) == "minecraft:dispenser");
     const POWER_STRS: [&str; 16] = [
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
     ];
@@ -490,8 +494,15 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }
                 all
             }
-            "minecraft:comparator"
-            | "minecraft:observer"
+            // A click changes the mode.
+            "minecraft:comparator" => ["compare", "subtract"]
+                .iter()
+                .flat_map(|mode| {
+                    ["false", "true"]
+                        .map(|on| descriptor.with_values([("mode", *mode), ("powered", on)]))
+                })
+                .collect(),
+            "minecraft:observer"
             | "minecraft:lever" => {
                 vec![
                     descriptor.with("powered", "false"),
@@ -740,11 +751,6 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                         }
                     }
                 }
-                if descriptor.get("waterlogged") == Some("true") {
-                    for l in 0u8..=8 {
-                        variants.push(format!("minecraft:water[level={l}]"));
-                    }
-                }
                 variants
             }
             "minecraft:jukebox" => {
@@ -897,20 +903,41 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     ),
                 ]
             }
-            _ => {
-                if descriptor.get("waterlogged") == Some("true") {
-                    let mut v = vec![descriptor.with("waterlogged", "false")];
-                    for l in 0u8..=8 {
-                        v.push(format!("minecraft:water[level={l}]"));
-                    }
-                    v
-                } else {
-                    Vec::new()
-                }
-            }
+            _ => Vec::new(),
         };
         for companion in companions {
             let _ = registry.intern(&companion);
         }
+        // Water runs out of it, and is left when the block goes.
+        if descriptor.get("waterlogged") == Some("true") {
+            let _ = registry.intern(&descriptor.with("waterlogged", "false"));
+            for level in 0u8..=8 {
+                let _ = registry.intern(&format!("minecraft:water[level={level}]"));
+            }
+        }
+        if soakable && takes_water(&descriptor) {
+            let _ = registry.intern(&descriptor.with("waterlogged", "true"));
+        }
     }
+}
+
+/// `SimpleWaterloggedBlock.canPlaceLiquid`, which `SlabBlock` refuses for a
+/// double slab.
+fn takes_water(descriptor: &DescriptorRef<'_>) -> bool {
+    descriptor.get("waterlogged") == Some("false")
+        && !(descriptor.kind() == "minecraft:slab" && descriptor.get("type") == Some("double"))
+}
+
+/// The state a waterlogged `state` is without its water.
+pub(crate) fn without_water(registry: &StateRegistry, state: StateId) -> Option<StateId> {
+    let descriptor = DescriptorRef::parse(registry.descriptor(state)?);
+    registry.get(&descriptor.with("waterlogged", "false"))
+}
+
+/// The waterlogged state a bucket of water makes of `state`, if it takes one.
+pub(crate) fn with_water(registry: &StateRegistry, state: StateId) -> Option<StateId> {
+    let descriptor = DescriptorRef::parse(registry.descriptor(state)?);
+    takes_water(&descriptor)
+        .then(|| registry.get(&descriptor.with("waterlogged", "true")))
+        .flatten()
 }

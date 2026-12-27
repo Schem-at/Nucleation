@@ -129,6 +129,12 @@ impl StatePair {
 /// power model — the same reasoning that keeps [`crate::state::StateRegistry`] free
 /// of Minecraft's block list.
 pub trait PowerSource: Send + Sync {
+    /// Whether the block at `pos` holds a lever or button on its `face`
+    /// (`isFaceSturdy`).
+    fn holds_attachment(&self, ctx: &TickCtx<'_>, pos: Pos, _face: Dir) -> bool {
+        ctx.world.get(pos) != StateId::AIR
+    }
+
     /// `LeavesBlock.getDistanceAt`: 0 for a log, a leaf's own `distance`, and
     /// 7 for everything else — the "too far to matter" value.
     fn leaf_distance(&self, _world: &World, _pos: Pos) -> u8 {
@@ -784,8 +790,20 @@ pub struct Comparator<P: PowerSource> {
     pub mode: ComparatorMode,
     /// Powered/unpowered states.
     pub states: StatePair,
+    /// The same pair in the other mode, which a click turns this one into.
+    pub toggled: Option<StatePair>,
     /// How power is read.
     pub power: P,
+}
+
+impl ComparatorMode {
+    /// The mode a click switches to.
+    fn other(self) -> Self {
+        match self {
+            Self::Compare => Self::Subtract,
+            Self::Subtract => Self::Compare,
+        }
+    }
 }
 
 impl<P: PowerSource> Comparator<P> {
@@ -811,6 +829,18 @@ impl<P: PowerSource> Comparator<P> {
     /// block further back *through* it.
     pub fn output_strength(
         &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        inventories: &crate::inventory::InventoryMap,
+        carts: &[crate::minecart::MinecartState],
+        pos: Pos,
+    ) -> u8 {
+        self.output_in(self.mode, world, outs, inventories, carts, pos)
+    }
+
+    fn output_in(
+        &self,
+        mode: ComparatorMode,
         world: &World,
         outs: &crate::behaviour::ComparatorOutputs,
         inventories: &crate::inventory::InventoryMap,
@@ -879,7 +909,7 @@ impl<P: PowerSource> Comparator<P> {
         let s0 = self
             .power
             .control_input_signal(world, outs, pos.offset(d0), d0.opposite());
-        match self.mode {
+        match mode {
             ComparatorMode::Compare => {
                 if s0 > rear {
                     return 0;
@@ -894,7 +924,61 @@ impl<P: PowerSource> Comparator<P> {
         let s1 = self
             .power
             .control_input_signal(world, outs, pos.offset(d1), d1.opposite());
-        self.mode.output(rear, s0.max(s1))
+        mode.output(rear, s0.max(s1))
+    }
+
+    /// `ComparatorBlock.refreshOutputState`.
+    ///
+    /// The subtle part is what counts as "something happened": vanilla acts
+    /// when the **stored strength** changes (or the mode is `compare`), not
+    /// only when the `powered` flag flips — and it acts by writing the state
+    /// silently (flag 2) and then calling `updateNeighborsInFront` itself.
+    ///
+    /// A comparator placed `powered=true` with a fresh block entity holding 0
+    /// hits exactly that case: it recomputes to its real strength, the flag
+    /// never moves, and only the explicit front update tells the dust. Without
+    /// it a whole branch of the 4x4 vault door stayed dark, its pistons never
+    /// fired, and the opposed pistons on the door's other side won a race they
+    /// lose in the real game.
+    fn refresh_output(
+        &self,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        mode: ComparatorMode,
+        states: StatePair,
+    ) {
+        let output = self.output_in(
+            mode,
+            ctx.world,
+            ctx.comparator_out,
+            ctx.inventories,
+            ctx.minecarts,
+            pos,
+        );
+        let stored = ctx.stored_comparator_output(pos);
+        ctx.store_comparator_output(pos, output);
+        if stored == output && mode != ComparatorMode::Compare {
+            return;
+        }
+        let should_be_on = output > 0;
+        if should_be_on != self.powered {
+            if ctx.item_entities.data_version == Some(3953) {
+                // DiodeBlock.onPlace runs inside the flag-2 setBlock.
+                // Its front updates reach downstream observers before
+                // watchers of this comparator react to the shape change.
+                ctx.set_quiet(pos, states.get(should_be_on));
+                self.on_placed(ctx, pos);
+                ctx.drain();
+                ctx.update_neighbour_shapes_and_drain(pos);
+            } else {
+                ctx.set_shape_only(pos, states.get(should_be_on));
+            }
+        }
+        // updateNeighborsInFront: the block this comparator outputs into, then
+        // that block's neighbours except back toward us.
+        let target = pos.offset(self.input_side().opposite());
+        ctx.notify(target, self.input_side());
+        ctx.update_neighbors_except(target, self.input_side());
     }
 }
 
@@ -952,51 +1036,18 @@ impl<P: PowerSource> BlockBehaviour for Comparator<P> {
         ctx.schedule(pos, COMPARATOR_DELAY, priority);
     }
 
-    /// `ComparatorBlock.refreshOutputState`.
-    ///
-    /// The subtle part is what counts as "something happened": vanilla acts
-    /// when the **stored strength** changes (or the mode is `compare`), not
-    /// only when the `powered` flag flips — and it acts by writing the state
-    /// silently (flag 2) and then calling `updateNeighborsInFront` itself.
-    ///
-    /// A comparator placed `powered=true` with a fresh block entity holding 0
-    /// hits exactly that case: it recomputes to its real strength, the flag
-    /// never moves, and only the explicit front update tells the dust. Without
-    /// it a whole branch of the 4x4 vault door stayed dark, its pistons never
-    /// fired, and the opposed pistons on the door's other side won a race they
-    /// lose in the real game.
+    /// `ComparatorBlock.tick`.
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        let output = self.output_strength(
-            ctx.world,
-            ctx.comparator_out,
-            ctx.inventories,
-            ctx.minecarts,
-            pos,
-        );
-        let stored = ctx.stored_comparator_output(pos);
-        ctx.store_comparator_output(pos, output);
-        if stored == output && self.mode != ComparatorMode::Compare {
-            return;
+        self.refresh_output(ctx, pos, self.mode, self.states);
+    }
+
+    /// `ComparatorBlock.useWithoutItem`: the other mode, quietly, and what that
+    /// makes of the inputs at once.
+    fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if let Some(toggled) = self.toggled {
+            ctx.set_shape_only(pos, toggled.get(self.powered));
+            self.refresh_output(ctx, pos, self.mode.other(), toggled);
         }
-        let should_be_on = output > 0;
-        if should_be_on != self.powered {
-            if ctx.item_entities.data_version == Some(3953) {
-                // DiodeBlock.onPlace runs inside the flag-2 setBlock.
-                // Its front updates reach downstream observers before
-                // watchers of this comparator react to the shape change.
-                ctx.set_quiet(pos, self.states.get(should_be_on));
-                self.on_placed(ctx, pos);
-                ctx.drain();
-                ctx.update_neighbour_shapes_and_drain(pos);
-            } else {
-                ctx.set_shape_only(pos, self.states.get(should_be_on));
-            }
-        }
-        // updateNeighborsInFront: the block this comparator outputs into, then
-        // that block's neighbours except back toward us.
-        let target = pos.offset(self.input_side().opposite());
-        ctx.notify(target, self.input_side());
-        ctx.update_neighbors_except(target, self.input_side());
     }
 
     fn redstone_power(&self, world: &World, pos: Pos, dir: Dir) -> u8 {
@@ -1075,18 +1126,7 @@ impl BlockBehaviour for CreakingHeart {
             return;
         }
         *signal = next;
-        // Level.updateNeighbourForOutputSignal: only comparators hear this.
-        for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
-            let mut target = pos.offset(dir);
-            if ctx.conductors.get(ctx.world.get(target).raw() as usize).copied().unwrap_or(false) {
-                target = target.offset(dir);
-            }
-            if ctx.states.descriptor(ctx.world.get(target))
-                .is_some_and(|d| d.starts_with("minecraft:comparator["))
-            {
-                ctx.notify(target, dir.opposite());
-            }
-        }
+        ctx.poke_comparators(pos);
     }
 
     fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
@@ -1121,6 +1161,7 @@ impl Jukebox {
             .get("minecraft:jukebox[has_record=true]")
             .expect("intern_companions registers both jukebox states");
         ctx.set_shape_only(pos, loaded);
+        ctx.vibrate(pos, crate::sculk::CHANGES);
         if matches!(ctx.item_entities.data_version, Some(3953..)) {
             // JukeboxBlock.getTicker returns null while empty. HAS_RECORD
             // creates a new ticker, after the already registered hoppers.
@@ -1148,6 +1189,7 @@ impl Jukebox {
             .get("minecraft:jukebox[has_record=false]")
             .expect("intern_companions registers both jukebox states");
         ctx.set_shape_only(pos, empty);
+        ctx.vibrate(pos, crate::sculk::CHANGES);
         Self::stop(ctx, pos);
     }
 }
@@ -1721,18 +1763,52 @@ pub(crate) fn rail_pops_off<P: PowerSource>(
     if below_supported && side_supported {
         return false;
     }
-    ctx.item_entities.spawn(
-        (item.to_string(), 1),
-        [
-            f64::from(pos.x) + 0.5,
-            f64::from(pos.y) + 0.5,
-            f64::from(pos.z) + 0.5,
-        ],
-        [0.0; 3],
-        10,
-    );
-    ctx.set(pos, StateId::AIR);
+    ctx.pop_item(pos, item);
+    // `Level.removeBlock` leaves the water of a waterlogged one.
+    let left = ctx.state_without_block(pos);
+    ctx.set(pos, left);
     true
+}
+
+/// A rail in water: the rail itself, plus `BaseRailBlock.updateShape`, which
+/// sets the water flowing.
+pub(crate) struct WetRail<R: crate::fluid::FluidWorld> {
+    pub(crate) rail: Box<dyn BlockBehaviour>,
+    pub(crate) rules: R,
+}
+
+impl<R: crate::fluid::FluidWorld + 'static> BlockBehaviour for WetRail<R> {
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        crate::fluid::schedule_fluid(ctx, pos);
+    }
+
+    fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        crate::fluid::spread(&self.rules, ctx, pos, crate::fluid::WaterKind::Source);
+    }
+
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        self.rail.on_neighbor_changed(ctx, pos, from);
+    }
+
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.rail.on_placed(ctx, pos);
+    }
+
+    fn on_state_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.rail.on_state_changed(ctx, pos);
+    }
+
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.rail.on_scheduled_tick(ctx, pos);
+    }
+
+    fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.rail.on_entity_inside(ctx, pos);
+    }
+
+    fn name(&self) -> &'static str {
+        self.rail.name()
+    }
 }
 
 fn inventory_is_full(ctx: &TickCtx<'_>, pos: Pos, slots: u32) -> bool {
@@ -1766,6 +1842,13 @@ fn insert_one<P: PowerSource>(
         FURNACE_SLOTS => return Furnace::insert(ctx, target, side, id, power.max_stack_of(id)),
         crate::inventory::SHELF_SLOTS => return insert_book(ctx, target, id),
         _ => {}
+    }
+    // `ShulkerBoxBlockEntity.canPlaceItemThroughFace`: no box goes into a box.
+    if crate::vanilla::is_shulker_box(id) {
+        let holder = ctx.states.descriptor(ctx.world.get(target)).unwrap_or_default();
+        if crate::vanilla::is_shulker_box(crate::state::block_name(holder)) {
+            return None;
+        }
     }
     let target_was_empty = ctx
         .inventories
@@ -2083,6 +2166,15 @@ impl BlockBehaviour for Target {
     fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         ctx.set(pos, self.off);
     }
+
+    /// `TargetBlock.onPlace`: one that arrives lit has left the tick that was
+    /// to put it out behind, so it goes out at once. Flags 18 tell nobody, and
+    /// neither does the write that placed it, now that its state is gone.
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if ctx.world.get(pos) != self.off && !ctx.ticks.is_pending(pos) {
+            ctx.set_quiet(pos, self.off);
+        }
+    }
 }
 
 impl<P: PowerSource> Dropper<P> {
@@ -2304,6 +2396,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                         }
                     }
                     ctx.set(front, state);
+                    ctx.vibrate(front, crate::sculk::PLACED);
                 }
                 // State never interned: nothing can be placed; the item stays,
                 // exactly as a failed OptionalDispenseItemBehavior keeps it.
@@ -2373,6 +2466,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                         // this cell pulse two ticks later
                         // (`bucket_dispense.json` ticks 13 → 15 → 17).
                         ctx.set(front, state);
+                        ctx.vibrate(front, crate::sculk::PLACED);
                         consume_with_remainder(
                             ctx,
                             pos,
@@ -2384,7 +2478,28 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                         );
                         return;
                     }
-                    // Not air: `emptyContents` returns false and `$3` falls
+                    // `LiquidBlockContainer.placeLiquid`: a dry block that can
+                    // hold water takes it and stays what it is.
+                    let soaked = (id == "minecraft:water_bucket"
+                        && ctx.world.in_sim_bounds(front))
+                    .then(|| crate::vanilla::with_water(ctx.states, ctx.world.get(front)))
+                    .flatten();
+                    if let Some(soaked) = soaked {
+                        ctx.set(front, soaked);
+                        crate::fluid::schedule_fluid(ctx, front);
+                        ctx.vibrate(front, crate::sculk::PLACED);
+                        consume_with_remainder(
+                            ctx,
+                            pos,
+                            slot,
+                            &id,
+                            count,
+                            "minecraft:bucket",
+                            self.facing,
+                        );
+                        return;
+                    }
+                    // Neither: `emptyContents` returns false and `$3` falls
                     // through to the default eject below, keeping nothing.
                 }
                 Some(crate::vanilla::BucketDispense::Fills) => {
@@ -2403,7 +2518,31 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                             // re-render, so server-side this is the same
                             // neighbour-updating write.
                             ctx.set(front, StateId::AIR);
+                            ctx.vibrate(front, crate::sculk::FLUID_TAKEN);
                             consume_with_remainder(ctx, pos, slot, &id, count, item, self.facing);
+                            return;
+                        }
+                        crate::vanilla::BucketPickupOutcome::Drains => {
+                            let wet = ctx.world.get(front);
+                            let dry = crate::vanilla::without_water(ctx.states, wet);
+                            let dry = dry.unwrap_or_else(|| {
+                                panic!(
+                                    "dispenser at {pos:?} drains {front_descriptor}, whose dry \
+                                     state was never interned — every loader must call \
+                                     `vanilla::intern_companions`"
+                                )
+                            });
+                            ctx.set(front, dry);
+                            ctx.vibrate(front, crate::sculk::FLUID_TAKEN);
+                            consume_with_remainder(
+                                ctx,
+                                pos,
+                                slot,
+                                &id,
+                                count,
+                                "minecraft:water_bucket",
+                                self.facing,
+                            );
                             return;
                         }
                         crate::vanilla::BucketPickupOutcome::Unmeasured => panic!(
@@ -3084,21 +3223,8 @@ impl<P: PowerSource> BlockBehaviour for Button<P> {
         if from != self.attached {
             return;
         }
-        let support = ctx.world.get(pos.offset(self.attached));
-        let lost = support == StateId::AIR
-            || ctx.states.descriptor(support).is_some_and(|d| {
-                matches!(
-                    crate::state::block_name(d),
-                    "minecraft:air"
-                        | "minecraft:cave_air"
-                        | "minecraft:void_air"
-                        | "minecraft:water"
-                        | "minecraft:lava"
-                        | "minecraft:moving_piston"
-                )
-            });
-        if lost {
-            ctx.set(pos, StateId::AIR);
+        if !self.power.holds_attachment(ctx, pos.offset(self.attached), self.attached.opposite()) {
+            ctx.drop_unsupported(pos);
         }
     }
 
@@ -3443,27 +3569,45 @@ fn opens(on: bool) -> u8 {
     if on { crate::sculk::OPENS } else { crate::sculk::CLOSES }
 }
 
-/// Write a door, trapdoor or gate quietly. A sculk sensor hears it if it
-/// swings, but not again from the second half of a door.
-fn swing(ctx: &mut TickCtx<'_>, pos: Pos, state: StateId) {
+/// What moves a door, trapdoor or gate.
+#[derive(Clone, Copy, PartialEq)]
+enum Mover {
+    Hand,
+    Power,
+}
+
+/// Write a door, trapdoor or gate quietly. If it swings it makes a sound, whose
+/// pitch is a draw, and a sculk sensor hears it. The second half of a door does
+/// neither. Doors and trapdoors moved by power do both before the write.
+fn swing(ctx: &mut TickCtx<'_>, pos: Pos, state: StateId, mover: Mover) {
     let listened = ctx.behaviours.is_some_and(|table| table.any_listeners);
-    let before = ctx.world.get(pos);
-    ctx.set_shape_only(pos, state);
-    if !listened {
+    if !listened && ctx.item_entities.rng.is_none() {
+        ctx.set_shape_only(pos, state);
         return;
     }
+    let states = ctx.states;
     let read = |id: StateId| {
-        ctx.states.descriptor(id).map(|text| (crate::state::block_name(text), text.contains("open=true")))
+        states.descriptor(id).map(|text| (crate::state::block_name(text), text.contains("open=true")))
     };
-    let (Some((_, was)), Some((name, now))) = (read(before), read(state)) else {
+    let (Some((_, was)), Some((name, now))) = (read(ctx.world.get(pos)), read(state)) else {
+        ctx.set_shape_only(pos, state);
         return;
     };
     let second = name.ends_with("_door")
         && [Dir::Up, Dir::Down].iter().any(|&dir| {
             read(ctx.world.get(pos.offset(dir))) == Some((name, now))
         });
-    if was != now && !second {
+    let swings = was != now && !second;
+    let sound_first = mover == Mover::Power && name.ends_with("door");
+    if !sound_first {
+        ctx.set_shape_only(pos, state);
+    }
+    if swings {
+        ctx.draw_sound_pitch();
         ctx.vibrate(pos, opens(now));
+    }
+    if sound_first {
+        ctx.set_shape_only(pos, state);
     }
 }
 
@@ -3500,7 +3644,7 @@ impl<P: PowerSource> BlockBehaviour for Trapdoor<P> {
         if signal != self.powered {
             // Flag 2 preserves shape notifications, including the observer
             // watching this trapdoor in the horizontal plot-door fixture.
-            swing(ctx, pos, self.states.get(signal));
+            swing(ctx, pos, self.states.get(signal), Mover::Power);
         }
     }
 
@@ -3509,7 +3653,7 @@ impl<P: PowerSource> BlockBehaviour for Trapdoor<P> {
     /// direction here.
     fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if let Some(state) = self.by_hand {
-            swing(ctx, pos, state);
+            swing(ctx, pos, state, Mover::Hand);
         }
     }
 
@@ -3535,14 +3679,14 @@ impl<P: PowerSource + crate::fluid::FluidWorld> BlockBehaviour for WaterloggedTr
             .rules
             .has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
         if signal != self.powered {
-            swing(ctx, pos, self.states.get(signal));
+            swing(ctx, pos, self.states.get(signal), Mover::Power);
             crate::fluid::schedule_fluid(ctx, pos);
         }
     }
 
     fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if let Some(state) = self.by_hand {
-            swing(ctx, pos, state);
+            swing(ctx, pos, state, Mover::Hand);
             crate::fluid::schedule_fluid(ctx, pos);
         }
     }
@@ -3662,7 +3806,7 @@ impl<P: PowerSource> BlockBehaviour for Door<P> {
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
         let signal = self.signal_at(ctx, pos) || self.signal_at(ctx, pos.offset(self.other_half));
         if signal != self.powered {
-            swing(ctx, pos, self.states.get(signal));
+            swing(ctx, pos, self.states.get(signal), Mover::Power);
         }
     }
 
@@ -3670,7 +3814,7 @@ impl<P: PowerSource> BlockBehaviour for Door<P> {
     /// it from the shape update that follows.
     fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if let Some([own, other]) = self.by_hand {
-            swing(ctx, pos, own);
+            swing(ctx, pos, own, Mover::Hand);
             let partner = pos.offset(self.other_half);
             let partner_state = ctx.world.get(partner);
             if self.partner.iter().any(|&(p, _)| p == partner_state) {
@@ -4224,12 +4368,10 @@ impl Composter {
             return;
         }
         let succeeds = level == 0
-            || chance >= 1.0
-            || ctx
-                .item_entities
-                .rng
-                .as_mut()
-                .is_some_and(|rng| rng.next_double() < f64::from(chance));
+            || match ctx.item_entities.rng.as_mut() {
+                Some(rng) => rng.next_double() < f64::from(chance),
+                None => chance >= 1.0,
+            };
         if !succeeds {
             return;
         }
@@ -4242,6 +4384,7 @@ impl Composter {
         };
         ctx.set(pos, next_state);
         ctx.poke_container_output(pos);
+        ctx.vibrate(pos, crate::sculk::CHANGES);
         if next_level == 7 {
             ctx.schedule(pos, 20, TickPriority::Normal);
         }
@@ -4255,6 +4398,7 @@ impl Composter {
         };
         ctx.set(pos, empty_state);
         ctx.poke_container_output(pos);
+        ctx.vibrate(pos, crate::sculk::CHANGES);
     }
 }
 
@@ -4475,7 +4619,7 @@ impl<P: PowerSource> crate::behaviour::BlockBehaviour for Leaves<P> {
 /// the neighbours of the block it is attached to: a powered lever powers
 /// every face weakly and its support block **strongly**, so components on the
 /// far side of that block hear the flip through the extra update wave.
-pub struct Lever {
+pub struct Lever<P: PowerSource> {
     /// Current `powered`.
     pub powered: bool,
     /// The unpowered/powered pair.
@@ -4483,9 +4627,11 @@ pub struct Lever {
     /// The direction from the lever to its support block (floor → down,
     /// ceiling → up, wall → behind the facing).
     pub attached: crate::pos::Dir,
+    /// The world's power rules, for what can hold a lever.
+    pub power: P,
 }
 
-impl crate::behaviour::BlockBehaviour for Lever {
+impl<P: PowerSource> crate::behaviour::BlockBehaviour for Lever<P> {
     fn on_used(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         // pull: setBlock (entry 1, via set), then updateNeighbours —
         // updateNeighborsAt(pos) again and at the support block.
@@ -4500,6 +4646,16 @@ impl crate::behaviour::BlockBehaviour for Lever {
         ctx.update_neighbors_at(pos);
         ctx.update_neighbors_at(pos.offset(self.attached));
         ctx.vibrate(pos, opens(!self.powered));
+    }
+
+    /// `FaceAttachedHorizontalDirectionalBlock.updateShape`: a lever falls off
+    /// what no longer holds it.
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        if from == self.attached
+            && !self.power.holds_attachment(ctx, pos.offset(from), from.opposite())
+        {
+            ctx.drop_unsupported(pos);
+        }
     }
 
     /// `LeverBlock.affectNeighborsAfterRemoval`: a lever broken while on.
@@ -4955,6 +5111,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            toggled: None,
             power: Sources {
                 powered: vec![source],
                 diodes: vec![],
@@ -5169,6 +5326,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            toggled: None,
             power: Sources {
                 powered: vec![source],
                 diodes: vec![],
@@ -5413,6 +5571,7 @@ mod tests {
                 off: StateId(1),
                 on: StateId(2),
             },
+            toggled: None,
             power: levels,
         }
     }

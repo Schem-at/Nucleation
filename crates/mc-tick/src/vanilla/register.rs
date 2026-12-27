@@ -953,6 +953,17 @@ pub fn register_all_at(
                             _ => ComparatorMode::Compare,
                         },
                         states,
+                        toggled: {
+                            let mode = match descriptor.get("mode") {
+                                Some("subtract") => "compare",
+                                _ => "subtract",
+                            };
+                            let state = |on| {
+                                registry
+                                    .get(&descriptor.with_values([("mode", mode), ("powered", on)]))
+                            };
+                            state("false").zip(state("true")).map(|(off, on)| StatePair { off, on })
+                        },
                         power: rules.clone(),
                     },
                 );
@@ -1681,33 +1692,28 @@ pub fn register_all_at(
                         powered: descriptor.flag("powered"),
                         states,
                         attached,
+                        power: rules.clone(),
                     },
                 );
             }
             "minecraft:rail" => {
                 let shape = descriptor.get("shape").and_then(crate::minecart::RailShape::from_name);
-                table.register_vanilla(
-                    *id,
-                    Box::new(crate::components::PlainRail {
-                        shape: shape.unwrap_or(crate::minecart::RailShape::NorthSouth),
-                        power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE,
-                );
+                let rail = Box::new(crate::components::PlainRail {
+                    shape: shape.unwrap_or(crate::minecart::RailShape::NorthSouth),
+                    power: rules.clone(),
+                });
+                register_rail(table, *id, descriptor, &rules, rail, 0);
             }
             "minecraft:detector_rail" => {
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
-                    *id,
-                    Box::new(crate::components::DetectorRail {
-                        powered: descriptor.flag("powered"),
-                        states,
-                        power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
-                );
+                let rail = Box::new(crate::components::DetectorRail {
+                    powered: descriptor.flag("powered"),
+                    states,
+                    power: rules.clone(),
+                });
+                register_rail(table, *id, descriptor, &rules, rail, FLAG_HAS_ENTITY_INSIDE);
             }
             "minecraft:powered_rail" | "minecraft:activator_rail" => {
                 let Some(shape) = descriptor
@@ -1719,21 +1725,19 @@ pub fn register_all_at(
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
-                    *id,
-                    Box::new(crate::minecart::PoweredRail {
-                        block: if descriptor.name == "minecraft:activator_rail" {
-                            "minecraft:activator_rail"
-                        } else {
-                            "minecraft:powered_rail"
-                        },
-                        shape,
-                        powered: descriptor.flag("powered"),
-                        states,
-                        power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED | FLAG_NON_TOPO_BOUNDARY,
-                );
+                let rail = Box::new(crate::minecart::PoweredRail {
+                    block: if descriptor.name == "minecraft:activator_rail" {
+                        "minecraft:activator_rail"
+                    } else {
+                        "minecraft:powered_rail"
+                    },
+                    shape,
+                    powered: descriptor.flag("powered"),
+                    states,
+                    power: rules.clone(),
+                });
+                let flags = FLAG_HAS_ON_STATE_CHANGED | FLAG_NON_TOPO_BOUNDARY;
+                register_rail(table, *id, descriptor, &rules, rail, flags);
             }
             "minecraft:water" => {
                 let level = descriptor
@@ -2043,8 +2047,26 @@ pub fn register_all_at(
         })
         .collect();
     table.set_power_emit_mask(pinfo.as_ptr() as usize, emit_mask);
+    table.set_analog_output(rules.analog_kind.iter().map(|&kind| kind != 0).collect());
 
     (*rules).clone()
+}
+
+/// Register a rail, which in water also keeps the water flowing.
+fn register_rail(
+    table: &mut BehaviourTable,
+    id: StateId,
+    descriptor: &DescriptorRef<'_>,
+    rules: &Arc<VanillaRules>,
+    rail: Box<dyn crate::behaviour::BlockBehaviour>,
+    flags: u16,
+) {
+    if descriptor.flag("waterlogged") {
+        let rules = rules.clone();
+        table.register_vanilla(id, Box::new(crate::components::WetRail { rail, rules }), flags);
+    } else {
+        table.register_vanilla(id, rail, flags | FLAG_NO_SHAPE_UPDATE);
+    }
 }
 
 /// The `power` property of an analog emitter.

@@ -1422,7 +1422,7 @@ impl Simulation {
         let shielded = |pos: Pos| {
             rail_shielded && (is_rail(pos) || is_rail(Pos::new(pos.x, pos.y + 1, pos.z)))
         };
-        let cleared = crate::explosion::destruction_set(
+        let reached = crate::explosion::destruction_set(
             center,
             power,
             || match rng.as_mut() {
@@ -1573,11 +1573,18 @@ impl Simulation {
             }
         }
         self.bodies.retain(|body| !dead_bodies.contains(&body.id));
-        // Phase C: the destruction, in sorted order (vanilla shuffles with
-        // world random; nothing measured reads the difference yet). Every
-        // write goes through the context so neighbour updates, observers and
-        // ticker reconciliation all fire as for any other removal.
-        for pos in cleared {
+        // Phase C: the destruction. Every write goes through the context so
+        // neighbour updates, observers and ticker reconciliation all fire as
+        // for any other removal.
+        let rng = self.item_entities.rng.as_mut();
+        for pos in crate::explosion::interaction_order(reached, self.physics_origin, rng) {
+            let state = self.world.get(pos);
+            if state == StateId::AIR {
+                continue;
+            }
+            let lights = self.registry.descriptor(state).is_some_and(|text| {
+                crate::state::block_name(text) == "minecraft:tnt"
+            });
             let mut ctx = TickCtx {
                 drain: Some(crate::behaviour::Drain {
                     pending: &mut self.pending,
@@ -1610,6 +1617,67 @@ impl Simulation {
             };
             ctx.set(pos, StateId::AIR);
             self.propagate();
+            if lights {
+                // `TntBlock.wasExploded`: lit, with a short fuse of its own.
+                let mut rng = self.item_entities.rng.as_mut();
+                let vel = crate::explosion::ignition_hop(rng.as_deref_mut());
+                let fuse = rng.map_or(19, |rng| rng.next_int(80 / 4) + 80 / 8);
+                self.item_entities
+                    .pending_spawns
+                    .push(crate::entity::PendingSpawn::IgnitedTnt {
+                        pos: [
+                            f64::from(pos.x) + 0.5,
+                            f64::from(pos.y),
+                            f64::from(pos.z) + 0.5,
+                        ],
+                        vel,
+                        fuse,
+                    });
+            }
+        }
+    }
+
+    /// An entity came down on what holds the box `min..max` up. A sculk sensor
+    /// hears that, unless it came down on wool.
+    pub(super) fn hear_landing(&mut self, at: [f64; 3], min: [f64; 3], max: [f64; 3]) {
+        if !self.behaviours.any_listeners {
+            return;
+        }
+        let collision = SimCollision {
+            world: &self.world,
+            solidity: &self.solidity,
+            frictions: &self.frictions,
+            heights: &self.heights,
+            shapes: &self.shapes,
+            physics_origin: self.physics_origin,
+            webs: &self.webs,
+            water_kinds: &self.water_kinds,
+            lava_kinds: &self.lava_kinds,
+            bubble_kinds: &self.bubble_kinds,
+            rails: &self.rails,
+            conductors: &self.conductors,
+            data_version: self.data_version,
+        };
+        // `Entity.checkSupportingBlock`.
+        let under = [min[0], min[1] - 1.0e-6, min[2]];
+        let floor = crate::entity::CollisionWorld::find_supporting_block(
+            &collision,
+            at,
+            under,
+            [max[0], min[1], max[2]],
+        );
+        let soft = floor
+            .and_then(|floor| self.registry.descriptor(self.world.get(floor)))
+            .is_some_and(|text| crate::sculk::dampens(crate::state::block_name(text)));
+        if !soft {
+            self.ctx().vibrate_from(at, crate::sculk::LANDS);
+        }
+    }
+
+    /// Let the sensors hear what the projectiles did.
+    pub(super) fn drain_heard(&mut self) {
+        for (at, frequency) in std::mem::take(&mut self.item_entities.heard) {
+            self.ctx().vibrate_from(at, frequency);
         }
     }
 
@@ -3008,7 +3076,7 @@ impl Simulation {
             // Vanilla `PistonMovingBlockEntity.moveStuckEntities`: a horizontally
             // moving `minecraft:honey_block` carries on-ground entities standing on
             // (or within 0.500001 blocks above) its top face by exactly `PISTON_STEP`.
-            if (carts_near || tnts_near)
+            if (carts_near || tnts_near || items_near || !self.bodies.is_empty())
                 && honey_state.is_some_and(|h| h == state)
                 && sweep.travel.axis() != 1
             {
@@ -3031,6 +3099,9 @@ impl Simulation {
                         && amax[1] > smin[1]
                         && amin[2] < smax[2]
                         && amax[2] > smin[2]
+                };
+                let rides = |pos: [f64; 3]| {
+                    pos[0] >= smin[0] && pos[0] <= smax[0] && pos[2] >= smin[2] && pos[2] <= smax[2]
                 };
                 let mut stuck_moved = false;
                 if carts_near {
@@ -3123,6 +3194,65 @@ impl Simulation {
                     }
                 }
                 }
+                if items_near {
+                    for index in 0..self.item_entities.items.len() {
+                        let item = &self.item_entities.items[index];
+                        let (id, pos) = (item.id, item.pos);
+                        let (min, max) = crate::entity::item_aabb(pos);
+                        if item.removed || !item.on_ground || !rides(pos) || !aabb_hits(min, max) {
+                            continue;
+                        }
+                        let Some(moved) =
+                            self.carry_on_honey(id, min, max, (shover, sweep.travel), &mut scratch)
+                        else {
+                            continue;
+                        };
+                        let item = &mut self.item_entities.items[index];
+                        // `Entity.move` finds no floor in a sideways move.
+                        item.on_ground = false;
+                        for (a, (p, &m)) in item.pos.iter_mut().zip(&moved).enumerate() {
+                            *p += m;
+                            items_min[a] = items_min[a].min(*p);
+                            items_max[a] = items_max[a].max(*p);
+                            all_min[a] = all_min[a].min(*p);
+                            all_max[a] = all_max[a].max(*p);
+                        }
+                        stuck_moved = true;
+                    }
+                }
+                for index in 0..self.bodies.len() {
+                    let body = &self.bodies[index];
+                    let crate::entity::BodyPhysics::Ballistic { pos, on_ground: true, .. } =
+                        body.physics
+                    else {
+                        continue;
+                    };
+                    let Some((min, max)) = body.bounds(pos) else {
+                        continue;
+                    };
+                    if body.kind != "minecraft:armor_stand" || !rides(pos) || !aabb_hits(min, max) {
+                        continue;
+                    }
+                    let id = body.id;
+                    let Some(moved) =
+                        self.carry_on_honey(id, min, max, (shover, sweep.travel), &mut scratch)
+                    else {
+                        continue;
+                    };
+                    if let crate::entity::BodyPhysics::Ballistic { pos, on_ground, .. } =
+                        &mut self.bodies[index].physics
+                    {
+                        *on_ground = false;
+                        for (a, (p, &m)) in pos.iter_mut().zip(&moved).enumerate() {
+                            *p += m;
+                            all_min[a] = all_min[a].min(*p);
+                            all_max[a] = all_max[a].max(*p);
+                        }
+                    }
+                    // The grid still holds the stand where it was.
+                    use_body_grid = false;
+                    stuck_moved = true;
+                }
                 if stuck_moved {
                     any_shoved = true;
                     if self.bodies_dirty {
@@ -3148,6 +3278,25 @@ impl Simulation {
             self.piston_displace_scratch.grid_edit_gen = self.entity_edit_gen;
         }
         self.notify_piston_probes();
+    }
+
+    /// `moveStuckEntities` for the box `min..max` of entity `id`: half a block
+    /// along with the honey, as far as there is room. `None` if it stays put.
+    fn carry_on_honey(
+        &mut self,
+        id: u32,
+        min: [f64; 3],
+        max: [f64; 3],
+        shover: (usize, Dir),
+        scratch: &mut super::PistonDisplaceScratch,
+    ) -> Option<[f64; 3]> {
+        let amount = self.limit_piston_movement(id, shover.1, crate::piston::PISTON_STEP)?;
+        let obstacles = &mut scratch.shove_obstacles;
+        let moved = self.shove(min, max, shover.1, amount, id, false, shover, obstacles);
+        let nmin = [min[0] + moved[0], min[1] + moved[1], min[2] + moved[2]];
+        let nmax = [max[0] + moved[0], max[1] + moved[1], max[2] + moved[2]];
+        self.notify_shoved(id, nmin, nmax, &mut 0);
+        Some(moved)
     }
 
     #[inline]
@@ -4265,6 +4414,7 @@ impl Simulation {
         // 1. Existing wind charges tick after Breeze spawns & arrow intercepts.
         let (target_hits, wind_bursts) = self.step_breezes_and_projectiles_motion();
         self.sync_arrow_aabbs();
+        self.drain_heard();
         self.apply_projectile_world_hits(target_hits, wind_bursts);
     }
 
@@ -4406,6 +4556,23 @@ impl Simulation {
         //    and cached `StateId` ground-state checks.
         let mut moving_boxes: Vec<crate::piston::ShapeBox> = Vec::new();
         let colliders = &self.colliders;
+        let listened = self.behaviours.any_listeners;
+        // `Projectile.onHit`: heard where the block is, unless it is wool.
+        let hits_loudly = |registry: &crate::state::StateRegistry, state| {
+            listened
+                && !registry
+                    .descriptor(state)
+                    .is_some_and(|text| crate::sculk::dampens(crate::state::block_name(text)))
+        };
+        // `Projectile.tick` comes last: the first one is the shot, heard from
+        // where that tick took the projectile.
+        let is_shot = |removed: bool, ticks: u32| listened && !removed && ticks == 0;
+        let shot_arrows: smallvec::SmallVec<[usize; 4]> = (0..self.arrows.len())
+            .filter(|&i| is_shot(self.arrows[i].removed, self.arrows[i].tick_count))
+            .collect();
+        let shot_charges: smallvec::SmallVec<[usize; 4]> = (0..existing_wc_len)
+            .filter(|&i| is_shot(self.wind_charges[i].removed, self.wind_charges[i].tick_count))
+            .collect();
         for ai in 0..self.arrows.len() {
             if self.arrows[ai].removed {
                 continue;
@@ -4665,6 +4832,10 @@ impl Simulation {
                 if is_target {
                     target_hits.push((bh.block_pos, bh.hit_loc, bh.face, true));
                 }
+                if hits_loudly(&self.registry, hit_state) {
+                    let at = crate::sculk::middle(bh.block_pos);
+                    self.item_entities.heard.push((at, crate::sculk::LANDS));
+                }
                 // Exact Vanilla 1.21.2+ / 26.2 `AbstractArrow.onHitBlock`:
                 // pulls back along `signum(vel) * 0.05f` from `hit_loc`.
                 let signum = |x: f64| -> f64 {
@@ -4784,6 +4955,10 @@ impl Simulation {
                 if is_target {
                     target_hits.push((bh.block_pos, bh.hit_loc, bh.face, false));
                 }
+                if hits_loudly(&self.registry, hit_state) {
+                    let at = crate::sculk::middle(bh.block_pos);
+                    self.item_entities.heard.push((at, crate::sculk::LANDS));
+                }
                 let (nx, ny, nz) = bh.face.delta();
                 let burst_pos = [
                     bh.hit_loc[0] + f64::from(nx) * 0.25,
@@ -4804,6 +4979,10 @@ impl Simulation {
                 }
             }
         }
+
+        let shot = shot_arrows.iter().map(|&i| self.arrows[i].pos);
+        let shot = shot.chain(shot_charges.iter().map(|&i| self.wind_charges[i].pos));
+        self.item_entities.heard.extend(shot.map(|at| (at, crate::sculk::SHOOTS)));
 
         (target_hits, wind_bursts)
     }
@@ -4854,7 +5033,7 @@ impl Simulation {
         //    in-tick (`boundary: false`) block activation so button durations
         //    match Vanilla to the exact game tick.
         for (center, radius) in wind_bursts {
-            let to_click = {
+            let reached = {
                 let rng = &mut self.item_entities.rng;
                 crate::projectiles::wind_trigger_set(
                     &self.world,
@@ -4868,6 +5047,14 @@ impl Simulation {
                     },
                 )
             };
+            let rng = self.item_entities.rng.as_mut();
+            let mut to_click =
+                crate::explosion::interaction_order(reached, self.physics_origin, rng);
+            to_click.retain(|&p| {
+                self.colliders
+                    .get(self.world.get(p).raw() as usize)
+                    .is_some_and(|m| m.flags & crate::projectiles::PROJ_FLAG_WIND_TRIGGER != 0)
+            });
             for p in to_click {
                 self.trigger_wind_charge_block(p);
             }

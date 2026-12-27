@@ -550,16 +550,18 @@ pub fn build_collider_table(
 /// Only blocks in `BlockTags.BLOCKS_WIND_CHARGE_EXPLOSIONS` (`barrier`,
 /// `bedrock`) return a blast resistance (`3600000.0F`); all other blocks return
 /// `Optional.empty()` so rays step through them with only the `0.22500001F`
-/// per-step decay (`0.3` blocks per step), collecting every cell whose state
-/// carries `PROJ_FLAG_WIND_TRIGGER`.
+/// per-step decay (`0.3` blocks per step), collecting every cell in the order
+/// they are first reached. The caller picks out those whose state carries
+/// `PROJ_FLAG_WIND_TRIGGER`.
 pub fn wind_trigger_set(
     world: &World,
     colliders: &[ProjectileStateMeta],
     center: [f64; 3],
     radius: f32,
     mut roll: impl FnMut() -> f32,
-) -> smallvec::SmallVec<[Pos; 16]> {
-    let mut triggered: smallvec::SmallVec<[Pos; 16]> = smallvec::SmallVec::new();
+) -> Vec<Pos> {
+    let mut reached: Vec<Pos> = Vec::new();
+    let mut seen = std::collections::HashSet::<Pos, crate::pos::PosBuildHasher>::default();
     let bounds = world.bounds();
     for jx in 0..16 {
         for jy in 0..16 {
@@ -589,14 +591,11 @@ pub fn wind_trigger_set(
                                 if meta.flags & PROJ_FLAG_BLOCKS_WIND_EXPLOSION != 0 {
                                     intensity -= (3_600_000.0 + 0.3) * 0.3;
                                 }
-                                if intensity > 0.0
-                                    && (meta.flags & PROJ_FLAG_WIND_TRIGGER != 0)
-                                    && !triggered.contains(&cell)
-                                {
-                                    triggered.push(cell);
-                                }
                             }
                         }
+                    }
+                    if intensity > 0.0 && seen.insert(cell) {
+                        reached.push(cell);
                     }
                     point[0] += dir[0] * 0.3;
                     point[1] += dir[1] * 0.3;
@@ -606,8 +605,7 @@ pub fn wind_trigger_set(
             }
         }
     }
-    triggered.sort_unstable_by_key(|p| (p.y, p.z, p.x));
-    triggered
+    reached
 }
 
 /// Check whether `point` is inside a block's precomputed collider at `cell`.

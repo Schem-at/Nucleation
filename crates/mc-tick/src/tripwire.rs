@@ -142,7 +142,8 @@ fn calculate(
     }
 }
 
-/// `TripWireHookBlock.emitState`, of which only a sensor hears anything.
+/// `TripWireHookBlock.emitState`: what a sensor hears, and the drawn pitch of a
+/// string coming loose.
 fn click(ctx: &mut TickCtx<'_>, pos: Pos, now: (bool, bool), was: (bool, bool)) {
     let up = match (now.1, was.1) {
         (true, false) => true,
@@ -150,6 +151,9 @@ fn click(ctx: &mut TickCtx<'_>, pos: Pos, now: (bool, bool), was: (bool, bool)) 
         _ if now.0 != was.0 => now.0,
         _ => return,
     };
+    if now.1 == was.1 && !up {
+        ctx.draw_sound_pitch();
+    }
     ctx.vibrate(pos, if up { crate::sculk::OPENS } else { crate::sculk::CLOSES });
 }
 

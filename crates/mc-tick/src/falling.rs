@@ -262,6 +262,10 @@ impl Simulation {
             entity.vel[0] *= 0.7;
             entity.vel[1] *= -0.5;
             entity.vel[2] *= 0.7;
+            if on_ground && delta[1] < 0.0 {
+                let (min, max) = entity.bounds();
+                self.hear_landing(entity.pos, min, max);
+            }
             let replaced = self.world.get(pos);
             let descriptor = self.registry.descriptor(replaced).unwrap_or_default();
             if crate::state::block_name(descriptor) == "minecraft:moving_piston" {
@@ -295,14 +299,7 @@ impl Simulation {
 
     /// `Entity.spawnAtLocation` for a block that broke on landing.
     fn drop_fallen(&mut self, item: &str, at: [f64; 3]) {
-        let velocity = match self.item_entities.rng.as_mut() {
-            Some(rng) => [
-                rng.next_double() * 0.2 - 0.1,
-                0.2,
-                rng.next_double() * 0.2 - 0.1,
-            ],
-            None => [0.0, 0.2, 0.0],
-        };
-        self.item_entities.spawn((item.to_string(), 1), at, velocity, 10);
+        self.item_entities
+            .spawn((item.to_string(), 1), at, crate::entity::MEAN_ITEM_THROW, 10);
     }
 }

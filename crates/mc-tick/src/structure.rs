@@ -1428,6 +1428,16 @@ impl<'a> Parser<'a> {
                 offset: self.at,
             });
         }
+        // One written by hand as standing, without the step of gravity that the
+        // game's own saves show, has it after a tick on its floor.
+        if entity_id == "minecraft:armor_stand"
+            && motion == [0.0; 3]
+            && on_ground
+            && !no_gravity
+            && health == 20.0
+        {
+            motion[1] = -0.08 * f64::from(0.98_f32);
+        }
         if !passengers.is_empty() {
             let reason = if passengers.len() > 1 {
                 Some("multiple Passengers require independent seat measurements")

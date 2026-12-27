@@ -78,6 +78,13 @@ impl JavaRandom {
         (i64::from(self.next(32)) << 32).wrapping_add(i64::from(self.next(32)))
     }
 
+    /// Take a `nextFloat` whose value changes nothing here, as the pitch of a
+    /// sound does. It costs the same single step as `nextInt(1)`, and like that
+    /// leaves a recorded transition valid for every seed.
+    pub(crate) fn skip_float(&mut self) {
+        self.next_int(1);
+    }
+
     /// `Random.nextFloat`.
     pub fn next_float(&mut self) -> f32 {
         self.next(24) as f32 / (1u32 << 24) as f32
