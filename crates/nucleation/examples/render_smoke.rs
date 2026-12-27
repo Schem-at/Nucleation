@@ -35,14 +35,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             c.height = 360;
             c
         }),
-        ("persp", {
-            let mut c = RenderConfig::default();
-            c.width = 480;
-            c.height = 360;
-            c.yaw = 35.0;
-            c.pitch = 25.0;
-            c
-        }),
+        (
+            "persp",
+            RenderConfig {
+                width: 480,
+                height: 360,
+                yaw: 35.0,
+                pitch: 25.0,
+                ..Default::default()
+            },
+        ),
         // Alpha < 1.0 exercises the transparent-clear path.
         ("transparent", {
             let mut c = RenderConfig::isometric();

@@ -78,6 +78,7 @@ impl JsSchematic {
     }
 
     // -- Building --
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_cuboid(
         &mut self,
         min_x: i32,

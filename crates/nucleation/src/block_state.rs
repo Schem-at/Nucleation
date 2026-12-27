@@ -89,6 +89,15 @@ impl BlockState {
         })
     }
 
+    /// [`from_block_string`](Self::from_block_string) for constructors that
+    /// cannot fail: a malformed string is kept verbatim as the block name.
+    pub(crate) fn from_block_string_lossy(s: &str) -> Self {
+        match Self::from_block_string(s) {
+            Ok(state) if !state.name.is_empty() => state,
+            _ => BlockState::new(s),
+        }
+    }
+
     pub fn with_property(mut self, key: impl Into<SmolStr>, value: impl Into<SmolStr>) -> Self {
         self.set_property(key, value);
         self

@@ -196,7 +196,7 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
 
     // 2. Logs & leaves
     let oak_bark = make_tex(|x, y| {
-        let ridge = if (x + (tex_hash(x, y >> 2, 51) * 2.0) as u32) % 3 == 0 {
+        let ridge = if (x + (tex_hash(x, y >> 2, 51) * 2.0) as u32).is_multiple_of(3) {
             -16.0
         } else {
             8.0

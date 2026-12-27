@@ -494,7 +494,7 @@ fn get_tint_color(block_name: &str, _tint_index: i32) -> Option<[u8; 3]> {
 
 /// Multiply pixel colors by a tint color (RGB).
 fn apply_tint(pixels: &mut [u8], tint: [u8; 3]) {
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         chunk[0] = ((chunk[0] as u16 * tint[0] as u16) / 255) as u8;
         chunk[1] = ((chunk[1] as u16 * tint[1] as u16) / 255) as u8;
         chunk[2] = ((chunk[2] as u16 * tint[2] as u16) / 255) as u8;
@@ -1172,6 +1172,7 @@ fn rotate_vec(v: [f32; 3], y_rot: i32, x_rot: i32) -> [f32; 3] {
 ///
 /// Applies block transform to the rotation origin and axis, adjusting angle sign
 /// if the axis direction is negated.
+#[allow(clippy::too_many_arguments)]
 fn transform_rotation(
     origin: [f32; 3],
     axis: &str,
@@ -1469,6 +1470,7 @@ fn resolve_block_info(
 /// Build individual model elements for all non-full-cube blocks in a region.
 ///
 /// Returns positioned elements and inserts their textures into the textures map.
+#[allow(clippy::too_many_arguments)]
 fn build_individual_elements(
     region: &Region,
     min: (i32, i32, i32),
@@ -1688,6 +1690,8 @@ fn chunk_element_coords(
 }
 
 /// Clamp a coordinate to Minecraft's valid element range [-16, 32].
+// Not `f32::clamp`: that would pass NaN through instead of mapping it to -16.
+#[allow(clippy::manual_clamp)]
 fn clamp_coord(v: f32) -> f32 {
     v.max(-16.0).min(32.0)
 }
@@ -1707,6 +1711,7 @@ fn clamp_from_to(from: [f32; 3], to: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 /// Build the Minecraft item model JSON string.
 ///
 /// Combines plane chunk elements (for full cubes) with individual elements (for non-full-cube blocks).
+#[allow(clippy::too_many_arguments)]
 fn build_model_json(
     chunks: &[PlaneChunkInfo],
     individual: &[IndividualElement],

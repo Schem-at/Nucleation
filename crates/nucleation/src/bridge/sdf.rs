@@ -867,11 +867,13 @@ pub mod ffi {
         }
 
         pub fn repeat_points(&self, offsets: &[f32]) -> Result<Box<Field>, NucleationError> {
-            if offsets.is_empty() || offsets.len() % 3 != 0 {
+            if offsets.is_empty() || !offsets.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             let pts: Vec<[f32; 3]> = offsets
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| [c[0], c[1], c[2]])
                 .collect();
             wrap(self.0.repeat_points(pts))
@@ -1905,7 +1907,7 @@ pub mod ffi {
         }
         Ok(stops
             .iter()
-            .zip(colors.chunks_exact(3))
+            .zip(colors.as_chunks::<3>().0)
             .map(|(p, c)| crate::building::GradientStop {
                 position: *p as f64,
                 color: crate::blockpedia::ExtendedColorData::from_rgb(c[0], c[1], c[2]),

@@ -172,7 +172,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("entity log: {} tracks from {log_path}", tracks.len());
         item_tracks.append(&mut tracks);
     }
-    let mut item_tracks = item_tracks;
 
     println!(
         "item tracks: {} ({} entity events)",
@@ -673,17 +672,16 @@ fn parse_entity_log(path: &str, ticks: u64) -> Vec<ItemTrack> {
     tracks
 }
 
+/// `(tick, position, old state, new state)`.
+type BlockChange = (u64, Pos, String, String);
+
 /// Rebuild `(initial, changes)` from a captured vanilla trace.
 ///
 /// The structure supplies the starting world — a capture records only what
 /// *changed* — and the trace supplies every change after it. Positions the
 /// capture mentions but the structure does not (a block pushed into empty air
 /// beyond the build) come in as air, which `build_cast` already handles.
-fn replay(
-    snbt_path: &str,
-    trace_path: &str,
-    ticks: u64,
-) -> (Vec<(Pos, String)>, Vec<(u64, Pos, String, String)>) {
+fn replay(snbt_path: &str, trace_path: &str, ticks: u64) -> (Vec<(Pos, String)>, Vec<BlockChange>) {
     let text = std::fs::read_to_string(snbt_path).expect("read structure");
     let structure = Structure::parse(&text).expect("parse structure");
     let initial: Vec<(Pos, String)> = structure
@@ -730,6 +728,7 @@ fn replay(
     (initial, changes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate(
     snbt_path: &str,
     ticks: u64,
@@ -741,11 +740,7 @@ fn simulate(
     in_world: bool,
     hash_origin: Pos,
     seed: Option<i64>,
-) -> (
-    Vec<(Pos, String)>,
-    Vec<(u64, Pos, String, String)>,
-    Vec<ItemTrack>,
-) {
+) -> (Vec<(Pos, String)>, Vec<BlockChange>, Vec<ItemTrack>) {
     let text = std::fs::read_to_string(snbt_path).expect("read structure");
     let structure = Structure::parse(&text).expect("parse structure");
 
@@ -962,14 +957,14 @@ fn simulate(
     for (id, index) in &index_of {
         let end = removed.get(id).copied().unwrap_or(ticks);
         let mut last: Option<[f64; 3]> = None;
-        for t in 0..ticks as usize {
+        for (t, position) in tracks[*index].positions.iter_mut().enumerate() {
             if (t as u64) >= end {
-                tracks[*index].positions[t] = None;
+                *position = None;
                 continue;
             }
-            match tracks[*index].positions[t] {
+            match *position {
                 Some(p) => last = Some(p),
-                None => tracks[*index].positions[t] = last,
+                None => *position = last,
             }
         }
     }

@@ -68,7 +68,7 @@ impl TileSource for StoreRegionTiles {
             .filter_map(|key| parse_region_coords(&key))
             .filter(|(x, z)| {
                 self.world_rect
-                    .map_or(true, |rect| rect.intersects_region(*x, *z))
+                    .is_none_or(|rect| rect.intersects_region(*x, *z))
             })
             .map(|(x, z)| TileId { x, z })
             .collect::<Vec<_>>();

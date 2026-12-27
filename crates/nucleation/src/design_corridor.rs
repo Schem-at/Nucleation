@@ -463,10 +463,7 @@ impl<'a> BusFabric<'a> {
         // A solid support of ours must not sever a foreign net's 1-y step:
         // the CUT cell is the one directly above the lower dust, and any
         // sturdy block there kills the step whether it conducts or not.
-        if mech == Mechanism::SolidSupport && self.cuts_a_foreign_step(p) {
-            return false;
-        }
-        true
+        !(mech == Mechanism::SolidSupport && self.cuts_a_foreign_step(p))
     }
 
     /// Would a sturdy block at `p` sever a foreign dust step that currently

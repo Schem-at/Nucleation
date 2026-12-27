@@ -271,6 +271,7 @@ pub mod ffi {
                 .map_err(|_| NucleationError::InvalidArgument)
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn create_region(
             &mut self,
             name: &DiplomatStr,
@@ -467,6 +468,7 @@ pub mod ffi {
                 .map_err(|_| NucleationError::InvalidArgument)
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn stamp_region(
             &mut self,
             source: &Schematic,
@@ -483,6 +485,7 @@ pub mod ffi {
                 .map_err(|_| NucleationError::InvalidArgument)
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn stamp_box(
             &mut self,
             source: &Schematic,

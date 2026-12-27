@@ -548,7 +548,7 @@ pub mod ffi {
 
         /// The mesh serialized in the NUCM cache format, base64-encoded.
         pub fn nucm_data_b64(&self, out: &mut DiplomatWrite) {
-            let data = crate::meshing::cache::serialize_meshes(&[self.0.clone()]);
+            let data = crate::meshing::cache::serialize_meshes(std::slice::from_ref(&self.0));
             super::write_b64(&data, out);
         }
 

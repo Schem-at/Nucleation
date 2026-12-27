@@ -180,7 +180,7 @@ pub fn match_snapshots(
         } else {
             // Exactly one prior matched this current build.
             let pi = matched_priors[0];
-            let is_split_of_this_prior = prior_matches.get(&pi).map_or(false, |cis| cis.len() > 1);
+            let is_split_of_this_prior = prior_matches.get(&pi).is_some_and(|cis| cis.len() > 1);
             if is_split_of_this_prior {
                 if split_survivor.get(&pi) == Some(&ci) {
                     (prior[pi].stable_id, Outcome::Same(prior[pi].stable_id))

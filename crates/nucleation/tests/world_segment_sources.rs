@@ -24,6 +24,8 @@ use nucleation::world_segment::source::{
 use nucleation::world_segment::tile::{TileBounds, VoxelTile};
 use nucleation::BlockState;
 
+type Bbox = ((i32, i32, i32), (i32, i32, i32));
+
 /// An in-memory forward source, to exercise the trait without file I/O.
 struct MemSource {
     tiles: Vec<VoxelTile>,
@@ -139,8 +141,8 @@ fn stream_shape(
     profile: &WorldProfile,
     cfg: &SegConfig,
     idx: &PartitionIndex,
-) -> BTreeMap<TileId, Vec<((i32, i32, i32), (i32, i32, i32))>> {
-    let mut out: BTreeMap<TileId, Vec<((i32, i32, i32), (i32, i32, i32))>> = BTreeMap::new();
+) -> BTreeMap<TileId, Vec<Bbox>> {
+    let mut out: BTreeMap<TileId, Vec<Bbox>> = BTreeMap::new();
     src.for_each_tile(&mut |t| {
         let segs = segment_tile(&t, profile, cfg, idx);
         let mut bboxes: Vec<_> = segs.clusters.iter().map(|c| c.bbox).collect();
@@ -211,7 +213,7 @@ fn source_streaming_is_order_independent() {
     // Pin the concrete content, not just that the two runs agree with each
     // other (two runs of a badly broken pipeline could still agree with
     // *themselves*).
-    let mut expected: BTreeMap<TileId, Vec<((i32, i32, i32), (i32, i32, i32))>> = BTreeMap::new();
+    let mut expected: BTreeMap<TileId, Vec<Bbox>> = BTreeMap::new();
     expected.insert(TileId { x: 0, z: 0 }, vec![((10, -59, 10), (10, -59, 10))]);
     expected.insert(
         TileId { x: 1, z: 0 },

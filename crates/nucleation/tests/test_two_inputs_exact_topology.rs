@@ -1,17 +1,17 @@
-/// Exact reproduction of the failing topology from the browser test
-///
-/// Layout (exact coordinates):
-/// ```
-/// [0,1,2]=INPUT_A  [0,1,1]  [0,1,0]=TARGET
-///                    │
-///              [1,1,1]
-///                │
-///              [2,1,1]
-///                │
-///              [3,1,1]
-///                │
-///           [3,1,2]=INPUT_B
-/// ```
+//! Exact reproduction of the failing topology from the browser test
+//!
+//! Layout (exact coordinates):
+//! ```
+//! [0,1,2]=INPUT_A  [0,1,1]  [0,1,0]=TARGET
+//!                    │
+//!              [1,1,1]
+//!                │
+//!              [2,1,1]
+//!                │
+//!              [3,1,1]
+//!                │
+//!           [3,1,2]=INPUT_B
+//! ```
 
 #[cfg(feature = "simulation")]
 use nucleation::{

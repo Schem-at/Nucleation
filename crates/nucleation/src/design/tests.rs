@@ -365,8 +365,10 @@ fn two_crossing_buses_route_with_an_implicit_dip_under() {
         .route_bus("bus_a", "a_in", &["a_out"], vec![], BusStyle::default())
         .unwrap();
     assert_eq!(a, BusState::Routed);
-    let mut style_b = BusStyle::default();
-    style_b.bus_block = "minecraft:cyan_concrete".to_string();
+    let style_b = BusStyle {
+        bus_block: "minecraft:cyan_concrete".to_string(),
+        ..Default::default()
+    };
     let b = d
         .route_bus("bus_b", "b_in", &["b_out"], vec![], style_b)
         .unwrap();

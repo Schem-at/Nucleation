@@ -72,7 +72,7 @@ pub mod ffi {
         /// chunked in threes (PORTING rule 7). Errors with `InvalidArgument` if
         /// the length is not a multiple of 3.
         pub fn from_positions(positions: &[i32]) -> Result<Box<DefinitionRegion>, NucleationError> {
-            if positions.len() % 3 != 0 {
+            if !positions.len().is_multiple_of(3) {
                 return Err(NucleationError::InvalidArgument);
             }
             let pts: Vec<(i32, i32, i32)> =
@@ -88,9 +88,10 @@ pub mod ffi {
         pub fn from_bounding_boxes(
             boxes: &[i32],
         ) -> Result<Box<DefinitionRegion>, NucleationError> {
-            if boxes.len() % 6 != 0 {
+            if !boxes.len().is_multiple_of(6) {
                 return Err(NucleationError::InvalidArgument);
             }
+            #[allow(clippy::type_complexity)]
             let bbs: Vec<((i32, i32, i32), (i32, i32, i32))> = boxes
                 .chunks(6)
                 .map(|c| ((c[0], c[1], c[2]), (c[3], c[4], c[5])))

@@ -55,7 +55,7 @@ fn palette() -> BlockPalette {
         .map(|f| f.id)
         .collect();
     println!("palette: {} blocks", ids.len());
-    BlockPalette::from_block_ids(ids.into_iter())
+    BlockPalette::from_block_ids(ids)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

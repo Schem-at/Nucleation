@@ -15,7 +15,6 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use aws_sdk_s3::Client;
-use futures_util::TryStreamExt;
 use tokio::runtime::Runtime;
 
 use super::{Result, Store, StoreError};

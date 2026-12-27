@@ -175,7 +175,7 @@ fn analyze(
         }
         *name_counts.entry(name.to_string()).or_default() += 1;
         *state_counts.entry(block.clone()).or_default() += 1;
-        if is_redstone(&block) {
+        if is_redstone(block) {
             redstone_blocks += 1;
         }
         min.0 = min.0.min(point.0);

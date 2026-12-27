@@ -1,9 +1,9 @@
-/// Test for comparator subtract mode bug
-///
-/// Bug report: Comparators in subtract mode are not working correctly:
-/// When both inputs are powered, the comparator ignores the side input and just passes through the back input
-///
-/// This test reproduces the exact issue seen in the browser
+//! Test for comparator subtract mode bug
+//!
+//! Bug report: Comparators in subtract mode are not working correctly:
+//! When both inputs are powered, the comparator ignores the side input and just passes through the back input
+//!
+//! This test reproduces the exact issue seen in the browser
 
 #[cfg(feature = "simulation")]
 use nucleation::{

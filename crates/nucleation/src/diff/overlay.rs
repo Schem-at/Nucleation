@@ -93,7 +93,7 @@ impl Diff {
         let mut root: Value =
             serde_json::from_slice(json_bytes).map_err(|e2| e(&e2.to_string()))?;
 
-        let cats: [(Vec<(i32, i32, i32)>, [f32; 3]); 4] = [
+        let cats: [(Vec<_>, [f32; 3]); 4] = [
             (
                 self.added.iter().map(|(p, _)| *p).collect(),
                 opts.color_added,

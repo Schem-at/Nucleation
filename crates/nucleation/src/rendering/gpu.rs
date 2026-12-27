@@ -197,7 +197,9 @@ mod grid_tests {
         // occupy n-0.5..n+0.5.
         let vertices = build_grid_vertices(&cfg, [-3.0, 0.0, -2.0], [3.0, 2.0, 3.0]);
         let points: Vec<[f32; 3]> = vertices
-            .chunks_exact(7)
+            .as_chunks::<7>()
+            .0
+            .iter()
             .map(|v| [v[0], v[1], v[2]])
             .collect();
         assert_eq!(
@@ -255,7 +257,9 @@ mod grid_tests {
         };
         let vertices = build_grid_vertices(&cfg, [-1.0, 0.0, -1.0], [2.0, 2.0, 2.0]);
         let points: Vec<[f32; 3]> = vertices
-            .chunks_exact(7)
+            .as_chunks::<7>()
+            .0
+            .iter()
             .map(|v| [v[0], v[1], v[2]])
             .collect();
         let axes = &points[points.len() - 6..];
@@ -1557,7 +1561,7 @@ impl GpuRenderer {
         if self.color_format == wgpu::TextureFormat::Bgra8UnormSrgb
             || self.color_format == wgpu::TextureFormat::Bgra8Unorm
         {
-            for chunk in pixels.chunks_exact_mut(4) {
+            for chunk in pixels.as_chunks_mut::<4>().0 {
                 chunk.swap(0, 2);
             }
         }

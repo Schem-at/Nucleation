@@ -990,8 +990,10 @@ mod tests {
             .route_bus("bus_a", "a_in", &["a_out"], vec![], BusStyle::default())
             .unwrap();
         assert_eq!(a, BusState::Routed);
-        let mut style_b = BusStyle::default();
-        style_b.bus_block = "minecraft:cyan_concrete".to_string();
+        let style_b = BusStyle {
+            bus_block: "minecraft:cyan_concrete".to_string(),
+            ..Default::default()
+        };
         let b = d
             .route_bus("bus_b", "b_in", &["b_out"], vec![], style_b)
             .unwrap();
@@ -1125,8 +1127,10 @@ mod tests {
         // …and rerouting works after reload (rip + route again).
         let mut back = back;
         back.rip("bus_b").unwrap();
-        let mut style_b = BusStyle::default();
-        style_b.bus_block = "minecraft:cyan_concrete".to_string();
+        let style_b = BusStyle {
+            bus_block: "minecraft:cyan_concrete".to_string(),
+            ..Default::default()
+        };
         // The ripped name still exists as a layer; reroute under a new name
         // exercises fresh planning against the reloaded occupancy.
         assert_eq!(back.bus_state("bus_b"), Some(&BusState::Intended));
@@ -1204,8 +1208,10 @@ mod tests {
         // The imported design is live: reroute works.
         let mut back = back;
         back.rip("bus_b").unwrap();
-        let mut style_b = BusStyle::default();
-        style_b.bus_block = "minecraft:cyan_concrete".to_string();
+        let style_b = BusStyle {
+            bus_block: "minecraft:cyan_concrete".to_string(),
+            ..Default::default()
+        };
         let rerouted = back
             .route_bus("bus_b2", "b_in", &["b_out"], vec![], style_b)
             .unwrap();

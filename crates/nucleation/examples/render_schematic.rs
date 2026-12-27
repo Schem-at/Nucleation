@@ -433,6 +433,7 @@ fn main() {
 
 // ─── Orbit video rendering ──────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn render_orbit_video(
     meshes: &[MeshOutput],
     width: u32,
@@ -741,34 +742,29 @@ impl ApplicationHandler for InteractiveApp {
                 self.camera.zoom = (self.camera.zoom * (1.0 - scroll as f32 * 0.1)).max(0.1);
             }
 
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
-                    match event.logical_key.as_ref() {
-                        Key::Named(NamedKey::Escape) => {
-                            event_loop.exit();
-                        }
-                        Key::Character("q") => {
-                            event_loop.exit();
-                        }
-                        Key::Character("s") => {
-                            if let Some(renderer) = &self.renderer {
-                                println!("Saving screenshot...");
-                                let pixels = renderer
-                                    .screenshot(&self.camera)
-                                    .expect("Failed to capture screenshot");
-                                let img = image::RgbaImage::from_raw(
-                                    renderer.width,
-                                    renderer.height,
-                                    pixels,
-                                )
-                                .expect("Failed to create screenshot image");
-                                img.save(&self.output_path)
-                                    .expect("Failed to save screenshot");
-                                println!("  Screenshot saved to {}", self.output_path);
-                            }
-                        }
-                        _ => {}
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape) => {
+                        event_loop.exit();
                     }
+                    Key::Character("q") => {
+                        event_loop.exit();
+                    }
+                    Key::Character("s") => {
+                        if let Some(renderer) = &self.renderer {
+                            println!("Saving screenshot...");
+                            let pixels = renderer
+                                .screenshot(&self.camera)
+                                .expect("Failed to capture screenshot");
+                            let img =
+                                image::RgbaImage::from_raw(renderer.width, renderer.height, pixels)
+                                    .expect("Failed to create screenshot image");
+                            img.save(&self.output_path)
+                                .expect("Failed to save screenshot");
+                            println!("  Screenshot saved to {}", self.output_path);
+                        }
+                    }
+                    _ => {}
                 }
             }
 

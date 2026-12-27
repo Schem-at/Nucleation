@@ -1,20 +1,20 @@
-/// Test the exact bug from user's JavaScript: wires after repeater show power=0
-/// Even though output is correct, intermediate wire block states aren't updated
-///
-/// Layout:
-/// ```
-/// [0,1,4] INPUT wire (power=15) ✅
-///    ↓
-/// [0,1,3] REPEATER (powered=true) ✅
-///    ↓
-/// [0,1,2] wire (power=0 BUG! should be 15) ❌
-///    ↓  ↘
-/// [0,1,1] [1,1,2] wires (power=0 BUG!) ❌
-///         ↓
-///     [1,1,1] COMPARATOR
-///         ↓
-///     [1,1,0] OUTPUT (power=14) ✅
-/// ```
+//! Test the exact bug from user's JavaScript: wires after repeater show power=0
+//! Even though output is correct, intermediate wire block states aren't updated
+//!
+//! Layout:
+//! ```
+//! [0,1,4] INPUT wire (power=15) ✅
+//!    ↓
+//! [0,1,3] REPEATER (powered=true) ✅
+//!    ↓
+//! [0,1,2] wire (power=0 BUG! should be 15) ❌
+//!    ↓  ↘
+//! [0,1,1] [1,1,2] wires (power=0 BUG!) ❌
+//!         ↓
+//!     [1,1,1] COMPARATOR
+//!         ↓
+//!     [1,1,0] OUTPUT (power=14) ✅
+//! ```
 
 #[cfg(feature = "simulation")]
 use nucleation::{

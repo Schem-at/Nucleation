@@ -510,11 +510,8 @@ fn write_layer(w: &mut impl Write, layer: &MeshLayer) -> Result<(), CacheError> 
         }
     }
     // Write the AABB so we can dequantize on load
-    for i in 0..3 {
-        write_f32(w, pos_min[i])?;
-    }
-    for i in 0..3 {
-        write_f32(w, pos_max[i])?;
+    for v in pos_min.into_iter().chain(pos_max) {
+        write_f32(w, v)?;
     }
 
     // Quantize positions: map [min, max] → [0, 65535], then delta-encode.
@@ -542,8 +539,8 @@ fn write_layer(w: &mut impl Write, layer: &MeshLayer) -> Result<(), CacheError> 
     // Non-axis-aligned normals get a close approximation.
     let mut norm_buf = Vec::with_capacity(vertex_count as usize * 3);
     for n in &layer.normals {
-        for i in 0..3 {
-            norm_buf.push((n[i] * 127.0) as i8 as u8);
+        for v in n {
+            norm_buf.push((v * 127.0) as i8 as u8);
         }
     }
     write_compressed_field(w, &norm_buf)?;
@@ -559,11 +556,8 @@ fn write_layer(w: &mut impl Write, layer: &MeshLayer) -> Result<(), CacheError> 
             uv_max[i] = uv_max[i].max(uv[i]);
         }
     }
-    for i in 0..2 {
-        write_f32(w, uv_min[i])?;
-    }
-    for i in 0..2 {
-        write_f32(w, uv_max[i])?;
+    for v in uv_min.into_iter().chain(uv_max) {
+        write_f32(w, v)?;
     }
 
     let mut uv_buf = Vec::with_capacity(vertex_count as usize * 4);
@@ -583,8 +577,8 @@ fn write_layer(w: &mut impl Write, layer: &MeshLayer) -> Result<(), CacheError> 
     // ── Colors: quantize f32×4 → u8×4 ──
     let mut col_buf = Vec::with_capacity(vertex_count as usize * 4);
     for c in &layer.colors {
-        for i in 0..4 {
-            col_buf.push((c[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        for v in c {
+            col_buf.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
     }
     write_compressed_field(w, &col_buf)?;
@@ -625,7 +619,9 @@ fn read_layer(r: &mut impl Read) -> Result<MeshLayer, CacheError> {
     // Undo delta encoding, then dequantize u16 → f32
     let mut prev = [0u16; 3];
     let positions: Vec<[f32; 3]> = pos_raw
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|chunk| {
             let mut out = [0.0f32; 3];
             for i in 0..3 {
@@ -649,7 +645,9 @@ fn read_layer(r: &mut impl Read) -> Result<MeshLayer, CacheError> {
         return Err(CacheError::InvalidData("normal field size mismatch".into()));
     }
     let normals: Vec<[f32; 3]> = norm_raw
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|chunk| {
             let mut n = [0.0f32; 3];
             for i in 0..3 {
@@ -674,7 +672,9 @@ fn read_layer(r: &mut impl Read) -> Result<MeshLayer, CacheError> {
         return Err(CacheError::InvalidData("UV field size mismatch".into()));
     }
     let uvs: Vec<[f32; 2]> = uv_raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| {
             let mut out = [0.0f32; 2];
             for i in 0..2 {
@@ -696,7 +696,9 @@ fn read_layer(r: &mut impl Read) -> Result<MeshLayer, CacheError> {
         return Err(CacheError::InvalidData("color field size mismatch".into()));
     }
     let colors: Vec<[f32; 4]> = col_raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| {
             [
                 chunk[0] as f32 / 255.0,
@@ -714,7 +716,9 @@ fn read_layer(r: &mut impl Read) -> Result<MeshLayer, CacheError> {
     }
     let mut prev_idx = 0u32;
     let indices: Vec<u32> = indices_raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| {
             let delta = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let idx = prev_idx.wrapping_add(delta);
@@ -894,7 +898,9 @@ fn read_animated_texture(r: &mut impl Read) -> Result<AnimatedTextureExport, Cac
 
 #[cfg(test)]
 fn bytes_to_f32x3(data: &[u8]) -> Vec<[f32; 3]> {
-    data.chunks_exact(12)
+    data.as_chunks::<12>()
+        .0
+        .iter()
         .map(|chunk| {
             [
                 f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
@@ -907,7 +913,9 @@ fn bytes_to_f32x3(data: &[u8]) -> Vec<[f32; 3]> {
 
 #[cfg(test)]
 fn bytes_to_f32x2(data: &[u8]) -> Vec<[f32; 2]> {
-    data.chunks_exact(8)
+    data.as_chunks::<8>()
+        .0
+        .iter()
         .map(|chunk| {
             [
                 f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
@@ -919,7 +927,9 @@ fn bytes_to_f32x2(data: &[u8]) -> Vec<[f32; 2]> {
 
 #[cfg(test)]
 fn bytes_to_f32x4(data: &[u8]) -> Vec<[f32; 4]> {
-    data.chunks_exact(16)
+    data.as_chunks::<16>()
+        .0
+        .iter()
         .map(|chunk| {
             [
                 f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
@@ -933,7 +943,9 @@ fn bytes_to_f32x4(data: &[u8]) -> Vec<[f32; 4]> {
 
 #[cfg(test)]
 fn bytes_to_u32(data: &[u8]) -> Vec<u32> {
-    data.chunks_exact(4)
+    data.as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
 }
@@ -1028,7 +1040,7 @@ mod tests {
     #[test]
     fn roundtrip_single_mesh() {
         let original = make_test_mesh_output();
-        let bytes = serialize_meshes(&[original.clone()]);
+        let bytes = serialize_meshes(std::slice::from_ref(&original));
         let restored = deserialize_meshes(&bytes).unwrap();
 
         assert_eq!(restored.len(), 1);

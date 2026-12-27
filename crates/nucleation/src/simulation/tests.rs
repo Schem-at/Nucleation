@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::super::{generate_truth_table, BlockPos, MchprsWorld, SimulationOptions};
     use crate::{BlockState, UniversalSchematic};
@@ -914,7 +915,6 @@ mod tests {
             custom_io: vec![custom_io_pos],
             io_only: false,  // CRITICAL: We want ALL wires to update
             optimize: false, // CRITICAL: Don't skip non-IO wires during compilation!
-            ..Default::default()
         };
 
         let mut world =
@@ -1007,7 +1007,6 @@ mod tests {
             custom_io: vec![input_pos, output_pos],
             io_only: true,   // PERFORMANCE MODE: Only sync IO nodes to schematic
             optimize: false, // Need middle wires in graph for propagation
-            ..Default::default()
         };
 
         let mut world =
@@ -1053,7 +1052,6 @@ mod tests {
             custom_io: vec![input_a, input_b, output],
             optimize: false,
             io_only: false,
-            ..Default::default()
         };
 
         let mut world =
@@ -1132,7 +1130,6 @@ mod tests {
             custom_io: vec![input_a, input_b],
             optimize: false,
             io_only: false,
-            ..Default::default()
         };
 
         let mut world =
@@ -1233,7 +1230,6 @@ mod tests {
             custom_io: vec![input_a],
             optimize: false,
             io_only: false,
-            ..Default::default()
         };
 
         let mut world =
@@ -1273,7 +1269,6 @@ mod tests {
             custom_io: vec![input_a],
             optimize: false,
             io_only: false,
-            ..Default::default()
         };
 
         let mut world =
@@ -1321,7 +1316,6 @@ mod tests {
             custom_io: vec![], // Empty!
             optimize: false,
             io_only: false,
-            ..Default::default()
         };
 
         let mut world =
@@ -1363,7 +1357,6 @@ mod tests {
             custom_io: vec![input_a, input_b, output],
             optimize: false,
             io_only: false,
-            ..Default::default()
         };
 
         let mut world =
@@ -1403,7 +1396,6 @@ mod tests {
             custom_io: vec![input_a],
             optimize: false,
             io_only: false,
-            ..Default::default()
         };
 
         let mut world =

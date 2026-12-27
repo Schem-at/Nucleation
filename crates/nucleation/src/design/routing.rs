@@ -92,6 +92,7 @@ impl Design {
     }
 
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn route_bus_inner(
         &mut self,
         name: String,

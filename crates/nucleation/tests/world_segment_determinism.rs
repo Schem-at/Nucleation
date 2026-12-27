@@ -132,7 +132,7 @@ fn cluster_ids_match_their_golden_values() {
 
     // Sorted by content so the comparison does not depend on the id ordering
     // that is itself under test.
-    let mut got: Vec<(((i32, i32, i32), (i32, i32, i32)), String)> = segs
+    let mut got: Vec<(_, String)> = segs
         .clusters
         .iter()
         .map(|c| (c.bbox, c.id.to_string()))

@@ -433,6 +433,19 @@ pub struct ProjectedFootprintChunkSource {
     provenance: SourceProvenance,
 }
 
+/// Parse `name` or `name[key=value,...]`, rejecting malformed and air blocks.
+fn parse_projected_block(block: &str, role: &str) -> Result<BlockState, WorldGenerationError> {
+    let state = BlockState::from_block_string(block).map_err(|error| {
+        WorldGenerationError::InvalidProjectedFootprints(format!("invalid {role}: {error}"))
+    })?;
+    if state.name.is_empty() || crate::universal_schematic::is_air(&state.name) {
+        return Err(WorldGenerationError::InvalidProjectedFootprints(format!(
+            "{role} must be non-air"
+        )));
+    }
+    Ok(state)
+}
+
 impl ProjectedFootprintChunkSource {
     pub fn new(
         footprints: Vec<crate::geo::Footprint>,
@@ -476,13 +489,7 @@ impl ProjectedFootprintChunkSource {
                     "invalid Y bounds".to_string(),
                 ));
             }
-            if footprint.block.is_empty()
-                || crate::universal_schematic::is_air(footprint.block.as_str())
-            {
-                return Err(WorldGenerationError::InvalidProjectedFootprints(
-                    "footprint block must be non-air".to_string(),
-                ));
-            }
+            let block = parse_projected_block(&footprint.block, "footprint block")?;
             if footprint.polygon.iter().any(|&(x, z)| {
                 !x.is_finite()
                     || !z.is_finite()
@@ -510,7 +517,7 @@ impl ProjectedFootprintChunkSource {
             indexed.push(IndexedProjectedFootprint {
                 prism,
                 bounds,
-                block: BlockState::new(footprint.block),
+                block,
             });
         }
         indexed.sort_by_key(|feature| feature.bounds.4);
@@ -543,18 +550,9 @@ impl ProjectedFootprintChunkSource {
             }
         }
 
-        let base_block = match base_block {
-            Some(block)
-                if block.is_empty()
-                    || crate::universal_schematic::is_air(block.as_str()) =>
-            {
-                return Err(WorldGenerationError::InvalidProjectedFootprints(
-                    "base block must be non-air".to_string(),
-                ));
-            }
-            Some(block) => Some(BlockState::new(block)),
-            None => None,
-        };
+        let base_block = base_block
+            .map(|block| parse_projected_block(&block, "base block"))
+            .transpose()?;
 
         Ok(Self {
             footprints: indexed,
@@ -1116,5 +1114,68 @@ impl ChunkSource for SdfChunkSource {
             coverage: ChunkCoverage::Complete,
             provenance: self.provenance.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn projected(
+        block: &str,
+        base: Option<&str>,
+    ) -> Result<ProjectedFootprintChunkSource, WorldGenerationError> {
+        ProjectedFootprintChunkSource::new(
+            vec![crate::geo::Footprint {
+                polygon: vec![(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)],
+                y_min: 1,
+                y_max: 2,
+                block: block.to_string(),
+            }],
+            base.map(str::to_string),
+            SourceProvenance::new("test:projected", "v1").unwrap(),
+        )
+    }
+
+    #[test]
+    fn projected_footprints_keep_block_state_properties() {
+        let stairs = "minecraft:oak_stairs[facing=north]";
+        let water = "minecraft:water[level=0]";
+        let source = projected(stairs, Some(water)).unwrap();
+        let result = source.generate(ChunkRequest::new(0, 0)).unwrap();
+
+        let block = result.chunk().get_block(1, 1, 1).unwrap();
+        assert_eq!(block.get_name(), "minecraft:oak_stairs");
+        assert_eq!(block.get_property("facing").unwrap(), "north");
+        assert_eq!(block.to_string(), stairs);
+
+        let base = result.chunk().get_block(1, 0, 1).unwrap();
+        assert_eq!(base.get_name(), "minecraft:water");
+        assert_eq!(base.get_property("level").unwrap(), "0");
+        assert_eq!(base.to_string(), water);
+    }
+
+    #[test]
+    fn projected_footprints_reject_malformed_and_air_blocks() {
+        for bad in [
+            "",
+            "[facing=north]",
+            "minecraft:air",
+            "minecraft:air[level=0]",
+            "minecraft:oak_stairs[facing",
+        ] {
+            for source in [
+                projected(bad, None),
+                projected("minecraft:stone", Some(bad)),
+            ] {
+                assert!(
+                    matches!(
+                        source,
+                        Err(WorldGenerationError::InvalidProjectedFootprints(_))
+                    ),
+                    "{bad:?} was accepted"
+                );
+            }
+        }
     }
 }

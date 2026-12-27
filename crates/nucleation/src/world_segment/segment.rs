@@ -31,6 +31,11 @@ use crate::world_segment::partition::{PartitionIndex, PartitionPolicy};
 use crate::world_segment::profile::WorldProfile;
 use crate::world_segment::tile::VoxelTile;
 
+/// A grid cell within one partition (`None` outside every partition hint).
+type PartitionCell = (Option<u32>, Cell);
+type Cell = (i32, i32, i32);
+type CellClusters = BTreeMap<PartitionCell, ClusterId>;
+
 // `Eq` is deliberately absent: `partition_floor_share` is an `Option<f32>`, and
 // `f32` is only `PartialEq`, not `Eq`. No consumer needs `SegConfig: Eq`
 // (`SegmentJob` derives only `Clone`/`Debug`, and the tests compare
@@ -781,11 +786,8 @@ fn assign_ids(
     config: ContentId,
     tile: TileId,
     groups: BTreeMap<GroupKey, GroupAcc>,
-) -> (
-    BTreeMap<(Option<u32>, (i32, i32, i32)), ClusterId>,
-    BTreeMap<ClusterId, Option<String>>,
-) {
-    let mut cluster_of_cell: BTreeMap<(Option<u32>, (i32, i32, i32)), ClusterId> = BTreeMap::new();
+) -> (CellClusters, BTreeMap<ClusterId, Option<String>>) {
+    let mut cluster_of_cell: CellClusters = BTreeMap::new();
     let mut partition_of_cluster: BTreeMap<ClusterId, Option<String>> = BTreeMap::new();
 
     for ((pidx, _label), group) in groups {
@@ -836,15 +838,15 @@ fn split_disconnected_clusters(
     policy: &DisconnectedSplit,
     config: ContentId,
     tile: TileId,
-    artificial: &[((i32, i32, i32), Option<u32>)],
+    artificial: &[(Cell, Option<u32>)],
     geometry: &OccupancyGrid,
-    cluster_of_cell: BTreeMap<(Option<u32>, (i32, i32, i32)), ClusterId>,
+    cluster_of_cell: CellClusters,
     partition_of_cluster: &mut BTreeMap<ClusterId, Option<String>>,
-) -> BTreeMap<(Option<u32>, (i32, i32, i32)), ClusterId> {
+) -> CellClusters {
     // Blocks per (partition, cell): the substantiality thresholds are in
     // blocks, but the closing and this split both work in cells, so we need the
     // per-cell block tally step 4 would otherwise be the first to compute.
-    let mut cell_blocks: BTreeMap<(Option<u32>, (i32, i32, i32)), u64> = BTreeMap::new();
+    let mut cell_blocks: BTreeMap<PartitionCell, u64> = BTreeMap::new();
     for (pos, pidx) in artificial {
         let cell = geometry.cell_of(pos.0, pos.1, pos.2);
         *cell_blocks.entry((*pidx, cell)).or_insert(0) += 1;
@@ -853,12 +855,12 @@ fn split_disconnected_clusters(
     // The cells of each merged cluster, keyed by `(partition, cluster)` so the
     // per-partition `HardCut` case (one cell in two partitions' clusters) stays
     // separated exactly as `cluster_of_cell` already keeps it.
-    let mut cells_of: BTreeMap<(Option<u32>, ClusterId), Vec<(i32, i32, i32)>> = BTreeMap::new();
+    let mut cells_of: BTreeMap<(Option<u32>, ClusterId), Vec<Cell>> = BTreeMap::new();
     for ((pidx, cell), id) in &cluster_of_cell {
         cells_of.entry((*pidx, *id)).or_default().push(*cell);
     }
 
-    let mut out: BTreeMap<(Option<u32>, (i32, i32, i32)), ClusterId> = BTreeMap::new();
+    let mut out: CellClusters = BTreeMap::new();
     for ((pidx, old_id), cells) in cells_of {
         let comps = six_connected_components(&cells);
         if comps.len() < 2 {
@@ -2203,7 +2205,7 @@ mod tests {
             "substrate is not in the membership map"
         );
         // Every mapped position belongs to an emitted cluster.
-        for (_pos, cid) in &membership {
+        for cid in membership.values() {
             assert!(segs.clusters.iter().any(|c| c.id == *cid));
         }
     }
@@ -2261,7 +2263,7 @@ mod tests {
     ///   floor, redstone 2/386 = 0.5% < 0.3 is kept. R is identical with
     ///   concrete. Boundary x=63|64 is between the plots, cell-aligned and never
     ///   crossed by any block (L ends at x=35, R starts at x=68).
-    fn two_plots() -> (PartitionIndex, Vec<((i32, i32, i32), &'static str)>) {
+    fn two_plots() -> (PartitionIndex, Vec<(Cell, &'static str)>) {
         let hints = PartitionIndex::new(vec![
             PartitionHint {
                 id: "L".into(),
