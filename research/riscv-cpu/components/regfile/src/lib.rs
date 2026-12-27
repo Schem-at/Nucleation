@@ -9,9 +9,8 @@ mod regfile;
 mod tower;
 pub use pc::*;
 pub use regfile::*;
-use tower::{tower, trim};
 
-/// Common setup interval for both tiles.
+/// Conservative shared setup. Use RF_SETUP_GT for a standalone register file.
 pub const SETUP_GT: u32 = 12;
 /// Width of the clock strobe for the level-sensitive latches.
 pub const CLOCK_HIGH_GT: u32 = 8;

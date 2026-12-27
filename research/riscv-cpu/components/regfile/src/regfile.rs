@@ -1,176 +1,229 @@
 use super::*;
-
-/// Address change to both buffered read ports.
-pub const RF_READ_GT: u32 = 2 * (8 + 2 + 1 + 7 + 1 + 1);
-/// The three write distribution repeaters and the latch add 8 gt to
-/// the selected-port read latency, measured from the rising edge.
-pub const RF_CLOCK_TO_READ_GT: u32 = RF_READ_GT + 2 * (3 + 1);
-pub const RF_SETUP_GT: u32 = SETUP_GT;
+use tower::{balance, compact, group};
+pub const RF_READ_GT: u32 = 34;
+pub const RF_CLOCK_TO_READ_GT: u32 = 42;
+pub const RF_SETUP_GT: u32 = 6;
 pub const RF_PERIOD_GT: u32 = RF_SETUP_GT + RF_CLOCK_TO_READ_GT;
-const READ_Z: i32 = 10;
-const SPLIT: i32 = -9;
-const PITCH: i32 = 7;
-const PAIR: i32 = 2 * PITCH;
-const ENTRY: i32 = -4;
-const END: i32 = 8 * PAIR + ENTRY;
-const Y: i32 = 17;
+const Y: i32 = 15;
+const TARGET: &str = "minecraft:target[power=0]";
 
-fn decoder(t: &mut BuiltTile, x: i32, origin: i32, row: i32, s: i32, write: bool) {
-    let (z, dir) = if write { (0, s) } else { (READ_Z * s, -s) };
-    let site = |y, k| (x, y, origin + z + dir * k);
-    for i in 0..(if write { 6 } else { 5 }) {
-        let y = 1 + 2 * i;
-        t.rep(site(y, 1), along_z(dir), 1);
-        t.put(site(y, 2), SOLID);
-        if i == 5 || row & (1 << i) != 0 {
-            t.torch(site(y, 3), along_z(-dir));
-        } else {
-            t.rep(site(y, 3), along_z(dir), 1);
+fn decoder(t: &mut BuiltTile, x: i32, o: i32, s: i32, row: i32) {
+    let p = |u, y, v| (x + u, y, o + s * v);
+    // Alternate the literal position so the torch and the repeater
+    // deliver either polarity to the same glass step in one redstone tick.
+    for bit in 0..5 {
+        let y = 1 + 2 * bit;
+        for (z, sign) in [(0, s), (8, -s)] {
+            let dv = if z == 0 { 1 } else { -1 };
+            if row & (1 << bit) != 0 {
+                t.put(p(0, y, z + dv), TARGET);
+                t.torch(p(0, y, z + 2 * dv), along_z(-sign));
+            } else {
+                t.rep(p(1, y, z + dv), along_z(sign), 1);
+            }
         }
     }
-    // Every wrong literal sources the same ascending OR. The lowest
-    // read literal travels 15 dust positions including its first contact.
-    let step = if write { -1 } else { 1 };
-    for y in 1..=13 {
-        let (_, _, z) = site(y, 4);
-        t.wire((if y % 2 == 0 { x + step } else { x }, y, z));
+    for y in 1..=9 {
+        for z in [2, 6] {
+            t.wire(p(1 + (y + 1) % 2, y, z));
+        }
     }
-    if write {
-        // inhibit = ((mismatch OR !we) - reset) OR !clk
-        t.rep((x + 1, 13, origin + s), along_z(s), 1);
-        t.wire((x + 1, 13, origin + 2 * s));
-        t.rep((x + 1, 13, origin + 3 * s), along_z(s), 1);
-        t.sub((x + 1, 13, origin + 4 * s), EAST);
-        t.wire((x + 2, 13, origin + 4 * s));
-        t.wire((x + 2, 14, origin + 5 * s));
-        t.rep((x + 2, 15, origin + s), along_z(s), 1);
-        t.put((x + 2, 15, origin + 2 * s), SOLID);
-        t.torch((x + 2, 15, origin + 3 * s), along_z(-s));
-        t.wire((x + 2, 15, origin + 4 * s));
-        t.rep((x + 1, 15, origin + 4 * s), WEST, 1);
-        t.wire((x, 15, origin + 4 * s));
-        t.wire((x, 15, origin + 3 * s));
-    } else {
-        // Turn the top two steps toward the shared read rail. This
-        // leaves a clear column for the write tower of the next row.
-        t.wire((x, 14, origin + 7 * s));
-        t.wire((x, 15, origin + 8 * s));
-        t.rep((x + 1, 15, origin + 8 * s), EAST, 1);
-        t.wire((x + 2, 15, origin + 8 * s));
-        t.wire((x + 2, 15, origin + 7 * s));
-    }
+    // The low write-enable term joins only the write staircase.
+    t.rep(p(1, 1, 3), along_z(-s), 1);
+    t.wire(p(2, 10, 6));
+    t.wire(p(1, 11, 6));
+
+    t.wire(p(1, 12, 7));
+    t.wire(p(2, 13, 7));
+
+    t.rep(p(2, 13, 6), along_z(-s), 1);
+    t.put(p(2, 13, 5), SOLID);
+    t.put(p(2, 14, 5), DUST);
+    // Reset cancels the full write inhibit. The clock torch below
+    // the first slice keeps the row locked outside the pulse.
+    t.wire(p(1, 10, 3));
+    t.wire(p(1, 11, 4));
+    t.wire(p(2, 11, 4));
+    t.rep(p(2, 11, 3), along_z(-s), 1);
+    t.put(p(2, 11, 2), TARGET);
+    t.sub(p(1, 11, 2), WEST);
+    t.rep(p(1, 11, 1), along_z(s), 1);
+    t.put(p(0, 11, 2), SOLID);
+    t.put(p(0, 12, 2), DUST);
+    t.put(p(0, 13, 1), TARGET);
+    t.torch(p(0, 13, 2), along_z(-s));
+    t.wire(p(1, 13, 2));
+    t.wire(p(1, 13, 3));
+
+    t.wire(p(2, 14, 3));
 }
 
-// Rows 16..31 face outward from the central D spine. Rows 1..15
-// face inward from the two outer copies of that spine. Each port has
-// one shared address bus below one shared, isolated output bus.
+// Each booster is a pair of inverters. Distribute their delay
+// compensation between the side diodes and the final bus repeaters.
+fn pad(b: i32) -> i32 {
+    (2 * group(b + 2)).max(3)
+}
+
 fn row_cells(t: &mut BuiltTile, row: i32, port: i32) {
-    let x = PITCH * (row % 16);
-    let (origin, s) = if row < 16 {
-        (2 * READ_Z * port, -port)
+    let x = 3 * (row % 16);
+    let (o, s) = if row < 16 {
+        (16 * port, -port)
     } else {
         (0, port)
     };
-    decoder(t, x - 3, origin, row, s, true);
-    decoder(t, x + 1, origin, row, s, false);
+    decoder(t, x, o, s, row);
     for b in 0..32 {
         let y = Y + 2 * b;
-        let at = |dx, z| (x + dx, y, origin + s * z);
-        tower(t, at(-3, 3), WEST, s, b);
-        trim(t, at(-2, 3), at(-1, 3), EAST, b);
-        t.wire(at(0, 1));
-        t.wire(at(0, 2));
-        t.rep(at(0, 3), along_z(s), 1);
-        for z in 4..7 {
-            t.wire(at(0, z));
+        let p = |u, v| (x + u, y, o + s * v);
+        // Write stairs alternate between z=2 and 3. The return from
+        // the second torch supplies the odd step after the booster.
+        let w = |u, h| (x + u, y + h, o + s * 3);
+        let writes = group(b + 2);
+        if writes > group(b + 1) {
+            t.put(w(1, -3), TARGET);
+            t.put(w(1, -2), "minecraft:redstone_torch[lit=true]");
+            t.put(w(1, -1), SOLID);
+            t.torch(w(2, -1), "east");
+            t.put(w(2, 0), SOLID);
+            t.put(w(2, 1), DUST);
+        } else if b > 0 && group(b + 1) == group(b) {
+            t.wire(w(2, -1));
         }
-        tower(t, at(3, 7), EAST, s, b);
-        trim(t, at(2, 7), at(1, 7), WEST, b);
-        t.sub(at(0, 7), along_z(s));
-        t.rep(at(0, 8), along_z(s), 1);
-        t.wire(at(0, 9));
+        t.wire(p(2, 2));
+        t.rep(p(1, 2), WEST, 1 + pad(b) - 2 * writes);
+
+        // Read stairs run one bit out of phase. Restore at the odd
+        // step, so the dust beside the next row's subtractor is <=14.
+        // Concrete blocks the shorter climb around the two torches.
+        let r = |u, h| (x + u, y + h, o + s * 5);
+        let reads = group(b + 1);
+        if b != 0 {
+            t.wire(r(2, -1));
+        }
+        if reads > group(b) {
+            t.put(r(1, -3), TARGET);
+            t.torch((x + 1, y - 3, o + s * 4), along_z(s));
+            t.put((x + 1, y - 2, o + s * 4), SOLID);
+            t.torch(r(1, -2), along_z(-s));
+            t.put(r(1, -1), SOLID);
+            t.put((x + 2, y - 1, o + s * 6), SOLID);
+            t.put(p(2, 6), DUST);
+        } else {
+            t.wire(p(2, 6));
+        }
+        t.rep(p(1, 6), WEST, 1 + pad(b) - 2 * reads);
+
+        // Latch, Q isolation, subtract gate and full-strength bus driver.
+        t.put(p(0, 1), TARGET);
+        t.rep(p(0, 2), along_z(s), 1);
+        t.put(p(0, 3), SOLID);
+        t.rep(p(0, 4), along_z(s), 1);
+        t.put(p(0, 5), TARGET);
+        t.sub(p(0, 6), along_z(s));
+        t.rep(p(0, 7), along_z(s), 1);
     }
 }
 
-// Pair boundaries are 14 blocks apart. The first read pair is fed
-// directly by the lever and the last OR repeater is the output pin.
-// Address tap and OR contact are on the same side of each boundary.
-fn rail(t: &mut BuiltTile, y: i32, z: i32, start: i32, first: i32) {
-    for x in start..END {
-        if x >= first && (x - first) % PAIR == 0 {
+fn rail(t: &mut BuiltTile, y: i32, z: i32, start: i32, output: bool) {
+    let end = if output || y < 13 { 46 } else { 45 };
+    for x in start..=end {
+        if x % 15 == 14 {
             t.rep((x, y, z), EAST, 1);
         } else {
             t.wire((x, y, z));
         }
     }
+    if output {
+        let d = 9 - pad((y - Y) / 2);
+        if d == 1 {
+            t.wire((47, y, z));
+        } else {
+            t.rep((47, y, z), EAST, (d - 1).min(4));
+        }
+        t.rep((48, y, z), EAST, (d - 4).max(1));
+        t.outputs
+            .entry(if z < 0 { "rs1_data" } else { "rs2_data" }.into())
+            .or_default()
+            .push((48, y, z));
+    }
 }
 
-fn write_spine(t: &mut BuiltTile, name: &str, y: i32) {
-    t.input(name, (-16, y, 0));
-    for x in -15..=SPLIT {
-        if x == -14 && name == "rd_data" {
-            t.sub((x, y, 0), EAST);
-        } else if x == SPLIT - 1 {
-            t.rep((x, y, 0), EAST, 1);
+// Launch along the short edge. Earlier branches delay their entry
+// repeater to match the two boosters crossed by the longest branch.
+fn spine(t: &mut BuiltTile, name: &str, y: i32) {
+    t.input(name, (-3, y, -19));
+    for z in -18i32..=16 {
+        if z == -18 && name == "rd_data" {
+            t.sub((-3, y, z), along_z(1));
+        } else if z.abs() == 8 {
+            t.rep((-3, y, z), along_z(1), 1);
         } else {
-            t.wire((x, y, 0));
+            t.wire((-3, y, z));
         }
     }
-    // Match the two remote branches with the same number of diodes
-    // on the central path. All three reach the first rail repeater in 4 gt.
-    for s in [-1, 1] {
-        for z in 1..=2 * READ_Z {
-            if z == READ_Z + 2 {
-                t.rep((SPLIT, y, s * z), along_z(s), 1);
+    for (z, d) in [(-16, 3), (0, 2), (16, 1)] {
+        t.wire((-2, y, z));
+        t.rep((-1, y, z), EAST, d);
+        rail(t, y, z, 0, false);
+    }
+}
+
+fn controls(t: &mut BuiltTile) {
+    // Feed both ends of the fold from the midpoint of the east edge.
+    let y = 1;
+    t.input("rd_we", (51, y, 0));
+    t.wire((50, y, 0));
+    t.put((49, y, 0), SOLID);
+    t.torch((48, y, 0), "west");
+    for z in -12..=12 {
+        if z != 0 {
+            t.wire((48, y, z));
+        }
+    }
+    for z in [-12i32, -4, 4, 12] {
+        for x in (if z.abs() == 12 { 4 } else { 1 })..48 {
+            if x % 15 == 14 {
+                t.rep((x, y, z), WEST, 1);
             } else {
-                t.wire((SPLIT, y, s * z));
+                t.wire((x, y, z));
             }
         }
-        rail(t, y, s * 2 * READ_Z, SPLIT + 1, ENTRY);
     }
-    t.rep((SPLIT + 1, y, 0), EAST, 1);
-    rail(t, y, 0, SPLIT + 2, ENTRY);
-}
-
-/// Two 16-word banks. Row zero has no latch, match circuit or OR driver.
-pub fn build_regfile_32x32() -> BuiltTile {
-    let mut t = BuiltTile::new("regfile32x32", RF_READ_GT);
-    for (name, n, y) in [
-        ("rd_addr", 5, 1),
-        ("rd_we", 1, 11),
-        ("reset", 1, 13),
-        ("clk", 1, 15),
-        ("rd_data", 32, Y),
-    ] {
-        for b in 0..n {
-            write_spine(&mut t, name, y + 2 * b);
-        }
-    }
-    // Clear D before it branches to either bank.
-    t.rep((-14, 13, 1), along_z(1), 1);
-    t.rep((-14, 13, 2), along_z(1), 1);
-    t.wire((-14, 13, 3));
-    t.wire((-14, 14, 4));
-    t.wire((-14, 15, 3));
+    // Mask write data on reset before it fans out to the three rails.
+    t.rep((-2, 11, -18), EAST, 1);
+    t.rep((-1, 11, -18), EAST, 1);
+    t.wire((0, 11, -18));
+    t.wire((1, 12, -18));
+    t.wire((0, 13, -18));
     for b in 0..32 {
         let y = Y + 2 * b;
-        tower(&mut t, (-14, y, 3), along_z(1), 1, b);
-        trim(&mut t, (-14, y, 2), (-14, y, 1), along_z(-1), b);
+        compact(t, (0, y, -18), EAST, 1, b);
+        balance(t, (-1, y, -18), (-2, y, -18), WEST, b);
     }
-    for (s, addr, data) in [(-1, "rs1_addr", "rs1_data"), (1, "rs2_addr", "rs2_data")] {
-        let z = s * READ_Z;
+}
+
+pub fn build_regfile_32x32() -> BuiltTile {
+    let mut t = BuiltTile::new("regfile32x32", RF_READ_GT);
+    controls(&mut t);
+    for b in 0..5 {
+        spine(&mut t, "rd_addr", 1 + 2 * b);
+    }
+    spine(&mut t, "reset", 11);
+    spine(&mut t, "clk", 13);
+    for b in 0..32 {
+        spine(&mut t, "rd_data", Y + 2 * b);
+    }
+    for (s, addr) in [(-1, "rs1_addr"), (1, "rs2_addr")] {
         for b in 0..5 {
             let y = 1 + 2 * b;
-            t.input(addr, (-5, y, z));
-            rail(&mut t, y, z, ENTRY, ENTRY + PAIR);
+            t.input(addr, (-2, y, s * 8));
+            rail(&mut t, y, s * 8, -1, false);
         }
         for row in 1..32 {
             row_cells(&mut t, row, s);
         }
         for b in 0..32 {
-            let y = Y + 2 * b;
-            rail(&mut t, y, z, 0, ENTRY + PAIR);
-            t.output(data, (END, y, z), EAST);
+            rail(&mut t, Y + 2 * b, s * 8, 0, true);
         }
     }
     t.finish()

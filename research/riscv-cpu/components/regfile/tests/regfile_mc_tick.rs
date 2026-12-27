@@ -200,6 +200,16 @@ fn regfile_mc_tick_and_native() {
     for i in 0..32 {
         r.select(&regs, i, 31 - i);
     }
+    // Repeatedly change the enables and reset at the cycle boundary,
+    // including the nearest and farthest taps of every control rail.
+    for i in [1, 16, 5, 20, 10, 24, 15, 31] {
+        r.select(&regs, i, i);
+        r.write(&mut regs, i, 0, true, false);
+        r.write(&mut regs, i, u32::MAX, false, false);
+        r.write(&mut regs, i, u32::MAX, true, false);
+        r.write(&mut regs, i, u32::MAX, false, true);
+        r.write(&mut regs, i, u32::MAX, true, false);
+    }
 }
 
 #[test]
