@@ -467,9 +467,8 @@ mod tests {
         let res = parse_route_zones(&input);
         // insign itself may reject metadata on undefined regions; either way
         // we must not silently produce a zone with no boxes
-        match res {
-            Ok(zones) => assert!(zones.is_empty() || !zones.contains_key("lane")),
-            Err(_) => {}
+        if let Ok(zones) = res {
+            assert!(!zones.contains_key("lane"));
         }
     }
 

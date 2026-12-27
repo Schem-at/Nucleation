@@ -1,0 +1,32 @@
+{
+  "name": "life",
+  "entry": "0x00000000",
+  "instructions_used": [
+    "add",
+    "addi",
+    "and",
+    "andi",
+    "beq",
+    "bne",
+    "jal",
+    "jalr",
+    "lui",
+    "lw",
+    "or",
+    "slli",
+    "srli",
+    "sw",
+    "xor",
+    "xori"
+  ],
+  "imem": {
+    "base": "0x00000000",
+    "words": 134,
+    "sha256": "642d0f94fdede32e90174a0984853604ea3095c220890d43ef11d1fa2ed1925a"
+  },
+  "dmem": {
+    "base": "0x00010000",
+    "words": 132,
+    "sha256": "c165eb0e9ac0a14ad68c93a9561f3b09d30015edc94064bf7db92c547e3f8d0b"
+  }
+}
