@@ -7,6 +7,7 @@ use wgpu::util::DeviceExt;
 
 use crate::meshing::{MeshLayer, MeshOutput};
 
+use super::batch::{for_each_batch, BatchLimits};
 use super::camera::{compute_view_proj, merged_bounds, CameraConfig};
 use super::hdri::HdriData;
 use super::RenderError;
@@ -325,11 +326,13 @@ struct LayerBuffers {
     index_count: u32,
 }
 
+/// One mesh. A layer too large for a single buffer has several batches, drawn
+/// in order with the same pose.
 struct ChunkGpuData {
     texture_bg: wgpu::BindGroup,
-    opaque: Option<LayerBuffers>,
-    cutout: Option<LayerBuffers>,
-    transparent: Option<LayerBuffers>,
+    opaque: Vec<LayerBuffers>,
+    cutout: Vec<LayerBuffers>,
+    transparent: Vec<LayerBuffers>,
 }
 
 /// GPU renderer for schematics. Supports both headless and windowed modes.
@@ -937,11 +940,9 @@ impl GpuRenderer {
         });
 
         // --- Upload chunk data ---
-        let upload_layer = |layer: &MeshLayer, label: &str| -> Option<LayerBuffers> {
-            if layer.is_empty() {
-                return None;
-            }
-            Some(LayerBuffers {
+        let batch_limits = BatchLimits::for_device(&device.limits());
+        let upload_batch = |layer: &MeshLayer, label: &str| -> LayerBuffers {
+            LayerBuffers {
                 positions: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&format!("{}_pos", label)),
                     contents: layer.positions_bytes(),
@@ -968,7 +969,14 @@ impl GpuRenderer {
                     usage: wgpu::BufferUsages::INDEX,
                 }),
                 index_count: layer.indices.len() as u32,
-            })
+            }
+        };
+        let upload_layer = |layer: &MeshLayer, label: &str| -> Vec<LayerBuffers> {
+            let mut batches = Vec::new();
+            for_each_batch(layer, batch_limits, |batch| {
+                batches.push(upload_batch(batch, label));
+            });
+            batches
         };
 
         // Meshes of the same block have equal atlases: upload each only once.
@@ -1268,24 +1276,27 @@ impl GpuRenderer {
         let draw_layer = |pass: &mut wgpu::RenderPass,
                           pipeline: &wgpu::RenderPipeline,
                           uniform_bg: &wgpu::BindGroup,
-                          layer: fn(&ChunkGpuData) -> &Option<LayerBuffers>| {
+                          layer: fn(&ChunkGpuData) -> &[LayerBuffers]| {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, uniform_bg, &[]);
             pass.set_bind_group(2, &self.hdri_bg, &[]);
             for (slot, &mesh) in draws.iter().enumerate() {
                 let chunk = &self.chunks_gpu[mesh as usize];
-                let Some(b) = layer(chunk) else {
+                let batches = layer(chunk);
+                if batches.is_empty() {
                     continue;
-                };
+                }
                 let draw_offset = (slot as u32) * self.draw_stride;
                 pass.set_bind_group(1, &chunk.texture_bg, &[]);
                 pass.set_bind_group(3, &draw_slots.bind_group, &[draw_offset]);
-                pass.set_vertex_buffer(0, b.positions.slice(..));
-                pass.set_vertex_buffer(1, b.normals.slice(..));
-                pass.set_vertex_buffer(2, b.uvs.slice(..));
-                pass.set_vertex_buffer(3, b.colors.slice(..));
-                pass.set_index_buffer(b.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..b.index_count, 0, 0..1);
+                for b in batches {
+                    pass.set_vertex_buffer(0, b.positions.slice(..));
+                    pass.set_vertex_buffer(1, b.normals.slice(..));
+                    pass.set_vertex_buffer(2, b.uvs.slice(..));
+                    pass.set_vertex_buffer(3, b.colors.slice(..));
+                    pass.set_index_buffer(b.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..b.index_count, 0, 0..1);
+                }
             }
         };
 

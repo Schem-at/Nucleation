@@ -2112,6 +2112,38 @@ mod tests {
     }
 
     #[test]
+    fn builtin_pack_resolves_copper_bulbs_and_defaults_to_unlit() {
+        let pack = ResourcePackSource::builtin_procedural();
+        let model = |block: &str| {
+            let input = block_state_to_input_block(&BlockState::from_block_string(block).unwrap());
+            let resolved = schematic_mesher::resolver::StateResolver::new(pack.pack())
+                .resolve(&input)
+                .unwrap_or_else(|e| panic!("{block}: {e}"));
+            assert_eq!(resolved.len(), 1, "{block}");
+            let model = resolved[0].model.clone();
+            assert!(pack.get_model_json(&model).is_some(), "{model}");
+            assert!(pack.get_texture_info(&model).is_some(), "{model}");
+            model
+        };
+        for stage in ["", "exposed_", "weathered_", "oxidized_"] {
+            for wax in ["", "waxed_"] {
+                let block = format!("minecraft:{wax}{stage}copper_bulb");
+                let unlit = format!("minecraft:block/{stage}copper_bulb");
+                assert_eq!(model(&block), unlit);
+                for (state, suffix) in [
+                    ("lit=false,powered=false", ""),
+                    ("lit=false,powered=true", "_powered"),
+                    ("lit=true,powered=false", "_lit"),
+                    ("powered=true,lit=true", "_lit_powered"),
+                    ("lit=true", "_lit"),
+                ] {
+                    assert_eq!(model(&format!("{block}[{state}]")), format!("{unlit}{suffix}"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_mesh_output_is_empty() {
         use schematic_mesher::TextureAtlas;
 

@@ -119,12 +119,17 @@ fn cobble_tex(base: [f32; 3], dark: [f32; 3], salt: u32) -> Vec<u8> {
 
 fn add_cube_all(pack: &mut ResourcePackSource, name: &str, pixels: Vec<u8>) {
     let block = format!("minecraft:{name}");
+    let bs = format!(r##"{{"variants":{{"":{{"model":"minecraft:block/{name}"}}}}}}"##);
+    let _ = pack.add_blockstate_json(&block, &bs);
+    add_cube_model(pack, name, pixels);
+}
+
+/// The model and texture of a full cube, without a blockstate.
+fn add_cube_model(pack: &mut ResourcePackSource, name: &str, pixels: Vec<u8>) {
     let tex = format!("minecraft:block/{name}");
-    let bs = format!(r##"{{"variants":{{"":{{"model":"{tex}"}}}}}}"##);
     let model = format!(
         r##"{{"textures":{{"all":"{tex}"}},"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{"down":{{"texture":"#all","cullface":"down"}},"up":{{"texture":"#all","cullface":"up"}},"north":{{"texture":"#all","cullface":"north"}},"south":{{"texture":"#all","cullface":"south"}},"west":{{"texture":"#all","cullface":"west"}},"east":{{"texture":"#all","cullface":"east"}}}}}}]}}"##
     );
-    let _ = pack.add_blockstate_json(&block, &bs);
     let _ = pack.add_model_json(&tex, &model);
     let _ = pack.add_texture(&tex, 16, 16, pixels);
 }
@@ -162,6 +167,61 @@ fn add_cross_plant(pack: &mut ResourcePackSource, name: &str, pixels: Vec<u8>) {
     let _ = pack.add_blockstate_json(&block, &bs);
     let _ = pack.add_model_json(&tex, &model);
     let _ = pack.add_texture(&tex, 16, 16, pixels);
+}
+
+/// Copper bulbs: every oxidation stage, waxed or not, lit and powered. As in
+/// vanilla, waxed bulbs share the models of their unwaxed stage. A bulb with no
+/// properties resolves to the unlit, unpowered variant.
+fn copper_bulbs(pack: &mut ResourcePackSource) {
+    // Stage prefix, copper casing, lit glass.
+    let stages: [(&str, [f32; 3], [f32; 3]); 4] = [
+        ("", [192.0, 108.0, 78.0], [255.0, 214.0, 128.0]),
+        ("exposed_", [164.0, 124.0, 102.0], [244.0, 196.0, 118.0]),
+        ("weathered_", [106.0, 152.0, 118.0], [226.0, 182.0, 108.0]),
+        ("oxidized_", [82.0, 164.0, 146.0], [206.0, 168.0, 100.0]),
+    ];
+    for (stage, casing, glow) in stages {
+        let mut variants = Vec::new();
+        for (lit, powered) in [(false, false), (false, true), (true, false), (true, true)] {
+            let name = format!(
+                "{stage}copper_bulb{}{}",
+                if lit { "_lit" } else { "" },
+                if powered { "_powered" } else { "" }
+            );
+            let pixels = make_tex(|x, y| {
+                let n = (tex_hash(x, y, 147) - 0.5) * 10.0;
+                let [cx, cy] = [x, y].map(|v| (v as f32 - 7.5).abs());
+                let edge = cx.max(cy);
+                let shade = |rgb: [f32; 3], k: f32| {
+                    [rgb[0] * k + n, rgb[1] * k + n, rgb[2] * k + n, 255.0]
+                };
+                if powered && edge < 1.0 {
+                    // The redstone dot in the middle of a powered bulb.
+                    [232.0, 40.0, 28.0, 255.0]
+                } else if edge > 7.0 {
+                    shade(casing, 0.68)
+                } else if edge > 5.0 {
+                    shade(casing, 1.0)
+                } else if edge > 4.0 || cx < 1.0 || cy < 1.0 {
+                    // Grate around and across the glass.
+                    shade(casing, if lit { 0.8 } else { 0.5 })
+                } else if lit {
+                    shade(glow, 1.0)
+                } else {
+                    shade(casing, 0.34)
+                }
+            });
+            add_cube_model(pack, &name, pixels);
+            variants.push(format!(
+                r##""lit={lit},powered={powered}":{{"model":"minecraft:block/{name}"}}"##
+            ));
+        }
+        let blockstate = format!(r##"{{"variants":{{{}}}}}"##, variants.join(","));
+        for wax in ["", "waxed_"] {
+            let block = format!("minecraft:{wax}{stage}copper_bulb");
+            let _ = pack.add_blockstate_json(&block, &blockstate);
+        }
+    }
 }
 
 /// Build the built-in procedural Minecraft block resource pack.
@@ -539,6 +599,8 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
         "minecraft:redstone_lamp",
         r##"{"variants":{"lit=false":{"model":"minecraft:block/redstone_lamp"},"lit=true":{"model":"minecraft:block/redstone_lamp_on"}}}"##,
     );
+
+    copper_bulbs(&mut pack);
 
     // Shared redstone torch head & stick textures
     let rs_wood = solid_speckle([132.0, 98.0, 62.0], 10.0, 160);

@@ -10,6 +10,7 @@
 //! - Native (Linux/macOS/Windows): synchronous API via `pollster`
 //! - WASM: async API returning `Promise<Uint8Array>`
 
+mod batch;
 pub mod camera;
 pub mod gpu;
 pub mod hdri;
