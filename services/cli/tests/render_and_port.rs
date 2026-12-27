@@ -363,3 +363,22 @@ mod render {
         }
     }
 }
+
+/// A build without the renderer still runs tests, and says so when it is asked
+/// for pictures instead of leaving them out.
+#[cfg(not(feature = "render"))]
+#[test]
+fn without_the_renderer_tests_run_and_pictures_are_refused() {
+    let dir = TempDir::new("no-render");
+    oracle_world(&dir);
+    let args = ["test", "world", "--filter", "lamp_switch", "--json"];
+    let doc = run(&dir, &args).exits(0).json();
+    assert_eq!(doc["summary"]["pass"], 1, "{doc}");
+
+    for flag in ["--render", "--render-failures"] {
+        let ran = run(&dir, &["test", "world", flag, "shots"]).exits(2);
+        assert!(ran.err.contains("compiled out"), "{}", ran.err);
+        assert!(ran.err.contains("--features render"), "{}", ran.err);
+    }
+    assert!(!dir.path().join("shots").exists());
+}

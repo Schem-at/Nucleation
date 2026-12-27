@@ -124,6 +124,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - run: tools/dev.sh workspace apps
+      # Everything above builds with the renderer, so code that forgets to gate it
+      # on the `render` feature only breaks here.
+      - name: Test the minimal CLI (--no-default-features)
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p nucleation-cli --no-default-features
+      - name: Clippy on the minimal CLI (-D warnings)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --no-deps -p nucleation-cli --no-default-features -- -D warnings
+      # Compile only: this build of nucleation-mcp is not clippy-clean yet. Its
+      # default build is linted by `dev.sh workspace apps`.
+      - name: Check the minimal MCP server (--no-default-features)
+        if: ${{ !cancelled() }}
+        run: cargo check --locked -p nucleation-mcp --no-default-features
       # `nucleation test` exits 0 for a file that carries no test, so check the
       # counts too: all six showcase files have to run and pass.
       - name: Smoke-test the oracle showcase schematics
