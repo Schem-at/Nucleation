@@ -105,6 +105,28 @@
 
     .stage { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
     model-viewer { flex: 1; width: 100%; min-height: 0; background: #0a0d12; --poster-color: transparent; }
+    /* Over the picture, which can be any colour: each badge brings its own ground. */
+    .hud {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      pointer-events: none;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .hud span {
+      padding: 3px 9px;
+      border: 1px solid var(--edge);
+      border-radius: 6px;
+      background: #0d1117e6;
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .hud span:empty { display: none; }
     .bar {
       display: flex;
       flex-wrap: wrap;
@@ -114,7 +136,7 @@
       border-top: 1px solid var(--edge);
       background: var(--panel);
     }
-    .bar .stats { margin-right: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .bar .stats { flex: 1 1 200px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .parts { display: flex; align-items: center; gap: 6px; }
     .parts select { width: auto; max-width: 220px; }
     .views { display: flex; }
@@ -200,7 +222,11 @@
       color: var(--text);
     }
     dialog::backdrop { background: #010409b0; }
-    dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; margin: 14px 0 18px; }
+    dialog header { padding: 0; background: none; border: 0; }
+    dialog h2 { margin: 0 auto 0 0; font-size: 16px; }
+    dialog h3 { margin-top: 18px; font-size: 13px; font-weight: 600; }
+    dl { display: grid; grid-template-columns: 124px 1fr; align-items: center; gap: 8px 16px; margin: 10px 0 0; }
+    dd { color: var(--muted); }
     kbd {
       font: 12px ui-monospace, Menlo, monospace;
       padding: 2px 7px;
@@ -293,7 +319,10 @@
     </div>
 
     <div class="stage">
-      <model-viewer id="viewer" camera-controls min-camera-orbit="auto 0deg auto" max-camera-orbit="auto 180deg auto" shadow-intensity="1" environment-image="neutral" exposure="1" alt="Generated schematic mesh"></model-viewer>
+      <model-viewer id="viewer" camera-controls interaction-prompt="none" min-camera-orbit="auto 0deg 2m" max-camera-orbit="auto 180deg auto" min-field-of-view="30deg" shadow-intensity="1" environment-image="neutral" exposure="1" alt="Generated schematic mesh"></model-viewer>
+      <div class="hud" id="hud" hidden>
+        <span id="hudPart"></span><span id="hudSize"></span><span id="hudBlocks"></span><span id="hudView"></span><span id="hudZoom"></span>
+      </div>
       <div class="state" id="state" role="status">
         <div class="spinner" id="stateSpinner"></div>
         <strong id="stateTitle">Loading the engine</strong>
@@ -317,17 +346,27 @@
   <div id="toasts" role="log" aria-label="Notifications"></div>
   <div id="veil" hidden><strong>Drop to load</strong><p>A .zip is the resource pack. Anything else is the schematic.</p></div>
   <dialog id="help" aria-labelledby="helpTitle">
-    <h2 id="helpTitle">Keyboard shortcuts</h2>
+    <header>
+      <h2 id="helpTitle">Keyboard shortcuts</h2>
+      <form method="dialog"><button aria-label="Close shortcuts">✕</button></form>
+    </header>
+    <h3>Mesh</h3>
     <dl>
       <dt><kbd>G</kbd></dt><dd>Generate mesh</dd>
       <dt><kbd>D</kbd></dt><dd>Download GLB</dd>
       <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous or next region or chunk</dd>
-      <dt><kbd>R</kbd></dt><dd>Start or stop rotating</dd>
-      <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Isometric, front, top or side view</dd>
-      <dt><kbd>5</kbd> <kbd>0</kbd></dt><dd>Reset view</dd>
-      <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>
-    <form method="dialog"><button>Close</button></form>
+    <h3>Camera</h3>
+    <dl>
+      <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Isometric, front, top or side view</dd>
+      <dt><kbd>2</kbd> or <kbd>4</kbd> again</dt><dd>The same view from the far side</dd>
+      <dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>Closer or further away; the wheel works too</dd>
+      <dt><kbd>Shift</kbd> + arrows</dt><dd>Move along the build</dd>
+      <dt><kbd>R</kbd></dt><dd>Start or stop rotating</dd>
+      <dt><kbd>5</kbd> or <kbd>0</kbd></dt><dd>Fit the whole build again</dd>
+    </dl>
+    <h3>Help</h3>
+    <dl><dt><kbd>?</kbd></dt><dd>Show or hide this list</dd></dl>
   </dialog>
 
   <script type="module">
@@ -342,6 +381,13 @@
     let pack = null;
     let schematic = null;
     let baseName = 'mesh';
+    /** What was read from the file: [x, y, z] and how many blocks. */
+    let size = [1, 1, 1], blocks = 0;
+    /** The same for the mesh on the stage, which outlives a newly chosen file. */
+    let shown = null;
+    /** Beyond this many blocks a schematic starts out split into chunks: one mesh can stop the engine. */
+    const LARGE = 250_000;
+    const usualSplit = () => blocks > LARGE ? 'chunk' : 'single';
     /** What is on the stage: [{ label, mesh, glb }]. */
     let parts = [];
     let current = 0;
@@ -349,6 +395,8 @@
     let busy = false;
     /** The options or inputs changed since the mesh on the stage was made. */
     let stale = false;
+    /** What to do with the camera once the mesh being shown has loaded, when its size is known. */
+    let onLoaded = null;
 
     // ---- messages ----------------------------------------------------------
 
@@ -389,6 +437,7 @@
       $('meshBtn').disabled = busy || !engine || missing;
       $('meshBtn').textContent = parts.length ? 'Regenerate mesh' : 'Generate mesh';
       $('meshHint').textContent = !engine || busy ? '' : missing ? 'Add a schematic to begin.'
+        : blocks > LARGE && $('meshMode').value === 'single' ? 'This build may be too large for one mesh.'
         : parts.length && stale ? 'Something changed. Regenerate to see it.' : '';
       $('resourcePack').disabled = $('schematic').disabled = busy || !engine;
       if (engine && !busy && !parts.length) {
@@ -447,8 +496,11 @@
     const openSchematic = (file) => open('schematic', file, (bytes) => {
       schematic = engine.Schematic.fromData(bytes);
       baseName = file.name.replace(/\.[^/.]+$/, '');
-      const { x, y, z } = schematic.dimensions();
-      return `${x} × ${y} × ${z}, ${plural(schematic.blockCount(), 'block')}`;
+      const { x, y, z } = schematic.dimensions(), before = usualSplit();
+      size = [x, y, z]; blocks = schematic.blockCount();
+      // A split someone chose stays; one that was only the usual one follows the size.
+      if ($('meshMode').value === before) $('meshMode').value = usualSplit();
+      return `${x} × ${y} × ${z}, ${plural(blocks, 'block')}`;
     });
 
     for (const [id, load] of [['resourcePack', openPack], ['schematic', openSchematic]]) {
@@ -488,7 +540,7 @@
       $('optCulling').checked = $('optAO').checked = true;
       $('optAoIntensity').value = 40;
       $('optBiome').value = '';
-      $('meshMode').value = 'single';
+      $('meshMode').value = usualSplit();
       stale = true;
       syncOptions();
       refresh();
@@ -539,16 +591,21 @@
         if (!made.length || !made.some((part) => part.mesh.triangleCount())) throw new Error('This schematic has no visible blocks.');
         parts = made;
         stale = false;
+        const same = before && shown?.size === size && shown.mode === $('meshMode').value;
+        shown = { size, blocks, mode: $('meshMode').value };
         $('partSelect').replaceChildren(...parts.map((part, i) => new Option(part.label, i)));
         $('parts').hidden = parts.length < 2;
-        $('bar').hidden = false;
+        $('bar').hidden = $('hud').hidden = false;
         show(0);
         // Remeshing the same build keeps the view someone has set up.
-        if (!before) look('reset');
+        if (!same) onLoaded = () => { look('reset'); viewer.jumpCameraToGoal(); };
         toast(parts.length > 1 ? `Mesh ready, in ${parts.length} parts.` : 'Mesh ready.');
       } catch (e) {
         console.error('Meshing failed:', e);
-        toast(`Meshing failed: ${reason(e)}`, 'error');
+        // A build too large for one mesh stops the engine with a bare "unreachable",
+        // and the memory it had taken is gone until the page is loaded again.
+        const crashed = e instanceof WebAssembly.RuntimeError;
+        toast(crashed ? `The engine stopped. Reload the page${blocks > LARGE && $('meshMode').value === 'single' ? ' and split this build into chunks' : ' to go on'}.` : `Meshing failed: ${reason(e)}`, 'error');
         // An earlier mesh is still good to look at.
         if (before && parts.length) $('state').hidden = true;
       }
@@ -558,6 +615,11 @@
 
     function show(index) {
       if (!parts[index]) return;
+      if (viewer.loaded && parts.length > 1 && index !== current) {
+        // Each part is somewhere else and its own size: look at the next one from the same side, as closely.
+        const { theta, phi } = here(), closeness = zoom(here());
+        onLoaded = () => { send({ theta, phi, radius: fitted(theta, phi) / closeness, target: bounds().middle }); viewer.jumpCameraToGoal(); };
+      }
       current = index;
       const part = parts[index];
       part.glb ??= glbOf(part.mesh);
@@ -591,27 +653,105 @@
     // ---- camera ------------------------------------------------------------
 
     /** In key order: 1 to 5. Angles are model-viewer's: around from the south, then down from overhead. */
+    const QUARTER = Math.PI / 2, ISO = { theta: -Math.PI / 4, phi: Math.atan(Math.SQRT2) };
     const VIEWS = [
-      { id: 'iso', label: 'Isometric', orbit: '-45deg 54.7356deg' },
-      { id: 'front', label: 'Front', orbit: '0deg 90deg' },
-      { id: 'top', label: 'Top', orbit: '0deg 0deg' },
-      { id: 'side', label: 'Side', orbit: '90deg 90deg' },
-      { id: 'reset', label: 'Reset', orbit: '-45deg 54.7356deg' },
+      { id: 'iso', label: 'Isometric', ...ISO },
+      { id: 'front', label: 'Front', theta: 0, phi: QUARTER },
+      { id: 'top', label: 'Top', theta: 0, phi: 0 },
+      { id: 'side', label: 'Side', theta: QUARTER, phi: QUARTER },
+      { id: 'reset', label: 'Reset', ...ISO },
     ];
     const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
+    /** Where the camera was last sent, which it takes a moment to reach. Null once a hand has moved it. */
+    let goal = null;
+    /** Which named view that was, and whether from its far side. */
+    let facing = null, far = false;
+
+    function here() {
+      if (goal) return goal;
+      const { theta, phi, radius } = viewer.getCameraOrbit(), { x, y, z } = viewer.getCameraTarget();
+      return { theta, phi, radius, target: [x, y, z] };
+    }
+    function send(change) {
+      goal = { ...here(), ...change };
+      viewer.cameraOrbit = `${goal.theta}rad ${goal.phi}rad ${goal.radius}m`;
+      viewer.cameraTarget = goal.target.map((v) => `${v}m`).join(' ');
+      if (reducedMotion.matches) viewer.jumpCameraToGoal();
+      hud();
+    }
+
+    /** The picture's own axes in the world, and how much of it one unit of distance shows. */
+    function lens(theta, phi) {
+      const tall = Math.tan(viewer.getFieldOfView() * Math.PI / 360);
+      return {
+        right: [Math.cos(theta), 0, -Math.sin(theta)],
+        up: [-Math.cos(phi) * Math.sin(theta), Math.sin(phi), -Math.cos(phi) * Math.cos(theta)],
+        back: [Math.sin(phi) * Math.sin(theta), Math.cos(phi), Math.sin(phi) * Math.cos(theta)],
+        tall, wide: tall * viewer.clientWidth / viewer.clientHeight,
+      };
+    }
+    function bounds() {
+      const size = viewer.getDimensions(), middle = viewer.getBoundingBoxCenter();
+      return { half: [size.x / 2, size.y / 2, size.z / 2], middle: [middle.x, middle.y, middle.z] };
+    }
+
+    /** How far back to stand for the mesh to fill the stage from this side.
+        model-viewer fits a sphere around it, and in one of those a 60-block
+        track or a wall of lamps is small. */
+    function fitted(theta, phi) {
+      const { half } = bounds(), { right, up, back, tall, wide } = lens(theta, phi);
+      let distance = NEAREST;
+      for (let corner = 0; corner < 8; corner++) {
+        const along = (way) => way.reduce((sum, w, axis) => sum + w * half[axis] * (corner >> axis & 1 ? 1 : -1), 0);
+        distance = Math.max(distance, along(back) + MARGIN * Math.max(Math.abs(along(right)) / wide, Math.abs(along(up)) / tall));
+      }
+      return distance;
+    }
+    const NEAREST = 2, MARGIN = 1.08;
+    const zoom = ({ theta, phi, radius }) => fitted(theta, phi) / radius;
+
     /** Turn to a named view. The first four keep the zoom; Reset also undoes zooming and panning. */
     function look(id) {
-      if (!parts.length) return;
+      if (!parts.length || !viewer.loaded) return;
       spin(false);
-      viewer.resetTurntableRotation?.(0);
-      const reset = id === 'reset';
-      const distance = reset || !viewer.loaded ? 'auto' : `${viewer.getCameraOrbit().radius}m`;
-      viewer.cameraOrbit = `${VIEWS.find((v) => v.id === id).orbit} ${distance}`;
-      if (reset) { viewer.cameraTarget = 'auto auto auto'; viewer.fieldOfView = 'auto'; }
-      if (reducedMotion.matches) viewer.jumpCameraToGoal?.();
-      markView(reset ? 'iso' : id);
+      viewer.resetTurntableRotation(0);
+      const reset = id === 'reset', { theta, phi } = VIEWS.find((v) => v.id === id);
+      // A display is lit on one side only, and that may be the back.
+      far = facing === id && phi === QUARTER && !far;
+      facing = reset ? 'iso' : id;
+      const turned = theta + (far ? Math.PI : 0), fit = fitted(turned, phi);
+      if (reset) viewer.fieldOfView = 'auto';
+      send({ theta: turned, phi, ...(reset ? { radius: fit, target: bounds().middle } : { radius: fit / zoom(here()) }) });
+      markView(facing);
     }
+
+    /** Slide along the build by fractions of what is in view, no further than its edge. */
+    function pan(across, along) {
+      if (!parts.length || !viewer.loaded) return;
+      const { theta, phi, radius, target } = here(), { right, up, tall, wide } = lens(theta, phi), { half, middle } = bounds();
+      send({ target: target.map((v, axis) => {
+        const moved = v + 2 * radius * (right[axis] * across * wide + up[axis] * along * tall);
+        return Math.max(middle[axis] - half[axis], Math.min(middle[axis] + half[axis], moved));
+      }) });
+    }
+    function closer(factor) {
+      if (!parts.length || !viewer.loaded) return;
+      const at = here(), fit = fitted(at.theta, at.phi);
+      send({ radius: Math.max(NEAREST, Math.min(fit * 2, at.radius / factor)) });
+    }
+
+    /** The badges over the picture. */
+    function hud() {
+      if (!shown || !viewer.loaded) return;
+      const at = here(), down = at.phi * 180 / Math.PI, side = ((Math.round(at.theta / QUARTER) % 4) + 4) % 4;
+      $('hudPart').textContent = parts[current].label;
+      $('hudSize').textContent = shown.size.join(' × ');
+      $('hudBlocks').textContent = plural(shown.blocks, 'block');
+      $('hudView').textContent = viewer.hasAttribute('auto-rotate') ? 'Rotating' : down < 20 ? 'Looking down' : down > 160 ? 'Looking up' : `Looking ${['north', 'west', 'south', 'east'][side]}`;
+      $('hudZoom').textContent = `${zoom(at).toFixed(1)}× zoom`;
+    }
+
     function markView(id) {
       for (const node of $('views').querySelectorAll('[aria-pressed]')) node.setAttribute('aria-pressed', String(node.dataset.view === id));
     }
@@ -629,11 +769,31 @@
       node.addEventListener('click', () => look(id));
       return node;
     }));
-    viewer.addEventListener('camera-change', (e) => { if (e.detail.source === 'user-interaction') markView(null); });
+    viewer.addEventListener('camera-change', (e) => {
+      if (e.detail.source === 'user-interaction') { goal = facing = null; markView(null); }
+      hud();
+    });
+    // A new mesh has no size until it has loaded, so its first fit waits for that.
+    viewer.addEventListener('load', () => {
+      onLoaded?.();
+      onLoaded = null;
+      hud();
+    });
+    // The viewer's own wheel narrows the lens as well as moving in, which
+    // flattens the picture and leaves a big build out of reach.
+    viewer.addEventListener('wheel', (e) => {
+      if (!parts.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const pixels = e.deltaY * (e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? 300 : 1);
+      closer(Math.exp(-pixels * (e.ctrlKey ? 0.01 : 0.0015)));
+    }, { capture: true, passive: false });
+    new ResizeObserver(hud).observe(viewer);
 
     function spin(on = !viewer.hasAttribute('auto-rotate')) {
       viewer.toggleAttribute('auto-rotate', on);
-      if (on) markView(null);
+      if (on) { facing = null; markView(null); }
+      hud();
       $('spinBtn').setAttribute('aria-pressed', String(on));
       $('spinBtn').textContent = on ? 'Stop rotating' : 'Auto-rotate';
     }
@@ -649,10 +809,25 @@
     $('nextPart').addEventListener('click', () => show(current + 1));
     $('spinBtn').addEventListener('click', () => spin());
     $('helpBtn').addEventListener('click', () => $('help').showModal());
+    // The dialog's own padding is inside its box; only the backdrop is outside.
+    $('help').addEventListener('click', (e) => {
+      const box = $('help').getBoundingClientRect();
+      if (e.target === $('help') && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) $('help').close();
+    });
 
+    const PAN = { ArrowLeft: [-0.2, 0], ArrowRight: [0.2, 0], ArrowUp: [0, 0.2], ArrowDown: [0, -0.2] };
+    // Ahead of the viewer, which would take the arrows for orbiting.
     addEventListener('keydown', (e) => {
+      if (!e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || !PAN[e.key] || $('help').open || e.target.closest('input, select')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pan(...PAN[e.key]);
+    }, true);
+    addEventListener('keydown', (e) => {
+      if (e.key === '?' && $('help').open) { e.preventDefault(); $('help').close(); return; }
       if (e.metaKey || e.ctrlKey || e.altKey || $('help').open || e.target.closest('input, select')) return;
       const action = {
+        '+': () => closer(1.25), '=': () => closer(1.25), '-': () => closer(0.8),
         g: generate, d: download, r: () => parts.length && spin(), 0: () => look('reset'),
         ...Object.fromEntries(VIEWS.map(({ id }, i) => [i + 1, () => look(id)])),
         '[': () => show(current - 1), ']': () => show(current + 1), '?': () => $('help').showModal(),

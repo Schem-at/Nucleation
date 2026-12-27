@@ -217,11 +217,13 @@ impl Filter {
     }
 
     pub(crate) fn matches(&self, haystack: &str) -> bool {
-        let haystack = haystack.to_lowercase();
-        self.text
-            .to_lowercase()
-            .split_whitespace()
-            .all(|word| haystack.contains(word))
+        self.words().found_in(haystack)
+    }
+
+    /// The search taken apart once, for going through a long list.
+    pub(crate) fn words(&self) -> Words {
+        let text = self.text.to_lowercase();
+        Words(text.split_whitespace().map(str::to_string).collect())
     }
 
     /// `/text▏` for a panel title; empty when there is no search.
@@ -233,6 +235,19 @@ impl Filter {
         } else {
             Span::raw("")
         }
+    }
+}
+
+/// The words of a [`Filter`].
+pub(crate) struct Words(Vec<String>);
+
+impl Words {
+    pub(crate) fn found_in(&self, haystack: &str) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        let haystack = haystack.to_lowercase();
+        self.0.iter().all(|word| haystack.contains(word))
     }
 }
 
@@ -969,6 +984,7 @@ const TESTS_KEYS: Keys = &[
     ("s", "show all · problems · passed · untested"),
     ("e", "fold or unfold the event log"),
     ("[  ]", "previous / next file, keeping the report open"),
+    ("J  K", "a page of cases, or of files, down / up"),
     ("pgup pgdn", "scroll the report"),
     ("r", "render the case in 3D to a GIF; the report says where"),
     ("i", "inspect the file, or the selected oracle plot"),
@@ -983,8 +999,15 @@ const INSPECTOR_KEYS: Keys = &[
 ];
 const CAMERA_KEYS: Keys = &[
     ("← → ↑ ↓", "orbit (h j k l too)"),
+    (
+        "H J K L",
+        "pan along the build, a fifth of the pane at a time",
+    ),
     ("+  -", "zoom; the wheel works as well"),
-    ("t  f  s", "from the top / front / side"),
+    (
+        "t  f  s",
+        "from the top / front / side; f or s again, the far side",
+    ),
     ("0", "reset the camera"),
     ("space", "turntable on or off"),
     ("drag", "orbit; right-drag pans"),

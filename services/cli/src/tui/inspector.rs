@@ -3,9 +3,10 @@
 use std::path::Path;
 use std::time::Instant;
 
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph, Row, Table, Tabs};
 use ratatui::Frame;
@@ -28,6 +29,8 @@ pub(crate) struct InspectorState {
     /// Which case the test tab is showing, for suites with several.
     pub(crate) case_cursor: usize,
     pub(crate) camera: Camera,
+    /// Where it started, and goes back to on `0`.
+    home: Camera,
     /// Where the keyboard sent the camera; it eases there over a few frames.
     /// The mouse moves `camera` itself, so a drag never lags the hand.
     pub(crate) goal: Option<Camera>,
@@ -37,7 +40,7 @@ pub(crate) struct InspectorState {
     last_step: Option<Instant>,
     /// The encoded frame for the current (camera, area) — kept until either
     /// changes so a redraw is a no-op, not a re-render.
-    pub(crate) view: Option<(ViewKey, ratatui_image::protocol::StatefulProtocol)>,
+    pub(crate) view: Option<(ViewKey, Picture)>,
     /// The meshed GPU pipeline's state, when this build was compiled with
     /// the `render` feature and a resource pack is discoverable.
     #[cfg(feature = "render")]
@@ -79,10 +82,15 @@ impl InspectorState {
                 manager.read(&bytes).map_err(|e| format!("{e:?}"))
             })
         };
+        let camera = report
+            .voxels
+            .as_ref()
+            .map_or(Camera::HOME, |grid| Camera::home(voxel::size(grid)));
         Self {
             report,
             case_cursor: 0,
-            camera: Camera::HOME,
+            camera,
+            home: camera,
             goal: None,
             spinning: false,
             dragging: false,
@@ -248,10 +256,11 @@ impl InspectorState {
             KeyCode::Char('-' | '_') => self.steer(|c| c.zoomed(1.0 / 1.25)),
             KeyCode::Char('0') => {
                 self.spinning = false;
+                let home = self.home;
                 self.steer(|c| Camera {
                     zoom: 1.0,
                     pan: [0.0; 3],
-                    ..c.facing(Camera::HOME.yaw, Camera::HOME.pitch)
+                    ..c.facing(home.yaw, home.pitch)
                 });
             }
             KeyCode::Char(' ') => self.spinning = !self.spinning,
@@ -269,12 +278,30 @@ impl InspectorState {
             KeyCode::Right | KeyCode::Char('l') => self.steer(|c| c.orbited(0.2, 0.0)),
             KeyCode::Up | KeyCode::Char('k') => self.steer(|c| c.orbited(0.0, 0.12)),
             KeyCode::Down | KeyCode::Char('j') => self.steer(|c| c.orbited(0.0, -0.12)),
+            KeyCode::Char('H') => self.pan_by(-PAN_STEP, 0.0),
+            KeyCode::Char('L') => self.pan_by(PAN_STEP, 0.0),
+            KeyCode::Char('K') => self.pan_by(0.0, PAN_STEP),
+            KeyCode::Char('J') => self.pan_by(0.0, -PAN_STEP),
             KeyCode::Char('t') => self.steer(Camera::top_view),
-            KeyCode::Char('f') => self.steer(Camera::front_view),
-            KeyCode::Char('s') => self.steer(Camera::side_view),
+            KeyCode::Char('f') => self.steer(|c| or_opposite(c, c.front_view())),
+            KeyCode::Char('s') => self.steer(|c| or_opposite(c, c.side_view())),
             _ => return false,
         }
         true
+    }
+
+    /// Width over height of the 3D pane, a cell being half as wide as tall.
+    fn aspect(&self) -> f32 {
+        let cols = f32::from(self.hit_view.width.max(1));
+        cols / (f32::from(self.hit_view.height.max(1)) * 2.0)
+    }
+
+    /// Slide along the build by fractions of the pane.
+    fn pan_by(&mut self, across: f32, along: f32) {
+        let aspect = self.aspect();
+        if let Some(dims) = self.report.voxels.as_ref().map(voxel::size) {
+            self.steer(|c| c.panned(dims, aspect, across, along));
+        }
     }
 
     fn scroll_by(&mut self, delta: i32) {
@@ -346,18 +373,11 @@ impl InspectorState {
     /// a later orbit revolves around wherever it was left.
     pub(crate) fn pan_drag(&mut self, dx_cells: f32, dy_cells: f32) {
         self.take_the_wheel();
-        let cols = f32::from(self.hit_view.width.max(1));
-        let rows = f32::from(self.hit_view.height.max(1));
-        let radius = self.report.voxels.as_ref().map_or(16.0, voxel::radius);
-        // The world height the pane spans at the target: 2·tan(fov/2) of the
-        // camera's distance. A cell is about half as wide as it is tall.
-        let tall = 2.0 * 0.466 * 2.2 * radius / self.camera.zoom.max(0.05);
-        let wide = tall * cols / (rows * 2.0);
-        let [_, right, up] = self.camera.basis();
-        let step_x = -dx_cells / cols * wide;
-        let step_y = dy_cells / rows * tall;
-        for axis in 0..3 {
-            self.camera.pan[axis] += right[axis] * step_x + up[axis] * step_y;
+        let across = -dx_cells / f32::from(self.hit_view.width.max(1));
+        let along = dy_cells / f32::from(self.hit_view.height.max(1));
+        let aspect = self.aspect();
+        if let Some(dims) = self.report.voxels.as_ref().map(voxel::size) {
+            self.camera = self.camera.panned(dims, aspect, across, along);
         }
     }
 
@@ -404,6 +424,7 @@ impl InspectorState {
         if self.tab == VIEW {
             return vec![
                 ("arrows", "orbit"),
+                ("HJKL", "pan"),
                 ("+ -", "zoom"),
                 ("t f s", "top front side"),
                 ("0", "reset"),
@@ -423,6 +444,45 @@ impl InspectorState {
         }
         hints.extend([("tab", "run its tests"), ("esc", "back"), ("q", "quit")]);
         hints
+    }
+}
+
+/// How far one key press pans, as a fraction of the pane.
+const PAN_STEP: f32 = 0.2;
+
+/// `view`, or when already there, the same from the far side.
+fn or_opposite(camera: Camera, view: Camera) -> Camera {
+    if camera.faces_like(view) {
+        view.opposite()
+    } else {
+        view
+    }
+}
+
+/// A finished frame, ready to be put on screen again.
+pub(crate) enum Picture {
+    /// Two pixels to a cell, drawn as half-blocks. Done here because the
+    /// image library resamples on the way, and that smears a frame which
+    /// already has exactly the right size.
+    Cells(image::RgbaImage),
+    Encoded(ratatui_image::protocol::StatefulProtocol),
+}
+
+/// Paint an image of one pixel by two per cell.
+fn paint_cells(buffer: &mut Buffer, area: Rect, image: &image::RgbaImage) {
+    let color = |x: u16, y: u16| {
+        let [r, g, b, _] = image.get_pixel(u32::from(x), u32::from(y)).0;
+        Color::Rgb(r, g, b)
+    };
+    for y in 0..area.height.min((image.height() / 2) as u16) {
+        for x in 0..area.width.min(image.width() as u16) {
+            let (upper, lower) = (color(x, y * 2), color(x, y * 2 + 1));
+            if let Some(cell) = buffer.cell_mut((area.x + x, area.y + y)) {
+                // Even cells stay blank, so copied text is not all blocks.
+                cell.set_char(if upper == lower { ' ' } else { '▀' });
+                cell.set_fg(upper).set_bg(lower);
+            }
+        }
     }
 }
 
@@ -1000,11 +1060,15 @@ fn draw_view(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
     };
     let (x, y, z) = grid.dims;
     let block = theme::focused_panel()
-        .title(format!(" {x} × {y} × {z} · {engine} "))
+        .title(format!(
+            " {x} × {y} × {z} · {} block(s) · {engine} ",
+            state.report.total_blocks
+        ))
         .title_bottom(
             Line::styled(
                 format!(
-                    " {:.1}× · {:?}{} ",
+                    " {} · {:.1}× · {:?}{} ",
+                    state.camera.looking(),
                     state.camera.zoom,
                     state.protocol.unwrap_or_else(|| picker().protocol_type()),
                     if state.spinning { " · spinning" } else { "" }
@@ -1018,11 +1082,15 @@ fn draw_view(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
     render_view_pane(frame, inner, state);
 }
 
-/// The longest side of a frame, for terminals that draw real pixels. Every
-/// frame is encoded and sent down a pipe, so while the camera moves a smaller
-/// one keeps up; the full-size frame lands when it stops.
-const STILL_PIXELS: f32 = 1200.0;
+/// The longest side of a frame, for terminals that draw real pixels. While the
+/// camera moves a smaller one keeps up. The one that lands when it stops is as
+/// large as the pane on any ordinary screen: stretched to fit, block edges
+/// would come out uneven.
+const STILL_PIXELS: f32 = 2400.0;
 const MOVING_PIXELS: f32 = 480.0;
+/// Rays along each side of a pixel, where a pixel is half a character. At two
+/// hundred columns a 128-block display has little more than one per block.
+const CELL_SAMPLES: u32 = 3;
 
 /// The shared preview body: cache per (camera, pane), raycast a frame,
 /// display through the probed protocol. The overview's corner preview and
@@ -1065,12 +1133,12 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
     };
     let stale = !matches!(&state.view, Some((have, _)) if *have == key);
     if stale {
-        // Render at exactly the pane's pixel budget — `Resize::Fit` never
-        // upscales, so an image smaller than the pane parks in a corner.
-        // Half-blocks resolve 1×2 pixels per cell; pixel protocols get the
-        // full cell size, capped so a huge display stays interactive.
-        let (width, height) = if halfblocks {
-            (u32::from(inner.width), u32::from(inner.height) * 2)
+        // Render at exactly the pane's pixel budget: half-blocks resolve 1×2
+        // pixels per cell; pixel protocols get the full cell size, capped so
+        // a huge display stays interactive.
+        let (width, height, samples) = if halfblocks {
+            let height = u32::from(inner.height) * 2;
+            (u32::from(inner.width), height, CELL_SAMPLES)
         } else {
             let font = picker().font_size();
             let width = u32::from(inner.width) * u32::from(font.0);
@@ -1081,14 +1149,10 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
                 STILL_PIXELS
             };
             let scale = (longest / width.max(height) as f32).min(1.0);
-            (
-                ((width as f32 * scale) as u32),
-                ((height as f32 * scale) as u32),
-            )
+            let scaled = |side: u32| ((side as f32 * scale) as u32).max(1);
+            (scaled(width), scaled(height), 1)
         };
-        let width = width.max(64);
-        let height = height.max(48);
-        let mut frame_image: Option<image::DynamicImage> = None;
+        let mut picture: Option<image::RgbaImage> = None;
         #[cfg(feature = "render")]
         if let GpuMesh::Ready(mesh) = &state.gpu {
             // The pan is already a world offset (frozen at drag time), so
@@ -1096,23 +1160,19 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
             // addition the raycaster performs.
             let (bmin, bmax) =
                 nucleation::rendering::camera::merged_bounds(std::slice::from_ref(mesh));
-            let target = [
-                (bmin[0] + bmax[0]) / 2.0 + state.camera.pan[0],
-                (bmin[1] + bmax[1]) / 2.0 + state.camera.pan[1],
-                (bmin[2] + bmax[2]) / 2.0 + state.camera.pan[2],
-            ];
-            // The engine's own orbit is degrees-based; ours is radians.
+            let dims = std::array::from_fn(|axis| bmax[axis] - bmin[axis]);
+            let target = std::array::from_fn(|axis| {
+                (bmin[axis] + bmax[axis]) / 2.0 + state.camera.pan[axis]
+            });
             let config = nucleation::rendering::RenderConfig {
-                width,
-                height,
-                yaw: state.camera.yaw.to_degrees(),
+                width: width * samples,
+                height: height * samples,
+                yaw: state.camera.gpu_yaw(),
                 pitch: state.camera.pitch.to_degrees(),
-                zoom: state.camera.zoom,
+                zoom: voxel::gpu_zoom(dims, state.camera, width as f32 / height as f32),
                 target: Some(target),
                 background: Some([0.0, 0.0, 0.0, 0.0]),
-                // Silhouette fit, not the rotation sphere: sphere fit kept a
-                // constant orbit distance at the price of the build floating
-                // small in a sea of margin.
+                // Fitted to the box's corners, as the raycaster does it.
                 sphere_fit: false,
                 // Perspective (RenderConfig::default), not the isometric
                 // ortho: flat projection reads as a skewed diagram.
@@ -1126,41 +1186,58 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
             .map_err(|e| format!("{e:?}"))
             .and_then(|png| image::load_from_memory(&png).map_err(|e| e.to_string()))
             {
-                Ok(rendered) => frame_image = Some(rendered),
+                Ok(rendered) => {
+                    let mut rendered = rendered.into_rgba8();
+                    // Before shrinking, so edges fade into the background
+                    // and not into transparent black.
+                    voxel::over_background(&mut rendered, theme::BG);
+                    if samples > 1 {
+                        rendered = image::imageops::thumbnail(&rendered, width, height);
+                    }
+                    picture = Some(rendered);
+                }
                 Err(why) => state.gpu = GpuMesh::Failed(why),
             }
         }
-        if frame_image.is_none() {
+        if picture.is_none() {
             if let Some(grid) = &state.report.voxels {
-                frame_image = Some(voxel::render(grid, state.camera, width, height).into());
+                let mut drawn = voxel::render(grid, state.camera, width, height, samples);
+                voxel::over_background(&mut drawn, theme::BG);
+                picture = Some(drawn);
             }
         }
-        if let Some(frame_image) = frame_image {
-            let mut frame_image = frame_image.into_rgba8();
-            voxel::over_background(&mut frame_image, theme::BG);
-            let mut chosen = picker().clone();
-            chosen.set_protocol_type(active_protocol);
-            let protocol = chosen.new_resize_protocol(frame_image.into());
-            state.view = Some((key, protocol));
+        if let Some(picture) = picture {
+            let picture = if halfblocks {
+                Picture::Cells(picture)
+            } else {
+                let mut chosen = picker().clone();
+                chosen.set_protocol_type(active_protocol);
+                Picture::Encoded(chosen.new_resize_protocol(picture.into()))
+            };
+            state.view = Some((key, picture));
         }
     }
-    if let Some((_, protocol)) = &mut state.view {
-        // Scrub the cells first: swapping protocols mid-session (the mesh
-        // arriving, or `v`) must not leave the previous image's residue
-        // under the new escape sequences.
-        frame.render_widget(ratatui::widgets::Clear, inner);
+    let Some((_, picture)) = &mut state.view else {
+        return;
+    };
+    // Scrub the cells first: swapping protocols mid-session (the mesh
+    // arriving, or `v`) must not leave the previous image's residue
+    // under the new escape sequences.
+    frame.render_widget(ratatui::widgets::Clear, inner);
+    match picture {
+        Picture::Cells(image) => {
+            paint_cells(frame.buffer_mut(), inner, image);
+            theme::fit_colors(frame.buffer_mut(), inner);
+        }
         // `Scale`, not the default `Fit`: Fit refuses to upscale, so any
         // terminal that misreports its font size (VS Code answers pixel
         // queries badly) parked the frame small in a corner. We render at
         // the pane's aspect already, so scaling to fill distorts nothing.
-        frame.render_stateful_widget(
+        Picture::Encoded(protocol) => frame.render_stateful_widget(
             ratatui_image::StatefulImage::<ratatui_image::protocol::StatefulProtocol>::default()
                 .resize(ratatui_image::Resize::Scale(None)),
             inner,
             protocol,
-        );
-        if halfblocks {
-            theme::fit_colors(frame.buffer_mut(), inner);
-        }
+        ),
     }
 }

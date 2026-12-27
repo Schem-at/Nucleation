@@ -93,7 +93,10 @@ annotated map remain available as context.
 - **Captured run** replays a retained capture with `replay.js`; it does not run
   the simulation engine. Keys `1` to `5` pick the isometric, front, top, side
   and reset views, `Space` plays, `,` and `.` step one game tick, `<` and `>`
-  change the speed, and the timeline shows how much changed on each tick.
+  change the speed, and the timeline shows how much changed on each tick. The
+  camera fits every tick of the run, so a machine that travels stays in the
+  picture; `F` follows whatever is changing, up close. Shift-drag (or
+  `Shift` + arrows) moves along a long track or a wide display.
   **Live simulation** displays actual iframe-reported
   tick, throughput, entity and engine state. Messages must come from the exact
   iframe and the same origin.
@@ -204,8 +207,9 @@ dependency; set `CHROME_PATH` to an installed Chromium/Chrome executable if the
 Playwright browser bundle is not installed. It does not operate personal tabs.
 
 `verify-replay.mjs [OUTPUT_DIR]` checks the captured-run player: views, playback,
-stepping, scrubbing, keys, focus rings, teardown and narrow screens. It serves
-the page itself with a made-up capture, so it needs neither the archive nor an
+stepping, scrubbing, keys, focus rings, teardown and narrow screens, then a
+128 × 128 lamp display and a machine that flies 60 blocks. It serves the page
+itself with made-up captures, so it needs neither the archive nor an
 engine.
 
 `verify-live.mjs` checks the served JS/CSS URLs and MIME types, responsive live

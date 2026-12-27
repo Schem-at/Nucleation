@@ -629,8 +629,14 @@ function toggleTheme() {
 $('#theme-toggle').addEventListener('click', toggleTheme); systemDark.addEventListener('change', labelTheme); labelTheme();
 $('#show-shortcuts').addEventListener('click', () => $('#shortcuts').showModal());
 $('#close-shortcuts').addEventListener('click', () => $('#shortcuts').close());
+$('#shortcuts').addEventListener('click', event => {
+  // The dialog's own padding is inside its box; only the backdrop is outside.
+  const box = $('#shortcuts').getBoundingClientRect(), { clientX: x, clientY: y } = event;
+  if (event.target === $('#shortcuts') && (x < box.left || x > box.right || y < box.top || y > box.bottom)) $('#shortcuts').close();
+});
 document.addEventListener('keydown', event => {
   if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.target.closest('input, textarea, select')) return;
+  if (event.key === '?' && $('#shortcuts').open) { event.preventDefault(); $('#shortcuts').close(); return; }
   if ($('#shortcuts').open || $('#local-live').open) return;
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
   const action = key === '?' ? () => $('#shortcuts').showModal() : ($('#detail').open
