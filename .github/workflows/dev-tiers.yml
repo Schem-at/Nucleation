@@ -92,6 +92,16 @@ jobs:
         with:
           key: workspace-core
       - run: tools/dev.sh workspace core
+      # The one place that holds mc-tick itself to -D warnings: dev.sh lints it
+      # without failing. Keep mc-tick-jit in the list. It turns on mc-tick's
+      # `live-wire-plans`, and mc-tick is not clippy-clean without that feature.
+      - name: Clippy on the engine, lab, routing and HDL crates (-D warnings)
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo clippy --locked --no-deps
+          -p mc-tick -p mc-tick-jit -p mc-lab
+          -p nucleation-routing -p pnr-core -p nucleation-hdl
+          --all-targets -- -D warnings
       - name: sccache stats
         if: always()
         run: sccache -s
@@ -114,15 +124,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - run: tools/dev.sh workspace apps
+      # `nucleation test` exits 0 for a file that carries no test, so check the
+      # counts too: all six showcase files have to run and pass.
+      - name: Smoke-test the oracle showcase schematics
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo run --locked -q -p nucleation-cli -- test worlds/mc-tick-oracle/showcase --json | tee showcase.json
+          jq -e '.summary | .files == 6 and .pass == 6' showcase.json
       - name: sccache stats
         if: always()
         run: sccache -s
 
   # ------------------------------------------ benchmarks & hostile-input gate
-  # Runs all 70 self-testing MIT benchmark schematics (105 tests / 6,953 steps),
+  # Runs all 121 self-testing MIT benchmark schematics (165 tests / 12,257 steps),
   # all hostile-input security regression suites, and verifies fuzz targets build.
   benchmarks-security:
-    name: benchmarks (70 schems) + hostile-input security
+    name: benchmarks (121 schems) + hostile-input security
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -131,8 +149,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: benchmarks-security
-      - name: Run 70 self-testing benchmark schematics (schem-bench)
-        run: cargo run --release --locked -p nucleation --features schem-bench --bin schem-bench -- test benchmarks/schematics
+      - name: Run 121 self-testing benchmark schematics (schem-bench)
+        shell: bash
+        run: |
+          cargo run --release --locked -p nucleation --features schem-bench --bin schem-bench -- test benchmarks/schematics | tee schem-bench.log
+          # A circuit that goes missing must not pass unnoticed.
+          grep -q 'tests passed in 121 schematics$' schem-bench.log
       - name: Run hostile-input security suite
         run: cargo test --locked -p nucleation --test hostile_input
       - name: Verify fuzz targets compile
