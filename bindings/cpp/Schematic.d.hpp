@@ -1006,12 +1006,14 @@ public:
   inline diplomat::result<std::monostate, NucleationError> translate_schematic(int32_t dx, int32_t dy, int32_t dz);
 
   /**
-   * Fill a cuboid with a block.
+   * Fill a cuboid with a block string: an id with optional
+   * `[properties]` and `{nbt}`. Errors with `InvalidArgument`, leaving
+   * the schematic alone, if it is malformed.
    */
   inline diplomat::result<std::monostate, NucleationError> fill_cuboid(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, std::string_view block_name);
 
   /**
-   * Fill a sphere with a block.
+   * Fill a sphere with a block string, as `fill_cuboid` does.
    */
   inline diplomat::result<std::monostate, NucleationError> fill_sphere(float cx, float cy, float cz, float radius, std::string_view block_name);
 

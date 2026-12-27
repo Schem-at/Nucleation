@@ -1126,7 +1126,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "doctor",
-        summary: "check what the other commands need, and how to fix it",
+        summary: "check what the commands and SDKs need, and how to fix it",
         usage: "[--json]",
         positional: Positional::None,
         options: &[JSON],

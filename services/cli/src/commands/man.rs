@@ -7,8 +7,8 @@
 //!
 //! `man/nucleation.1` holds the prose. [`page`] adds what [`super::cli_spec`]
 //! knows better: every command the prose does not cover, and the options of
-//! `test` and `port`. A new command or option is in the manual as soon as it
-//! is in that table.
+//! all of them. A new command or option is in the manual as soon as it is in
+//! that table.
 
 use std::io::IsTerminal as _;
 use std::io::Write as _;
@@ -17,9 +17,6 @@ use super::cli_spec::{self, Command};
 
 /// The hand-written part. Read it through [`page`].
 const PROSE: &str = include_str!("../../man/nucleation.1");
-
-/// Commands the prose introduces but whose options it leaves to the table.
-const OPTIONS_FROM_TABLE: [&str; 2] = ["test", "port"];
 
 /// What the hand-written synopses of `test` and `port` leave out, and the
 /// lines it goes in front of.
@@ -89,11 +86,15 @@ fn remarks(name: &str) -> &'static str {
              free disk space in the current directory, and the JIT compiler that\n\
              .Cm mcp\n\
              can use.\n\
+             It also looks for what only the SDKs and the repository use:\n\
+             Python 3.12 for the Python SDK and the RISC\\-V firmware tools,\n\
+             Node.js 18 for the npm SDK and Studio, and a JDK 25 for replaying\n\
+             the oracle world in Minecraft 26.2.\n\
              Each line is\n\
-             .Ql ok ,\n\
-             .Ql note\n\
+             .Ql [ok] ,\n\
+             .Ql [optional]\n\
              for an optional feature that is unavailable, or\n\
-             .Ql problem ,\n\
+             .Ql [problem] ,\n\
              and the last two come with a one-line fix.\n\
              Only a problem makes the exit status 1.\n\
              .Fl -json\n\
@@ -128,7 +129,7 @@ pub(crate) fn page() -> String {
                 argument(command.usage)
             ));
         }
-        if !PROSE.contains(&format!("\n.It Cm {}", command.name)) {
+        if !in_prose(command) {
             entries.push_str(&entry(command));
         }
     }
@@ -136,10 +137,8 @@ pub(crate) fn page() -> String {
     page = before(&page, ".El\n.Sh THE SHELL\n", &entries);
     page = before(&page, TEST_PATHS, TEST_SYNOPSIS);
     page = before(&page, PORT_OUT, PORT_SYNOPSIS);
-    for name in OPTIONS_FROM_TABLE {
-        if let Some(command) = cli_spec::find(name) {
-            page = end_of_entry(&page, name, &details(command));
-        }
+    for command in cli_spec::COMMANDS.iter().filter(|c| in_prose(c)) {
+        page = end_of_entry(&page, command.name, &details(command));
     }
     before(
         &page,
@@ -148,6 +147,12 @@ pub(crate) fn page() -> String {
          .Cm doctor\n\
          exits 1 when it finds a problem.\n",
     )
+}
+
+/// Does the prose introduce this command? It still leaves the options to the
+/// table.
+fn in_prose(command: &Command) -> bool {
+    PROSE.contains(&format!("\n.It Cm {}", command.name))
 }
 
 /// `page` with `extra` in front of `anchor`. The tests check that every
@@ -320,18 +325,53 @@ mod tests {
         }
     }
 
-    /// Also proves that every anchor `page` splices at still exists.
+    /// The completions list the same table, so with this neither can offer
+    /// something the other does not have.
     #[test]
-    fn options_come_from_the_table() {
+    fn every_option_of_every_command_is_in_its_entry() {
         let page = page();
-        for name in ["init", "test", "port", "doctor", "evolve", "mcp"] {
-            let section = section(&page, name);
-            for option in cli_spec::find(name).unwrap().options {
-                let long = option.names[option.names.len() - 1];
-                let item = format!("Fl {}", &long[1..]);
-                assert!(section.contains(&item), "{name} {long}");
+        let mut missing = Vec::new();
+        for command in cli_spec::COMMANDS.iter().filter(|c| c.name != "help") {
+            let entry = section(&page, command.name);
+            for option in command.options {
+                let names: Vec<String> = option
+                    .names
+                    .iter()
+                    .map(|n| format!("Fl {}", &n[1..]))
+                    .collect();
+                let item = format!("\n.It {}", names.join(" , "));
+                let listed = entry
+                    .match_indices(&item)
+                    .any(|(at, _)| entry[at + item.len()..].starts_with(['\n', ' ']));
+                if !listed {
+                    missing.push(format!("{} {}", command.name, option.names.join("|")));
+                }
             }
         }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    #[test]
+    fn the_doctor_entry_has_every_status_and_field() {
+        let entry = section(&page(), "doctor");
+        for word in [
+            "[ok]",
+            "[optional]",
+            "[problem]",
+            "Va name , status , detail",
+            "Va fix",
+        ] {
+            assert!(entry.contains(word), "{word}");
+        }
+        for tool in ["Python 3.12", "Node.js 18", "JDK 25"] {
+            assert!(entry.contains(tool), "{tool}");
+        }
+    }
+
+    /// Also proves that every anchor `page` splices at still exists.
+    #[test]
+    fn what_the_table_adds_lands_where_it_belongs() {
+        let page = page();
         assert!(section(&page, "test").contains("camera moves"));
         assert!(section(&page, "port").contains(": litematic, schem\n"));
         let (synopsis, _) = page.split_once(".Sh DESCRIPTION").unwrap();

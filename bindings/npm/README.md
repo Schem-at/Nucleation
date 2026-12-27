@@ -38,23 +38,34 @@ const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 const loaded = Schematic.fromLitematic(bytes);
 ```
 
+## Cookbooks
+
+Short scripts that run as they are, straight after `npm install nucleation`:
+
+| Script | What it does |
+|---|---|
+| [`flying-machine.mjs`](https://github.com/Schem-at/Nucleation/blob/master/bindings/npm/examples/flying-machine.mjs) | Builds a slime flying machine, flies it ten blocks in the simulator, checks that all of it arrived, saves a `.schem` |
+| [`lamp-island.mjs`](https://github.com/Schem-at/Nucleation/blob/master/bindings/npm/examples/lamp-island.mjs) | Shapes and paints a floating island, wires a row of lamps, simulates them, saves a `.schem`, renders a GIF with the `nucleation` command line |
+
 ## What is included
 
 The published WASM contains the core feature set: schematic editing, all schematic formats,
 world import (from zip) and export, the schematic builder, the procedural building tool,
-definition regions, diff and fingerprinting, autostack, NBT helpers, SDF sampling, and the
-in-memory store.
+definition regions, diff and fingerprinting, autostack, NBT helpers, SDF sampling, the
+in-memory store, redstone simulation (`TickSimulation`), mesh generation, and voxelization.
 
-Redstone simulation and mesh generation also work on WASM but are not compiled into the
-published binary. To use them, build a custom WASM from the
+Bus routing (`nucleation/design`) is not compiled into the published binary. To use it, or to
+leave out what you do not need, assemble the package yourself from the
 [repository](https://github.com/Schem-at/Nucleation):
 
 ```bash
-cargo build --release --target wasm32-unknown-unknown --lib --features bridge,simulation,meshing
+NUCLEATION_WASM_FEATURES=bridge,mc-tick,routing,legacy-upgrade tools/package-npm.sh dist/npm-eda
 ```
 
-and point the package's `diplomat.config.mjs` at your `nucleation.wasm`. GPU rendering and
-embedded scripting are native-only.
+Keep `legacy-upgrade` if you simulate schematics loaded from files: without it, those saved
+with an old or missing data version lose their block states.
+
+GPU rendering and embedded scripting are native-only.
 
 ## Documentation
 

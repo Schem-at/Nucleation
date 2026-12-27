@@ -75,7 +75,6 @@ export function iterBlocks(
  * Fill the box between two corners, both included; returns its volume.
  *
  * `blockString` is a name with or without a state, and `minecraft:` is implied.
- * (`Schematic.fillCuboid` takes `"oak_log[axis=x]"` for a name.)
  */
 export function fill(
   schematic: Schematic,

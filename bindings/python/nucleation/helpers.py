@@ -107,7 +107,7 @@ def fill(
     """Fill the box between two corners, both included; -> its volume.
 
     ``block_string`` is a name with or without a state, and ``minecraft:`` is
-    implied. (``Schematic.fill_cuboid`` takes ``"oak_log[axis=x]"`` for a name.)
+    implied.
     """
     name = block(block_string)
     corners = [_position(start, "start"), _position(end, "end")]

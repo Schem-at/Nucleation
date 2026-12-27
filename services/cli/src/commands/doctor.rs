@@ -1,10 +1,11 @@
-//! `nucleation doctor [--json]`: is everything here that the commands need at
-//! run time? One line per check, and one line that fixes it when it fails.
+//! `nucleation doctor [--json]`: is everything here that the commands and the
+//! SDKs need at run time? One line per check, and one line that fixes it when
+//! it fails.
 //!
 //! This looks at the machine the CLI runs on. `tools/doctor.sh` is its
 //! counterpart for people building Nucleation.
 //!
-//! A `problem` breaks something and exits 1. A `note` only means that one
+//! A `problem` breaks something and exits 1. `optional` only means that one
 //! optional feature is unavailable, so it never fails a script.
 
 use std::path::Path;
@@ -20,7 +21,7 @@ const DISK_FLOOR: u64 = GIB;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Ok,
-    Note,
+    Optional,
     Problem,
 }
 
@@ -28,7 +29,7 @@ impl Status {
     fn word(self) -> &'static str {
         match self {
             Self::Ok => "ok",
-            Self::Note => "note",
+            Self::Optional => "optional",
             Self::Problem => "problem",
         }
     }
@@ -53,10 +54,10 @@ impl Check {
         }
     }
 
-    fn note(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn optional(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             name,
-            status: Status::Note,
+            status: Status::Optional,
             detail: detail.into(),
             fix: Some(fix.into()),
         }
@@ -65,7 +66,7 @@ impl Check {
     fn problem(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             status: Status::Problem,
-            ..Self::note(name, detail, fix)
+            ..Self::optional(name, detail, fix)
         }
     }
 }
@@ -79,7 +80,16 @@ pub(crate) fn doctor_main(args: impl Iterator<Item = String>) {
             _ => crate::usage_and_exit(),
         }
     }
-    let checks = [simulator(), jit(), ffmpeg(), pack(), disk()];
+    let checks = [
+        simulator(),
+        jit(),
+        ffmpeg(),
+        pack(),
+        disk(),
+        python(),
+        node(),
+        java(),
+    ];
     let report = if json {
         as_json(&checks)
     } else {
@@ -99,19 +109,19 @@ fn text(checks: &[Check]) -> String {
     let width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
     for check in checks {
         out.push_str(&format!(
-            "  {:7}  {:width$}  {}\n",
-            check.status.word(),
+            "  {:10}  {:width$}  {}\n",
+            format!("[{}]", check.status.word()),
             check.name,
             check.detail
         ));
         if let Some(fix) = &check.fix {
-            out.push_str(&format!("  {:7}  {:width$}  fix: {fix}\n", "", ""));
+            out.push_str(&format!("  {:10}  {:width$}  fix: {fix}\n", "", ""));
         }
     }
     let count = |status| checks.iter().filter(|c| c.status == status).count();
-    out.push_str(&match (count(Status::Problem), count(Status::Note)) {
+    out.push_str(&match (count(Status::Problem), count(Status::Optional)) {
         (0, 0) => "\neverything works\n".to_string(),
-        (0, _) => "\nready; the notes are about optional features\n".to_string(),
+        (0, _) => "\nready; what is marked [optional] only matters if you use it\n".to_string(),
         (1, _) => "\n1 problem\n".to_string(),
         (n, _) => format!("\n{n} problems\n"),
     });
@@ -199,7 +209,7 @@ fn jit() -> Check {
     if cfg!(feature = "mcp") {
         Check::ok("jit", "native circuit compiler built in, for `mcp`")
     } else {
-        Check::note(
+        Check::optional(
             "jit",
             "not in this build; only `nucleation mcp` uses it",
             "cargo install --path services/cli --features mcp",
@@ -234,10 +244,10 @@ fn ffmpeg() -> Check {
 fn judge_ffmpeg(version: Option<String>, encoders: Option<String>) -> Check {
     const NAME: &str = "ffmpeg";
     let Some(version) = version else {
-        return Check::note(
+        return Check::optional(
             NAME,
             "not on PATH; mp4, webm and mov need it (gif and png do not)",
-            install_ffmpeg(),
+            install(&FFMPEG),
         );
     };
     let version = version
@@ -254,33 +264,78 @@ fn judge_ffmpeg(version: Option<String>, encoders: Option<String>) -> Check {
     if missing.is_empty() {
         Check::ok(NAME, format!("{version}, encodes mp4, webm and mov"))
     } else {
-        Check::note(
+        Check::optional(
             NAME,
             format!("{version} cannot encode {}", missing.join(", ")),
-            install_ffmpeg(),
+            install(&FFMPEG),
         )
     }
 }
 
-fn install_ffmpeg() -> String {
+/// How each package manager installs one tool, and where to get it without any.
+struct Package {
+    brew: &'static str,
+    apt: &'static str,
+    dnf: &'static str,
+    pacman: &'static str,
+    winget: &'static str,
+    page: &'static str,
+}
+
+const FFMPEG: Package = Package {
+    brew: "ffmpeg",
+    apt: "ffmpeg",
+    dnf: "ffmpeg",
+    pacman: "ffmpeg",
+    winget: "Gyan.FFmpeg",
+    page: "https://ffmpeg.org/download.html",
+};
+
+const PYTHON: Package = Package {
+    brew: "python",
+    apt: "python3 python3-venv",
+    dnf: "python3",
+    pacman: "python",
+    winget: "Python.Python.3.13",
+    page: "https://www.python.org/downloads/",
+};
+
+const NODE: Package = Package {
+    brew: "node",
+    apt: "nodejs npm",
+    dnf: "nodejs",
+    pacman: "nodejs npm",
+    winget: "OpenJS.NodeJS.LTS",
+    page: "https://nodejs.org/en/download",
+};
+
+const JDK: Package = Package {
+    brew: "--cask temurin@25",
+    apt: "openjdk-25-jdk",
+    dnf: "java-25-openjdk-devel",
+    pacman: "jdk-openjdk",
+    winget: "EclipseAdoptium.Temurin.25.JDK",
+    page: "https://adoptium.net/temurin/releases/?version=25",
+};
+
+fn install(package: &Package) -> String {
     let on_path = |tool: &str| {
         std::env::var_os("PATH")
             .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
     };
     [
-        ("brew", "brew install ffmpeg"),
-        ("apt-get", "sudo apt-get install -y ffmpeg"),
-        ("dnf", "sudo dnf install -y ffmpeg"),
-        ("pacman", "sudo pacman -S --needed ffmpeg"),
-        ("winget.exe", "winget install Gyan.FFmpeg"),
+        ("brew", "brew install", package.brew),
+        ("apt-get", "sudo apt-get install -y", package.apt),
+        ("dnf", "sudo dnf install -y", package.dnf),
+        ("pacman", "sudo pacman -S --needed", package.pacman),
+        ("winget.exe", "winget install", package.winget),
     ]
     .iter()
-    .find(|(tool, _)| on_path(tool))
-    .map_or(
-        "install ffmpeg from https://ffmpeg.org/download.html",
-        |(_, fix)| fix,
+    .find(|(tool, _, _)| on_path(tool))
+    .map_or_else(
+        || format!("install it from {}", package.page),
+        |(_, command, name)| format!("{command} {name}"),
     )
-    .to_string()
 }
 
 #[cfg(any(feature = "mesh", feature = "render"))]
@@ -320,7 +375,7 @@ fn judge_pack(named: Option<&Path>, found: Option<&Path>) -> Check {
         };
     }
     match found {
-        Some(jar) => Check::note(
+        Some(jar) => Check::optional(
             NAME,
             format!(
                 "`mesh` uses {}; `render` and `test --render` use built-in textures",
@@ -328,7 +383,7 @@ fn judge_pack(named: Option<&Path>, found: Option<&Path>) -> Check {
             ),
             format!("export NUCLEATION_PACK={}", shell_quoted(jar)),
         ),
-        None => Check::note(
+        None => Check::optional(
             NAME,
             "no resource pack or Minecraft client jar; models and renders use built-in textures",
             ANY_PACK,
@@ -349,7 +404,7 @@ fn disk() -> Check {
 fn judge_disk(free: Option<u64>) -> Check {
     const NAME: &str = "disk";
     match free {
-        None => Check::note(
+        None => Check::optional(
             NAME,
             "could not measure the free space here",
             "check it by hand before a long render",
@@ -395,6 +450,99 @@ fn parse_df(text: &str) -> Option<u64> {
     Some(kib * 1024)
 }
 
+/// What `program --version` says, on whichever stream it says it.
+fn version_of(program: impl AsRef<std::ffi::OsStr>, flag: &str) -> Option<String> {
+    let out = Command::new(program)
+        .arg(flag)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    // macOS and Windows ship stand-ins that only say where to get the tool.
+    out.status.success().then(|| {
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        text
+    })
+}
+
+/// The first version number in `text`, as written and as major and minor.
+fn parse_version(text: &str) -> Option<(&str, (u32, u32))> {
+    text.split_whitespace().find_map(|word| {
+        let word = word.strip_prefix('v').unwrap_or(word);
+        let mut parts = word.split(|c: char| !c.is_ascii_digit());
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        Some((word, (major, minor)))
+    })
+}
+
+/// A language runtime that no command needs; `uses` says what it does run.
+fn judge_runtime(
+    name: &'static str,
+    said: Option<&str>,
+    wanted: (u32, u32),
+    uses: &str,
+    fix: impl FnOnce() -> String,
+) -> Check {
+    let (major, minor) = wanted;
+    let wanted_text = match minor {
+        0 => major.to_string(),
+        _ => format!("{major}.{minor}"),
+    };
+    match said.and_then(parse_version) {
+        None => Check::optional(name, format!("not found; {wanted_text}+ {uses}"), fix()),
+        Some((found, version)) if version < wanted => Check::optional(
+            name,
+            format!("{found} is too old; {wanted_text}+ {uses}"),
+            fix(),
+        ),
+        Some((found, _)) => Check::ok(name, format!("{found}, {uses}")),
+    }
+}
+
+/// The wheels are built for the stable ABI of 3.12; the firmware tools need
+/// less.
+fn python() -> Check {
+    let said = version_of("python3", "--version").or_else(|| version_of("python", "--version"));
+    judge_python(said.as_deref())
+}
+
+fn judge_python(said: Option<&str>) -> Check {
+    let uses = "runs the Python SDK and the RISC-V firmware tools";
+    judge_runtime("python", said, (3, 12), uses, || install(&PYTHON))
+}
+
+fn node() -> Check {
+    judge_node(version_of("node", "--version").as_deref())
+}
+
+fn judge_node(said: Option<&str>) -> Check {
+    let uses = "runs the npm SDK and Studio";
+    judge_runtime("node", said, (18, 0), uses, || install(&NODE))
+}
+
+/// Asks the compiler, because the oracle builds its harness and a plain Java
+/// runtime has none. JAVA_HOME wins, as it does for the oracle and Gradle.
+fn java() -> Check {
+    let home = std::env::var_os("JAVA_HOME").filter(|home| !home.is_empty());
+    let javac = match &home {
+        Some(home) => Path::new(home).join("bin").join("javac"),
+        None => "javac".into(),
+    };
+    judge_java(version_of(javac, "-version").as_deref(), home.is_some())
+}
+
+fn judge_java(said: Option<&str>, from_home: bool) -> Check {
+    let uses = "replays the oracle world in Minecraft 26.2";
+    judge_runtime("java", said, (25, 0), uses, || {
+        if from_home {
+            "point JAVA_HOME at a JDK 25, or unset it to use the one on PATH".to_string()
+        } else {
+            install(&JDK)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +561,11 @@ mod tests {
             judge_ffmpeg(Some("ffmpeg version 7.1 Copyright".into()), None),
             judge_disk(None),
             judge_disk(Some(5)),
+            judge_python(None),
+            judge_python(Some("Python 3.12.1")),
+            judge_node(None),
+            judge_java(None, false),
+            judge_java(None, true),
             #[cfg(any(feature = "mesh", feature = "render"))]
             judge_pack(None, None),
             #[cfg(any(feature = "mesh", feature = "render"))]
@@ -437,7 +590,7 @@ mod tests {
         assert!(whole.detail.starts_with("7.1.1"), "{whole:?}");
         // `libx264rgb` is not `libx264`.
         let partial = judge_ffmpeg(version(), Some(all.replace("libx264", "libx264rgb")));
-        assert_eq!(partial.status, Status::Note);
+        assert_eq!(partial.status, Status::Optional);
         assert_eq!(partial.detail, "7.1.1 cannot encode mp4 (libx264)");
     }
 
@@ -476,15 +629,68 @@ mod tests {
     }
 
     #[test]
+    fn versions_are_read_from_what_each_tool_prints() {
+        for (said, version) in [
+            ("Python 3.12.11\n", (3, 12)),
+            ("v24.4.1\n", (24, 4)),
+            ("javac 25\n", (25, 0)),
+            ("javac 25-ea\n", (25, 0)),
+            ("javac 1.8.0_292\n", (1, 8)),
+        ] {
+            assert_eq!(parse_version(said).map(|v| v.1), Some(version), "{said}");
+        }
+        assert_eq!(parse_version("no version here"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn a_missing_or_old_runtime_is_optional_and_says_what_wants_it() {
+        let current = judge_python(Some("Python 3.12.0"));
+        assert_eq!(current.status, Status::Ok);
+        assert!(current.detail.starts_with("3.12.0, runs"), "{current:?}");
+        // 3.9 is a smaller minor than 3.12, though not as text.
+        let old = judge_python(Some("Python 3.9.6"));
+        assert_eq!(old.status, Status::Optional);
+        assert!(
+            old.detail.starts_with("3.9.6 is too old; 3.12+ "),
+            "{old:?}"
+        );
+
+        assert_eq!(judge_node(Some("v18.0.0")).status, Status::Ok);
+        assert_eq!(judge_node(Some("v16.20.2")).status, Status::Optional);
+        assert_eq!(judge_java(Some("javac 25.0.1"), false).status, Status::Ok);
+        assert_eq!(
+            judge_java(Some("javac 21.0.4"), false).status,
+            Status::Optional
+        );
+
+        let missing = judge_java(None, false);
+        assert!(missing.detail.starts_with("not found"), "{missing:?}");
+        assert!(healthy(&[missing, old]));
+        // Installing a JDK does not help while JAVA_HOME names another.
+        assert!(judge_java(None, true).fix.unwrap().contains("JAVA_HOME"));
+    }
+
+    #[test]
+    fn the_status_stands_in_brackets_in_the_text_and_bare_in_the_json() {
+        let checks = [Check::ok("disk", "plenty"), judge_node(None)];
+        let text = text(&checks);
+        assert!(text.contains("  [ok]        disk  plenty\n"), "{text}");
+        assert!(text.contains("  [optional]  node  not found"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&as_json(&checks)).unwrap();
+        assert_eq!(json["checks"][1]["status"], "optional");
+    }
+
+    #[test]
     fn only_a_problem_makes_the_report_unhealthy() {
         let ok = || Check::ok("disk", "plenty");
-        let note = || Check::note("ffmpeg", "missing", "install it");
+        let optional = || Check::optional("ffmpeg", "missing", "install it");
         let problem = || Check::problem("pack", "gone", "unset NUCLEATION_PACK");
 
         assert!(text(&[ok()]).ends_with("everything works\n"));
-        assert!(healthy(&[ok(), note()]));
-        assert!(text(&[ok(), note()]).contains("fix: install it\n"));
-        assert!(text(&[note(), problem()]).ends_with("1 problem\n"));
+        assert!(healthy(&[ok(), optional()]));
+        assert!(text(&[ok(), optional()]).contains("fix: install it\n"));
+        assert!(text(&[optional(), problem()]).ends_with("1 problem\n"));
 
         let json: serde_json::Value = serde_json::from_str(&as_json(&[ok(), problem()])).unwrap();
         assert_eq!(json["ok"], false);

@@ -2,9 +2,9 @@
 // inside an assembled package. Lay one out in a temporary folder, without the
 // wasm unless NUCLEATION_NPM_DIR points at a build from tools/package-npm.sh.
 
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const NPM = fileURLToPath(new URL("..", import.meta.url));
@@ -23,6 +23,16 @@ export function stage() {
   }
   cpSync(join(NPM, "package.json"), join(pkg, "package.json"));
   cpSync(VENEER, join(pkg, "veneer"), { recursive: true });
+  return root;
+}
+
+/** A folder with `examples/<name>` in it and the built core installed; removed on exit. */
+export function stageExample(name) {
+  const root = mkdtempSync(join(tmpdir(), "nucleation-example-"));
+  process.on("exit", () => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "node_modules"));
+  symlinkSync(resolve(process.env.NUCLEATION_NPM_DIR), join(root, "node_modules", "nucleation"), "junction");
+  cpSync(join(NPM, "examples", name), join(root, name));
   return root;
 }
 

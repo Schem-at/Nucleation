@@ -8,8 +8,17 @@ tools/doctor.sh          # what is missing, each with the command that installs 
 tools/dev.sh fast        # check, unit tests, a few simulations
 ```
 
-Rust and Python 3.9+ are required. Node, Java and ffmpeg are only needed for
-the jobs the doctor lists beside them.
+Rust and Python 3.9+ are required. What the doctor marks `[optional]` is only
+needed for some jobs:
+
+| Tool | Needed for |
+|---|---|
+| Python 3.12+ | the Python SDK's wheels; the RISC-V firmware tools (3.10 is enough) |
+| Node.js 18+ | the npm SDK, Studio and the other browser apps |
+| JDK 25 | the oracle world in real Minecraft 26.2, the Fabric mods (the Kotlin bindings build with 21) |
+| ffmpeg | rendering mp4, webm and mov |
+
+`nucleation doctor` does the same for people who only have the command line.
 
 ## The loop
 
@@ -85,6 +94,16 @@ The hand-written layers are thin: they convert arguments and parse replies, and
 logic belongs in Rust. Keep the two in step, and give everything public a type
 and a one-line description. The tests check that.
 
+The cookbooks in [`bindings/python/examples`](bindings/python/examples) and
+[`bindings/npm/examples`](bindings/npm/examples) come in pairs, one per language:
+
+| Cookbook | Python | npm |
+|---|---|---|
+| Build a flying machine, fly it, check that it arrived | [`flying_machine.py`](bindings/python/examples/flying_machine.py) | [`flying-machine.mjs`](bindings/npm/examples/flying-machine.mjs) |
+| Shape and paint an island, wire its lamps, render it | [`lamp_island.py`](bindings/python/examples/lamp_island.py) | [`lamp-island.mjs`](bindings/npm/examples/lamp-island.mjs) |
+
+A new one gets a test that runs it as written, and a line in both package READMEs.
+
 ```bash
 # Python: build into a virtual environment, then test the installed package
 python3 -m venv .venv && . .venv/bin/activate
@@ -93,7 +112,7 @@ pytest bindings/python/tests
 
 # JS: the first line alone skips tests that need the engine
 node --test bindings/npm/tests/*.test.mjs
-NUCLEATION_WASM_FEATURES=bridge,mc-tick,routing tools/package-npm.sh dist/npm-eda
+NUCLEATION_WASM_FEATURES=bridge,mc-tick,routing,legacy-upgrade tools/package-npm.sh dist/npm-eda
 NUCLEATION_NPM_DIR=dist/npm-eda node --test bindings/npm/tests/*.test.mjs
 ```
 
