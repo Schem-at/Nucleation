@@ -16,9 +16,13 @@ use crate::contract::{
     add, diode_flow, neg, BuiltTile, DOWN, EAST, GLASS, NORTH, P3, SOUTH, UP, WEST,
 };
 
-/// Game ticks a tile may take to settle after it is loaded. Placing the sequencer sends one
-/// glitch down its whole delay line, so this is longer than a cycle of the machine.
-const SETTLE_GT: u64 = 10_000;
+/// Game ticks a tile may take to settle after it is loaded. Placing the sequencer or the GPU link
+/// sends a glitch down their delay lines, so this is longer than a cycle of the machine and than
+/// a command of the GPU link.
+const SETTLE_GT: u64 = 60_000;
+/// Width of the columns in which the blocks get their first update, like a schematic that is pasted
+/// piece by piece.
+const SECTION: i32 = 64;
 const JIT_NODES: usize = 1 << 20;
 
 /// When the bits of a port moved after an input change, in game ticks.
@@ -39,12 +43,50 @@ impl Timing {
     }
 }
 
+/// The levers of each port and whether they are on.
+pub(crate) type Levers = BTreeMap<String, Vec<(P3, bool)>>;
+
+/// The blocks of a tile with a lever on every input pin.
+pub(crate) fn with_levers(
+    tile: &BuiltTile,
+    preset: &[(&str, u64)],
+) -> Result<(BTreeMap<P3, String>, Levers), String> {
+    let mut blocks = tile.blocks.clone();
+    let (lo, hi) = tile.bounds();
+    let mut inputs = BTreeMap::new();
+    for (name, pins) in &tile.inputs {
+        let value = preset
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0, |(_, v)| *v);
+        let mut levers = Vec::new();
+        for (b, &pin) in pins.iter().enumerate() {
+            let on = b < 64 && value >> b & 1 == 1;
+            let lever = if blocks.get(&pin).is_some_and(|s| s.contains("lever")) {
+                pin
+            } else {
+                let p = driver_cell(&blocks, pin, lo, hi)
+                    .ok_or_else(|| format!("no room for a lever at {name}[{b}] {pin:?}"))?;
+                let block = format!("minecraft:lever[face=floor,facing=east,powered={on}]");
+                blocks.insert(p, block);
+                blocks
+                    .entry(add(p, DOWN))
+                    .or_insert_with(|| GLASS.to_string());
+                p
+            };
+            levers.push((lever, on));
+        }
+        inputs.insert(name.clone(), levers);
+    }
+    Ok((blocks, inputs))
+}
+
 pub struct TileSim {
     sim: Simulation,
     jit: NativeTickGraph,
     gates: Vec<(Pos, GateRef)>,
     origin: P3,
-    inputs: BTreeMap<String, Vec<(P3, bool)>>,
+    inputs: Levers,
     outputs: BTreeMap<String, Vec<P3>>,
     now: u32,
     strength: HashMap<StateId, Option<u8>>,
@@ -60,34 +102,8 @@ impl TileSim {
 
     /// As [`TileSim::new`], with some ports already set when the blocks are placed.
     pub fn with_inputs(tile: &BuiltTile, preset: &[(&str, u64)]) -> Result<Self, String> {
-        let mut blocks = tile.blocks.clone();
-        let (lo, hi) = tile.bounds();
-        let mut inputs = BTreeMap::new();
-        for (name, pins) in &tile.inputs {
-            let value = preset
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(0, |(_, v)| *v);
-            let mut levers = Vec::new();
-            for (b, &pin) in pins.iter().enumerate() {
-                let on = b < 64 && value >> b & 1 == 1;
-                let lever = if blocks.get(&pin).is_some_and(|s| s.contains("lever")) {
-                    pin
-                } else {
-                    let p = driver_cell(&blocks, pin, lo, hi)
-                        .ok_or_else(|| format!("no room for a lever at {name}[{b}] {pin:?}"))?;
-                    let block = format!("minecraft:lever[face=floor,facing=east,powered={on}]");
-                    blocks.insert(p, block);
-                    blocks
-                        .entry(add(p, DOWN))
-                        .or_insert_with(|| GLASS.to_string());
-                    p
-                };
-                levers.push((lever, on));
-            }
-            inputs.insert(name.clone(), levers);
-        }
-
+        let (blocks, inputs) = with_levers(tile, preset)?;
+        let lo = tile.bounds().0;
         let origin = blocks
             .keys()
             .fold(lo, |a, p| (a.0.min(p.0), a.1.min(p.1), a.2.min(p.2)));
@@ -333,7 +349,16 @@ fn driver_cell(blocks: &BTreeMap<P3, String>, pin: P3, lo: P3, hi: P3) -> Option
 }
 
 /// Place the blocks the way a schematic is pasted and run until nothing is scheduled.
-fn load(blocks: &BTreeMap<P3, String>, origin: P3) -> Result<Simulation, String> {
+pub(crate) fn load(blocks: &BTreeMap<P3, String>, origin: P3) -> Result<Simulation, String> {
+    load_by_section(blocks, origin, SECTION)
+}
+
+/// As [`load`], with square sections of the given width.
+fn load_by_section(
+    blocks: &BTreeMap<P3, String>,
+    origin: P3,
+    section: i32,
+) -> Result<Simulation, String> {
     let mut palette: Vec<String> = Vec::new();
     let mut index: HashMap<&str, usize> = HashMap::new();
     let mut cells = Vec::with_capacity(blocks.len());
@@ -383,7 +408,40 @@ fn load(blocks: &BTreeMap<P3, String>, origin: P3) -> Result<Simulation, String>
     sim.set_rail_tables(rails, conductors);
     let order = structure.placement_order(is_collision_full_cube, has_dynamic_shape);
     sim.place_on_place(&order);
-    sim.settle_with_order(&order);
+    // `mc-tick` walks the whole box around the blocks it is given, air included.
+    let mut sections: BTreeMap<(i32, i32), Vec<Pos>> = BTreeMap::new();
+    for p in order {
+        sections
+            .entry((p.x / section, p.z / section))
+            .or_default()
+            .push(p);
+    }
+    for order in sections.values() {
+        sim.settle_with_order(order);
+    }
     sim.run_until_quiescent(SETTLE_GT);
     Ok(sim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every block ends up in the same state whether the tile settles in sections or as a whole.
+    #[test]
+    fn sections_settle_like_the_whole() {
+        let tile = crate::mmio_bridge::mmio_bridge(false).unwrap();
+        let origin = tile.bounds().0;
+        let whole = load_by_section(&tile.blocks, origin, i32::MAX).unwrap();
+        let parts = load(&tile.blocks, origin).unwrap();
+        assert!(whole.is_quiescent() && parts.is_quiescent());
+        let state = |sim: &Simulation, p: P3| {
+            let q = add(p, neg(origin));
+            let id = sim.world().get(Pos::new(q.0, q.1, q.2));
+            sim.registry().descriptor(id).map(str::to_string)
+        };
+        for &p in tile.blocks.keys() {
+            assert_eq!(state(&whole, p), state(&parts, p), "{p:?}");
+        }
+    }
 }

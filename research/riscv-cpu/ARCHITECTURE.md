@@ -1,14 +1,32 @@
 # Redstone RV32I-G: architecture and backplane
 
 One instruction at a time walks a closed loop of real redstone, driven by four strobes. This
-file is the contract between the component tiles. The numbers in it come from
-[`src/plan.rs`](src/plan.rs) and [`src/clock.rs`](src/clock.rs), where tests check them;
-`cargo run -- plan` prints them again.
+file describes the machine that `cpu::build_cpu` puts together from the component tiles, and the
+contract those tiles have to keep.
 
-**What exists:** buses, multiplexers, latches, control logic, the sequencer, and a closed 32-bit
-loop that runs on them. All pass the design-rule check and run identically in `mc-tick` and
-native `mc-tick-jit`. **What does not exist yet:** the assembled computer. Section 8 lists what
-Stage 2 has to build and the open mismatches with the GPU.
+**What works:** the assembled computer, with and without the GPU, runs the firmware's data-loop
+programs in `mc-tick-jit` and ends with the registers, memory and screen of the emulator. Nothing
+is touched but the RUN and RESET levers. Section 8 lists its limits.
+
+| Machine (IMEM / DMEM words) | X × Y × Z | Blocks |
+|---|---|---:|
+| 64 / 64, shipped as `riscv_cpu_core.schem` with `dl01` in memory | 578 × 113 × 1032 | 1,506,941 |
+| 64 / 2,048 | | about 6.1 million |
+| 2,048 / 2,048 | 1570 × 113 × 1032 | 8,339,509 |
+| 128 / 64 with GPU | 1334 × 330 × 3472 | 11,369,965 |
+
+```rust
+let mut cpu = build_cpu(CpuConfig { include_gpu: false, ..CpuConfig::default() })?;
+cpu.flash_imem(&words);
+let mut m = Machine::load(&cpu)?;
+m.tap_reset(&cpu)?;
+m.set_run(&cpu, true)?;
+m.run_until_halt(&cpu, budget)?;
+m.state(&cpu); // pc and x0..x31, read from the blocks that hold them
+```
+
+`flash_imem` and `flash_dmem` change only bulbs and storage repeaters of the finished schematic;
+`cpu.probes` has the positions of PC, registers, levers, the HALT lamp and the pixels.
 
 ## 1. Data loop
 
@@ -41,12 +59,16 @@ written back, so there are no hazards to forward or flush. Three latches cut the
 There is no latch behind the ALU. Its inputs come from `IR`, PC and registers, and those stay
 still from `FETCH` to `WB`.
 
+**A branch uses the ALU twice.** Until `EXEC` it compares `rs1` with `rs2`. `EXEC` latches
+`br_taken` and sets `again`, which switches the operands to PC and immediate, so that `y` is the
+target at `WB`. `FETCH` clears `again`. All other instructions keep their operands throughout.
+
 **Strobes.** A strobe is 8 gt long, as the PC and register file demand.
 
 | Strobe | Effect |
 |---|---|
 | `FETCH` | `IR` takes the instruction. `DATA` rises: the IMEM address switches from PC to ALU |
-| `EXEC` | samples `is_halt`. If set, `HALT` suppresses the next two strobes |
+| `EXEC` | samples `is_halt`. If set, `HALT` suppresses the next two strobes. Latches `br_taken` |
 | `MEM` | `WBR` takes the result; stores clock DMEM or the MMIO bridge |
 | `WB` | clocks the register file and PC. `DATA` falls |
 
@@ -55,8 +77,8 @@ still from `FETCH` to `WB`.
 * `pc_src = is_jal | is_jalr | is_branch & br_taken`
 * `dmem_we = mem_write & addr[31:28] == 1`, `mmio_we = mem_write & addr[31:28] == 4`. Stores
   elsewhere do nothing.
-* Read multiplexer: `sel = {addr[30], addr[28]}`: 0 IMEM, 1 DMEM, 2 MMIO.
-* Writeback multiplexer: inputs a–d are ALU, memory, PC+4, immediate, the code of `wb_sel`.
+* Reads: `sel_imem`, `sel_dmem`, `sel_mmio` each open one bus onto the wall to the load aligner.
+* Writeback: `wb_sel` 0–3 opens ALU, memory, PC+4 or immediate onto the wall to `WBR`.
 * `next_pc[0]` is tied to 0, which is all `JALR` needs.
 * `write_mask`: bytes selected by `addr[1:0]` and `mem_size`. Misaligned accesses are undefined.
 
@@ -90,6 +112,9 @@ Bit layouts are those of `research/riscv-teapot/SPEC.md`, section 4, which the f
 * All bits of a bus arrive in the same tick.
 * **Flat** buses lie side by side. Looking along the flow, bit 0 is the leftmost lane; corners
   keep it there. The decoder outputs and the memory `addr` pins are mirrored: bit 0 rightmost.
+* **Walls** (`wall.rs`) are stacked 32-bit buses with everything built in that acts on a bus:
+  joins, branches, gates, latches, ramps and crossings. Those along z run on even levels, those
+  along x one higher, and cross through each other with a repeater before and after a solid block.
 * **Stacked** buses run upwards from bit 0, as on the register file, PC and ALU. Both flat
   orders fold into the same stack, so a flat-to-stacked turn also cures mirroring.
 * Buses cross if their dust is two levels apart.
@@ -111,7 +136,7 @@ and can match delays within a group.
 
 ## 4. Sequencer
 
-`clock::sequencer(&ClockConfig)`. For the machine it measures 101 × 9 × 130 with 5,963 blocks.
+`clock::sequencer(&ClockConfig)`. For the machine it measures 101 × 8 × 132 with 5,987 blocks.
 
 | Input | | Output | |
 |---|---|---|---|
@@ -131,14 +156,14 @@ a second one or cut a strobe short.
 * **After pasting**, with all levers off, wait one period and tap `reset`. Placement sends a glitch
   through the line and the latches keep whatever they catch.
 
-The period is `fetch + exec + mem + wb + tail + 134` gt. The slots are free from 100/40/80/40/40 gt
+The period is `fetch + exec + mem + wb + tail + 138` gt. The slots are free from 100/40/80/40/40 gt
 upwards in steps of 2, the strobe width from 8 to 24 gt.
 
 ## 5. Component contract
 
-`plan::COMPONENTS` holds port names, widths, the greatest latency and the reserved room.
-`plan::accept(component, &tile)` checks a tile against it. Stage 2 must take pin positions from the
-tile's own `inputs` and `outputs`, never from a document: they still move.
+`plan::COMPONENTS` holds port names, widths, the greatest latency and the greatest size.
+`plan::accept(component, &tile)` checks a tile against it. The assembly takes every pin position
+from the tile's own `inputs` and `outputs`, so a component may shrink or move its pins.
 
 | Component | Inputs | Outputs | At most |
 |---|---|---|---:|
@@ -156,85 +181,96 @@ All signals are active high. `alu_src_a`: 0 rs1, 1 PC. `alu_src_b`: 0 rs2, 1 imm
 4 SLTU, 5 XOR, 6 SRL, 7 SRA, 8 OR, 9 AND. `pc_we` is tied high: suppressing `WB` is what stops
 the PC. Levers on input pins are test drivers and are replaced by the last repeater of the bus.
 
-The sibling tiles as they stood on 27 December 2026, uncommitted work included, were built and
-checked. All eight are accepted. Seven were also put through the design-rule check here; the GPU
-was not. Findings:
+Two findings about the tiles, both handled here without touching them:
 
-* `pc_unit32` has one dust at (22, 7, 18) that nothing can power.
+* `pc_unit32` has a lane for "no carry into bit 2" that nothing can power, because there always is
+  one. It is 0 by design; the check lists it under `always_zero`.
 * IMEM and DMEM carry unsettled wire shapes. `BuiltTile::finish` corrects them after placing.
 
-## 6. Floorplan
+## 6. Layout
 
-X points east, Z south; the reserved boxes include room for slower versions.
+X points east, Z south. The positions follow from the sizes and pins of the tiles.
 
-| Component | From | Reserved |
-|---|---|---|
-| `imem` | (0, 0, 0) | 701 × 109 × 575 |
-| `dmem` | (0, 120, 0), above IMEM | 715 × 109 × 575 |
-| `alu` | (30, 0, −600), north of the memories, flowing south | 148 × 97 × 524 |
-| `regfile` | (−480, 0, −760), flowing east | 379 × 80 × 60 |
-| `decoder` / `imm_gen` | (−760, 0, −940) / (−600, 0, −940) | 120 × 8 × 136 / 102 × 8 × 152 |
-| `pc_unit` | (−70, 0, −300) | 36 × 66 × 29 |
-| `gpu` | (762, 0, 26), east of the memories | 676 × 272 × 3373 |
+```text
+  ┌─────┐                    ┌────────────── imm ────────────┐
+  │ GPU │  ┌──────┐          │   ┌─────────┐ rs1 ──────► A ──┤
+  │     │◄─┤ link │   WBR ───┼──►│ regfile │ rs2 ──┬───► B ──┤
+  │     ├─►│      │    ▲     │   └─────────┘       │         │
+  │     │  ├──────┤  ┌─┴────┐│ decoder    imm_gen  │     ┌───▼───┐
+  └─────┘  │bridge├─►│ load ││ sequencer           │     │  ALU  │
+           └──────┘  │ align││               ┌─────▼───┐ │       │
+                     └─▲──▲─┘│               │  store  │ │       │
+                  IMEM ┘  └──┼── DMEM ◄──────┤  align  │ │       │
+                    ▲        │    ▲          └─────────┘ └───┬───┘
+                    └── pc ──┴────┴────────── y ─────────────┤
+                         └──────────────────────────── PC ◄──┘
+```
 
-The ALU ends at the memories' address pins. Their data comes out at the far corner, some
-2,700 blocks from the writeback multiplexer. That run costs about 460–500 gt each for fetch and
-load, and is the first thing to shorten if the machine is to be faster.
+* **Load and store aligners** (`lsu.rs`). A store repeats its byte or half in every lane and writes
+  the lanes of the mask. A load shifts the addressed lanes down and extends them.
+* **MMIO bridge** (`mmio_bridge.rs`). Holds the registers of section 2, one row each, with
+  coordinates and colour in the lanes of the packed words. `CYCLE_LO` counts `WB`.
+* **GPU link** (`gpu_link.rs`). A store that starts something is latched at `MEM`, raises `stall`
+  within 110 gt and then clocks the GPU until `busy` is low: 6,800 gt low, 6,000 gt high. Math
+  results are read once into latches, so a load of them is an ordinary load. The CPU stands still
+  meanwhile and never sees the GPU busy.
+* **Graphics tile** (`graphics.rs`). GPU, link and the buses between them, buildable and testable
+  without the CPU. The results come down some 220 levels from the top of the GPU.
 
-## 7. Timing budget
+The build fails if two parts want the same cell, if a signal passes from one part to another
+anywhere but at a declared pin, if a tile input has no driver, or if any design rule is broken.
 
-A bus takes 2 gt per 15 blocks; the budget adds a quarter for detours. Every strobe is padded to
-reach its latch 160 gt after it leaves the sequencer, so strobes keep their distances.
+## 7. Timing
 
-`ClockConfig::MACHINE`: fetch 620, exec 640, mem 1,000, wb 200, tail 240, pulse 8, which makes
-**2,834 gt per instruction**.
+Redstone delays are exact, so `plan::budgets` adds up the delays of the wires as they were routed
+and the stated latencies of the tiles. `build_cpu` refuses a machine in which any path is late.
+`cargo run -- plan [IMEM DMEM [gpu]]` prints the paths piece by piece.
 
-| Path | Needs | Has | Spare |
+`ClockConfig::MACHINE`: fetch 560, exec 660, mem 1,040, wb 250, tail 190, pulse 8, which makes
+**2,838 gt per instruction**. It fits every memory size up to 2,048 words. Spare game ticks:
+
+| Path | 64 / 64 | 2,048 / 2,048 | 128 / 64, GPU |
 |---|---:|---:|---:|
-| `WB` → `FETCH`: PC, IMEM, instruction latch | 934 | 994 | 60 |
-| `FETCH` → `EXEC`: decoder, `halt_req` | 346 | 640 | 294 |
-| `FETCH` → `MEM`: registers, ALU, memory, result latch | 1,588 | 1,640 | 52 |
-| `FETCH` → `WB`: branch target at the PC | 786 | 1,840 | 1,054 |
-| `MEM` → `WB`: result latch, register setup | 122 | 200 | 78 |
-| `MEM` → launch: `stall` from the bridge | 318 | 440 | 122 |
-| `WB` → launch: register hold | 90 | 240 | 150 |
-| `MEM` → next address change: store hold | 228 | 324 | 96 |
+| `WB` → `FETCH`: PC, IMEM, instruction latch | 328 | 54 | 324 |
+| `FETCH` → `EXEC`: `halt_req` | 386 | 386 | 386 |
+| `FETCH` → `EXEC`: comparison at the branch latch | 78 | 38 | 78 |
+| `FETCH` → `MEM`: load data at the result latch | 318 | 74 | 98 |
+| `FETCH` → `MEM`: write enables at the DMEM | 742 | 632 | 742 |
+| `EXEC` → `WB`: branch target at the PC | 706 | 598 | 706 |
+| `MEM` → `WB`: result at the register file | 200 | 200 | 200 |
+| `WB` → `FETCH`: register hold | 756 | 756 | 756 |
+| `MEM` → `WB`: store hold | 120 | 20 | 120 |
+| `MEM` → launch: `stall` | | | 44 |
+| `FETCH` → `MEM`: address at the GPU link | | | 678 |
 
-These are estimates from component latencies and distances, not measurements of a routed machine.
-Retune the slots when the routes exist. The present ALU (130 gt) and register file (40 gt) are
-already faster than their ceilings and would save about 170 gt.
+These are lower bounds: a wall counts with its full length and the ALU with 256 gt. At 20 ticks per
+second an instruction takes 142 s, so the machine is meant for `mc-tick-jit`. It needs the
+`live-wire-plans` feature of `mc-tick`.
 
-At 20 ticks per second an instruction takes 142 s. The machine is meant to be run by
-`mc-tick-jit`, which needs the `live-wire-plans` feature of `mc-tick`.
+## 8. Limits
 
-## 8. What Stage 2 has to build
+The firmware's register map asks for more than the GPU does. The bridge covers packing, status,
+`CYCLE_LO` and `FRAME_COUNT`. What remains differs from the emulator:
 
-1. **Load/store unit.** No component steers store bytes to their lane or shifts and sign-extends
-   loaded ones. `write_mask` exists; the budget allows 60 gt for the rest.
-2. **MMIO bridge** between the register map above and the GPU. It latches the store at `MEM`, raises
-   `stall`, runs the GPU clock until `busy` falls and copies math results into registers, so loads
-   are ordinary reads. `FB_STATUS` must show busy to the very next instruction.
-3. **Routes** between the components, with `Bus` and `route::connect`, then retuned slots.
-
-**The GPU does not cover the firmware's register map yet.** It has five commands on its own word
-addresses: pixel, line, clear, multiply, angle.
-
-| Firmware expects | GPU has |
+| Register | Here |
 |---|---|
-| `CMD_SWAP`, a hidden back buffer, `FRAME_COUNT` | one visible buffer, no swap |
-| clear fills with `FB_COLOR` | clears to dark |
-| `FB_LINE_PACKED` x0 6–0, y0 14–8, x1 22–16, y1 30–24 and colour in `FB_COLOR` | x0 6–0, y0 13–7, x1 20–14, y1 27–21, colour 28 |
-| `MUL_A`, `MUL_B` 32 bits, `MUL_LO` and `MUL_Q8` | 16-bit operands, bits 23–8 of the product |
-| signed 32-bit coordinates with clipping | 7-bit coordinates |
-| `CYCLE_LO` | nothing; the bridge can count `WB` |
+| `FB_X0`–`FB_Y1` | 7 bits; higher bits are lost and there is no clipping |
+| `TRIG_ANGLE` | 8 bits are kept |
+| `MUL_A`, `MUL_B` | the GPU multiplies the low 16 bits, signed; `MUL_Q8` is bits 23–8 of the product, extended |
+| `MUL_LO` | reads 0 |
+| `TRIG_*`, `MUL_Q8` | read 0 until the first store to `TRIG_ANGLE` or `MUL_A`/`MUL_B`; without the GPU always |
+| `FB_CMD` clear | clears to dark, whatever `FB_COLOR` says |
+| `FB_CMD` swap | only counts frames; there is one visible buffer |
+| several bits in one `FB_CMD` | one drawing command: clear before plot before line |
 
-Packing, status and `CYCLE_LO` belong in the bridge. Swap, fill colour and the full product need a
-decision: extend the GPU or change the firmware.
-
-**The GPU will dominate the run time.** Its tested clock is 12,000 gt per pixel of a line. A frame of
-`teapot_fast` averages 2,236 instructions, 209 lines and 2,579 line pixels: about 6 million gt in the CPU
-and 33 million in the GPU. Its document calls these phases generous, so measuring the true
-minimum is worth more than any gain in the CPU.
+* `dl02` needs 133 words of IMEM and `dl03` writes word 2,047 of DMEM, so neither fits 64 / 64. The
+  tests build a machine of the right size for each.
+* Reset clears PC, registers and the MMIO registers, with `FB_COLOR` at 1. It leaves DMEM and the
+  screen alone.
+* The GPU dominates the run time: 12,800 gt for each pixel of a line and each step of a
+  multiplication, which takes 24. `dl04` needs 7.76 million gt for 71 instructions.
+* The larger programs (`selftest`, `life`, `bouncing_cube`, `teapot`) have not been run on the
+  blocks. `selftest` checks register bits that the table above says are lost.
 
 ## 9. Evidence
 
@@ -247,7 +283,16 @@ anything switched, every gate of the native graph is compared with its block in 
 | `bus`, `select` | all 32 bits arrive in the same tick through runs, corners, lifts, twists, multiplexers and latches |
 | `logic` | every input combination of the decoders; exact delay lines; no crosstalk between twelve crossed wires |
 | `clock` | strobes exact to the tick for five configurations; `run`, `stall` and `reset` flipped at every tick of a cycle without a broken cycle; halt and restart |
-| `dataloop` | a 32-bit loop of 37,329 blocks makes 65 correct steps, freezes on halt, clears on reset, restarts |
-| `plan` | the floorplan has no overlaps and each path in section 7 has at least 40 gt to spare |
+| `dataloop` | a 32-bit loop of 37,401 blocks makes 65 correct steps, freezes on halt, clears on reset, restarts |
+| `wall`, `lsu` | towers, crossings; every load and store size at every address |
+| `mmio_bridge` | stores and loads of every register against a model |
+| `gpu_link` | the link against a stand-in that insists on the GPU's setup, phase and read times |
+| `assembly` | shorts, overlaps and open pins are refused |
+| `plan` | the real tiles keep the contract; the routed core has time to spare on every path; a clock that is too fast is refused |
+| `cpu_dataloop` | `dl01`, `dl02`, `dl03` and the shipped file on the core: PC, x1–x31, all of DMEM and the HALT lamp as in `firmware/golden`. `dl05` runs program A, changes only IMEM bulbs of that schematic, and runs B |
+| `cpu_gpu` | `dl04` on 11.4 million blocks: the same, and all 16,384 pixels |
+
+The assembled machine runs in `mc-tick-jit` alone. For `dl01` the whole run is repeated in
+`mc-tick` afterwards, and all 123,237 gates agree. `cpu_gpu` takes about 5 GB of memory.
 
 `cargo run -- check` rebuilds and checks every tile; `cargo run -- export DIR` saves them as `.schem`.

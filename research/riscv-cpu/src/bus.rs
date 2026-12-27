@@ -12,8 +12,8 @@ use crate::contract::{
     SLAB, SOUTH, STONE, UP, WEST,
 };
 
-const LANE: &str = "minecraft:light_blue_concrete";
-const CONTROL: &str = "minecraft:orange_concrete";
+pub(crate) const LANE: &str = "minecraft:light_blue_concrete";
+pub(crate) const CONTROL: &str = "minecraft:orange_concrete";
 const MERGE: &str = "minecraft:lime_concrete";
 
 /// Repeater delay settings are 1 to 4, each worth two game ticks.
@@ -376,6 +376,11 @@ impl Bus {
             bus
         };
         bus.each(|_, p| p.descend(stairs))
+    }
+
+    /// The path of each bit.
+    pub fn paths(&self) -> &[Path] {
+        &self.paths
     }
 
     /// Where bit `bit` ends at the moment.

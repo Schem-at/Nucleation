@@ -12,7 +12,7 @@
 //!   the PC stays on the `EBREAK`. Only a reset cycle clears it.
 
 use crate::bus;
-use crate::contract::{add, neg, BuiltTile, EAST, NORTH, P3, SOUTH, STONE, WEST};
+use crate::contract::{add, neg, scale, BuiltTile, EAST, NORTH, P3, SOUTH, STONE, WEST};
 use crate::logic::{delay_line, pla, sr_latch, Literal, Sum};
 use crate::route::{connect, Net};
 
@@ -35,13 +35,13 @@ pub struct ClockConfig {
 }
 
 impl ClockConfig {
-    /// The whole computer, as budgeted in [`crate::plan`].
+    /// The whole computer with memories of up to 2,048 words, see [`crate::plan::budgets`].
     pub const MACHINE: Self = Self {
-        fetch: 620,
-        exec: 640,
-        mem: 1000,
-        wb: 200,
-        tail: 240,
+        fetch: 560,
+        exec: 660,
+        mem: 1040,
+        wb: 250,
+        tail: 190,
         pulse: 8,
     };
     /// The shortest cycle the sequencer itself supports.
@@ -82,10 +82,15 @@ impl ClockConfig {
     pub const fn slots(&self) -> u32 {
         self.fetch + self.exec + self.mem + self.wb + self.tail
     }
+
+    /// Game ticks per instruction.
+    pub const fn period(&self) -> u32 {
+        self.slots() + RELAUNCH_GT
+    }
 }
 
 /// From the end of the last slot through `PARK` and the launch to the next cycle's first slot.
-pub const RELAUNCH_GT: u32 = 134;
+pub const RELAUNCH_GT: u32 = 138;
 
 pub const STROBES: [&str; 4] = ["fetch", "exec", "mem", "wb"];
 pub const LEVELS: [&str; 4] = ["rst", "halted", "parked", "data"];
@@ -128,6 +133,9 @@ pub fn equations() -> Vec<Sum> {
         one("data_clr", &[("t4", YES)]),
     ]
 }
+
+/// Cells kept clear in front of every output.
+const EXIT: i32 = 8;
 
 /// Build the sequencer.
 ///
@@ -206,7 +214,9 @@ pub fn sequencer(cfg: &ClockConfig) -> Result<BuiltTile, String> {
         .map(|n| (n.to_string(), t.outputs[*n][0], EAST))
         .collect();
     outputs.push(("data".into(), t.outputs["data_l.q2"][0], SOUTH));
-    let mut keep: Vec<P3> = outputs.iter().map(|&(_, p, flow)| add(p, flow)).collect();
+    // Enough of them that a wire can leave between the others.
+    let exit = |&(_, p, flow): &(String, P3, P3)| (1..=EXIT).map(move |n| add(p, scale(flow, n)));
+    let mut keep: Vec<P3> = outputs.iter().flat_map(exit).collect();
     let inputs = pins.map(|n| (n.to_string(), t.outputs[&format!("pin.{n}")].clone()));
     keep.extend(inputs.iter().map(|(_, p)| add(p[0], neg(EAST))));
 

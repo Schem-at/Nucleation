@@ -95,6 +95,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "astra-alu"
+version = "0.1.0"
+dependencies = [
+ "mc-tick",
+ "nucleation",
+]
+
+[[package]]
+name = "astra-decoder"
+version = "0.1.0"
+dependencies = [
+ "mc-tick",
+ "nucleation",
+]
+
+[[package]]
+name = "astra-gpu"
+version = "0.1.0"
+dependencies = [
+ "nucleation",
+ "nucleation-hdl",
+]
+
+[[package]]
+name = "astra-memory"
+version = "0.1.0"
+dependencies = [
+ "nucleation",
+]
+
+[[package]]
+name = "astra-regfile"
+version = "0.1.0"
+dependencies = [
+ "mc-tick",
+ "nucleation",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,6 +703,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nucleation-hdl"
+version = "0.1.0"
+dependencies = [
+ "blockpedia-core",
+ "mc-tick",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -858,9 +905,15 @@ dependencies = [
 name = "riscv-cpu"
 version = "0.1.0"
 dependencies = [
+ "astra-alu",
+ "astra-decoder",
+ "astra-gpu",
+ "astra-memory",
+ "astra-regfile",
  "mc-tick",
  "mc-tick-jit",
  "nucleation",
+ "serde_json",
 ]
 
 [[package]]

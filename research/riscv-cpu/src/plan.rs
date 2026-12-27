@@ -1,8 +1,11 @@
-//! The machine as numbers: what each component must provide, where it stands, and whether one
-//! instruction fits the clock. `ARCHITECTURE.md` explains it; the tests keep it consistent.
+//! The machine as numbers: what each component must provide, and whether one instruction fits the
+//! clock. Redstone delays are exact, so [`budgets`] adds up those of the machine as it was routed.
+
+use std::collections::BTreeMap;
 
 use crate::clock::{ClockConfig, RELAUNCH_GT};
 use crate::contract::{check_ports, BuiltTile, BusSpec, P3};
+use crate::wall::TOWER_GT;
 
 /// What Stage 2 relies on. Pin positions are read from the tile itself, so a component may move
 /// its pins or shrink without breaking the machine.
@@ -11,10 +14,8 @@ pub struct Component {
     pub name: &'static str,
     /// Largest delay from the inputs (or the clock edge) to the outputs, in game ticks.
     pub max_latency_gt: u32,
-    /// Room reserved in the floorplan.
+    /// The greatest size the assembly has been tried with.
     pub envelope: P3,
-    /// Where the lowest corner of the envelope stands.
-    pub origin: P3,
     pub inputs: &'static [(&'static str, usize)],
     pub outputs: &'static [(&'static str, usize)],
 }
@@ -24,7 +25,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "imem",
         max_latency_gt: 224,
         envelope: (701, 109, 575),
-        origin: (0, 0, 0),
         inputs: &[("addr", 11)],
         outputs: &[("rdata", 32)],
     },
@@ -32,7 +32,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "dmem",
         max_latency_gt: 224,
         envelope: (715, 109, 575),
-        origin: (0, 120, 0),
         inputs: &[
             ("addr", 11),
             ("wdata", 32),
@@ -46,7 +45,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "decoder",
         max_latency_gt: 44,
         envelope: (120, 8, 136),
-        origin: (-760, 0, -940),
         inputs: &[("instr", 32)],
         outputs: &[
             ("rs1_addr", 5),
@@ -73,7 +71,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "imm_gen",
         max_latency_gt: 44,
         envelope: (102, 8, 152),
-        origin: (-600, 0, -940),
         inputs: &[("instr", 32)],
         outputs: &[("imm", 32)],
     },
@@ -81,7 +78,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "regfile",
         max_latency_gt: 90,
         envelope: (379, 80, 60),
-        origin: (-480, 0, -760),
         inputs: &[
             ("rs1_addr", 5),
             ("rs2_addr", 5),
@@ -97,7 +93,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "pc_unit",
         max_latency_gt: 52,
         envelope: (36, 66, 29),
-        origin: (-70, 0, -300),
         inputs: &[
             ("next_pc", 32),
             ("pc_src", 1),
@@ -111,7 +106,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "alu",
         max_latency_gt: 256,
         envelope: (148, 97, 524),
-        origin: (30, 0, -600),
         inputs: &[("a", 32), ("b", 32), ("op", 4), ("br_op", 3)],
         outputs: &[("y", 32), ("br_taken", 1), ("zero", 1)],
     },
@@ -119,7 +113,6 @@ pub const COMPONENTS: [Component; 8] = [
         name: "gpu",
         max_latency_gt: 1270,
         envelope: (676, 272, 3373),
-        origin: (762, 0, 26),
         inputs: &[("addr", 7), ("wdata", 32), ("we", 1), ("re", 1), ("clk", 1)],
         outputs: &[("rdata", 32), ("busy", 1)],
     },
@@ -163,37 +156,11 @@ pub fn accept(component: &Component, tile: &BuiltTile) -> Vec<String> {
     problems
 }
 
-/// Glue between the components, by the position of its main port.
-const IR: P3 = (-790, 0, -900);
-const WB_MUX: P3 = (-560, 0, -720);
-const OPERANDS: P3 = (-60, 0, -720);
-const SEQUENCER: P3 = (-300, 0, -500);
-const MMIO_BRIDGE: P3 = (200, 0, -300);
-
-/// All strobes are padded to arrive this long after they leave the sequencer.
-pub const STROBE_TREE_GT: u32 = 160;
-/// Between a flat and a stacked 32-bit bus, one direction. `bus::twist` measures 100 for both.
-const TURN: u32 = 50;
-/// Allowance for byte steering and sign extension, which are not built yet.
-pub const LSU_GT: u32 = 60;
-/// A latch must see its data this long before it closes; the strobe is 8 gt wide.
-const LATCH_SETUP: u32 = 8;
-const LATCH_OPEN: u32 = 22;
-/// Holds may rely on the ALU taking at least this long.
-const FASTEST_ALU_GT: u32 = 100;
-
-/// Delay of a bus from `a` to `b` along the axes: a repeater every 15 blocks, plus a quarter
-/// for detours.
-pub fn way(a: P3, b: P3) -> u32 {
-    let d = (a.0 - b.0).unsigned_abs() + (a.1 - b.1).unsigned_abs() + (a.2 - b.2).unsigned_abs();
-    (d * 5 / 4).div_ceil(15) * 2
-}
-
 /// A path that must be finished before a strobe.
 #[derive(Clone, Debug)]
 pub struct Budget {
     pub path: &'static str,
-    pub needs: Vec<(&'static str, u32)>,
+    pub needs: Vec<(String, u32)>,
     pub has: u32,
 }
 
@@ -207,120 +174,276 @@ impl Budget {
     }
 }
 
+/// Setup of the registers and the PC before their clock, and hold after it, from the register
+/// file's `DESIGN.md`.
+const REGISTER_SETUP: u32 = 12;
+const REGISTER_HOLD: u32 = 48;
+/// The same for the data memory: setup before the clock, and how long after the read delay the
+/// address has to stay.
+const MEMORY_SETUP: u32 = 8;
+const MEMORY_HOLD: u32 = 4;
+/// A repeater latch closes when its enable falls; the data must have passed it by then.
+const LATCH_SETUP: u32 = 4;
+
+/// Delays by name, as `build_cpu` records them.
+struct Delays<'a>(&'a BTreeMap<String, u32>);
+
+type Way = Vec<(String, u32)>;
+
+impl Delays<'_> {
+    fn get(&self, name: &str) -> u32 {
+        *self
+            .0
+            .get(name)
+            .unwrap_or_else(|| panic!("no delay {name}"))
+    }
+
+    /// One after the other.
+    fn way(&self, names: &[&str]) -> Way {
+        names
+            .iter()
+            .map(|&n| (n.to_string(), self.get(n)))
+            .collect()
+    }
+
+    /// The slowest of the wires whose name starts so.
+    fn slowest(&self, prefix: &str) -> Way {
+        let all = self.0.iter().filter(|(n, _)| n.starts_with(prefix));
+        let (name, &gt) = all
+            .max_by_key(|(_, &gt)| gt)
+            .unwrap_or_else(|| panic!("no {prefix}"));
+        vec![(name.clone(), gt)]
+    }
+
+    /// From the sequencer through the strobe copies to a pin.
+    fn strobe(&self, strobe: &str, copy: &str) -> Way {
+        [
+            self.way(&[&format!("{strobe} to strobes.{strobe}"), "strobes"]),
+            self.slowest(&format!("{copy} to ")),
+        ]
+        .concat()
+    }
+}
+
+fn sum(way: &Way) -> u32 {
+    way.iter().map(|n| n.1).sum()
+}
+
+fn longest(ways: Vec<Way>) -> Way {
+    ways.into_iter().max_by_key(sum).unwrap_or_default()
+}
+
 /// Every setup and hold path of the machine under `clock`.
-pub fn budgets(clock: &ClockConfig) -> Vec<Budget> {
-    let at = |name: &str, x: i32, y: i32, z: i32| {
-        let o = component(name).origin;
-        (o.0 + x, o.1 + y, o.2 + z)
+///
+/// A wall counts with its full length even if a path leaves it half-way.
+pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budget> {
+    let d = Delays(delays);
+    let tower = || vec![("tower".to_string(), TOWER_GT)];
+    let hold = |what: &str, gt: u32| vec![(what.to_string(), gt)];
+    let latch = || hold("latch setup", LATCH_SETUP);
+
+    // From FETCH to the inputs of the ALU, with rs1 and rs2 or the immediate.
+    let instruction = [d.strobe("fetch", "fetch_ir"), tower(), d.way(&["ir"])].concat();
+    let decoded = [
+        instruction.clone(),
+        d.way(&["ir_to_decoder", "ir_to_dec", "decoder latency"]),
+    ]
+    .concat();
+    let read = |port: &str, wall: &str| {
+        let address = d.slowest(&format!("d.{port}"));
+        [decoded.clone(), address, d.way(&["regfile latency", wall])].concat()
     };
-    let imem_addr = at("imem", 0, 0, 0);
-    let imem_data = at("imem", 700, 46, 574);
-    let dmem_addr = at("dmem", 14, 0, 0);
-    let dmem_data = at("dmem", 714, 46, 574);
-    let decoder_out = at("decoder", 60, 0, 135);
-    let halt_out = at("decoder", 119, 0, 135);
-    let rf_in = at("regfile", 0, 0, 12);
-    let rf_out = at("regfile", 378, 0, 21);
-    let pc_in = at("pc_unit", 0, 0, 8);
-    let pc_out = at("pc_unit", 35, 0, 8);
-    let alu_in = at("alu", 60, 0, 0);
-    let alu_out = at("alu", 36, 0, 523);
-    let to_operands = [
-        ("instruction latch opens", LATCH_OPEN),
-        ("to the decoder", way(IR, at("decoder", 0, 0, 0))),
-        ("decoder", 44),
-        ("to the register file", way(decoder_out, rf_in)),
-        ("flat to stacked", TURN),
-        ("register read", 88),
-        ("to the operand multiplexers", way(rf_out, OPERANDS)),
-        ("stacked to flat", TURN),
-        ("operand multiplexer", 4),
-        ("flat to stacked", TURN),
-        ("to the ALU", way(OPERANDS, alu_in)),
-        ("ALU", 256),
+    let immediate = [
+        instruction.clone(),
+        d.way(&["ir_to_imm", "imm_gen latency", "imm_stack", "imm_to_b"]),
+    ]
+    .concat();
+    let select = [
+        d.slowest("pick_"),
+        tower(),
+        longest(
+            ["rs1", "rs2", "imm_to_b", "pc"]
+                .map(|w| d.way(&[w]))
+                .to_vec(),
+        ),
+    ]
+    .concat();
+    let chosen = [
+        decoded.clone(),
+        longest(vec![d.slowest("alu_src_"), d.slowest("is_branch to ")]),
+        d.way(&["operands"]),
+        select.clone(),
+    ]
+    .concat();
+    let operands = longest(vec![
+        read("rs1_addr", "rs1"),
+        read("rs2_addr", "rs2"),
+        immediate,
+        chosen,
+    ]);
+    let result = [operands, d.way(&["alu latency"])].concat();
+    // A branch turns to PC + immediate at EXEC. The operands are there; only the choice is new. No
+    // other instruction does that, and a branch neither loads nor stores.
+    let target = [
+        d.strobe("exec", "exec_again"),
+        d.way(&["again latency", "again to operands.again", "operands"]),
+        select,
+        d.way(&["alu latency"]),
+    ]
+    .concat();
+
+    // From the result to the wall in front of the load aligner.
+    let address = |names: &[&str]| [d.way(&["y"]), d.way(names)].concat();
+    let mut sources = vec![
+        address(&["y_to_dmem", "dmem_addr", "dmem latency", "dmem_rdata"]),
+        address(&["y_to_imem", "imem_addr", "imem latency", "ir", "imem_rdata"]),
+        [
+            d.way(&["y", "m0"]),
+            longest((0..5).map(|b| d.slowest(&format!("m{b} to "))).collect()),
+            d.way(&["bridge latency", "mmio_rdata"]),
+        ]
+        .concat(),
+        [
+            d.way(&["y", "a31n"]),
+            d.slowest("a31n to "),
+            d.way(&["region"]),
+            d.slowest("sel_"),
+            tower(),
+            d.way(&["dmem_rdata"]),
+        ]
+        .concat(),
     ];
-    let with = |tail: &[(&'static str, u32)]| [&to_operands[..], tail].concat();
-    let wb_to_fetch = clock.tail + RELAUNCH_GT + clock.fetch;
-    vec![
+    if delays.contains_key("link latency") {
+        sources.push(
+            [
+                d.way(&["y", "g0"]),
+                longest((0..5).map(|b| d.slowest(&format!("g{b} to "))).collect()),
+                hold("the link shows a result", crate::gpu_link::READ_BACK_GT),
+                d.way(&["link_raw", "bridge latency", "mmio_rdata"]),
+            ]
+            .concat(),
+        );
+    }
+    let loaded = [
+        longest(sources),
+        d.way(&["read", "load latency", "wb"]),
+        latch(),
+    ]
+    .concat();
+    let store = [
+        d.way(&["y", "a31s"]),
+        d.slowest("a31s to "),
+        longest(vec![
+            [d.way(&["store_en"]), d.slowest("dmem_we to ")].concat(),
+            [d.way(&["store latency"]), d.slowest("mask")].concat(),
+        ]),
+        hold("memory setup", MEMORY_SETUP),
+    ]
+    .concat();
+
+    let at = |strobe: &str, copy: &str| sum(&d.strobe(strobe, copy));
+    let mut all = vec![
         Budget {
             path: "WB to FETCH: next instruction at the instruction latch",
-            needs: vec![
-                ("PC after its clock", 24),
-                ("to the address multiplexer", way(pc_out, imem_addr)),
-                ("stacked to flat", TURN),
-                ("address multiplexer", 20),
-                ("IMEM read", 224),
-                ("to the instruction latch", way(imem_data, IR)),
-                ("stacked to flat", TURN),
-                ("latch setup", LATCH_SETUP),
-            ],
-            has: wb_to_fetch,
+            needs: [
+                longest(vec![
+                    [d.strobe("wb", "wb_pc"), d.way(&["pc_unit latency", "pc"])].concat(),
+                    [d.strobe("data", "data_pc"), tower()].concat(),
+                ]),
+                d.way(&["pc_to_imem", "imem_addr", "imem latency", "ir"]),
+                latch(),
+            ]
+            .concat(),
+            has: clock.tail + RELAUNCH_GT + clock.fetch + at("fetch", "fetch_ir") + TOWER_GT,
         },
         Budget {
             path: "FETCH to EXEC: halt_req at the sequencer",
-            needs: vec![
-                ("strobe tree", STROBE_TREE_GT),
-                ("instruction latch opens", LATCH_OPEN),
-                ("to the decoder", way(IR, at("decoder", 0, 0, 0))),
-                ("decoder", 44),
-                ("to the sequencer", way(halt_out, SEQUENCER)),
-            ],
+            needs: [decoded.clone(), d.slowest("is_halt to ")].concat(),
             has: clock.exec,
         },
         Budget {
-            path: "FETCH to MEM: load data at the result latch",
-            needs: with(&[
-                ("to the address pins", way(alu_out, dmem_addr)),
-                ("stacked to flat", TURN),
-                ("address multiplexer", 4),
-                ("memory read", 224),
-                ("to the read multiplexer", way(dmem_data, WB_MUX)),
-                ("stacked to flat", TURN),
-                ("read multiplexer", 6),
-                ("load alignment", LSU_GT),
-                ("writeback multiplexer", 6),
-                ("latch setup", LATCH_SETUP),
-            ]),
-            has: clock.exec + clock.mem,
+            path: "FETCH to EXEC: comparison at the branch latch",
+            needs: [result.clone(), d.slowest("br_taken to "), latch()].concat(),
+            has: clock.exec + at("exec", "exec_taken"),
         },
         Budget {
-            path: "FETCH to WB: branch target at the PC",
-            needs: with(&[
-                ("pc_select", 12),
-                ("to the PC", way(alu_out, pc_in)),
-                ("PC setup", 32),
-            ]),
-            has: clock.exec + clock.mem + clock.wb,
+            path: "FETCH to MEM: load data at the result latch",
+            needs: [result.clone(), loaded].concat(),
+            has: clock.exec + clock.mem + at("mem", "mem_latch") + TOWER_GT,
+        },
+        Budget {
+            path: "FETCH to MEM: write enables at the data memory",
+            needs: [result.clone(), store].concat(),
+            has: clock.exec + clock.mem + at("mem", "mem_dmem"),
+        },
+        Budget {
+            path: "EXEC to WB: branch target at the PC",
+            needs: [
+                target,
+                d.way(&["y", "y_to_pc"]),
+                hold("register setup", REGISTER_SETUP),
+            ]
+            .concat(),
+            has: clock.mem + clock.wb + at("wb", "wb_pc"),
         },
         Budget {
             path: "MEM to WB: result at the register file",
-            needs: vec![
-                ("result latch opens", LATCH_OPEN),
-                ("flat to stacked", TURN),
-                ("to the register file", way(WB_MUX, rf_in)),
-                ("register setup", 32),
-            ],
-            has: clock.wb,
+            needs: [
+                d.strobe("mem", "mem_latch"),
+                tower(),
+                d.way(&["wb"]),
+                hold("register setup", REGISTER_SETUP),
+            ]
+            .concat(),
+            has: clock.wb + at("wb", "wb_rf"),
         },
         Budget {
-            path: "MEM to launch: STALL at the sequencer",
-            needs: vec![
-                ("strobe tree", STROBE_TREE_GT),
-                ("bridge", 40),
-                ("to the sequencer", way(MMIO_BRIDGE, SEQUENCER)),
-            ],
+            path: "WB to FETCH: register hold before the next instruction",
+            needs: [
+                d.strobe("wb", "wb_rf"),
+                hold("register hold", REGISTER_HOLD),
+            ]
+            .concat(),
+            has: clock.tail + RELAUNCH_GT + clock.fetch,
+        },
+        Budget {
+            path: "MEM to WB: store hold before the address can change",
+            needs: [
+                d.strobe("mem", "mem_dmem"),
+                d.way(&["dmem latency"]),
+                hold("memory hold", MEMORY_HOLD),
+            ]
+            .concat(),
+            // A new address has to come out of the registers or the PC and through the ALU.
+            has: clock.wb
+                + at("wb", "wb_rf").min(at("wb", "wb_pc"))
+                + d.get("rs1").min(d.get("pc")),
+        },
+    ];
+    if delays.contains_key("link latency") {
+        all.push(Budget {
+            path: "MEM to launch: stall at the sequencer",
+            needs: [
+                d.strobe("mem", "mem_link"),
+                hold("the link raises stall", crate::gpu_link::STALL_GT),
+                d.slowest("link.stall to "),
+            ]
+            .concat(),
             has: clock.wb + clock.tail,
-        },
-        Budget {
-            path: "WB to launch: register hold before anything can change",
-            needs: vec![("register hold", 90)],
-            has: clock.tail,
-        },
-        Budget {
-            path: "MEM to the first address change: store hold",
-            needs: vec![("DMEM write to readback", 228)],
-            // Any new address has to come through the PC or the registers and the ALU.
-            has: clock.wb + 24 + FASTEST_ALU_GT,
-        },
-    ]
+        });
+        all.push(Budget {
+            path: "FETCH to MEM: address and write enable at the GPU link",
+            needs: [
+                result,
+                d.way(&["y", "a31n"]),
+                d.slowest("a31n to "),
+                d.way(&["region"]),
+                d.slowest("link_we to "),
+                hold("the link decodes", 2 * crate::gpu_link::DECODE_GT),
+            ]
+            .concat(),
+            has: clock.exec + clock.mem + at("mem", "mem_link"),
+        });
+    }
+    all
 }
