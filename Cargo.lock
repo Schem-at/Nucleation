@@ -3537,6 +3537,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.10.1",
  "hyper-util",
+ "mc-lab",
  "mc-tick",
  "mc-tick-jit",
  "nucleation",

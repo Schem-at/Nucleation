@@ -30,28 +30,33 @@ Behavior of Minecraft Java 26.2 as `mc-tick` simulates it. Times are game ticks 
 ## The engine
 
 ```
-<O >S S  S       rear observer, forward piston, hull
-S  S  <S >O      hull, backward piston, front observer
+<O >S S  S       upper row: rear observer, forward piston, hull
+S  S  <S >O      lower row: hull, backward piston, front observer
 ```
 
 An update at the rear observer powers `>S`. It pushes the front half forward and lets go. The front half's arrival changes what the front observer sees. That powers `<S`, which pulls the rear half up behind it. The rear observer then sees a change, and the cycle repeats. One cycle takes 10 gt and moves 1 block, so all modules travel at **2 blocks per second**.
 
 An update at the front observer runs the same cycle backward. In `one_way_engine` the forward piston is a plain one, so it only goes forward.
 
-| Module | Blocks | Directions | Notes |
-| --- | --- | --- | --- |
-| `one_way_engine` | 7 | all 6 | Load 3 and 4 of 12 |
-| `two_way_engine` | 8 | all 6 | Load 4 of 12 on every stroke |
-| `dual_lane_engine` | 16 | all 6 | Slime and honey lanes. Trigger both: `trigger` and `then` |
-| `vertical_elevator` | 8 | up, down | The two-way engine, up by default |
-| `return_station` | 3 | all 6 | Hopper stop, stone, lever. Put it at `nose` plus the travel distance |
-| `observer_starter` | 2 | all 6 | Observer with a note block above it, or beside it when flying vertically. Put it at `tail`. A dual lane engine needs a second one at `then[0].pos`. An engine that flies back pushes it, so use a station there for a shuttle |
+| Module | Blocks | Notes |
+| --- | --- | --- |
+| `one_way_engine` | 8 | Load 4 of 12 on every stroke |
+| `two_way_engine` | 8 | The same with two sticky pistons, so it also flies back |
+| `dual_lane_engine` | 16 | A slime and a honey lane. Trigger both: `trigger` and `then` |
+| `elevator` | 11 | An engine with a platform, up by default |
+| `docking_station` | 10 | A two-way engine between two obsidian docks, `distance` blocks apart (default 8) |
+| `observer_starter` | 9 | An engine with a second observer on top, so a change above starts it |
+| `payload_extension` | 8 + `count` | An engine with up to 7 blocks of `cargo` |
 
-`origin` is the rear observer of an engine, the hopper of a station, and the observer of a starter. For the station at the rear end, turn `facing` around.
+Every module turns to all six facings. `origin` is the rear block of the lower row, `S` at the bottom left above, and level engines are two blocks high. Lanes stack sideways: add 1 to z when flying east.
+
+A module's triggers place obsidian beside an observer and leave it there. Any other change of that cell works as well.
 
 ## Cargo
 
 Attach cargo to a sticky block of either half. It counts toward each stroke that moves that half, so an engine half has 8 spare blocks. `push_preview` gives the exact headroom. For more, add lanes and alternate slime and honey. Lanes of the same kind that touch become one structure and share one limit of 12.
+
+`optimize_adhesion` tries parts of every sticky island, and every second layer of it, in the other kind. It keeps a swap only if the pistons have less to move and the machine flies as well as before. `held_by_two` lists the blocks that two islands touch. Those can still tie two lanes together, and glazed terracotta frees them.
 
 ## Triggers
 
@@ -59,23 +64,32 @@ Attach cargo to a sticky block of either half. It counts toward each stroke that
 | --- | --- |
 | `update` (default) | Places stone in an air cell and removes it 1 gt later, which fires the observer watching that cell |
 | `pulse` | Puts a redstone block in an air cell for `ticks` (default 2) |
-| `use` | Right click on a lever, button or note block |
+| `use` | Right click on a lever, button, note block, repeater, trapdoor or gate |
 | `set` | Places `state` and leaves it |
 | `none` | Nothing. Use with `settle:"placement"` to see what pasting the machine does |
 
-`tick` says when, default 1. `then` holds later triggers. For example, a return after 100 gt is `then:[{...station.trigger, tick:100}]`.
+`tick` says when, default 1. `then` holds later triggers. For example, a return after 100 gt is `then:[{...station.reverse[0], tick:100}]`.
 
-`settle:"in_world"` starts from a machine at rest. `settle:"placement"` runs the updates of pasting it, which fires every observer once. `sim.load` always does the latter, so a freshly loaded engine moves half a cycle by itself.
+`settle:"quiet"`, the default here, starts from a machine at rest. `settle:"placement"` runs the updates of pasting it, which fires every observer once. `sim.load` defaults to `placement`, so a freshly loaded engine moves by itself. Use `sim.load({settle_ticks:0, settle:"quiet"})` for a live flight.
 
 ## Reading a flight
 
-- `flying`: it repeats a cycle and gains distance. `direction` is where it is heading now, `displacement` where it is relative to the start.
+- `flying`: it gains distance. `direction` is where it is heading now, `displacement` where it is relative to the start. `clean` means it lost nothing and no piston ever jammed.
+- `returning`: it moved and came to rest where it began.
 - `oscillating`: it keeps running without getting anywhere.
 - `stalled`: it stopped. Ask `diagnose`.
-- `split`: part of the machine left the rest behind. `sheared_blocks` lists what stayed.
+- `split_or_sheared`: part of the machine left the rest behind. `left_behind` lists where each of those blocks started and ended.
 
-`period_gt` is null until three equal cycles have passed. Give slow machines more `ticks` (at most 5000).
+`period` is null until the cycle has repeated. Give slow machines more `ticks` (at most 5000). `trajectory:true` adds the bounding box after every move.
+
+## Filming
+
+`render_flight` flies the same flight as `test_flight` with the same arguments and draws it. `yaw`, `pitch` and `zoom` set the camera. `camera` keyframes change them at given ticks, and values in between are interpolated. A key keeps what it leaves out. `pan` moves the view in blocks. `speed:2` plays twice as fast. At most 2000 ticks, and less for a wide machine, because every block needs a mesh in every place it visits: a plain engine can be filmed for 660 ticks, five lanes for 300.
+
+## Live flights
+
+A live machine may cruise as far as it likes: the simulated world grows with it. `sim.poke` `set_block` takes any block, also one that was not in the build.
 
 ## Limits
 
-`slime.inspect` and `slime.from_layers` cover up to 100,000 cells per call. Pass `min` and `max` to `inspect` for one machine in a large world. In `sim.poke` use `set_block` only with states that were in the build when the simulation was loaded. A new state makes the next step fail.
+`slime.inspect` and `slime.from_layers` cover up to 100,000 cells per call. In a large world pass `min` and `max` around one machine to `inspect`, `push_preview`, `test_flight`, `diagnose`, `optimize_adhesion` and `render_flight`.
