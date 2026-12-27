@@ -548,6 +548,29 @@ pub fn verify(spec: &PlotSpec, capture: &Capture) -> Vec<String> {
                 misses.push(format!("tick {tick}: expected items {want:?}, got {got:?}"));
             }
         }
+        // Carts are the only entities a recording knows by kind and place.
+        for want in check.entities.iter().flatten() {
+            let Some(kind) = want.kind.as_deref().filter(|_| spec.fields.carts) else {
+                continue;
+            };
+            let inside = |text: &str| {
+                let at = text.split(' ').next().unwrap_or_default().split(',');
+                at.zip(want.region[0].iter().zip(&want.region[1]))
+                    .all(|(at, (&low, &high))| {
+                        let at: f64 = at.parse().unwrap_or(f64::NAN);
+                        at >= f64::from(low) && at < f64::from(high + 1)
+                    })
+            };
+            let kind = kind.trim_start_matches("minecraft:");
+            let carts = frame.carts.iter();
+            let got = carts
+                .filter(|(key, text)| key.split('#').next() == Some(kind) && inside(text))
+                .count();
+            if want.count.map_or(got == 0, |count| got != count) {
+                let region = want.region;
+                misses.push(format!("tick {tick}: {got} {kind} in {region:?}"));
+            }
+        }
     }
     misses
 }

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use mc_tick::{Pos, Simulation, Structure};
+use mc_tick::{Bounds, Pos, Simulation, Structure};
 
 use crate::spec::{state_matches, Case, Check, Expect, SettleMode, Snapshot, MARGIN};
 
@@ -178,6 +178,35 @@ pub fn build_sim(
 /// air included.
 const MAX_CELLS: i64 = 1 << 29;
 
+/// How far past a structure's own size its blocks may lie and still be in the
+/// simulated world: room for the ground around an oracle plot.
+pub(crate) const GROUND: i32 = 8;
+
+/// The simulated region: the structure, any ground laid around it, and
+/// [`MARGIN`] of air.
+fn region(structure: &Structure) -> Bounds {
+    let mut bounds = structure.bounds(MARGIN);
+    let (low, high) = (bounds.min, bounds.max);
+    let past = GROUND - MARGIN;
+    let near = |at: i32, low: i32, high: i32| (low - past..=high + past).contains(&at);
+    for (at, _) in &structure.blocks {
+        if near(at.x, low.x, high.x) && near(at.y, low.y, high.y) && near(at.z, low.z, high.z) {
+            let (min, max) = (&mut bounds.min, &mut bounds.max);
+            *min = Pos::new(
+                min.x.min(at.x - MARGIN),
+                min.y.min(at.y - MARGIN),
+                min.z.min(at.z - MARGIN),
+            );
+            *max = Pos::new(
+                max.x.max(at.x + MARGIN),
+                max.y.max(at.y + MARGIN),
+                max.z.max(at.z + MARGIN),
+            );
+        }
+    }
+    bounds
+}
+
 fn check_size(structure: &Structure) -> Result<(), String> {
     let (x, y, z) = structure.size;
     let cells = [x, y, z].iter().try_fold(1i64, |cells, &axis| {
@@ -208,7 +237,7 @@ pub fn try_build_sim(
     label: &str,
 ) -> Result<Simulation, String> {
     check_size(structure).map_err(|e| format!("{label}: {e}"))?;
-    let mut sim = Simulation::new(structure.bounds(MARGIN));
+    let mut sim = Simulation::new(region(structure));
     {
         let (registry, world) = sim.registry_and_world_mut();
         structure.place(world, registry, Pos::new(0, 0, 0));

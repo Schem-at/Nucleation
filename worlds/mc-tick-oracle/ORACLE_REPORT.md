@@ -1,25 +1,38 @@
 # mc-tick Against Vanilla Minecraft 26.2
 
-Tick-by-tick parity audit of `mc-tick` against real **Minecraft 26.2** (data version `4903`) over all **471 plots** of the oracle world ([README.md](README.md)). See [PARITY.md](PARITY.md) for the complete per-plot table and [parity.html](parity.html) for the interactive tick-level diff viewer.
+Tick-by-tick parity audit of `mc-tick` against real **Minecraft 26.2** (data version `4903`) over all **472 plots** of the oracle world ([README.md](README.md)). See [PARITY.md](PARITY.md) for the complete per-plot table and [parity.html](parity.html) for the interactive tick-level diff viewer.
 
 ## Parity Progression
 
-| Metric | Baseline (`af65dbcf`) | Sprint Integration | Corpus v2 (284) | Corpus v3 (330) | Corpus v4 (418) | Corpus v5 (469) | Current Dataset (471) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Books holding in real Vanilla 26.2 | 140 / 140 | 140 / 140 | 284 / 284 | 330 / 330 | 418 / 418 | 469 / 469 (100%) | **471 / 471 (100%)** |
-| Plots runnable by `mc-tick` | 138 / 140 | 138 / 140 | 284 / 284 | 330 / 330 | 417 / 418 | 468 / 469 | **471 / 471** |
-| `interpreted` exact match (every tick) | 99 / 138 (71.7%) | 138 / 138 (100%) | 279 / 284 (98.2%) | 327 / 330 (99.1%) | 387 / 418 (92.6%) | 434 / 469 (92.5%) | **463 / 471 (98.3%)** |
-| `compiled` exact match (every tick) | 22 / 22 (100%) | 22 / 22 (100%) | 50 / 50 (100%) | 58 / 58 (100%) | 66 / 67 (98.5%) | 144 / 152 (94.7%) | **148 / 153 (96.7%)** |
-| `jit` exact match (every tick) | 25 / 27 (92.6%) | 26 / 26 (100%) | 37 / 37 (100%) | 47 / 47 (100%) | 48 / 48 (100%) | 69 / 69 (100%) | **70 / 71 (98.6%)** |
-| Refused plots | 4 | 2 | 0 | 0 | 1 | 1 | **0** |
-| Real simulator divergences | 41 | 0 | 0 | 0 | 29 | 33 | **7** |
-| Vanilla server-harness artifacts | 0 | 0 | 5 | 3 | 1 | 1 | **1** |
+| Metric | Baseline (`af65dbcf`) | Sprint Integration | Corpus v2 (284) | Corpus v3 (330) | Corpus v4 (418) | Corpus v5 (469) | Corpus v6 (471) | Current Dataset (472) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Books holding in real Vanilla 26.2 | 140 / 140 | 140 / 140 | 284 / 284 | 330 / 330 | 418 / 418 | 469 / 469 (100%) | 471 / 471 (100%) | **472 / 472 (100%)** |
+| Plots runnable by `mc-tick` | 138 / 140 | 138 / 140 | 284 / 284 | 330 / 330 | 417 / 418 | 468 / 469 | 471 / 471 | **472 / 472** |
+| `interpreted` exact match (every tick) | 99 / 138 (71.7%) | 138 / 138 (100%) | 279 / 284 (98.2%) | 327 / 330 (99.1%) | 387 / 418 (92.6%) | 434 / 469 (92.5%) | 463 / 471 (98.3%) | **471 / 472 (99.8%)** |
+| `compiled` exact match (every tick) | 22 / 22 (100%) | 22 / 22 (100%) | 50 / 50 (100%) | 58 / 58 (100%) | 66 / 67 (98.5%) | 144 / 152 (94.7%) | 148 / 153 (96.7%) | **153 / 153 (100%)** |
+| `jit` exact match (every tick) | 25 / 27 (92.6%) | 26 / 26 (100%) | 37 / 37 (100%) | 47 / 47 (100%) | 48 / 48 (100%) | 69 / 69 (100%) | 70 / 71 (98.6%) | **70 / 71 (98.6%)** |
+| Refused plots | 4 | 2 | 0 | 0 | 1 | 1 | 0 | **0** |
+| Real simulator divergences | 41 | 0 | 0 | 0 | 29 | 33 | 7 | **1** |
+| Vanilla server-harness artifacts | 0 | 0 | 5 | 3 | 1 | 1 | 1 | **0** |
 
-The divergence row counts the `interpreted` engine. Three more plots differ on `compiled` alone, and one on `jit` alone.
+The divergence row counts the `interpreted` engine. One more plot differs, on `jit` alone.
 
-The match rate fell from 330 plots to 418 because the corpus got harder, and held to 469. It is now back near the top: `mc-tick` closed 28 of the 34 gaps listed for the 469 plots, whose books, coordinates and vanilla recordings are unchanged. Two plots are new. One flies a whole 72-block ship, and the other holds a gap that ship's schematic turned up.
+The match rate fell from 330 plots to 418 because the corpus got harder, and held to 469. Since then `mc-tick` has closed every gap the ledger listed for those plots on its interpreted and compiled engines. The one left was hidden behind a fault of the harness. This round adds one plot, a whole elevator, and moves none of the others.
 
 ## What the Last Round Closed
+
+In `mc-tick`, by commit `17aa11e8`:
+
+| Area | Plots now exact |
+|---|---|
+| Dust saved in a shape its neighbours do not justify | `dust_saved_as_dot`, and on `compiled` also `shulker_feed_and_drain`, `shulker_loader_threshold`, `shulker_pack_and_ship` |
+| Hoppers: the draw for a cart above, and an item handed on within one tick | `rng_hopper_under_cart`, `sorter_double_speed_merge` |
+| Lit TNT out of a dispenser and on a moving block | `tnt_dispensed_into_water`, `tnt_slime_catapult` |
+| An armor stand hit by slime | `stand_between_slime_and_honey` |
+
+In the harness: `waterlogged_chest_works`, by [ground around the plots](#harness-fix-ground-around-the-plots).
+
+## What the Round Before Closed
 
 | Area | Plots now exact |
 |---|---|
@@ -30,8 +43,6 @@ The match rate fell from 330 plots to 418 because the corpus got harder, and hel
 | Dispenser buckets and waterlogged rails | `dispenser_waterlogs_slab`, `dispenser_drains_slab` (was refused), `waterlogged_rail_washed_off` |
 | Block rules, and TNT lit by a blast | `lever_on_piston`, `target_pushed_while_lit`, `shulker_refuses_shulker`, `tnt_chain_random_fuse` |
 
-`stand_between_slime_and_honey` is closer: it now differs on ticks 6 to 21 only, where it used to be off to the end.
-
 ## The Flagship Cruiser in the Real Game
 
 `flagship_cruiser_round_trip` is the whole of [`research/slimestone-cruiser`](../../research/slimestone-cruiser/README.md) at full size: 70×12×16 blocks across five chunks by two, watched on all 1100 ticks. Until now it had only flown in `mc-tick`. In a real 26.2 server:
@@ -41,10 +52,21 @@ The match rate fell from 330 plots to 418 because the corpus got harder, and hel
 - **It stays whole.** All 72 blocks are in place at the far dock on tick 542 and at home on tick 1094. The minecart rides the honey deck there and back and ends where it started.
 - **`mc-tick`'s interpreter agrees** on every block, comparator and cart position, on every tick.
 
-Two gaps came out of it:
+Two gaps came out of it, and one is closed:
 
-- **Three dusts in the published file.** They are saved as unconnected dots, because `mc-tick` left them that way when the file was made. Vanilla turns them into lines at the first signal. The layout exactly as published was flown in vanilla too: it makes the same trip and differs from `mc-tick` in those three shapes alone. The plot has them straight from the start, and `dust_saved_as_dot` holds the gap in five blocks.
+- **Three dusts in the published file.** They are saved as unconnected dots, because `mc-tick` left them that way when the file was made. Vanilla turns them into lines at the first signal. The layout exactly as published was flown in vanilla too: it makes the same trip and differs from `mc-tick` in those three shapes alone. The plot has them straight from the start, and `dust_saved_as_dot` holds the gap in five blocks. `mc-tick` straightens such dust now.
 - **The JIT leaves the ship at the far dock.** See [below](#far-docks-jit-only).
+
+## The Flagship Elevator in the Real Game
+
+`flagship_elevator_multi_floor` is the whole of the [elevator](../../research/slimestone-cruiser/README.md#the-elevator), 17×27×24 blocks exactly as published, watched for 1810 ticks. It too had only run in `mc-tick`. In a real 26.2 server:
+
+- **It goes where it is called.** The buttons call it to floors 1, 2, 0, 2, 1 and 0, which is every trip between two floors, in both directions.
+- **It stops whole.** After each trip all 15 blocks of the car are in place, its deck is gone from the floor it left, and only the bulb of the floor it stands at is lit.
+- **The minecart rides along** on the honey deck and ends where it began.
+- **`mc-tick`'s interpreter agrees** on every block, comparator and cart position, on every tick. That includes dusts the file saves as dots, which both turn into lines at the first signal. The compiled engine and the JIT do not take this build.
+
+This is one tour with a call every 300 ticks. The calls made while the car is under way, which the elevator's own tests try, have still only run in `mc-tick`.
 
 ## What Was Proven & Fixed Across the 330-Plot Expansion (Corpus v3)
 
@@ -79,6 +101,14 @@ Every one of these was played in vanilla before it was accepted, and those with 
 
 Some machines are here because they do *not* do what one would expect. `flyer_train_jams`, `flyer_arrow_start` (first lane), `door_slime_floor_takes_piston` and `bulb_observer_ripple` record what vanilla does with a design that looks right.
 
+## Harness Fix: Ground Around the Plots
+
+`mc-tick` used to run each plot on its own floor and nothing more. Water looks for a drop up to five blocks away, and found one at the edge of the box where the world has none: in `waterlogged_chest_works` it all ran that way. `Plot::grounded_structure` now lays the floor eight blocks further, wherever the world has a block there. No other plot changed.
+
+## Harness Fix: Hens Wait Their Turn
+
+A hen's `EggLayTime` runs from the moment she is loaded, and `VanillaOracle.java` lets the world rest and plays every seeded plot before hers, so the egg was always laid before recording began. The driver now stops each hen's clock as she loads and gives her saved time back when her plot starts. Both sides then lay on tick 60, and with the start aligned a real gap of one tick shows. See [below](#interpreted-engine).
+
 ## Harness Fix: A Resting World Must Not Draw
 
 A seeded plot starts from its seed only if nothing else uses the level random. `HopperBlockEntity.getEntityContainer` does, once per tick for every enabled hopper under a container minecart, moving or not. The first draft of `shulker_cart_unloader` shifted every seeded plot in the world that way. Its hopper is now locked until the test starts, `VanillaOracle.java` refuses to run if the resting world draws, and `rng_hopper_under_cart` pins the draw itself.
@@ -89,39 +119,19 @@ An item at rest only looks about it when `(tickCount + id) % 4 == 0`, and ids co
 
 ## Open Divergences
 
-Eight plots differ on the interpreted engine: seven for reasons in `mc-tick`, one because of the harness. None is refused. Three more differ only on `compiled` and one only on `jit`. The reasons below are the ones in [`known-divergences.json`](known-divergences.json), which also lists every cell and tick.
+One plot differs on the interpreted engine and one only on `jit`. None is refused. The reasons below are the ones in [`known-divergences.json`](known-divergences.json), which also lists every cell and tick.
 
 ### Interpreted engine
 
 | Plot | Root cause |
 |---|---|
-| `rng_hopper_under_cart` | mc-tick draws nothing here: HopperBlockEntity.getEntityContainer takes one nextInt(number of carts) from the level random each time an enabled hopper looks for a container minecart above it, even with a single empty cart. One draw a tick, replayed through Java's generator, gives vanilla's slot picks, and none gives mc-tick's |
-| `tnt_dispensed_into_water` | mc-tick's dispenser throws TNT out as an item; DispenseItemBehavior for TNT spawns a PrimedTnt in the cell in front, with the constructor's hop and an 80-tick fuse |
-| `tnt_slime_catapult` | on the first tick of the stroke lit TNT falls one step of gravity (0.04) into the slime block that has just started to move, where vanilla still rests it on that block; the launch is right and stays 0.04 low until the TNT lands |
-| `stand_between_slime_and_honey` | mc-tick only displaces an armor stand that a moving slime block hits; PistonMovingBlockEntity.moveCollidedEntities also sets its velocity to 1 along the push, which carries it half a block further on the next tick |
-| `waterlogged_chest_works` | mc-tick's waterlogged chest does not schedule its water when a neighbour changes (ChestBlock.updateShape), so nothing flows out of it |
-| `sorter_double_speed_merge` | mc-tick decides which hoppers are worth ticking before the block entity pass (hot_tickers in sim/phases.rs): one with nothing in or beside it is skipped even if a hopper ticked earlier in the same pass fills its neighbour, so it takes the item one tick late |
-| `dust_saved_as_dot` | mc-tick settles a whole dust network at once (wire_net.rs) and writes each new power over the shape the dust was saved with. RedStoneWireBlock.updateShape, which turns a wrongly saved dot into a line when the dust beside it changes, never runs. Power and timing are right |
-
-### Dust shapes, compiled engine only
-
-| Plot | Root cause |
-|---|---|
-| `shulker_feed_and_drain@compiled` | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
-| `shulker_loader_threshold@compiled` | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
-| `shulker_pack_and_ship@compiled` | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
+| `mob_chicken_egg_hopper` | mc-tick's hopper takes the egg in the tick it is laid, one tick early. The glass above stops the hopper's own suction, so the egg goes in by HopperBlockEntity.entityInside, which runs in the egg's own tick, and a new entity first ticks on the tick after |
 
 ### Far docks, JIT only
 
 | Plot | Root cause |
 |---|---|
 | `flagship_cruiser_round_trip@jit` | the hybrid splits the build by where things stand at the start. The far dock's observer watches a cell that is still air and no piston is near, so it, its bulb and its comparator go to the static side, which never hears the ship land. Nothing sends the ship home from there; the way out is exact |
-
-### Harness artifact, not an engine gap
-
-| Plot | Root cause |
-|---|---|
-| `mob_chicken_egg_hopper` | VanillaOracle ticks REST_TICKS=40 before tick 0, laying the EggLayTime=20 egg before recording starts |
 
 ---
 

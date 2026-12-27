@@ -41,7 +41,7 @@ pub fn engine_name(engine: Engine) -> &'static str {
 /// Run one plot. `version` is the `(name, data version)` to behave as.
 pub fn run_plot(plot: &Plot, engine: Engine, version: (&str, i32)) -> Outcome {
     let spec = &plot.spec;
-    let structure = match plot.structure() {
+    let structure = match plot.grounded_structure() {
         Ok(structure) => structure,
         Err(why) => return Outcome::Unsupported(why),
     };

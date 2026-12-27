@@ -6,11 +6,11 @@ shows the same with the first differing tick of each plot.
 
 | Engine | Matches | Known differences | New differences | Not run |
 |---|--:|--:|--:|--:|
-| interpreted | 463 | 8 | 0 | 0 |
-| compiled | 148 | 5 | 0 | 318 |
-| jit | 70 | 1 | 0 | 400 |
+| interpreted | 471 | 1 | 0 | 0 |
+| compiled | 153 | 0 | 0 | 319 |
+| jit | 70 | 1 | 0 | 401 |
 
-Of 471 plots. The JIT does not report dust strengths, so dust is left out of its column.
+Of 472 plots. The JIT does not report dust strengths, so dust is left out of its column.
 In the tables, ✓ matches on every tick; ▲ differs as listed in
 `known-divergences.json`, ✕ in a new way, each with the first tick that differs and how
 many do; – was not run.
@@ -33,7 +33,7 @@ many do; – was not run.
 | `dust_race_ew` | ✓ | – | – |  |
 | `dust_race_ns` | ✓ | – | – |  |
 | `dust_redirect` | ✓ | ✓ | – |  |
-| `dust_saved_as_dot` | ▲ 3 (18/21) | ▲ 3 (18/21) | ✓ | mc-tick settles a whole dust network at once (wire_net.rs) and writes each new power over the shape the dust was saved with. RedStoneWireBlock.updateShape, which turns a wrongly saved dot into a line when the dust beside it changes, never runs. Power and timing are right |
+| `dust_saved_as_dot` | ✓ | ✓ | ✓ |  |
 | `dust_step_cut` | ✓ | ✓ | – |  |
 | `dust_strong_power` | ✓ | ✓ | ✓ |  |
 | `dust_weak_power` | ✓ | ✓ | ✓ |  |
@@ -132,6 +132,7 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `flagship_cruiser_round_trip` | ✓ | – | ▲ 520 (581/1101) | JIT only: the hybrid splits the build by where things stand at the start. The far dock's observer watches a cell that is still air and no piston is near, so it, its bulb and its comparator go to the static side, which never hears the ship land. Nothing sends the ship home from there; the way out is exact |
+| `flagship_elevator_multi_floor` | ✓ | – | – |  |
 | `flyer_convoy` | ✓ | – | – |  |
 | `flyer_dock_counts_arrival` | ✓ | ✓ | – |  |
 | `flyer_docks_at_barrels` | ✓ | – | – |  |
@@ -215,7 +216,7 @@ many do; – was not run.
 | `rng_dropper_lanes_reversed` | ✓ | – | – |  |
 | `rng_dropper_nine_slots` | ✓ | – | – |  |
 | `rng_dropper_up_fountain` | ✓ | – | – |  |
-| `rng_hopper_under_cart` | ▲ 14 (47/61) | – | – | mc-tick draws nothing here: HopperBlockEntity.getEntityContainer takes one nextInt(number of carts) from the level random each time an enabled hopper looks for a container minecart above it, even with a single empty cart. One draw a tick, replayed through Java's generator, gives vanilla's slot picks, and none gives mc-tick's |
+| `rng_hopper_under_cart` | ✓ | – | – |  |
 | `rng_piston_break_draws` | ✓ | – | – |  |
 | `rng_piston_sound_draw` | ✓ | – | – |  |
 | `rng_seeded_dispenser_item_vel` | ✓ | – | – |  |
@@ -232,15 +233,15 @@ many do; – was not run.
 | `shulker_dispense_blocked` | ✓ | – | – |  |
 | `shulker_dispense_facing` | ✓ | – | – |  |
 | `shulker_every_face_open` | ✓ | – | – |  |
-| `shulker_feed_and_drain` | ✓ | ▲ 6 (105/111) | – | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
-| `shulker_loader_threshold` | ✓ | ▲ 23 (58/81) | – | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
-| `shulker_pack_and_ship` | ✓ | ▲ 10 (69/141) | – | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
+| `shulker_feed_and_drain` | ✓ | ✓ | – |  |
+| `shulker_loader_threshold` | ✓ | ✓ | – |  |
+| `shulker_pack_and_ship` | ✓ | ✓ | – |  |
 | `shulker_piston_break` | ✓ | – | – |  |
 | `shulker_refuses_shulker` | ✓ | – | – |  |
 | `shulker_sticky_piston_leaves_it` | ✓ | ✓ | – |  |
 | `shulker_two_colours_seeded` | ✓ | – | – |  |
 | `sorter_cart_and_hopper_speeds` | ✓ | – | – |  |
-| `sorter_double_speed_merge` | ▲ 5 (8/121) | – | – | mc-tick decides which hoppers are worth ticking before the block entity pass (hot_tickers in sim/phases.rs): one with nothing in or beside it is skipped even if a hopper ticked earlier in the same pass fills its neighbour, so it takes the item one tick late |
+| `sorter_double_speed_merge` | ✓ | – | – |  |
 | `sorter_full_slice_overflows` | ✓ | – | – |  |
 | `sorter_tiled_slices` | ✓ | – | – |  |
 
@@ -462,13 +463,13 @@ many do; – was not run.
 | `item_water_stream_flow` | ✓ | – | – |  |
 | `item_weighted_plate_heavy` | ✓ | – | – |  |
 | `item_weighted_plate_light` | ✓ | – | – |  |
-| `mob_chicken_egg_hopper` | ▲ 0 (60/81) | – | – | VanillaOracle ticks REST_TICKS=40 before tick 0, laying the EggLayTime=20 egg before recording starts |
+| `mob_chicken_egg_hopper` | ▲ 60 (1/81) | – | – | mc-tick's hopper takes the egg in the tick it is laid, one tick early. The glass above stops the hopper's own suction, so the egg goes in by HopperBlockEntity.entityInside, which runs in the egg's own tick, and a new entity first ticks on the tick after |
 | `phys_boat_ice_piston_launch` | ✓ | – | – |  |
 | `phys_item_ice_corner_turn` | ✓ | – | – |  |
 | `phys_item_magma_vs_soul_column` | ✓ | – | – |  |
 | `phys_stand_stacked_drop` | ✓ | – | ✓ |  |
 | `slime_lift_items` | ✓ | – | – |  |
-| `stand_between_slime_and_honey` | ▲ 6 (16/61) | – | – | mc-tick only displaces an armor stand that a moving slime block hits; PistonMovingBlockEntity.moveCollidedEntities also sets its velocity to 1 along the push, which carries it half a block further on the next tick |
+| `stand_between_slime_and_honey` | ✓ | – | – |  |
 | `stand_plate_piston_push` | ✓ | – | – |  |
 | `stand_trapdoor_drop` | ✓ | – | ✓ |  |
 
@@ -501,7 +502,7 @@ many do; – was not run.
 | `phys_fluid_water_cauldron_trough` | ✓ | – | – |  |
 | `phys_lava_water_all_three` | ✓ | – | – |  |
 | `phys_waterlogged_slab_containment` | ✓ | ✓ | – |  |
-| `waterlogged_chest_works` | ▲ 15 (46/61) | ▲ 15 (46/61) | – | mc-tick's waterlogged chest does not schedule its water when a neighbour changes (ChestBlock.updateShape), so nothing flows out of it |
+| `waterlogged_chest_works` | ✓ | ✓ | – |  |
 | `waterlogged_leaves_hold_water` | ✓ | – | – |  |
 | `waterlogged_piston_strips` | ✓ | – | – |  |
 | `waterlogged_rail_washed_off` | ✓ | – | – |  |
@@ -550,13 +551,13 @@ many do; – was not run.
 | `rng_tnt_cart_rays_layers` | ✓ | – | – |  |
 | `rng_tnt_cart_rays_mixed` | ✓ | – | – |  |
 | `tnt_chain_random_fuse` | ✓ | – | – |  |
-| `tnt_dispensed_into_water` | ▲ 44 (91/141) | – | – | mc-tick's dispenser throws TNT out as an item; DispenseItemBehavior for TNT spawns a PrimedTnt in the cell in front, with the constructor's hop and an 80-tick fuse |
+| `tnt_dispensed_into_water` | ✓ | – | – |  |
 | `tnt_fall_into_pit` | ✓ | – | – |  |
 | `tnt_fuse_and_obsidian_shield` | ✓ | ✓ | ✓ |  |
 | `tnt_ignites_sculk_freq15` | ✓ | – | – |  |
 | `tnt_minecart_activator_rail` | ✓ | – | – |  |
 | `tnt_prime_hop_seeded` | ✓ | – | – |  |
 | `tnt_pushed_onto_power` | ✓ | – | – |  |
-| `tnt_slime_catapult` | ▲ 31 (5/91) | – | – | on the first tick of the stroke lit TNT falls one step of gravity (0.04) into the slime block that has just started to move, where vanilla still rests it on that block; the launch is right and stays 0.04 low until the TNT lands |
+| `tnt_slime_catapult` | ✓ | – | – |  |
 | `tnt_water_absorbs_blast` | ✓ | – | – |  |
 | `tnt_water_flow_push` | ✓ | – | – |  |

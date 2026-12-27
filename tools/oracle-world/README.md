@@ -30,6 +30,7 @@ run.
    others at once, and records each tick. Entity ids are lined up so that a
    resting item acts as if its plot were alone in the world, and the run stops if
    anything at rest draws from the world random, which would shift every seed.
+   Hens keep their saved `EggLayTime` until their plot starts.
 3. `oracle-world verify` holds those recordings to the books. If this fails, the
    *book* is wrong, or the new version changed behaviour. `oracle-world drift`
    then compares them with the committed recording, tick by tick.
