@@ -74,11 +74,11 @@ fn network_inputs(phase: u64, lane: i32) -> (bool, bool) {
 
 pub(super) fn inputs(sim: &mut Simulation, case: &str, tick: u64) {
     match case {
-        "adder_active" if tick % ADDER_PERIOD == 0 => {
+        "adder_active" if tick.is_multiple_of(ADDER_PERIOD) => {
             let (a, b, carry) = ADDER_INPUTS[(tick / ADDER_PERIOD) as usize];
             adder_inputs(sim, a, b, carry);
         }
-        "logic_network" if tick % NETWORK_PERIOD == 0 => {
+        "logic_network" if tick.is_multiple_of(NETWORK_PERIOD) => {
             for lane in 0..NETWORK_LANES {
                 let z = 4 + 10 * lane;
                 let (a, b) = network_inputs(tick / NETWORK_PERIOD, lane);

@@ -170,11 +170,11 @@ mod tests {
     #[test]
     fn next_float_matches_java() {
         let mut r = JavaRandom::new(12345);
-        assert!((r.next_float() - 0.361803055).abs() < 1e-9);
-        assert!((r.next_float() - 0.513209522).abs() < 1e-9);
+        assert!((r.next_float() - 0.361_803_05).abs() < 1e-9);
+        assert!((r.next_float() - 0.513_209_5).abs() < 1e-9);
         let mut r = JavaRandom::new(42);
-        assert!((r.next_float() - 0.727563679).abs() < 1e-9);
-        assert!((r.next_float() - 0.0546652079).abs() < 1e-9);
+        assert!((r.next_float() - 0.727_563_7).abs() < 1e-9);
+        assert!((r.next_float() - 0.054_665_208).abs() < 1e-9);
     }
 
     #[test]

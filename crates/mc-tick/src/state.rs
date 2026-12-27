@@ -27,14 +27,10 @@ impl Hasher for StrHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let w = u64::from_ne_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(K);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut tail = 0u64;
             for (i, &b) in rem.iter().enumerate() {

@@ -462,6 +462,7 @@ pub(crate) fn connects_toward(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn side_connected_cursor(
     rules: &crate::vanilla::VanillaRules,
@@ -740,7 +741,7 @@ pub(crate) fn java_hash_order_packed(pos: Pos, origin: Pos) -> u32 {
 #[inline(never)]
 fn java_hash_order_packed_slow(h0: i32) -> u32 {
     let mut keys = [
-        (java_hash_bucket(h0) << 3) | 0,
+        (java_hash_bucket(h0) << 3),
         (java_hash_bucket(h0.wrapping_sub(31)) << 3) | 1,  // Down
         (java_hash_bucket(h0.wrapping_add(31)) << 3) | 2,  // Up
         (java_hash_bucket(h0.wrapping_sub(961)) << 3) | 3, // North
@@ -1173,8 +1174,8 @@ fn try_compress_falling_edge(
                 let side_solid = (side_info & INFO_CONDUCTOR) != 0;
 
                 // Same-level neighbor.
-                if side_info & INFO_LIT_WIRE != 0 {
-                    if !visited_idx[..len].contains(&side_idx) {
+                if side_info & INFO_LIT_WIRE != 0
+                    && !visited_idx[..len].contains(&side_idx) {
                         if len >= MAX_CELLS {
                             failed = true;
                             break 'bfs;
@@ -1189,7 +1190,6 @@ fn try_compress_falling_edge(
                         visited_oldp[len] = ((side_info >> SHIFT_LEVEL) & 15) as u8;
                         len += 1;
                     }
-                }
                 // Step-up neighbor (wire atop adjacent block when `u` isn't covered).
                 if !covered {
                     let up_side_idx = side_idx.wrapping_add_signed(layer);
@@ -1842,6 +1842,7 @@ mod hash_order_ground_truth {
     /// positions hear a wire's power change, and its order is observable.
     #[test]
     fn the_hash_order_matches_real_java() {
+        #[allow(clippy::type_complexity)]
         let cases: &[(Pos, &[(i32, i32, i32)])] = &[
             (
                 Pos::new(2, 2, 3),

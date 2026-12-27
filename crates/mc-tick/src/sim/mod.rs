@@ -55,6 +55,7 @@ struct MovingPhaseScratch {
     events_batch: Vec<BlockEvent>,
     events_refused: Vec<BlockEvent>,
     cart_obstacles: Vec<crate::piston::ShapeBox>,
+    #[allow(clippy::type_complexity)]
     before_carts: Vec<([u64; 3], [u64; 3], bool, bool, bool, bool, bool)>,
 }
 
@@ -376,15 +377,14 @@ impl crate::entity::CollisionWorld for SimCollision<'_> {
                         let block_min = [fx, fy, fz];
                         let h = f64::from(self.heights.get(id).copied().unwrap_or(1.0));
                         let block_max = [fx + 1.0, fy + h, fz + 1.0];
-                        if partial {
-                            if min[axis] + origin_axis + delta.min(0.0)
+                        if partial
+                            && (min[axis] + origin_axis + delta.min(0.0)
                                 >= block_max[axis] + origin_axis
                                 || max[axis] + origin_axis + delta.max(0.0)
-                                    <= block_min[axis] + origin_axis
+                                    <= block_min[axis] + origin_axis)
                             {
                                 continue;
                             }
-                        }
                         if !(min[a] + EPSILON < block_max[a]
                             && max[a] - EPSILON > block_min[a]
                             && min[b] + EPSILON < block_max[b]
@@ -1488,8 +1488,8 @@ impl Simulation {
         self.hot_tickers_key = None;
     }
 
-    /// Populate `world.entity_watch` with the full collision + rail + hopper-cart
-    /// + entityInside + basin neighborhood of every live cart and body so block
+    /// Populate `world.entity_watch` with the full collision, rail, hopper-cart,
+    /// entityInside and basin neighborhood of every live cart and body so block
     /// writes outside this zone do not wake sleeping entity physics.
     pub(crate) fn rebuild_entity_watch(&mut self) {
         self.world.begin_entity_watch();
@@ -1613,7 +1613,7 @@ impl Simulation {
         let compiled_quiet = self
             .compiled_tick
             .as_ref()
-            .map_or(true, |eng| eng.is_quiescent());
+            .is_none_or(|eng| eng.is_quiescent());
         #[cfg(not(feature = "live-wire-plans"))]
         let compiled_quiet = true;
         compiled_quiet && self.ticks.is_empty() && self.only_block_ticks_left()

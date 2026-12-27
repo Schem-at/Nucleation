@@ -208,12 +208,10 @@ fn snapshot_display_surfaces(sim: &Simulation, sx: i32, sy: i32, sz: i32) -> Vec
     let w = sim.world();
     let reg = sim.registry();
     let mut is_wool = vec![false; reg.len()];
-    for i in 0..reg.len() {
+    for (i, wool) in is_wool.iter_mut().enumerate() {
         let desc = reg.descriptor(StateId(i as u16)).unwrap_or("");
         let base = desc.split('[').next().unwrap_or(desc);
-        if base.ends_with("_wool") || base.ends_with("_concrete") {
-            is_wool[i] = true;
-        }
+        *wool = base.ends_with("_wool") || base.ends_with("_concrete");
     }
     let y_hi = (sy - 1).min(165);
     let y_lo = 130.min(y_hi);

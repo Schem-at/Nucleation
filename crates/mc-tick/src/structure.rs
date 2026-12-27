@@ -1653,6 +1653,7 @@ impl<'a> Parser<'a> {
     /// build saved mid-cycle starts with whatever each comparator last emitted.
     /// Dropping it made every comparator in a loaded door start at zero, which
     /// is true of a freshly placed one and false of a saved one.
+    #[allow(clippy::type_complexity)]
     fn nbt_items(
         &mut self,
     ) -> Result<

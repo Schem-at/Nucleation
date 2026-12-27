@@ -1157,8 +1157,8 @@ impl World {
 
     #[inline]
     pub(crate) fn move_pos_tombstone(&mut self, pos: Pos, idx: usize, cur_len: usize) {
-        if self.moves_indexed_len == cur_len {
-            if self.moves_index.get(&pos).copied() == Some(idx as u32) {
+        if self.moves_indexed_len == cur_len
+            && self.moves_index.get(&pos).copied() == Some(idx as u32) {
                 if self.moves_has_dup_pos {
                     self.moves_indexed_len = usize::MAX;
                     self.moves_has_dup_pos = false;
@@ -1166,7 +1166,6 @@ impl World {
                     self.moves_index.remove(&pos);
                 }
             }
-        }
     }
 
     #[inline]
@@ -1554,6 +1553,14 @@ impl World {
     pub(crate) fn bump_inv_gen_at(&mut self, pos: Pos) {
         self.bump_inv_gen();
         if self.hybrid_tracking {
+            self.hybrid_dirty_invs.push(pos);
+        }
+    }
+
+    /// A compiled comparator reading the container at `pos` must look again.
+    #[inline(always)]
+    pub(crate) fn record_hybrid_inventory(&mut self, pos: Pos) {
+        if self.hybrid_tracking && self.hybrid_dirty_invs.last() != Some(&pos) {
             self.hybrid_dirty_invs.push(pos);
         }
     }
@@ -2233,11 +2240,10 @@ impl World {
     /// Writing a non-air block outside the region enlarges it up to
     /// [`World::set_growth_limit`]; writing air outside is a no-op.
     pub fn set(&mut self, pos: Pos, state: StateId) -> Option<StateId> {
-        if !self.bounds.contains(pos) {
-            if state == StateId::AIR || !self.grow_to_include(pos) {
+        if !self.bounds.contains(pos)
+            && (state == StateId::AIR || !self.grow_to_include(pos)) {
                 return None;
             }
-        }
         let index = self.index(pos)?;
         let previous = self.states[index];
         self.states[index] = state;

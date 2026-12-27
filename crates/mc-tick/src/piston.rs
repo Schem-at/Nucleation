@@ -493,12 +493,9 @@ impl<'a> ResolveState<'a> {
         let mut cur_back_idx = origin_idx;
         while previous_f & MOV_STICKY_MASK != 0 {
             cur_back = cur_back.offset(self.opp);
-            let (back_st_cur, back_f) = if self.interior {
-                let ni = cur_back_idx.wrapping_add_signed(self.opp_step);
-                cur_back_idx = ni;
-                let st = self.states[ni];
-                (st, self.flags_of_state(st))
-            } else if cur_back_idx != usize::MAX && self.bounds.contains(cur_back) {
+            let (back_st_cur, back_f) = if self.interior
+                || cur_back_idx != usize::MAX && self.bounds.contains(cur_back)
+            {
                 let ni = cur_back_idx.wrapping_add_signed(self.opp_step);
                 cur_back_idx = ni;
                 let st = self.states[ni];
@@ -538,12 +535,9 @@ impl<'a> ResolveState<'a> {
         loop {
             cur_next = cur_next.offset(self.push_dir);
             let next = cur_next;
-            let (next_idx_cur, next_st, next_f) = if self.interior {
-                let n2 = cur_next_idx.wrapping_add_signed(self.push_step);
-                cur_next_idx = n2;
-                let st = self.states[n2];
-                (n2, st, self.flags_of_state(st))
-            } else if cur_next_idx != usize::MAX && self.bounds.contains(next) {
+            let (next_idx_cur, next_st, next_f) = if self.interior
+                || cur_next_idx != usize::MAX && self.bounds.contains(next)
+            {
                 let n2 = cur_next_idx.wrapping_add_signed(self.push_step);
                 cur_next_idx = n2;
                 let st = self.states[n2];
@@ -2577,13 +2571,13 @@ mod tests {
             updates: Box::leak(Box::new(Vec::new())),
             moves: Box::leak(Box::new(Vec::new())),
             toggles: Box::leak(Box::new(Vec::new())),
-            comparator_out: Box::leak(Box::new(Default::default())),
-            inventories: Box::leak(Box::new(Default::default())),
-            hopper_state: Box::leak(Box::new(Default::default())),
-            commands: Box::leak(Box::new(Default::default())),
-            command_powered: Box::leak(Box::new(Default::default())),
-            tickers: Box::leak(Box::new(Default::default())),
-            item_entities: Box::leak(Box::new(Default::default())),
+            comparator_out: Box::leak(Box::default()),
+            inventories: Box::leak(Box::default()),
+            hopper_state: Box::leak(Box::default()),
+            commands: Box::leak(Box::default()),
+            command_powered: Box::leak(Box::default()),
+            tickers: Box::leak(Box::default()),
+            item_entities: Box::leak(Box::default()),
             minecarts: Box::leak(Box::new(Vec::new())),
             conductors: &[],
             inv_log: None,

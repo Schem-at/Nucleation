@@ -159,9 +159,7 @@ impl PendingPosSet {
         if self.len == 0 {
             return;
         }
-        for c in &mut self.chunks {
-            *c = [0u64; 8];
-        }
+        self.chunks.fill([0u64; 8]);
         self.len = 0;
         if self.chunks.len() > 256 {
             self.chunks.clear();
@@ -574,7 +572,7 @@ impl TickQueue {
         if !self.running_set.is_empty() {
             self.running_set.contains(pos)
         } else {
-            !self.running.is_empty() && self.running.iter().any(|entry| *entry == pos)
+            !self.running.is_empty() && self.running.contains(&pos)
         }
     }
 

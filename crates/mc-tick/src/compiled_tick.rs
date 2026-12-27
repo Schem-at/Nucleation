@@ -56,7 +56,12 @@ enum OutKind {
     WatchDust = 4,
     WatchDustObserver = 5,
     BoundaryLock = 6,
-    ShapeWatch = 7,
+    /// An update that changes nothing a lamp reads. See [`LampDust`].
+    LampWake = 7,
+    /// The same from dust: `dst` indexes `lamp_dust`.
+    LampDustWake = 8,
+    /// Last: `Node::out_len` stops short of these.
+    ShapeWatch = 9,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -143,9 +148,23 @@ struct DustWatch {
 }
 
 /// Dust cell watched directly by one or more compiled `Observer` nodes.
+/// The dust within two cells of a lamp, which updates it whenever its level changes.
+///
+/// A lamp checks again when any update reaches it, and it cannot be queued twice. So an update it
+/// learns nothing from is of no consequence, except in the one moment between the lamp's turn-off
+/// check coming due and that check running: then it queues a second check, which can catch the
+/// lamp after it was relit.
+struct LampDust {
+    lamp: u32,
+    /// Dust cells and their levels when the lamp's check came due.
+    cells: Vec<(u32, u8)>,
+}
+
+/// A dust cell whose level something looks at.
 struct DustObserverWatch {
     didx: u32,
     last_power: u8,
+    /// Observers, and lamps that were out of step when the board was compiled.
     observers: Vec<u32>,
 }
 
@@ -270,6 +289,7 @@ pub(crate) struct CompiledTickEngine {
     ext_shape_owners: HashSet<u32, PosBuildHasher>,
     is_metastable: Vec<bool>,
     any_metastable: bool,
+    lamp_dust: Vec<LampDust>,
 }
 
 #[inline]
@@ -283,8 +303,8 @@ fn dust_in_mask(
     let bits = |d: isize| info[states[base.wrapping_add_signed(d)].raw() as usize];
     let covered = bits(faces[1]) & INFO_CONDUCTOR != 0;
     let mut m = 0u16;
-    for i in 2..6 {
-        let side = bits(faces[i]);
+    for (i, &face) in faces.iter().enumerate().skip(2) {
+        let side = bits(face);
         let solid = side & INFO_CONDUCTOR != 0;
         if side & INFO_WIRE != 0 {
             m |= 1 << (i - 2);
@@ -313,6 +333,31 @@ fn perp_dirs(facing: Dir) -> [Dir; 2] {
         Dir::North | Dir::South => [Dir::East, Dir::West],
         Dir::East | Dir::West => [Dir::North, Dir::South],
         Dir::Up | Dir::Down => [Dir::North, Dir::South],
+    }
+}
+
+/// What a board gives the compiled engine to do, dust aside.
+#[derive(Default)]
+struct Work {
+    gates: usize,
+    inputs: usize,
+}
+
+impl Work {
+    fn add(&mut self, kind: CompiledCellKind) {
+        match kind {
+            CompiledCellKind::Repeater { .. }
+            | CompiledCellKind::Comparator { .. }
+            | CompiledCellKind::Torch { .. }
+            | CompiledCellKind::Lamp { .. }
+            | CompiledCellKind::Observer { .. } => self.gates += 1,
+            _ => self.inputs += 1,
+        }
+    }
+
+    /// A lone lever or button drives nothing here, so compiling it would be all cost.
+    fn is_enough(&self) -> bool {
+        self.gates > 0 || self.inputs >= 4
     }
 }
 
@@ -345,6 +390,34 @@ fn node_emits_strong(kind: CompiledCellKind, toward: Dir) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `kind` at `q` sends a neighbour update to `pos`, up to two cells away, when it switches.
+/// Diodes update the block in front of them and what is around it, but not their own neighbours. A
+/// lamp updates nobody.
+fn updates_reach(kind: CompiledCellKind, q: Pos, pos: Pos) -> bool {
+    let next_to =
+        |p: Pos| (p.x - pos.x).abs() + (p.y - pos.y).abs() + (p.z - pos.z).abs() <= 1;
+    match kind {
+        CompiledCellKind::Repeater { facing, .. }
+        | CompiledCellKind::Comparator { facing, .. }
+        | CompiledCellKind::Observer { facing, .. } => next_to(q.offset(facing.opposite())),
+        CompiledCellKind::Torch { .. } => true,
+        CompiledCellKind::Lever { attached, .. } | CompiledCellKind::Button { attached, .. } => {
+            next_to(q) || next_to(q.offset(attached))
+        }
+        CompiledCellKind::ExternalSource { .. } => next_to(q),
+        _ => false,
+    }
+}
+
+/// The offsets of the 24 cells an update sent from two cells away can come from.
+fn within_two() -> impl Iterator<Item = (i32, i32, i32)> {
+    let side = -2..=2;
+    side.clone()
+        .flat_map(move |x| side.clone().map(move |y| (x, y)))
+        .flat_map(|(x, y)| (-2..=2).map(move |z| (x, y, z)))
+        .filter(|&(x, y, z): &(i32, i32, i32)| (1..=2).contains(&(x.abs() + y.abs() + z.abs())))
 }
 
 impl CompiledTickEngine {
@@ -484,7 +557,7 @@ impl CompiledTickEngine {
             let pre_pistons = counts[3];
             let pre_boundaries = counts[3] + counts[4];
             pre_wires = counts[1];
-            if pre_logic < 4 {
+            if pre_logic == 0 {
                 return TryCompileOutcome::Ineligible;
             }
             // Allow large mega-machines (e.g. full Sudoku generator + piston map
@@ -506,7 +579,7 @@ impl CompiledTickEngine {
         let mut raw_nodes: Vec<(Pos, usize, CompiledCellKind)> = Vec::with_capacity(pre_nodes);
         let mut wire_indices: Vec<(Pos, usize)> = Vec::with_capacity(pre_wires);
         let mut halo_active_indices: Vec<usize> = Vec::new();
-        let mut logic_count = 0usize;
+        let mut work = Work::default();
 
         let min_x = bounds.min.x;
         let min_y = bounds.min.y;
@@ -566,7 +639,7 @@ impl CompiledTickEngine {
                             if !yz_ok || dx < 2 || dx >= interior_x_hi {
                                 return TryCompileOutcome::Ineligible;
                             }
-                            logic_count += 1;
+                            work.add(kind);
                             let nid = raw_nodes.len() as u32;
                             cell_to_node[idx + dx] = nid;
                             raw_nodes.push((pos, idx + dx, kind));
@@ -577,13 +650,14 @@ impl CompiledTickEngine {
             }
         }
 
-        if logic_count < 4 {
+        if wire_indices.is_empty() && !work.is_enough() {
             return TryCompileOutcome::Ineligible;
         }
 
         // Promote previously toggled redstone_block/inert positions into dynamic
         // ExternalSource nodes when locally safe (including horizontal adjacent
         // wires with reversible single-side shape toggles).
+        #[allow(clippy::type_complexity)]
         let mut pending_ext_wire_shapes: Vec<(u32, Vec<(usize, u8, u8)>)> = Vec::new();
         let mut claimed_wire_widx: HashSet<usize, PosBuildHasher> =
             HashSet::with_hasher(PosBuildHasher);
@@ -766,18 +840,24 @@ impl CompiledTickEngine {
                         )
                 })
         });
+        // A plate, detector rail, tripwire hook or the like: what it emits is known to the
+        // interpreter alone, so whatever reads it has to stay there too.
+        let emits = |widx: usize, kind: CompiledCellKind| {
+            matches!(kind, CompiledCellKind::Boundary { .. })
+                && info[states[widx].raw() as usize] & (INFO_POWERED | INFO_SIGNAL_SOURCE) != 0
+        };
         let has_dynamic_zones = has_projectiles
             || has_stacked_boundaries
             || !dynamic_zone_cells.is_empty()
             || !halo_active_indices.is_empty()
-            || raw_nodes.iter().any(|&(_, _, k)| {
+            || raw_nodes.iter().any(|&(_, widx, k)| {
                 matches!(
                     k,
                     CompiledCellKind::Boundary {
                         push_dir: Some(_),
                         ..
                     } | CompiledCellKind::Target { .. }
-                )
+                ) || emits(widx, k)
             });
         let mut is_d_core: Vec<u8> = if has_dynamic_zones {
             vec![0u8; vol]
@@ -795,7 +875,10 @@ impl CompiledTickEngine {
                     is_d_core[idx] = 1;
                 }
             };
-            for &(pos, _, kind) in &raw_nodes {
+            for &(pos, widx, kind) in &raw_nodes {
+                if emits(widx, kind) {
+                    mark_core(pos);
+                }
                 if let CompiledCellKind::Boundary {
                     is_piston,
                     push_dir: Some(dir),
@@ -891,8 +974,8 @@ impl CompiledTickEngine {
 
             while let Some(u_widx) = bfs_q.pop_front() {
                 let in_u = comp_cells[comp_map[&u_widx] as usize].1;
-                for k in 0..12 {
-                    let v_widx = u_widx.wrapping_add_signed(dust_offsets[k]);
+                for (k, &step) in dust_offsets.iter().enumerate() {
+                    let v_widx = u_widx.wrapping_add_signed(step);
                     if wire_visited[v_widx] != 0 {
                         continue;
                     }
@@ -1217,16 +1300,15 @@ impl CompiledTickEngine {
                     is_d_seam[nid_usize] = true;
                 }
             }
-            let compiled_remaining = raw_nodes
-                .iter()
-                .enumerate()
-                .filter(|&(i, &(_, _, rk))| {
-                    !is_d_seam[i] && !matches!(rk, CompiledCellKind::Boundary { .. })
-                })
-                .count();
-            if compiled_remaining < 4 {
-                return TryCompileOutcome::Ineligible;
+        }
+        let mut work = Work::default();
+        for (&(_, _, kind), &seam) in raw_nodes.iter().zip(&is_d_seam) {
+            if !seam && !matches!(kind, CompiledCellKind::Boundary { .. }) {
+                work.add(kind);
             }
+        }
+        if dust_cell_drivers.is_empty() && !work.is_enough() {
+            return TryCompileOutcome::Ineligible;
         }
 
         // Pre-populate initial power/powered/locked for all raw nodes so we can
@@ -2065,6 +2147,7 @@ impl CompiledTickEngine {
             let has_self_loop = in_edges[ms..me].iter().any(|e| e.src == nid)
                 || in_edges[ss..se].iter().any(|e| e.src == nid);
             let is_torch = matches!(node.kind, NodeKind::Torch { .. });
+            let is_lamp = matches!(node.kind, NodeKind::Lamp { .. });
             let initial_mismatch = match node.kind {
                 NodeKind::Repeater { .. } => {
                     locked[nid_usize] == 0
@@ -2130,6 +2213,28 @@ impl CompiledTickEngine {
                             let dc = &dust_cells[didx as usize];
                             let ds = dc.drv_start as usize;
                             let de = ds + dc.drv_len as usize;
+                            if is_lamp && dc.frozen_id == NO_NODE {
+                                // Only when its level changes: a wake too many can cost a lamp
+                                // its light. See `LampDust`.
+                                let wid = *dust_obs_watch_map.entry(didx).or_insert_with(|| {
+                                    let id = dust_obs_watches.len() as u32;
+                                    for edge in &dust_cell_drivers[ds..de] {
+                                        out_lists[edge.src as usize].push(OutEdge {
+                                            dst: id,
+                                            kind: OutKind::WatchDustObserver,
+                                        });
+                                    }
+                                    let level = info[states[dc.world_idx].raw() as usize] >> SHIFT_LEVEL;
+                                    dust_obs_watches.push(DustObserverWatch {
+                                        didx,
+                                        last_power: (level & 15) as u8,
+                                        observers: Vec::new(),
+                                    });
+                                    id
+                                });
+                                dust_obs_watches[wid as usize].observers.push(nid);
+                                continue;
+                            }
                             for edge in &dust_cell_drivers[ds..de] {
                                 if edge.src != nid {
                                     out_lists[edge.src as usize].push(OutEdge {
@@ -2140,36 +2245,14 @@ impl CompiledTickEngine {
                             }
                         } else {
                             let qnid = cell_to_node[q_idx];
-                            if qnid != NO_NODE && qnid != nid {
-                                let dist = dx.abs() + dy.abs() + dz.abs();
-                                let manhattan = |a: Pos, b: Pos| {
-                                    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()
-                                };
-                                let reaches = match raw_nodes[qnid as usize].2 {
-                                    CompiledCellKind::Repeater { facing, .. } => {
-                                        let front = q.offset(facing.opposite());
-                                        dist == 1 || manhattan(front, pos) <= 1
-                                    }
-                                    CompiledCellKind::Comparator { facing, .. }
-                                    | CompiledCellKind::Observer { facing, .. } => {
-                                        let front = q.offset(facing.opposite());
-                                        manhattan(front, pos) <= 1
-                                    }
-                                    CompiledCellKind::Torch { .. } => dist <= 2,
-                                    CompiledCellKind::Lever { attached, .. }
-                                    | CompiledCellKind::Button { attached, .. } => {
-                                        dist == 1 || manhattan(q.offset(attached), pos) <= 1
-                                    }
-                                    CompiledCellKind::Lamp { .. }
-                                    | CompiledCellKind::ExternalSource { .. } => dist == 1,
-                                    _ => false,
-                                };
-                                if reaches {
-                                    out_lists[qnid as usize].push(OutEdge {
-                                        dst: nid,
-                                        kind: OutKind::Notify,
-                                    });
-                                }
+                            if qnid != NO_NODE
+                                && qnid != nid
+                                && updates_reach(raw_nodes[qnid as usize].2, q, pos)
+                            {
+                                out_lists[qnid as usize].push(OutEdge {
+                                    dst: nid,
+                                    kind: OutKind::Notify,
+                                });
                             }
                         }
                     }
@@ -2177,8 +2260,49 @@ impl CompiledTickEngine {
             }
         }
 
+        // Pass 3b': the updates that reach a lamp without changing what it reads.
+        let mut lamp_dust: Vec<LampDust> = Vec::new();
+        for (nid_usize, node) in nodes[..num_nodes].iter().enumerate() {
+            if !matches!(node.kind, NodeKind::Lamp { .. }) {
+                continue;
+            }
+            let (lamp, pos) = (nid_usize as u32, node.pos);
+            let mut cells = Vec::new();
+            for (dx, dy, dz) in within_two() {
+                let q = Pos::new(pos.x + dx, pos.y + dy, pos.z + dz);
+                let Some(q_idx) = bounds.index(q) else {
+                    continue;
+                };
+                let didx = cell_to_dust_idx[q_idx];
+                if didx != NO_NODE {
+                    let dc = &dust_cells[didx as usize];
+                    let start = dc.drv_start as usize;
+                    for edge in &dust_cell_drivers[start..start + dc.drv_len as usize] {
+                        out_lists[edge.src as usize].push(OutEdge {
+                            dst: lamp_dust.len() as u32,
+                            kind: OutKind::LampDustWake,
+                        });
+                    }
+                    cells.push((didx, 0));
+                    continue;
+                }
+                let qnid = cell_to_node[q_idx];
+                if qnid == NO_NODE {
+                    continue;
+                }
+                if updates_reach(raw_nodes[qnid as usize].2, q, pos) {
+                    out_lists[qnid as usize].push(OutEdge {
+                        dst: lamp,
+                        kind: OutKind::LampWake,
+                    });
+                }
+            }
+            if !cells.is_empty() {
+                lamp_dust.push(LampDust { lamp, cells });
+            }
+        }
+
         // Pass 3c: wire ThawCell triggers for each individual frozen (stale InWorld) dust cell.
-        let manhattan = |a: Pos, b: Pos| (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs();
         let mut dust_watches: Vec<DustWatch> = Vec::new();
         let mut dust_watch_map: HashMap<u32, u32, PosBuildHasher> =
             HashMap::with_hasher(PosBuildHasher);
@@ -2241,30 +2365,12 @@ impl CompiledTickEngine {
                         } else {
                             let qnid = cell_to_node[q_idx];
                             if qnid != NO_NODE {
-                                if is_metastable[qnid as usize] {
+                                if is_metastable[qnid as usize]
+                                    || matches!(nodes[qnid as usize].kind, NodeKind::Lamp { .. })
+                                {
                                     frozen_cells[fid_usize].stray_nodes.push(qnid);
                                 }
-                                let dist = dx.abs() + dy.abs() + dz.abs();
-                                let reaches = match raw_nodes[qnid as usize].2 {
-                                    CompiledCellKind::Repeater { facing, .. } => {
-                                        let front = q.offset(facing.opposite());
-                                        dist == 1 || manhattan(front, cpos) <= 1
-                                    }
-                                    CompiledCellKind::Comparator { facing, .. }
-                                    | CompiledCellKind::Observer { facing, .. } => {
-                                        let front = q.offset(facing.opposite());
-                                        manhattan(front, cpos) <= 1
-                                    }
-                                    CompiledCellKind::Torch { .. } => dist <= 2,
-                                    CompiledCellKind::Lever { attached, .. }
-                                    | CompiledCellKind::Button { attached, .. } => {
-                                        dist == 1 || manhattan(q.offset(attached), cpos) <= 1
-                                    }
-                                    CompiledCellKind::Lamp { .. }
-                                    | CompiledCellKind::ExternalSource { .. } => dist == 1,
-                                    _ => false,
-                                };
-                                if reaches {
+                                if updates_reach(raw_nodes[qnid as usize].2, q, cpos) {
                                     out_lists[qnid as usize].push(OutEdge {
                                         dst: fid,
                                         kind: OutKind::ThawCell,
@@ -2489,6 +2595,7 @@ impl CompiledTickEngine {
             ext_shape_owners,
             is_metastable,
             any_metastable,
+            lamp_dust,
         });
 
         // Import any existing torch toggles.
@@ -3041,6 +3148,17 @@ impl CompiledTickEngine {
                 OutKind::WatchDustObserver => {
                     self.check_dust_obs_watch(dst, now, boundary);
                 }
+                OutKind::LampWake => {
+                    if self.running[di] != 0 {
+                        self.on_neighbor_changed(dst, now, boundary);
+                    }
+                }
+                OutKind::LampDustWake => {
+                    let lamp = self.lamp_dust[di].lamp;
+                    if self.running[lamp as usize] != 0 && self.note_lamp_dust(di) {
+                        self.on_neighbor_changed(lamp, now, boundary);
+                    }
+                }
                 OutKind::ShapeWatch => {
                     // Handled explicitly via `notify_shape_watchers` on actual
                     // block-state flips in exact vanilla notification order.
@@ -3115,6 +3233,40 @@ impl CompiledTickEngine {
         }
     }
 
+    fn dust_level(&self, didx: u32) -> u8 {
+        let dc = &self.dust_cells[didx as usize];
+        let start = dc.drv_start as usize;
+        self.dust_cell_drivers[start..start + dc.drv_len as usize]
+            .iter()
+            .map(|edge| self.power[edge.src as usize].saturating_sub(edge.loss))
+            .fold(dc.const_floor, u8::max)
+    }
+
+    /// Read the dust around a lamp again. Whether any of it changed.
+    fn note_lamp_dust(&mut self, index: usize) -> bool {
+        let mut cells = std::mem::take(&mut self.lamp_dust[index].cells);
+        let mut changed = false;
+        for (didx, level) in &mut cells {
+            let now = self.dust_level(*didx);
+            changed |= now != *level;
+            *level = now;
+        }
+        self.lamp_dust[index].cells = cells;
+        changed
+    }
+
+    /// An update the interpreter sent to a compiled block.
+    pub(crate) fn wake_lamp(&mut self, pos: Pos, now: u64) {
+        let Some(&nid) = self.pos_to_node.get(&pos) else {
+            return;
+        };
+        if self.running[nid as usize] != 0
+            && matches!(self.nodes[nid as usize].kind, NodeKind::Lamp { .. })
+        {
+            self.on_neighbor_changed(nid, now, false);
+        }
+    }
+
     fn check_dust_obs_watch(&mut self, wid: u32, now: u64, boundary: bool) {
         let wi = wid as usize;
         let didx = self.dust_obs_watches[wi].didx as usize;
@@ -3139,8 +3291,12 @@ impl CompiledTickEngine {
         self.dust_obs_watches[wi].last_power = best;
         let obs_len = self.dust_obs_watches[wi].observers.len();
         for oi in 0..obs_len {
-            let obs_nid = self.dust_obs_watches[wi].observers[oi];
-            self.trigger_observer(obs_nid, now, boundary);
+            let nid = self.dust_obs_watches[wi].observers[oi];
+            if matches!(self.nodes[nid as usize].kind, NodeKind::Lamp { .. }) {
+                self.on_neighbor_changed(nid, now, boundary);
+            } else {
+                self.trigger_observer(nid, now, boundary);
+            }
         }
     }
 
@@ -3930,7 +4086,7 @@ impl CompiledTickEngine {
                         self.running[i] = 1;
                     }
                     self.pending_count -= list.len();
-                    self.due_buf.extend(list.drain(..));
+                    self.due_buf.append(list);
                 }
             } else {
                 let mut mask = self.ring_mask;
@@ -3946,7 +4102,7 @@ impl CompiledTickEngine {
                             self.running[i] = 1;
                         }
                         self.pending_count -= list.len();
-                        self.due_buf.extend(list.drain(..));
+                        self.due_buf.append(list);
                     }
                 }
             }
@@ -3990,6 +4146,13 @@ impl CompiledTickEngine {
             }
         }
         self.last_collected_tick = now;
+        if !self.due_buf.is_empty() {
+            for index in 0..self.lamp_dust.len() {
+                if self.running[self.lamp_dust[index].lamp as usize] != 0 {
+                    self.note_lamp_dust(index);
+                }
+            }
+        }
         self.due_buf
             .partition_point(|e| e.priority < TickPriority::Normal)
     }

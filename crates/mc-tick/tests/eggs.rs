@@ -155,7 +155,7 @@ fn laying_timer_and_item_jitter_replay_with_the_checkpoints_rng() {
         let item = &sim.item_entities()[0];
         assert_eq!(item.item, ("minecraft:egg".to_owned(), 1));
         assert_eq!(item.pos, [0.5, seat, 0.5]);
-        assert_eq!(item.vel, [0.04619355747533141, 0.2, -0.051892716865702824]);
+        assert_eq!(item.vel, [0.04619355747533141, 0.2, -0.051_892_716_865_702_83]);
         assert_eq!(item.pickup_delay, 10);
         sim.step();
         assert_eq!(sim.item_entities()[0].vel[1], 0.1568);

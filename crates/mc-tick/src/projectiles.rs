@@ -498,7 +498,7 @@ pub fn build_collider_table(
 ) -> Vec<ProjectileStateMeta> {
     let len = registry.len();
     let mut table = vec![ProjectileStateMeta::default(); len];
-    for raw in 1..len {
+    for (raw, meta) in table.iter_mut().enumerate().skip(1) {
         let id = StateId(raw as u16);
         let Some(desc) = registry.descriptor(id) else {
             continue;
@@ -539,7 +539,7 @@ pub fn build_collider_table(
         {
             flags |= PROJ_FLAG_WIND_TRIGGER;
         }
-        table[raw] = ProjectileStateMeta { collider, flags };
+        *meta = ProjectileStateMeta { collider, flags };
     }
     table
 }
@@ -631,7 +631,7 @@ pub fn point_inside_collider(
     match meta.collider {
         BlockCollider::Empty => false,
         BlockCollider::FullCube => {
-            lx >= 0.0 && lx < 1.0 && ly >= 0.0 && ly < 1.0 && lz >= 0.0 && lz < 1.0
+            (0.0..1.0).contains(&lx) && (0.0..1.0).contains(&ly) && (0.0..1.0).contains(&lz)
         }
         BlockCollider::One((bmin, bmax)) => aabb_contains(bmin, bmax, local),
         BlockCollider::Two((a_min, a_max), (b_min, b_max)) => {
@@ -1258,6 +1258,7 @@ pub fn clip_blocks(
 /// Returns `Some(hit_location)` if `[start, end]` hits `target_box` directly or
 /// via its `margin`-inflated shell (with unobstructed line of sight from shell
 /// hit to box center).
+#[allow(clippy::too_many_arguments)]
 pub fn clip_entity_with_margin(
     world: &World,
     registry: &StateRegistry,

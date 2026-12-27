@@ -152,6 +152,29 @@ fn hybrid_pistons(lanes: i32, stages: i32, pistons: i32) -> Build {
     b
 }
 
+/// The least there is to compile: a comparator that subtracts its own output, and what it drives.
+/// With `piston`, most of the work is the interpreter's.
+fn small(piston: bool) -> Build {
+    let mut b = Build::default();
+    b.lever(0, 1, 0);
+    b.on_floor(1, 1, 0, "comparator[facing=west,mode=subtract,powered=false]");
+    let wire = |n: &str, e: &str, s: &str, w: &str| {
+        format!("redstone_wire[east={e},north={n},power=0,south={s},west={w}]")
+    };
+    b.on_floor(2, 1, 0, &wire("none", "side", "side", "side"));
+    b.on_floor(2, 1, 1, &wire("side", "none", "none", "side"));
+    b.on_floor(1, 1, 1, &wire("side", "side", "none", "side"));
+    b.on_floor(3, 1, 0, &wire("none", "side", "none", "side"));
+    b.on_floor(4, 1, 0, "repeater[delay=1,facing=west,locked=false,powered=false]");
+    if piston {
+        b.on_floor(5, 1, 0, "piston[extended=false,facing=east]");
+        b.on_floor(6, 1, 0, "air");
+    } else {
+        b.on_floor(5, 1, 0, "redstone_lamp[lit=false]");
+    }
+    b
+}
+
 /// Static logic whose every lane ends in a piston: the seam is as wide as the logic.
 fn hybrid_wide_seam(lanes: i32) -> Build {
     let mut b = Build::default();
@@ -490,6 +513,12 @@ fn main() {
     let want = |case: &str| case.contains(&filter);
     if want("clock_small") {
         bench_logic("clock_small", &clock_lanes(4, 12), samples, true);
+    }
+    if want("small_lamp") {
+        bench_logic("small_lamp", &small(false), samples, true);
+    }
+    if want("small_piston") {
+        bench_logic("small_piston", &small(true), samples, false);
     }
     if want("clock_wide") {
         bench_logic("clock_wide", &clock_lanes(64, 24), samples, true);

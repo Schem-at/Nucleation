@@ -783,8 +783,8 @@ impl Simulation {
                 carts.push((*kind, *pos));
                 false
             }
-            crate::entity::PendingSpawn::IgnitedTnt { pos, fuse } => {
-                tnts.push((*pos, *fuse));
+            crate::entity::PendingSpawn::IgnitedTnt { pos, vel, fuse } => {
+                tnts.push((*pos, *vel, *fuse));
                 false
             }
             _ => true,
@@ -792,13 +792,13 @@ impl Simulation {
         for (kind, pos) in carts {
             self.spawn_minecart(kind.to_string(), pos, [0.0; 3]);
         }
-        for (pos, fuse) in tnts {
+        for (pos, vel, fuse) in tnts {
             let id = self.item_entities.next_id;
             self.item_entities.next_id += 1;
             self.tnts.push(crate::explosion::PrimedTnt {
                 id,
                 pos,
-                vel: [0.0; 3],
+                vel,
                 fuse,
                 removed: false,
             });
@@ -808,17 +808,22 @@ impl Simulation {
     /// Materialise everything `summon` queued this tick.
     pub(super) fn drain_pending_spawns(&mut self) {
         let pending: Vec<crate::entity::PendingSpawn> =
-            self.item_entities.pending_spawns.drain(..).collect();
+            std::mem::take(&mut self.item_entities.pending_spawns);
         for spawn in pending {
+            // A summoned TNT starts at rest; only the block's constructor hops.
+            let vel = match &spawn {
+                crate::entity::PendingSpawn::IgnitedTnt { vel, .. } => *vel,
+                _ => [0.0; 3],
+            };
             match spawn {
                 crate::entity::PendingSpawn::Tnt { pos, fuse }
-                | crate::entity::PendingSpawn::IgnitedTnt { pos, fuse } => {
+                | crate::entity::PendingSpawn::IgnitedTnt { pos, fuse, .. } => {
                     let id = self.item_entities.next_id;
                     self.item_entities.next_id += 1;
                     self.tnts.push(crate::explosion::PrimedTnt {
                         id,
                         pos,
-                        vel: [0.0; 3],
+                        vel,
                         fuse,
                         removed: false,
                     });
@@ -1290,8 +1295,8 @@ impl Simulation {
                 }
                 *on_ground = grounded;
                 if in_lava {
-                    for axis in 0..3 {
-                        vel[axis] *= 0.5;
+                    for v in vel.iter_mut() {
+                        *v *= 0.5;
                     }
                     vel[1] -= 0.08 / 4.0;
                 } else {
@@ -1314,8 +1319,11 @@ impl Simulation {
                 body.physics,
                 crate::entity::BodyPhysics::Chick { death_time: 20.., .. }
             ));
-            // Vanilla `MinecartTNT.tick()`: decrement an active fuse BEFORE
-            // `super.tick()` checks the pre-move rail for `activateMinecart`.
+            // Vanilla `MinecartTNT.tick()` (26.2) runs `super.tick()`, which may
+            // prime the fuse at 80, then burns one tick or, on a fuse already
+            // at 0, explodes. Burning the old fuse before looking at the rail
+            // and exploding on reaching 0 lands on the same tick, 80 after the
+            // priming one, and never burns a fuse in the tick that lit it.
             if self.has_tnt_minecarts {
                 for cart in &mut self.minecarts {
                     if cart.removed || cart.kind != "minecraft:tnt_minecart" {
@@ -1601,7 +1609,6 @@ impl Simulation {
                 log: self.log.as_mut(),
             };
             ctx.set(pos, StateId::AIR);
-            drop(ctx);
             self.propagate();
         }
     }
@@ -1778,7 +1785,6 @@ impl Simulation {
                 crate::components::Jukebox::take_record(&mut ctx, above);
             }
             ctx.set_cart_slot(index, target_slot, Some((id, new_count)));
-            drop(ctx);
             self.propagate();
         }
     }
@@ -2289,9 +2295,9 @@ impl Simulation {
                 && fz + 3.0 >= carts_min[2]
                 && fz - 2.0 <= carts_max[2];
             if carts_near {
-                for index in 0..self.minecarts.len() {
-                    if !self.minecarts[index].removed {
-                        let pos = self.minecarts[index].pos;
+                for (index, cart) in self.minecarts.iter().enumerate() {
+                    if !cart.removed {
+                        let pos = cart.pos;
                         if pos[0] >= fx - 2.0
                             && pos[0] <= fx + 3.0
                             && pos[2] >= fz - 2.0
@@ -3957,11 +3963,10 @@ impl Simulation {
                 crate::entity::BodyPhysics::Hen { .. } => {
                     has_egg_layers = true;
                 }
-                crate::entity::BodyPhysics::Frozen { .. } => {
-                    if obstructs {
+                crate::entity::BodyPhysics::Frozen { .. }
+                    if obstructs => {
                         has_cart_blocking = true;
                     }
-                }
                 _ => {}
             }
             if hard {
@@ -4265,12 +4270,14 @@ impl Simulation {
 
     /// Advance Breeze AI, arrows, and wind charges without mutating world
     /// blocks, returning any `(target_hits, wind_bursts)` to apply.
+    #[allow(clippy::type_complexity)]
     pub(super) fn step_breezes_and_projectiles_motion(
         &mut self,
     ) -> (
         smallvec::SmallVec<[(Pos, [f64; 3], Dir, bool); 4]>,
         smallvec::SmallVec<[([f64; 3], f64); 4]>,
     ) {
+        #[allow(clippy::type_complexity)]
         let mut target_hits: smallvec::SmallVec<[(Pos, [f64; 3], Dir, bool); 4]> =
             smallvec::SmallVec::new();
         let mut wind_bursts: smallvec::SmallVec<[([f64; 3], f64); 4]> =
@@ -4298,6 +4305,7 @@ impl Simulation {
             if self.bodies_dirty {
                 self.refresh_bodies();
             }
+            #[allow(clippy::type_complexity)]
             let mut targets: smallvec::SmallVec<[([f64; 3], [f64; 3], [f64; 3], f64); 4]> =
                 smallvec::SmallVec::new();
             let mut breeze_ids: smallvec::SmallVec<[(u32, [f64; 3]); 4]> =
@@ -4801,6 +4809,7 @@ impl Simulation {
     }
 
     /// Apply projectile target hits and wind-charge trigger bursts to the world.
+    #[allow(clippy::type_complexity)]
     pub(super) fn apply_projectile_world_hits(
         &mut self,
         target_hits: smallvec::SmallVec<[(Pos, [f64; 3], Dir, bool); 4]>,

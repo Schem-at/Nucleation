@@ -1300,385 +1300,6 @@ fn jmin(a: f64, b: f64) -> f64 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exits_match_the_static_initialiser() {
-        assert_eq!(RailShape::NorthSouth.exits(), ([0, 0, -1], [0, 0, 1]));
-        assert_eq!(RailShape::EastWest.exits(), ([-1, 0, 0], [1, 0, 0]));
-        assert_eq!(RailShape::AscendingEast.exits(), ([-1, -1, 0], [1, 0, 0]));
-        assert_eq!(RailShape::AscendingWest.exits(), ([-1, 0, 0], [1, -1, 0]));
-        assert_eq!(RailShape::AscendingNorth.exits(), ([0, 0, -1], [0, -1, 1]));
-        assert_eq!(RailShape::AscendingSouth.exits(), ([0, -1, -1], [0, 0, 1]));
-        assert_eq!(RailShape::SouthEast.exits(), ([0, 0, 1], [1, 0, 0]));
-        assert_eq!(RailShape::SouthWest.exits(), ([0, 0, 1], [-1, 0, 0]));
-        assert_eq!(RailShape::NorthWest.exits(), ([0, 0, -1], [-1, 0, 0]));
-        assert_eq!(RailShape::NorthEast.exits(), ([0, 0, -1], [1, 0, 0]));
-    }
-
-    /// Nothing but a rail line at y = 0: no floor at all, so anything with
-    /// working physics falls.
-    struct RailOnly;
-
-    impl crate::entity::CollisionWorld for RailOnly {
-        fn is_solid(&self, _pos: Pos) -> bool {
-            false
-        }
-        fn friction(&self, _pos: Pos) -> f32 {
-            0.6
-        }
-        fn rail(&self, pos: Pos) -> Option<Rail> {
-            (pos.y == 0).then_some(Rail {
-                shape: RailShape::EastWest,
-                powered_rail: false,
-                activator: false,
-                powered: false,
-            })
-        }
-    }
-
-    /// A "nan cart" holds still forever, and stays NaN.
-    ///
-    /// This is the glue the record 3x3 door is built on: carts driven to
-    /// ±Infinity on sloped rails, then collided so that `+Inf + -Inf` yields
-    /// NaN. `Entity.move` only applies a movement when
-    /// `lengthSqr() > 1.0E-7`, and every comparison against NaN is false, so
-    /// the cart never moves and nothing but a piston can shift it. The world
-    /// `55_3x3.zip` carries four of them, saved with `Motion` z = NaN.
-    ///
-    /// The trap this guards is `f64::min`: Rust returns the non-NaN operand
-    /// where Java's `Math.min` propagates NaN, so the speed projection would
-    /// quietly hand a dead cart a real 2.0 and set it moving.
-    #[test]
-    fn a_nan_cart_never_moves_and_stays_nan() {
-        let mut cart = MinecartState {
-            id: 0,
-            kind: "minecraft:minecart".into(),
-            pos: [0.5, 0.0625, 0.5],
-            vel: [f64::NAN, 0.0, 0.0],
-            no_gravity: false,
-            web_stuck: false,
-            on_ground: false,
-            on_rails: true,
-            removed: false,
-            inventory: None,
-            fuse: None,
-            locked: false,
-            yaw: 0.0,
-            damage: 0.0,
-            supporting_block: None,
-            on_ground_no_blocks: false,
-        };
-        // The first tick seats the cart on the rail chord — vanilla writes that
-        // position unconditionally, whatever the velocity — so stability is
-        // measured from there.
-        tick_minecart(&mut cart, &RailOnly);
-        let seated = cart.pos;
-        for _ in 0..100 {
-            tick_minecart(&mut cart, &RailOnly);
-        }
-        assert_eq!(cart.pos, seated, "a nan cart must not move");
-        // Now asserted, where it once could not be. `move_cart` used to zero a
-        // clipped axis by writing the field, which laundered a NaN cart into an
-        // ordinary stationary one; it goes through `set_delta` now, and 26.2's
-        // `setDeltaMovement` refuses any write whose result is non-finite. So
-        // the NaN is not merely undisturbed, it is unreachable — a hundred
-        // ticks of collision cannot clear it.
-        assert!(
-            cart.vel[0].is_nan(),
-            "the nan must survive, or the cart stops being glue"
-        );
-    }
-
-    /// The same rail, with an ordinary velocity, does move — so the test above
-    /// is measuring NaN and not a world that simply cannot move anything.
-    #[test]
-    fn an_ordinary_cart_on_that_same_rail_does_move() {
-        let mut cart = MinecartState {
-            id: 0,
-            kind: "minecraft:minecart".into(),
-            pos: [0.5, 0.0625, 0.5],
-            vel: [0.3, 0.0, 0.0],
-            no_gravity: false,
-            web_stuck: false,
-            on_ground: false,
-            on_rails: true,
-            removed: false,
-            inventory: None,
-            fuse: None,
-            locked: false,
-            yaw: 0.0,
-            damage: 0.0,
-            supporting_block: None,
-            on_ground_no_blocks: false,
-        };
-        tick_minecart(&mut cart, &RailOnly);
-        assert!(cart.pos[0] > 0.5, "a finite cart moves along the rail");
-    }
-
-    /// `jmin` is Java's `Math.min`, not Rust's.
-    #[test]
-    fn jmin_propagates_nan_where_rust_would_discard_it() {
-        assert!(jmin(f64::NAN, 2.0).is_nan());
-        assert!(jmin(2.0, f64::NAN).is_nan());
-        // Rust's own min is the behaviour we must *not* have here.
-        assert_eq!(f64::NAN.min(2.0), 2.0);
-        // Finite operands agree with both.
-        assert_eq!(jmin(1.0, 2.0), 1.0);
-        assert_eq!(jmin(2.0, 1.0), 1.0);
-        // Infinity clamps like an ordinary large number, as Java does.
-        assert_eq!(jmin(f64::INFINITY, 2.0), 2.0);
-    }
-
-    fn parked(id: u32, x: f64, z: f64, yaw: f64) -> MinecartState {
-        MinecartState {
-            id,
-            kind: "minecraft:minecart".into(),
-            pos: [x, 1.0625, z],
-            vel: [0.0; 3],
-            no_gravity: false,
-            web_stuck: false,
-            on_ground: false,
-            on_rails: true,
-            removed: false,
-            inventory: None,
-            fuse: None,
-            locked: false,
-            yaw,
-            damage: 0.0,
-            supporting_block: None,
-            on_ground_no_blocks: false,
-        }
-    }
-
-    /// One push phase over `carts`, cart 0 doing the pushing.
-    fn shove(carts: &mut [MinecartState]) -> usize {
-        push_neighbours(carts, 0)
-    }
-
-    /// Two carts touching at 0.98 shove themselves apart, symmetrically, by the
-    /// `0.05F` impulse — and it really is the float literal, not 0.05.
-    ///
-    /// This is the first tick of the `cart_collide` golden, where the pair sits
-    /// at 8.5 and 9.48 with no input and comes apart anyway.
-    #[test]
-    fn a_touching_pair_pushes_itself_apart_by_the_float_impulse() {
-        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
-        assert_eq!(shove(&mut carts), 1);
-        // Vanilla's `0.05F` widened, exactly: 0.05000000074505806.
-        assert_eq!(carts[0].vel[0], -(0.05_f32 as f64));
-        assert_eq!(carts[1].vel[0], 0.05_f32 as f64);
-        // and it is *not* the double 0.05 — the difference is what makes the
-        // golden reproduce bit for bit instead of drifting at 1e-8.
-        assert_ne!(carts[1].vel[0], 0.05_f64);
-    }
-
-    /// The collision adds momentum instead of conserving it.
-    ///
-    /// Each cart keeps a fifth of its own velocity *and* is handed the pair's
-    /// full average, so the sum comes out bigger than it went in — and by an
-    /// exact factor. Summing the pair, the ±impulse cancels and the averages
-    /// add back to the whole, leaving `sum' = 0.2 x sum + sum = 1.2 x sum`,
-    /// whatever the velocities and however far apart the carts are.
-    ///
-    /// A full tick applies this twice, once in each cart's push phase, with the
-    /// 0.96 rail drag in between — which is the +33% the `cart_collide` golden
-    /// shows when the rammer lands, 0.1100 becoming 0.1460.
-    ///
-    /// Compounding 1.2 a tick is the road to ±Infinity, and from there to the
-    /// NaN carts the record doors are glued with, so this must not be "fixed"
-    /// into a conserving collision.
-    #[test]
-    fn colliding_carts_amplify_momentum_by_exactly_a_fifth() {
-        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
-        carts[0].vel[0] = 0.13812576058731485; // the golden's t18 rammer
-        carts[1].vel[0] = -0.02808734124118818; // and the cart it caught
-        let before = carts[0].vel[0] + carts[1].vel[0];
-        assert_eq!(shove(&mut carts), 1);
-        let after = carts[0].vel[0] + carts[1].vel[0];
-        assert!(
-            (after - before * 1.2).abs() < 1.0e-15,
-            "one push must multiply total momentum by 1.2: {before} -> {after}"
-        );
-
-        // It is a property of the law, not of these two numbers: at rest the
-        // pair still gains, from nothing, in opposite directions.
-        let mut rest = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
-        assert_eq!(shove(&mut rest), 1);
-        assert!(rest[0].vel[0] < 0.0 && rest[1].vel[0] > 0.0);
-    }
-
-    /// A cart pushes only along its facing: the alignment gate.
-    ///
-    /// `cart_yaw` is two identical north-south lanes, each holding a pair
-    /// parked 0.98 apart along +Z. The lane whose carts carry yaw 90 shoves
-    /// itself apart exactly like the east-west pairs do; the lane carrying
-    /// yaw 0 sits there, untouched, for all 80 ticks of the capture. The gate
-    /// is `|dot(direction, facing)| >= 0.8`, and a +Z separation against an
-    /// +X facing scores 0.
-    #[test]
-    fn carts_only_push_along_their_facing() {
-        // Facing +Z, separated along +Z: aligned, so they shove.
-        let mut aligned = vec![parked(0, 2.5, 7.5, 90.0), parked(1, 2.5, 8.48, 90.0)];
-        assert_eq!(shove(&mut aligned), 1);
-        assert_eq!(aligned[0].vel[2], -(0.05_f32 as f64));
-        assert_eq!(aligned[1].vel[2], 0.05_f32 as f64);
-
-        // Facing +X, separated along +Z: crosswise, so nothing happens at all.
-        let mut crosswise = vec![parked(0, 2.5, 7.5, 0.0), parked(1, 2.5, 8.48, 0.0)];
-        // The box search still finds it — the gate is inside the push, not the
-        // search, which is why the count is 1 and the velocities are still 0.
-        assert_eq!(shove(&mut crosswise), 1);
-        assert_eq!(crosswise[0].vel, [0.0; 3], "yaw 0 must not push along Z");
-        assert_eq!(crosswise[1].vel, [0.0; 3], "yaw 0 must not push along Z");
-    }
-
-    /// Carts further apart than hitbox + 0.2 never touch.
-    #[test]
-    fn the_push_search_reaches_exactly_one_hitbox_plus_two_tenths() {
-        let mut near = vec![parked(0, 0.5, 0.5, 0.0), parked(1, 0.5 + 1.17, 0.5, 0.0)];
-        assert_eq!(shove(&mut near), 1);
-        assert!(near[1].vel[0] > 0.0);
-
-        let mut far = vec![parked(0, 0.5, 0.5, 0.0), parked(1, 0.5 + 1.19, 0.5, 0.0)];
-        assert_eq!(shove(&mut far), 0);
-        assert_eq!(far[1].vel, [0.0; 3]);
-    }
-
-    /// A cart cannot move into a cart it is already flush against.
-    ///
-    /// This is what makes a chain a chain. The middle cart of a row spaced at
-    /// 0.98 — the hitbox width, so the boxes touch with nothing between them —
-    /// is handed the full impulse and still goes nowhere, and its velocity on
-    /// that axis is zeroed. It then pushes its own neighbours from rest, which
-    /// is where the far cart's 1.25x impulse in `cart_group` comes from.
-    ///
-    /// The control is the same test one hitbox further apart, where the cart
-    /// has room and takes it.
-    #[test]
-    fn a_cart_is_stopped_by_a_cart_it_is_flush_against() {
-        // RailOnly's track is at y = 0, so everything sits on the rail surface.
-        let blocker = cart_aabb([9.48, 0.0625, 0.5]);
-        let mut cart = parked(0, 8.5, 0.5, 0.0);
-        cart.pos[1] = 0.0625;
-        cart.vel[0] = 0.05;
-        tick_minecart_blocked(&mut cart, &RailOnly, &[blocker]);
-        assert_eq!(cart.pos[0], 8.5, "flush against a cart, so it cannot move");
-        assert_eq!(cart.vel[0], 0.0, "and the blocked axis is zeroed");
-
-        // Same push, same everything, one hitbox further out: it moves.
-        let far = cart_aabb([10.48, 0.0625, 0.5]);
-        let mut free = parked(1, 8.5, 0.5, 0.0);
-        free.pos[1] = 0.0625;
-        free.vel[0] = 0.05;
-        tick_minecart_blocked(&mut free, &RailOnly, &[far]);
-        assert!(free.pos[0] > 8.5, "with room, the same cart travels");
-    }
-
-    /// A cart with only part of the gap it wants takes exactly that much.
-    ///
-    /// `cart_gap` measures this in the game at 0.99 spacing and gets
-    /// 0.009999981 rather than 0.01 — the difference being the float slop in
-    /// `EntityType.MINECART`'s `0.98F` width, which is why [`CART_HALF_WIDTH`]
-    /// is derived from the float and not written as 0.49.
-    #[test]
-    fn a_squeezed_cart_moves_by_exactly_the_gap() {
-        // The geometry of `cart_gap`'s 0.99 lane, so the number below is the
-        // game's own rather than this engine agreeing with itself.
-        let blocker = cart_aabb([25.48, 0.0625, 0.5]);
-        let mut cart = parked(0, 24.49, 0.5, 0.0);
-        cart.pos[1] = 0.0625;
-        cart.vel[0] = 0.05;
-        tick_minecart_blocked(&mut cart, &RailOnly, &[blocker]);
-        let travelled = cart.pos[0] - 24.49;
-
-        // What vanilla did, out of `cart_gap.json`: 24.49 -> 24.499999980926514.
-        const VANILLA: f64 = 0.009999980926515661;
-        assert!(
-            (travelled - VANILLA).abs() < 1.0e-12,
-            "must clip to vanilla's gap {VANILLA}, got {travelled}"
-        );
-        // Write the hitbox as a round 0.49 and this comes out 0.0100000000000016
-        // instead — 1.9e-8 away, far outside the tolerance above. That gap is
-        // the entire evidence for the float width, and it is *below* the 1e-6
-        // the conformance diff uses, so this unit test is the only thing that
-        // holds it.
-        assert!(
-            (travelled - 0.01).abs() > 1.0e-9,
-            "0.01 exactly would mean the hitbox was read as a decimal 0.98"
-        );
-    }
-
-    /// A NaN cart stays NaN, and does **not** infect what hits it.
-    ///
-    /// The folklore — and `docs/history/entity-abuse-in-record-doors.md`, which says to
-    /// believe the oracle over itself — has a NaN cart turning whatever touches
-    /// it into a "zombie minecart". The capture refutes it, and 26.2's
-    /// `Entity.setDeltaMovement` says why: a non-finite vector is dropped, so
-    /// the NaN mean never reaches the striker. What lands instead is the 0.2
-    /// scaling from the line before, twice a tick — the oracle watched a
-    /// striker go 0.069 to 0.0027, which is 0.2 squared, and stay finite for
-    /// the next 24 ticks.
-    ///
-    /// The NaN cart itself is untouched, because every write aimed at it is
-    /// non-finite too. That is what makes it glue: inert, unmovable by any
-    /// entity, and impossible to clear by accident.
-    #[test]
-    fn a_nan_cart_stays_nan_and_does_not_infect_the_cart_that_hits_it() {
-        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
-        carts[0].vel[0] = f64::NAN;
-        carts[1].vel[0] = 0.069;
-        assert_eq!(shove(&mut carts), 1);
-        assert!(carts[0].vel[0].is_nan(), "the nan cart must stay nan");
-        assert!(
-            carts[1].vel[0].is_finite(),
-            "and must NOT infect the cart it hit: contagion is refuted"
-        );
-        // One push keeps the multiply and refuses the add.
-        assert_eq!(carts[1].vel[0], 0.069 * 0.2);
-    }
-
-    /// The same thing a whole tick at a time: 0.2 per push, two pushes, and the
-    /// oracle's 0.0027.
-    #[test]
-    fn a_striker_loses_a_fifth_of_its_speed_per_push_against_a_nan_cart() {
-        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
-        carts[0].vel[0] = f64::NAN;
-        carts[1].vel[0] = 0.069;
-        // Each cart's tick runs a push phase, so a touching pair interacts twice.
-        assert_eq!(shove(&mut carts), 1);
-        assert_eq!(push_neighbours(&mut carts, 1), 1);
-        let expected = 0.069 * 0.2 * 0.2;
-        assert!(
-            (carts[1].vel[0] - expected).abs() < 1.0e-12,
-            "0.2 squared, the oracle's 0.069 -> 0.0027: got {}",
-            carts[1].vel[0]
-        );
-        assert!(carts[0].vel[0].is_nan());
-    }
-
-    /// A NaN *position* pushes nothing: `sq >= 1e-4` is false for NaN in Java
-    /// too, so the whole push is skipped rather than producing NaN velocities.
-    #[test]
-    fn a_nan_position_skips_the_push_the_way_java_does() {
-        let mut carts = vec![parked(0, f64::NAN, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
-        assert_eq!(shove(&mut carts), 0, "a nan box intersects nothing");
-        assert_eq!(carts[1].vel, [0.0; 3]);
-    }
-
-    #[test]
-    fn rail_shapes_parse_their_property_values() {
-        assert_eq!(RailShape::from_name("east_west"), Some(RailShape::EastWest));
-        assert_eq!(
-            RailShape::from_name("ascending_north"),
-            Some(RailShape::AscendingNorth)
-        );
-        assert_eq!(RailShape::from_name("weird"), None);
-    }
-}
-
 use crate::behaviour::{BlockBehaviour, TickCtx};
 use crate::components::{PowerSource, StatePair};
 use crate::pos::Dir;
@@ -2076,5 +1697,384 @@ impl<P: PowerSource + 'static> PoweredRail<P> {
         if self.shape.is_ascending() {
             ctx.update_neighbors_except_skip_inert(pos.offset(Dir::Up), Dir::Down);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exits_match_the_static_initialiser() {
+        assert_eq!(RailShape::NorthSouth.exits(), ([0, 0, -1], [0, 0, 1]));
+        assert_eq!(RailShape::EastWest.exits(), ([-1, 0, 0], [1, 0, 0]));
+        assert_eq!(RailShape::AscendingEast.exits(), ([-1, -1, 0], [1, 0, 0]));
+        assert_eq!(RailShape::AscendingWest.exits(), ([-1, 0, 0], [1, -1, 0]));
+        assert_eq!(RailShape::AscendingNorth.exits(), ([0, 0, -1], [0, -1, 1]));
+        assert_eq!(RailShape::AscendingSouth.exits(), ([0, -1, -1], [0, 0, 1]));
+        assert_eq!(RailShape::SouthEast.exits(), ([0, 0, 1], [1, 0, 0]));
+        assert_eq!(RailShape::SouthWest.exits(), ([0, 0, 1], [-1, 0, 0]));
+        assert_eq!(RailShape::NorthWest.exits(), ([0, 0, -1], [-1, 0, 0]));
+        assert_eq!(RailShape::NorthEast.exits(), ([0, 0, -1], [1, 0, 0]));
+    }
+
+    /// Nothing but a rail line at y = 0: no floor at all, so anything with
+    /// working physics falls.
+    struct RailOnly;
+
+    impl crate::entity::CollisionWorld for RailOnly {
+        fn is_solid(&self, _pos: Pos) -> bool {
+            false
+        }
+        fn friction(&self, _pos: Pos) -> f32 {
+            0.6
+        }
+        fn rail(&self, pos: Pos) -> Option<Rail> {
+            (pos.y == 0).then_some(Rail {
+                shape: RailShape::EastWest,
+                powered_rail: false,
+                activator: false,
+                powered: false,
+            })
+        }
+    }
+
+    /// A "nan cart" holds still forever, and stays NaN.
+    ///
+    /// This is the glue the record 3x3 door is built on: carts driven to
+    /// ±Infinity on sloped rails, then collided so that `+Inf + -Inf` yields
+    /// NaN. `Entity.move` only applies a movement when
+    /// `lengthSqr() > 1.0E-7`, and every comparison against NaN is false, so
+    /// the cart never moves and nothing but a piston can shift it. The world
+    /// `55_3x3.zip` carries four of them, saved with `Motion` z = NaN.
+    ///
+    /// The trap this guards is `f64::min`: Rust returns the non-NaN operand
+    /// where Java's `Math.min` propagates NaN, so the speed projection would
+    /// quietly hand a dead cart a real 2.0 and set it moving.
+    #[test]
+    fn a_nan_cart_never_moves_and_stays_nan() {
+        let mut cart = MinecartState {
+            id: 0,
+            kind: "minecraft:minecart".into(),
+            pos: [0.5, 0.0625, 0.5],
+            vel: [f64::NAN, 0.0, 0.0],
+            no_gravity: false,
+            web_stuck: false,
+            on_ground: false,
+            on_rails: true,
+            removed: false,
+            inventory: None,
+            fuse: None,
+            locked: false,
+            yaw: 0.0,
+            damage: 0.0,
+            supporting_block: None,
+            on_ground_no_blocks: false,
+        };
+        // The first tick seats the cart on the rail chord — vanilla writes that
+        // position unconditionally, whatever the velocity — so stability is
+        // measured from there.
+        tick_minecart(&mut cart, &RailOnly);
+        let seated = cart.pos;
+        for _ in 0..100 {
+            tick_minecart(&mut cart, &RailOnly);
+        }
+        assert_eq!(cart.pos, seated, "a nan cart must not move");
+        // Now asserted, where it once could not be. `move_cart` used to zero a
+        // clipped axis by writing the field, which laundered a NaN cart into an
+        // ordinary stationary one; it goes through `set_delta` now, and 26.2's
+        // `setDeltaMovement` refuses any write whose result is non-finite. So
+        // the NaN is not merely undisturbed, it is unreachable — a hundred
+        // ticks of collision cannot clear it.
+        assert!(
+            cart.vel[0].is_nan(),
+            "the nan must survive, or the cart stops being glue"
+        );
+    }
+
+    /// The same rail, with an ordinary velocity, does move — so the test above
+    /// is measuring NaN and not a world that simply cannot move anything.
+    #[test]
+    fn an_ordinary_cart_on_that_same_rail_does_move() {
+        let mut cart = MinecartState {
+            id: 0,
+            kind: "minecraft:minecart".into(),
+            pos: [0.5, 0.0625, 0.5],
+            vel: [0.3, 0.0, 0.0],
+            no_gravity: false,
+            web_stuck: false,
+            on_ground: false,
+            on_rails: true,
+            removed: false,
+            inventory: None,
+            fuse: None,
+            locked: false,
+            yaw: 0.0,
+            damage: 0.0,
+            supporting_block: None,
+            on_ground_no_blocks: false,
+        };
+        tick_minecart(&mut cart, &RailOnly);
+        assert!(cart.pos[0] > 0.5, "a finite cart moves along the rail");
+    }
+
+    /// `jmin` is Java's `Math.min`, not Rust's.
+    #[test]
+    fn jmin_propagates_nan_where_rust_would_discard_it() {
+        assert!(jmin(f64::NAN, 2.0).is_nan());
+        assert!(jmin(2.0, f64::NAN).is_nan());
+        // Rust's own min is the behaviour we must *not* have here.
+        assert_eq!(f64::NAN.min(2.0), 2.0);
+        // Finite operands agree with both.
+        assert_eq!(jmin(1.0, 2.0), 1.0);
+        assert_eq!(jmin(2.0, 1.0), 1.0);
+        // Infinity clamps like an ordinary large number, as Java does.
+        assert_eq!(jmin(f64::INFINITY, 2.0), 2.0);
+    }
+
+    fn parked(id: u32, x: f64, z: f64, yaw: f64) -> MinecartState {
+        MinecartState {
+            id,
+            kind: "minecraft:minecart".into(),
+            pos: [x, 1.0625, z],
+            vel: [0.0; 3],
+            no_gravity: false,
+            web_stuck: false,
+            on_ground: false,
+            on_rails: true,
+            removed: false,
+            inventory: None,
+            fuse: None,
+            locked: false,
+            yaw,
+            damage: 0.0,
+            supporting_block: None,
+            on_ground_no_blocks: false,
+        }
+    }
+
+    /// One push phase over `carts`, cart 0 doing the pushing.
+    fn shove(carts: &mut [MinecartState]) -> usize {
+        push_neighbours(carts, 0)
+    }
+
+    /// Two carts touching at 0.98 shove themselves apart, symmetrically, by the
+    /// `0.05F` impulse — and it really is the float literal, not 0.05.
+    ///
+    /// This is the first tick of the `cart_collide` golden, where the pair sits
+    /// at 8.5 and 9.48 with no input and comes apart anyway.
+    #[test]
+    fn a_touching_pair_pushes_itself_apart_by_the_float_impulse() {
+        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
+        assert_eq!(shove(&mut carts), 1);
+        // Vanilla's `0.05F` widened, exactly: 0.05000000074505806.
+        assert_eq!(carts[0].vel[0], -(0.05_f32 as f64));
+        assert_eq!(carts[1].vel[0], 0.05_f32 as f64);
+        // and it is *not* the double 0.05 — the difference is what makes the
+        // golden reproduce bit for bit instead of drifting at 1e-8.
+        assert_ne!(carts[1].vel[0], 0.05_f64);
+    }
+
+    /// The collision adds momentum instead of conserving it.
+    ///
+    /// Each cart keeps a fifth of its own velocity *and* is handed the pair's
+    /// full average, so the sum comes out bigger than it went in — and by an
+    /// exact factor. Summing the pair, the ±impulse cancels and the averages
+    /// add back to the whole, leaving `sum' = 0.2 x sum + sum = 1.2 x sum`,
+    /// whatever the velocities and however far apart the carts are.
+    ///
+    /// A full tick applies this twice, once in each cart's push phase, with the
+    /// 0.96 rail drag in between — which is the +33% the `cart_collide` golden
+    /// shows when the rammer lands, 0.1100 becoming 0.1460.
+    ///
+    /// Compounding 1.2 a tick is the road to ±Infinity, and from there to the
+    /// NaN carts the record doors are glued with, so this must not be "fixed"
+    /// into a conserving collision.
+    #[test]
+    fn colliding_carts_amplify_momentum_by_exactly_a_fifth() {
+        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
+        carts[0].vel[0] = 0.13812576058731485; // the golden's t18 rammer
+        carts[1].vel[0] = -0.02808734124118818; // and the cart it caught
+        let before = carts[0].vel[0] + carts[1].vel[0];
+        assert_eq!(shove(&mut carts), 1);
+        let after = carts[0].vel[0] + carts[1].vel[0];
+        assert!(
+            (after - before * 1.2).abs() < 1.0e-15,
+            "one push must multiply total momentum by 1.2: {before} -> {after}"
+        );
+
+        // It is a property of the law, not of these two numbers: at rest the
+        // pair still gains, from nothing, in opposite directions.
+        let mut rest = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
+        assert_eq!(shove(&mut rest), 1);
+        assert!(rest[0].vel[0] < 0.0 && rest[1].vel[0] > 0.0);
+    }
+
+    /// A cart pushes only along its facing: the alignment gate.
+    ///
+    /// `cart_yaw` is two identical north-south lanes, each holding a pair
+    /// parked 0.98 apart along +Z. The lane whose carts carry yaw 90 shoves
+    /// itself apart exactly like the east-west pairs do; the lane carrying
+    /// yaw 0 sits there, untouched, for all 80 ticks of the capture. The gate
+    /// is `|dot(direction, facing)| >= 0.8`, and a +Z separation against an
+    /// +X facing scores 0.
+    #[test]
+    fn carts_only_push_along_their_facing() {
+        // Facing +Z, separated along +Z: aligned, so they shove.
+        let mut aligned = vec![parked(0, 2.5, 7.5, 90.0), parked(1, 2.5, 8.48, 90.0)];
+        assert_eq!(shove(&mut aligned), 1);
+        assert_eq!(aligned[0].vel[2], -(0.05_f32 as f64));
+        assert_eq!(aligned[1].vel[2], 0.05_f32 as f64);
+
+        // Facing +X, separated along +Z: crosswise, so nothing happens at all.
+        let mut crosswise = vec![parked(0, 2.5, 7.5, 0.0), parked(1, 2.5, 8.48, 0.0)];
+        // The box search still finds it — the gate is inside the push, not the
+        // search, which is why the count is 1 and the velocities are still 0.
+        assert_eq!(shove(&mut crosswise), 1);
+        assert_eq!(crosswise[0].vel, [0.0; 3], "yaw 0 must not push along Z");
+        assert_eq!(crosswise[1].vel, [0.0; 3], "yaw 0 must not push along Z");
+    }
+
+    /// Carts further apart than hitbox + 0.2 never touch.
+    #[test]
+    fn the_push_search_reaches_exactly_one_hitbox_plus_two_tenths() {
+        let mut near = vec![parked(0, 0.5, 0.5, 0.0), parked(1, 0.5 + 1.17, 0.5, 0.0)];
+        assert_eq!(shove(&mut near), 1);
+        assert!(near[1].vel[0] > 0.0);
+
+        let mut far = vec![parked(0, 0.5, 0.5, 0.0), parked(1, 0.5 + 1.19, 0.5, 0.0)];
+        assert_eq!(shove(&mut far), 0);
+        assert_eq!(far[1].vel, [0.0; 3]);
+    }
+
+    /// A cart cannot move into a cart it is already flush against.
+    ///
+    /// This is what makes a chain a chain. The middle cart of a row spaced at
+    /// 0.98 — the hitbox width, so the boxes touch with nothing between them —
+    /// is handed the full impulse and still goes nowhere, and its velocity on
+    /// that axis is zeroed. It then pushes its own neighbours from rest, which
+    /// is where the far cart's 1.25x impulse in `cart_group` comes from.
+    ///
+    /// The control is the same test one hitbox further apart, where the cart
+    /// has room and takes it.
+    #[test]
+    fn a_cart_is_stopped_by_a_cart_it_is_flush_against() {
+        // RailOnly's track is at y = 0, so everything sits on the rail surface.
+        let blocker = cart_aabb([9.48, 0.0625, 0.5]);
+        let mut cart = parked(0, 8.5, 0.5, 0.0);
+        cart.pos[1] = 0.0625;
+        cart.vel[0] = 0.05;
+        tick_minecart_blocked(&mut cart, &RailOnly, &[blocker]);
+        assert_eq!(cart.pos[0], 8.5, "flush against a cart, so it cannot move");
+        assert_eq!(cart.vel[0], 0.0, "and the blocked axis is zeroed");
+
+        // Same push, same everything, one hitbox further out: it moves.
+        let far = cart_aabb([10.48, 0.0625, 0.5]);
+        let mut free = parked(1, 8.5, 0.5, 0.0);
+        free.pos[1] = 0.0625;
+        free.vel[0] = 0.05;
+        tick_minecart_blocked(&mut free, &RailOnly, &[far]);
+        assert!(free.pos[0] > 8.5, "with room, the same cart travels");
+    }
+
+    /// A cart with only part of the gap it wants takes exactly that much.
+    ///
+    /// `cart_gap` measures this in the game at 0.99 spacing and gets
+    /// 0.009999981 rather than 0.01 — the difference being the float slop in
+    /// `EntityType.MINECART`'s `0.98F` width, which is why [`CART_HALF_WIDTH`]
+    /// is derived from the float and not written as 0.49.
+    #[test]
+    fn a_squeezed_cart_moves_by_exactly_the_gap() {
+        // The geometry of `cart_gap`'s 0.99 lane, so the number below is the
+        // game's own rather than this engine agreeing with itself.
+        let blocker = cart_aabb([25.48, 0.0625, 0.5]);
+        let mut cart = parked(0, 24.49, 0.5, 0.0);
+        cart.pos[1] = 0.0625;
+        cart.vel[0] = 0.05;
+        tick_minecart_blocked(&mut cart, &RailOnly, &[blocker]);
+        let travelled = cart.pos[0] - 24.49;
+
+        // What vanilla did, out of `cart_gap.json`: 24.49 -> 24.499999980926514.
+        const VANILLA: f64 = 0.009999980926515661;
+        assert!(
+            (travelled - VANILLA).abs() < 1.0e-12,
+            "must clip to vanilla's gap {VANILLA}, got {travelled}"
+        );
+        // Write the hitbox as a round 0.49 and this comes out 0.0100000000000016
+        // instead — 1.9e-8 away, far outside the tolerance above. That gap is
+        // the entire evidence for the float width, and it is *below* the 1e-6
+        // the conformance diff uses, so this unit test is the only thing that
+        // holds it.
+        assert!(
+            (travelled - 0.01).abs() > 1.0e-9,
+            "0.01 exactly would mean the hitbox was read as a decimal 0.98"
+        );
+    }
+
+    /// A NaN cart stays NaN, and does **not** infect what hits it.
+    ///
+    /// The folklore — and `docs/history/entity-abuse-in-record-doors.md`, which says to
+    /// believe the oracle over itself — has a NaN cart turning whatever touches
+    /// it into a "zombie minecart". The capture refutes it, and 26.2's
+    /// `Entity.setDeltaMovement` says why: a non-finite vector is dropped, so
+    /// the NaN mean never reaches the striker. What lands instead is the 0.2
+    /// scaling from the line before, twice a tick — the oracle watched a
+    /// striker go 0.069 to 0.0027, which is 0.2 squared, and stay finite for
+    /// the next 24 ticks.
+    ///
+    /// The NaN cart itself is untouched, because every write aimed at it is
+    /// non-finite too. That is what makes it glue: inert, unmovable by any
+    /// entity, and impossible to clear by accident.
+    #[test]
+    fn a_nan_cart_stays_nan_and_does_not_infect_the_cart_that_hits_it() {
+        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
+        carts[0].vel[0] = f64::NAN;
+        carts[1].vel[0] = 0.069;
+        assert_eq!(shove(&mut carts), 1);
+        assert!(carts[0].vel[0].is_nan(), "the nan cart must stay nan");
+        assert!(
+            carts[1].vel[0].is_finite(),
+            "and must NOT infect the cart it hit: contagion is refuted"
+        );
+        // One push keeps the multiply and refuses the add.
+        assert_eq!(carts[1].vel[0], 0.069 * 0.2);
+    }
+
+    /// The same thing a whole tick at a time: 0.2 per push, two pushes, and the
+    /// oracle's 0.0027.
+    #[test]
+    fn a_striker_loses_a_fifth_of_its_speed_per_push_against_a_nan_cart() {
+        let mut carts = vec![parked(0, 8.5, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
+        carts[0].vel[0] = f64::NAN;
+        carts[1].vel[0] = 0.069;
+        // Each cart's tick runs a push phase, so a touching pair interacts twice.
+        assert_eq!(shove(&mut carts), 1);
+        assert_eq!(push_neighbours(&mut carts, 1), 1);
+        let expected = 0.069 * 0.2 * 0.2;
+        assert!(
+            (carts[1].vel[0] - expected).abs() < 1.0e-12,
+            "0.2 squared, the oracle's 0.069 -> 0.0027: got {}",
+            carts[1].vel[0]
+        );
+        assert!(carts[0].vel[0].is_nan());
+    }
+
+    /// A NaN *position* pushes nothing: `sq >= 1e-4` is false for NaN in Java
+    /// too, so the whole push is skipped rather than producing NaN velocities.
+    #[test]
+    fn a_nan_position_skips_the_push_the_way_java_does() {
+        let mut carts = vec![parked(0, f64::NAN, 1.5, 0.0), parked(1, 9.48, 1.5, 0.0)];
+        assert_eq!(shove(&mut carts), 0, "a nan box intersects nothing");
+        assert_eq!(carts[1].vel, [0.0; 3]);
+    }
+
+    #[test]
+    fn rail_shapes_parse_their_property_values() {
+        assert_eq!(RailShape::from_name("east_west"), Some(RailShape::EastWest));
+        assert_eq!(
+            RailShape::from_name("ascending_north"),
+            Some(RailShape::AscendingNorth)
+        );
+        assert_eq!(RailShape::from_name("weird"), None);
     }
 }

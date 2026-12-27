@@ -728,3 +728,169 @@ fn sculk_sensors_hear_pistons_and_doors() {
         plot.is([14, 1, 0], &format!("redstone_wire[power={frequency}]"));
     }
 }
+
+/// Four stacks, one activation each: `getRandomSlot` draws `nextInt(n)` per
+/// occupied slot. The first order is also the one the oracle world recorded.
+#[test]
+fn a_seeded_dropper_picks_slots_in_javas_order() {
+    // Computed with `java.util.Random`.
+    for (seed, order) in [(12345, [2, 1, 3, 0]), (7, [3, 1, 0, 2])] {
+        let mut plot = Plot::new(
+            "0 1 0 lever
+             1 1 0 dropper[facing=east,triggered=false]
+             2 1 0 barrel[facing=north,open=false]",
+        );
+        let names = ["iron_ingot", "gold_ingot", "diamond", "emerald"];
+        for (slot, name) in names.iter().enumerate() {
+            plot.put([1, 1, 0], slot as u8, name, 1);
+        }
+        plot.sim.set_rng_seed(seed);
+        for (shot, slot) in order.into_iter().enumerate() {
+            let at = 2 + 12 * shot as u64;
+            plot.to(at).click([0, 1, 0]).to(at + 3);
+            assert_eq!(plot.items([2, 1, 0]).len(), shot, "seed {seed}: early");
+            plot.to(at + 4);
+            let (into, got, _) = plot.items([2, 1, 0]).pop().unwrap();
+            assert_eq!((into, &*got), (shot as u8, &*format!("minecraft:{}", names[slot])));
+            plot.to(at + 6).click([0, 1, 0]);
+        }
+    }
+}
+
+/// `DefaultDispenseItemBehavior.spawnItem` after the slot draw: one double for
+/// the speed, then two for each axis. The oracle world's vanilla shows the same
+/// throws to three decimals; these are every bit of them.
+#[test]
+fn a_seeded_dispenser_throws_as_java_does() {
+    let thrown = || {
+        let mut plot = Plot::new(
+            "0 1 2 lever\n1 1 2 dispenser[facing=east,triggered=false]\n9 0 4 stone",
+        );
+        plot.put([1, 1, 2], 0, "iron_ingot", 2).put([1, 1, 2], 1, "gold_ingot", 2);
+        plot.sim.set_rng_seed(42);
+        let mut seen = Vec::new();
+        for at in [2, 14] {
+            plot.to(at).click([0, 1, 2]).to(at + 4);
+            let item = plot.sim.item_entities().last().unwrap();
+            seen.push((item.item.0.clone(), item.pos.map(f64::to_bits)));
+            plot.to(at + 6).click([0, 1, 2]);
+        }
+        plot.to(45);
+        (seen, plot.sim.checkpoint())
+    };
+    let (seen, end) = thrown();
+    // Where Java's draws put each item after its first tick.
+    let java = [
+        ("minecraft:gold_ingot", [2.471592915549932, 1.4791673932644065, 2.5096165466469182]),
+        ("minecraft:iron_ingot", [2.5281986045839657, 1.5413065674573152, 2.4568997478299908]),
+    ];
+    for ((id, at), (want_id, want)) in seen.iter().zip(java) {
+        assert_eq!(id, want_id);
+        assert_eq!(at.map(f64::from_bits), want);
+    }
+    assert!(thrown().1 == end, "the same seed plays out the same way");
+}
+
+/// `PrimedTnt`'s constructor: one `nextDouble` for the direction of a 0.02
+/// sideways nudge, and 0.2 up. Two blocks lit in turn show it draws just once.
+#[test]
+fn seeded_tnt_hops_as_java_does() {
+    // Sideways velocities computed with `java.util.Random` and `Math.sin/cos`.
+    for (seed, hops) in [
+        (0, [[0.019857169889349057, 0.002385959761925832], [-0.019964653821068924, -0.0011885275785096675]]),
+        (42, [[0.01980159945639269, 0.0028100994588428243], [0.01826529052516097, 0.008147340795097798]]),
+        (12345, [[-0.015264847372195356, 0.012922245729886912], [0.008173725696828952, -0.018253498520365844]]),
+    ] {
+        let mut plot = Plot::new(
+            "0 1 0 lever\n1 1 0 tnt[unstable=false]\n5 1 0 tnt[unstable=false]\n6 1 0 lever",
+        );
+        plot.sim.set_rng_seed(seed);
+        for (i, (lever, x)) in [(0, 1.5), (6, 5.5)].into_iter().enumerate() {
+            plot.to(i as u64).click([lever, 1, 0]).to(i as u64 + 1);
+            let tnt = &plot.sim.primed_tnts()[i];
+            let want = [x + hops[i][0], 1.0 + f64::from(0.2_f32) - 0.04, 0.5 + hops[i][1]];
+            for axis in 0..3 {
+                // `sin` may round its last bit differently from one libm to the next.
+                assert!((tnt.pos[axis] - want[axis]).abs() < 1e-15, "{seed}: {:?} not {want:?}", tnt.pos);
+            }
+        }
+    }
+}
+
+#[test]
+fn unseeded_tnt_hops_straight_up() {
+    let mut plot = Plot::new("0 1 0 lever\n1 1 0 tnt[unstable=false]");
+    plot.click([0, 1, 0]).to(1);
+    let tnt = &plot.sim.primed_tnts()[0];
+    assert_eq!(tnt.pos, [1.5, 1.0 + (f64::from(0.2_f32) - 0.04), 0.5]);
+}
+
+/// Recorded in the oracle world: lit at 4, the glass goes in tick 83. The fuse
+/// burns in the tick that lights it, so that is the 80th.
+#[test]
+fn lit_tnt_burns_for_eighty_ticks() {
+    let mut plot = Plot::new("0 1 0 lever\n1 1 0 tnt[unstable=false]\n2 1 0 glass");
+    plot.to(4).click([0, 1, 0]);
+    plot.is([1, 1, 0], "air");
+    for burnt in 1..80 {
+        plot.to(4 + burnt).is([2, 1, 0], "glass");
+        let fuses: Vec<i32> = plot.sim.primed_tnts().iter().map(|tnt| tnt.fuse).collect();
+        assert_eq!(fuses, [80 - burnt as i32], "{burnt} ticks after lighting");
+    }
+    plot.to(84).is([2, 1, 0], "air");
+    assert!(plot.sim.primed_tnts().iter().all(|tnt| tnt.removed));
+}
+
+/// Recorded in the oracle world: the cart starts tick 17 on the activator rail
+/// and the glass goes in tick 97. The tick that primes a cart does not burn its
+/// fuse, or it would go in tick 96.
+#[test]
+fn a_tnt_cart_goes_off_eighty_ticks_after_the_rail_primes_it() {
+    let mut plot = Plot::new(
+        "0 1 1 lever
+         1 1 1 dispenser[facing=east,triggered=false]
+         2 0 1 redstone_block
+         2 1 1 powered_rail[powered=true,shape=east_west]
+         3 1 1 rail[shape=east_west]
+         4 0 1 redstone_block
+         4 1 1 activator_rail[powered=true,shape=east_west]
+         5 1 1 rail[shape=south_west]
+         5 1 2 rail[shape=north_south]
+         5 1 3 powered_rail[powered=false,shape=north_south]
+         5 1 4 obsidian
+         5 2 3 glass",
+    );
+    plot.put([1, 1, 1], 4, "tnt_minecart", 1);
+    plot.to(4).click([0, 1, 1]).to(17);
+    let cart = &plot.sim.minecarts()[0];
+    assert!((cart.pos[0] - 4.172).abs() < 5e-4, "{:?}", cart.pos);
+    assert_eq!(cart.fuse, None);
+    plot.to(18);
+    assert!(plot.sim.minecarts()[0].fuse.is_some());
+    plot.to(97).is([5, 2, 3], "glass");
+    assert!(!plot.sim.minecarts()[0].removed);
+    plot.to(98).is([5, 2, 3], "air").is([5, 1, 3], "powered_rail");
+}
+
+/// `activateMinecart` only primes an unlit cart, and nothing puts one out.
+#[test]
+fn a_primed_tnt_cart_keeps_its_fuse() {
+    let cart = "{pos:[0.5,1.0625,0.5],blockPos:[0,1,0],nbt:{id:\"minecraft:tnt_minecart\"}}";
+    for unpower_at in [None, Some(30)] {
+        let mut plot = Plot::with(
+            "0 1 0 activator_rail[powered=false,shape=north_south]
+             1 1 0 lever
+             0 2 0 glass",
+            cart,
+            &[],
+        );
+        plot.to(10);
+        assert_eq!(plot.sim.minecarts()[0].fuse, None, "a dead rail primes nothing");
+        plot.click([1, 1, 0]);
+        if let Some(at) = unpower_at {
+            plot.to(at).click([1, 1, 0]).is([0, 1, 0], "activator_rail[powered=false]");
+        }
+        plot.to(90).is([0, 2, 0], "glass");
+        plot.to(91).is([0, 2, 0], "air");
+    }
+}
