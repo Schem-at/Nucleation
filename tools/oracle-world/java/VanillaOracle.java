@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -421,7 +422,8 @@ public final class VanillaOracle {
             }
         }
         // Loading is asynchronous and ticks here run flat out, so wait by the clock.
-        long deadline = System.nanoTime() + 60_000_000_000L;
+        // A busy machine has needed most of a minute.
+        long deadline = System.nanoTime() + 300_000_000_000L;
         while (System.nanoTime() < deadline) {
             if (covered.stream().allMatch(level::isPositionTickingWithEntitiesLoaded)) {
                 return;
@@ -726,8 +728,15 @@ public final class VanillaOracle {
         return (n < 0 ? "-" : "") + Math.abs(n) / 1000 + "." + String.format("%03d", Math.abs(n) % 1000);
     }
 
+    /** States are interned, and every cell of every plot is described on every tick. */
+    private static final Map<BlockState, String> DESCRIBED = new IdentityHashMap<>();
+
     /** `minecraft:name[a=b,c=d]`: `BlockState.toString` without its wrapper, keys sorted. */
     private static String describe(BlockState state) {
+        return DESCRIBED.computeIfAbsent(state, VanillaOracle::spell);
+    }
+
+    private static String spell(BlockState state) {
         String text = state.toString();
         int close = text.indexOf('}');
         String name = text.substring(text.indexOf('{') + 1, close);

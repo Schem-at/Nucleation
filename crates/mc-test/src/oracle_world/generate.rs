@@ -238,13 +238,7 @@ impl Draft {
     }
 
     /// Spawn a live arrow projectile at plot-relative `at` with initial velocity `motion`.
-    pub fn arrow(
-        self,
-        tick: u64,
-        at: [f64; 3],
-        motion: [f64; 3],
-        owner: Option<[i32; 4]>,
-    ) -> Self {
+    pub fn arrow(self, tick: u64, at: [f64; 3], motion: [f64; 3], owner: Option<[i32; 4]>) -> Self {
         let mut payload = serde_json::json!({
             "at": at,
             "motion": motion,
@@ -536,21 +530,35 @@ pub const CATEGORIES: [(&str, &str, &str); 15] = [
 ];
 
 /// Lay the drafts out and build the world.
-pub fn generate(drafts: &[Draft]) -> Result<AnvilWorld, String> {
+pub fn generate<'a>(drafts: &'a [Draft]) -> Result<AnvilWorld, String> {
     let mut world = AnvilWorld::default();
-    let mut placed: Vec<(&Draft, [i32; 3])> = Vec::new();
+    let mut placed: Vec<(&'a Draft, [i32; 3])> = Vec::new();
     let mut row_z_cells = 0;
-    for (category, ..) in CATEGORIES {
+    let mut lay_row = |row: &[&'a Draft]| -> Result<(), String> {
         let mut column = 0;
-        let mut row_depth = 1;
-        for draft in drafts.iter().filter(|d| d.category == category) {
+        for draft in row {
             let cell = [column * CELL, 0, row_z_cells * CELL];
             place(&mut world, draft, cell)?;
             placed.push((draft, add(cell, BOX_AT)));
             column += draft.width_in_cells();
-            row_depth = row_depth.max(draft.depth_in_cells());
         }
-        row_z_cells += row_depth;
+        let depth = row.iter().map(|d| d.depth_in_cells()).max();
+        row_z_cells += depth.unwrap_or(1);
+        Ok(())
+    };
+    let known = |d: &&Draft| CATEGORIES.iter().any(|(name, ..)| *name == d.category);
+    let (deep, shallow): (Vec<&Draft>, Vec<&Draft>) = drafts
+        .iter()
+        .filter(known)
+        .partition(|d| d.depth_in_cells() > 1);
+    for (category, ..) in CATEGORIES {
+        let row = shallow.iter().filter(|d| d.category == category);
+        lay_row(&row.copied().collect::<Vec<_>>())?;
+    }
+    // A plot more than one cell deep would push every later row along, and dust
+    // cares where it stands. These get rows of their own at the far end.
+    for draft in deep {
+        lay_row(&[draft])?;
     }
     if let Some(lost) = drafts
         .iter()
@@ -852,5 +860,31 @@ mod tests {
             .expect("deep");
         assert_eq!(deep_plot.spec.size(), [5, 6, 16]);
         assert!(deep_plot.block([2, 1, 15]).starts_with("minecraft:lever"));
+    }
+
+    #[test]
+    fn a_deep_plot_moves_no_other() {
+        let plot = |id: &str, category, depth| {
+            Draft::new(id, category, id, [5, 3, depth])
+                .doc("Stands where it stood.")
+                .row([2, 1, 0], "lever")
+                .click([2, 1, 0], &[1])
+                .horizon(4)
+        };
+        let last = CATEGORIES[CATEGORIES.len() - 1].0;
+        let corner = |drafts: &[Draft], id: &str| {
+            let scan = scan_world(&generate(drafts).expect("generates")).expect("scans");
+            let mut plots = scan.plots.iter();
+            plots
+                .find(|p| p.spec.id == id)
+                .expect("there")
+                .spec
+                .origin()
+        };
+        let mut drafts = vec![plot("first", "dust", 5), plot("last", last, 5)];
+        let before = corner(&drafts, "last");
+        drafts.insert(1, plot("deep", "dust", 16));
+        assert_eq!(corner(&drafts, "last"), before);
+        assert_eq!(corner(&drafts, "deep")[2], before[2] + CELL);
     }
 }

@@ -17,6 +17,7 @@ pub mod book;
 pub mod capture;
 pub mod catalog;
 mod circuits_deep;
+mod cruiser;
 pub mod dashboard;
 mod edge_cases;
 mod entities;
