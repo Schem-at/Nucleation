@@ -4,13 +4,21 @@ The screen has 16,384 individually addressable waxed copper bulbs on a
 single **128 × 128** face at Z = 76. Look toward −Z from the south. Every
 other block lies strictly behind that plane. The half-cycle is **200 gt**.
 
-**Density remains an open problem.** The 1×1 face uses a separate observer
-path per pixel to reach a 2×2 latch grid. The front section alone (observers
-at Z > 10) costs 2,113,536 blocks. The complete GPU grew from 23,507,748
-to 29,454,372 bounding cells and from 1,197,148 to 3,283,113 non-air blocks.
-This design misses the 160 × 145 × 120 and 550k goals. The standalone
-arithmetic tiles are smaller but still exceed their individual budgets.
-The ROM still uses binary taps. No 4-bit signal-strength ROM is implemented.
+**Stage 3.5 is partial.** The experimental wall in `tests/parity/mod.rs`
+has a 128 × 129 × 35 bounding box and 472,640 blocks including supports
+and 16,384 local levers. Both tick engines verified the entire wall.
+The levers are buried inside it. There is no shared XY decoder or
+idempotent write mechanism on this prototype.
+
+The production display and schematic retain the 2×2 latch grid and
+2,113,536 front observers. A smaller turn in the integrated rasterizer
+saved 6,910 blocks from the 3,283,113 at `2937f4e2`. Integrated volume
+remains 29,454,372 cells. This misses both 165 × 155 × 165 and 900k.
+The integrated build exceeds the standalone display by 610,557 blocks.
+Adding that difference to the experimental wall gives 1,083,197 blocks
+before allowing for the missing decoder and any rerouting. The standalone
+folds fit individually inside a 140 × 140 footprint. The ROM still uses
+binary taps.
 
 Coordinates are X,Y,Z in builder space before Sponge origin translation.
 The integrated bounds are (−90,−4,−240) through (257,262,76).
@@ -20,11 +28,11 @@ strength 0 or 15.
 
 | Builder | X × Y × Z | Blocks | Meaning of `latency_gt` |
 |---|---:|---:|---|
-| `build_gpu_mmio_128x128` | 348 × 267 × 317 | 3,283,113 | 376 gt from rising re with stable selection and data |
+| `build_gpu_mmio_128x128` | 348 × 267 × 317 | 3,276,203 | 376 gt from rising re with stable selection and data |
 | `build_display_128x128` | 296 × 267 × 173 | 2,665,646 | 512 gt per standalone phase |
-| `build_bresenham_unit` | 153 × 38 × 285 | 131,114 | 126 gt from falling clk |
-| `build_math_mmio` | 114 × 50 × 207 | 84,571 | 86 gt from falling clk |
-| `build_rom` | 45 × 33 × 210 | 27,307 | 72 gt from falling clk |
+| `build_bresenham_unit` | 138 × 97 × 140 | 127,577 | 108 gt from falling clk |
+| `build_math_mmio` | 115 × 69 × 126 | 83,611 | 126 gt from falling clk |
+| `build_rom` | 45 × 69 × 119 | 26,341 | 54 gt from falling clk |
 
 ## MMIO
 
@@ -140,6 +148,95 @@ vertical crossing and carry techniques in ASTRA's ALU.
   copper bulb, so repeated writes are idempotent. Fill bypasses both
   inhibits. The buffer isolates the observer from changes of lock state.
 
+### Standalone folds
+
+The standalone line unit turns four times at a deck spacing of 20.
+The two legs of a turn climb ten blocks each, separated by two in X.
+Feedback descends the same geometry. The first turn combines endpoint
+reduction with the vertical climb. A direct clock branch feeds the error
+register on the third deck so the feedback loop can settle within 400 gt.
+The outputs terminate on the input deck. Two sets of seven torch towers
+send the starting coordinates directly to the last deck. Compared with
+the previous 153 × 38 × 285 tile this saves 3,537 blocks and 56% of the
+XZ footprint. The greater height increases bounding volume by 13%. The
+integrated loop uses one of the new turns and retains its original
+register placement.
+
+In both standalone lookup circuits the magnitude buses rise from Y = 14
+to Y = 36, then return over the rows toward −Z for quadrant selection.
+The tap corrects the odd number of inversions on the 22-block climb.
+The control wires rise 36 blocks with even parity. The math clock takes
+that longer path too, increasing its blanking delay by 40 gt. The MMIO
+read deck still uses the in-line table and original read timing.
+
+### Testing parity decks
+
+`parity_tunnels` drives an 8 × 8 array with one lever per chain at
+Z = −4, −14, −24 or −34 according to `x%2 + 2*(y%2)`. It checks every
+bulb on every tick of both transitions. Adjacent straight chains work.
+
+The problem appears when adding the nearest bank's selector. With the
+(0,0) bank nearest the face, the other three positions in **every**
+2 × 2 cell must carry through paths for the entire thickness of that
+bank. Its remaining positions are isolated along both X and Y. At
+(2i,2j,z) the existing latch uses (2i+1,2j,z) for a side lock. That is
+the (1,0) tunnel. Its tap at (2i,2j−1,z+1) occupies a (0,1) tunnel,
+and every odd X on the row bus conflicts as well. `nearest_deck_conflicts`
+checks those placements on a 4 × 4 bank. Changing the order of the four
+parities just translates the conflict. A straight observer can support
+a repeater above it, but cannot also occupy the repeater's position.
+Stone between two observers has no power-dependent state for the next
+observer to watch. This rules out directly replicating the existing
+selector on these four decks. Other selectors remain possible.
+
+### Experimental paired outputs
+
+`analog_panel` in the parity tests uses two row depths instead. Even
+rows drive the front directly. Odd rows traverse 18 observers that
+also support the even rows. Each group of four columns uses two mirrored
+pairs. Both outputs of a pair idle high. The selected output drops and
+returns high once per local 4 gt pulse.
+
+| Pulse | Shared strength | Reflected pair after subtracting 7 | Output that drops |
+|---|---:|---:|---|
+| Idle | 8 | 1 | Neither |
+| Side input to subtractor | 0 | 0 | Dust feeding repeater |
+| Strong power through stone | 15 | 8 | Comparator with side input from dust |
+
+The comparator thresholds are 8 and 2. The reflected pair must stay at
+or below 8 to avoid suppressing the neighboring pair's comparator.
+A level-8 composter, comparator and two dust positions provide the
+7 used for subtraction. The two dust outputs are staggered by three
+blocks in Z. The simulator's initial placement pulses are compensated
+in the bulb states.
+
+For reproduction, run `cargo test --test gpu_mc_tick parity -- --nocapture`.
+In the test layout, the front is Z = 0. For a four-column group starting
+at X = 4k, let Z₀ = −18 × (Y mod 2). All four levers sit at pixel height.
+
+| Pixel X | Lever X | Lever Z |
+|---|---|---|
+| 4k | 4k+2 | Z₀−11 |
+| 4k+1 | 4k+2 | Z₀−12 |
+| 4k+2 | 4k+1 | Z₀−15 |
+| 4k+3 | 4k+1 | Z₀−14 |
+
+The two levers of a pair occupy consecutive Z positions. Their side
+repeaters point along X into the encoder, and the opposite pair needs
+the adjacent X lane. Replacing each lever with an independent straight
+rear feed would run the front feed through the rear input of that pair.
+
+`analog_rows` writes and erases each pixel of an 8 × 8 wall with
+tick-by-tick checks. `analog_parallel_pulses` exercises even and odd
+columns in separate phases. `analog_full` tests all 16,384 local inputs
+individually at 128 × 128, including the tick before the toggle, the
+toggle tick and a full frame check after each row. The four column
+delays are 26, 28, 34 and 32 gt. Odd rows add 32 gt. These inputs toggle
+pixels unconditionally. To use this layout with MMIO, a circuit must
+still route each requested change to the internal side inputs, suppress
+same-color writes and select changes during fill. The tests use direct
+lever interactions and do not implement any of those functions in software.
+
 ### Wiring the face
 
 Both `bulb(x,y)` and `gpu_bulb(x,y)` return **(63+x,70+y,76)**. Firmware
@@ -159,11 +256,10 @@ test follows every path and checks its distinct endpoint.
 For each of 16,384 paths there are 65 straight positions above Z = 10.
 The average absolute displacement from 63 is 32 on each axis. That gives
 16,384 × (65 + 32 + 32) observers before counting the bank connections.
-Subtracting these observers from the integrated count leaves 1,169,577
-blocks, already above the 550k target. The previous 1.2M block and
-260-deep integration assertions fail for the new geometry. The tests
-now account for the exact front count, the backing electronics (under
-1.17M), and the complete geometry separately. This is the cost of this
+Subtracting these observers from the integrated count leaves 1,162,667
+blocks, already above the 900k target. The tests account for the exact
+front count, the backing electronics (under 1.163M), and the complete
+geometry separately. This is the cost of this
 routing scheme. It gives no lower bound for other circuits.
 
 For this specific latch there are two independent spacing constraints.
@@ -189,12 +285,12 @@ that situation. Live-world paste behavior has not been verified.
 
 ## Standalone pins
 
-| Tile | Inputs, bit zero | Outputs, bit zero, facing south |
+| Tile | Inputs, bit zero | Outputs, bit zero, facing south unless marked |
 |---|---|---|
 | Display | px[7] (−10,−3,−96) −X, py[7] (−38,0,−13) +X, color (−6,4,−13), plot_strobe (−24,0,−13), clear_strobe (−14,−3,−22) | 128 × 128 bulb wall |
-| Line | x0,x1,y0,y1 [7] at (x,0,0) for x = 8,12,128,132 respectively, clk (68,0,0), start (72,0,0) | px[7] (4,0,256), py[7] (136,0,259), plot_strobe (152,0,262), busy (0,0,73) |
-| ROM | angle[8] (8,0,0), clk (44,0,0) | sin[16] (16,0,206), cos[16] (28,0,209) |
-| Math | mul_a[16] (0,0,0), mul_b[16] (48,0,0), angle[8] (80,0,0), clk (28,0,0), start (24,0,0) | product[16] (56,16,55), sin[16] (88,0,206), cos[16] (100,0,206) |
+| Line | x0,x1,y0,y1 [7] at (x,0,0) for x = 8,12,128,132 respectively, clk (68,0,0), start (72,0,0) | px[7] (4,0,97), py[7] (124,0,77), plot_strobe (16,0,96), busy (20,0,77) |
+| ROM | angle[8] (8,0,0), clk (44,36,95) | sin[16] (16,36,−3) north, cos[16] (28,36,−6) north |
+| Math | mul_a[16] (0,0,0), mul_b[16] (48,0,0), angle[8] (80,0,0), clk (28,0,0), start (24,0,0) | product[16] (56,16,55), sin[16] (88,36,−3) north, cos[16] (100,36,−3) north |
 
 For standalone line and math, allow 400 gt input setup. Hold endpoints
 through the line. Pulse start across one rising edge, releasing line start

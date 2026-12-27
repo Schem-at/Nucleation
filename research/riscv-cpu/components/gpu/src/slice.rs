@@ -29,14 +29,12 @@ enum Join {
     Lock,
 }
 pub struct Board {
-    pub seam: i32,
     pub t: BuiltTile,
     l: [Lane; N],
 }
 impl Board {
     pub fn new() -> Self {
         Self {
-            seam: 0,
             t: BuiltTile::default(),
             l: [Lane::default(); N],
         }
@@ -451,64 +449,55 @@ impl Board {
     }
 }
 impl Board {
-    // Slope through a half turn. The second leg is offset by half a track,
-    // keeping it clear of every rung on the first leg.
-    pub fn bend(&mut self, first: usize, last: usize) -> BuiltTile {
-        let end = (first..=last).map(|i| self.z(i)).max().unwrap() + 2;
-        let mut a = std::mem::take(&mut self.t);
+    // Two opposed half-height ramps meet at the hairpin. Feedback
+    // tracks descend both ramps, so reverse their placement order too.
+    pub fn bend(&mut self, first: usize, last: usize, dx: i32, min_z: i32) -> (BuiltTile, i32) {
+        assert_eq!(dx.abs(), 2);
+        let end = min_z.max(
+            (first..=last)
+                .map(|i| self.z(i) + 1 + i32::from(self.l[i].rev))
+                .max()
+                .unwrap(),
+        );
         for i in first..=last {
             let l = self.l[i];
             let x = x(i);
-            if l.m == 0 {
-                self.l[i].z = 0;
-                continue;
-            }
-            let mut ramp = Board::new();
-            if l.rev {
-                for b in bits(l.m) {
-                    self.along(i, b, end, l.z + 1);
-                    self.t.wire((x, y(b), end));
-                }
-                ramp.resume(i, l.m << 10, 0);
-                ramp.shift(i, -10);
-            } else {
-                self.stretch(i, end);
-                ramp.resume(i, l.m, 0);
-                ramp.shift(i, 10);
-            }
-            let n = ramp.z(i);
-            for ((a, h, z), s) in ramp.t.blocks {
+            if l.m != 0 {
                 if l.rev {
-                    self.t.put(
-                        (a, h, end + n + 1 - z),
-                        super::fold::mirrored(s, "north", "south"),
-                    )
+                    for b in bits(l.m) {
+                        self.along(i, b, end, l.z + 1);
+                        self.t.wire((x, y(b), end));
+                    }
                 } else {
-                    self.t.put((a, h, end + z), s)
+                    self.stretch(i, end);
                 }
-            }
-            for b in bits(l.m) {
-                let h = y(b) + 20;
-                for u in 0..=2 {
-                    self.t.wire((x + u, h, end + n + 1))
-                }
-                let mut leg = Board::new();
-                if l.rev {
-                    leg.along(i, b, end - 1, end + n)
-                } else {
-                    leg.along(i, b, end + n + 1, end)
-                }
-                for ((x, h, z), s) in leg.t.blocks {
-                    self.t.put((x + 2, h + 20, z), s)
+                for upper in [false, true] {
+                    let mut ramp = Board::new();
+                    ramp.resume(i, l.m << (5 * (i32::from(upper) + i32::from(l.rev))), 0);
+                    ramp.shift(i, if l.rev { -5 } else { 5 });
+                    let tip = end + ramp.z(i) + 1;
+                    for ((a, h, z), s) in ramp.t.blocks {
+                        let a = a + if upper { dx } else { 0 };
+                        if upper ^ l.rev {
+                            self.t
+                                .put((a, h, tip - z), super::fold::mirrored(s, "north", "south"));
+                        } else {
+                            self.t.put((a, h, end + z), s);
+                        }
+                    }
+                    if upper {
+                        for b in bits(l.m) {
+                            for u in 0..=2 {
+                                self.t.wire((x + u * dx.signum(), y(b) + 10, tip));
+                            }
+                            self.t.wire((x + dx, y(b) + 20, end));
+                        }
+                    }
                 }
             }
             self.l[i].z = 0;
         }
-        self.seam = end;
-        for ((x, h, z), s) in std::mem::take(&mut self.t).blocks {
-            a.put((x, h, z), s)
-        }
-        a
+        (std::mem::take(&mut self.t), end)
     }
 }
 impl Board {

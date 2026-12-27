@@ -62,7 +62,8 @@ fn check_placement(t: &BuiltTile) {
             "minecraft:glass"
             | "minecraft:stone"
             | "minecraft:observer"
-            | "minecraft:waxed_copper_bulb" => continue,
+            | "minecraft:waxed_copper_bulb"
+            | "minecraft:composter" => continue,
             "minecraft:redstone_wall_torch" if state.contains("facing=south") => (x, y, z - 1),
             "minecraft:redstone_wall_torch" if state.contains("facing=north") => (x, y, z + 1),
             "minecraft:redstone_wall_torch" if state.contains("facing=east") => (x - 1, y, z),
@@ -244,6 +245,7 @@ impl Rig {
 #[test]
 fn rom() {
     let t = build_rom();
+    assert!(t.dims.0 <= 45 && t.dims.1 <= 69 && t.dims.2 <= 119 && t.blocks.len() < 27000);
     let pins = t.outputs.clone();
     let mut r = Rig::new(t);
     for i in 0..256 {
@@ -290,6 +292,7 @@ impl Rig {
 #[test]
 fn math() {
     let t = build_math_mmio();
+    assert!(t.dims.0 <= 115 && t.dims.1 <= 69 && t.dims.2 <= 126 && t.blocks.len() < 84000);
     let pins = t.outputs.clone();
     let mut r = Rig::new(t);
     for (a, b) in [(256i16, 512i16), (-384, 640), (-1025, -5), (32767, -32768)] {
@@ -339,9 +342,10 @@ fn golden([mut x, mut y, u, v]: [i32; 4]) -> Vec<(u32, u32)> {
 #[test]
 fn bres() {
     let t = build_bresenham_unit();
+    assert!(t.dims.0 <= 140 && t.dims.1 <= 97 && t.dims.2 <= 140 && t.blocks.len() < 130000);
     let pins = t.outputs.clone();
     let mut r = Rig::new(t);
-    for (dx, dy) in [
+    let octants = [
         (5, 2),
         (2, 5),
         (0, 4),
@@ -354,8 +358,21 @@ fn bres() {
         (4, 0),
         (-4, -4),
         (0, 0),
-    ] {
-        let e = [63, 63, 63 + dx, 63 + dy];
+        (64, -63),
+        (-63, 32),
+        (-2, 64),
+    ];
+    for e in octants
+        .into_iter()
+        .map(|(dx, dy)| [63, 63, 63 + dx, 63 + dy])
+        .chain([
+            [127, 0, 124, 5],
+            [0, 127, 1, 126],
+            [85, 42, 79, 43],
+            [42, 85, 38, 83],
+            [0, 0, 127, 127],
+        ])
+    {
         eprintln!("line {e:?}");
         for (p, v) in ["x0", "y0", "x1", "y1"].into_iter().zip(e) {
             r.drive(p, v as u32);
@@ -444,8 +461,8 @@ fn mmio() {
         .filter(|((_, _, z), s)| *z > 10 && s.starts_with("minecraft:observer["))
         .count();
     assert_eq!(fan, 128 * 128 * (65 + 64));
-    assert!(t.blocks.len() - fan < 1_170_000);
-    assert!(t.blocks.len() < 3_284_000);
+    assert!(t.blocks.len() - fan < 1_163_000);
+    assert!(t.blocks.len() < 3_277_000);
     let (w, h, d) = t.dims;
     assert!(w < 350 && h < 280 && d <= 317);
 
@@ -760,3 +777,5 @@ fn all_addresses() {
         }
     }
 }
+
+mod parity;
