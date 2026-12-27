@@ -50,7 +50,8 @@ docker run -d --name nucleation-worker \
   -e NUCLEATION_WORKER_TOKEN=my-secret-token \
   nucleation-worker
 
-# Kubernetes (Deployment + Service + HPA + probes)
+# Kubernetes (Deployment + Service + HPA + probes). Push the image to your registry
+# and name it in the manifest first; there is no published one.
 kubectl apply -f deploy/k8s/nucleation-worker.yaml
 
 # Linux systemd service
@@ -67,7 +68,12 @@ kubectl apply -f deploy/k8s/nucleation-worker.yaml
 | `-m, --metrics-bind <addr\|off>` | `NUCLEATION_METRICS_BIND` | `0.0.0.0:9090` | HTTP `/healthz`, `/readyz`, `/metrics` address |
 | `-t, --token <secret>` | `NUCLEATION_WORKER_TOKEN` | *(none)* | Optional shared bearer token required on connect |
 | `--max-regions <N>` | `NUCLEATION_MAX_REGIONS` | `0` (unlimited) | Maximum concurrent hosted regions (`/readyz` returns `503` when full) |
+| `--max-history-frames <N>` | `NUCLEATION_MAX_HISTORY_FRAMES` | `0` (engine limit, 4096) | Most ticks of history one region may record, whatever the Minecraft server asks for |
 | `--drain-timeout <secs>` | `NUCLEATION_DRAIN_TIMEOUT_SECS` | `15` | Graceful `SIGTERM` drain timeout |
+
+## Heartbeats
+
+The Minecraft side sends a heartbeat when a connection has been idle for 15 seconds, so NATs and firewalls do not drop the connection of a paused region, and a worker that disappears is noticed within half a minute. In return, the worker closes a connection that has announced heartbeats and then stays silent for 45 seconds, and frees its regions. Clients that send no heartbeats are never timed out, and newer clients fall back to `OP_PING` with an older worker, so either side can be updated first.
 
 ---
 
