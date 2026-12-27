@@ -1,7 +1,7 @@
 //! Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640).
 //!
 //! Exposes curated Nucleation playbooks (`redstone-hdl`, `mc-tick-debug`, `voxel-studio`,
-//! `code-mode`) via `skills/list`, `skills/get`, `resources/read` (`skill://...`), and
+//! `code-mode`, `slimestone`) via `skills/list`, `skills/get`, `resources/read` (`skill://...`), and
 //! `resources/directory/read`.
 
 use serde_json::{json, Value};
@@ -67,6 +67,34 @@ const CODE_MODE_FILES: &[SkillFile] = &[
     },
 ];
 
+const SLIMESTONE_FILES: &[SkillFile] = &[
+    SkillFile {
+        rel_path: "SKILL.md",
+        mime_type: "text/markdown",
+        content: include_str!("../skills/slimestone/SKILL.md"),
+    },
+    SkillFile {
+        rel_path: "REFERENCE.md",
+        mime_type: "text/markdown",
+        content: include_str!("../skills/slimestone/REFERENCE.md"),
+    },
+    SkillFile {
+        rel_path: "recipes/first-flight.js",
+        mime_type: "text/javascript",
+        content: include_str!("../skills/slimestone/recipes/first-flight.js"),
+    },
+    SkillFile {
+        rel_path: "recipes/shuttle.js",
+        mime_type: "text/javascript",
+        content: include_str!("../skills/slimestone/recipes/shuttle.js"),
+    },
+    SkillFile {
+        rel_path: "recipes/repair.js",
+        mime_type: "text/javascript",
+        content: include_str!("../skills/slimestone/recipes/repair.js"),
+    },
+];
+
 /// All embedded Nucleation skills.
 pub const SKILLS: &[SkillEntry] = &[
     SkillEntry {
@@ -88,6 +116,11 @@ pub const SKILLS: &[SkillEntry] = &[
         name: "code-mode",
         description: "Write compact, atomic sandboxed JavaScript (`exec`) scripts against Nucleation's live in-process `nuc` SDK to orchestrate multi-bit wiring, loops, and multi-cycle simulations in one turn.",
         files: CODE_MODE_FILES,
+    },
+    SkillEntry {
+        name: "slimestone",
+        description: "Design, place, test-fly and debug slime and honey flying machines: push limits, adhesion, observer timing, verified engine modules and return stations with `nuc.slime.*`.",
+        files: SLIMESTONE_FILES,
     },
 ];
 
