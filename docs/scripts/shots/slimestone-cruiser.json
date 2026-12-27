@@ -1,0 +1,10 @@
+{
+  "about": "Phase 3: the flagship slimestone cruiser. Set `schematic`, the start action, `ticks` and the camera pan once the machine exists.",
+  "schematic": null,
+  "size": [1280, 720],
+  "ticks": 400,
+  "render_args": ["--place", "5:-1,1,0=minecraft:obsidian"],
+  "camera": ["0:20,22,1.8,-18,0,0", "400:50,28,1.8,18,0,0"],
+  "poster_tick": 200,
+  "gif": {"width": 960, "colors": 160}
+}

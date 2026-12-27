@@ -48,7 +48,7 @@ composable type: **`Field`**.
   </div>
   <div class="sdf-apps__item">
     <p class="sdf-apps__title">Infinite playable worlds</p>
-    <p class="sdf-apps__body">Stream the exact same <code>VoxelPipeline</code> directly into Java Anvil chunks with <a href="../streaming-and-worlds/">WorldGenerator</a> in flat memory.</p>
+    <p class="sdf-apps__body">Stream the exact same <code>VoxelPipeline</code> directly into Java Anvil chunks with <a href="https://schem-at.github.io/Nucleation/features/streaming-and-worlds/">WorldGenerator</a> in flat memory.</p>
   </div>
 </div>
 
@@ -92,10 +92,10 @@ operators, and hover anywhere to inspect the exact distance and surface normal:
 
 ### Architecture at a glance
 
-<figure class="sdf-diagram" data-adaptive-diagram data-dark="../../media/features/sdf-and-fields/sdf-pipeline-architecture.svg" data-light="../../media/features/sdf-and-fields/sdf-pipeline-architecture.light.svg">
+<figure class="sdf-diagram" data-adaptive-diagram data-dark="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-pipeline-architecture.svg" data-light="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-pipeline-architecture.light.svg">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../media/features/sdf-and-fields/sdf-pipeline-architecture.svg">
-    <img src="../../media/features/sdf-and-fields/sdf-pipeline-architecture.light.svg" alt="Four-stage dataflow from Unified Field DAG through CSE Compiler, 8x8x8 interval brick pruner, and demand-driven VoxelPipeline to schematics, BuildingTool, and WorldGenerator">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-pipeline-architecture.svg">
+    <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-pipeline-architecture.light.svg" alt="Four-stage dataflow from Unified Field DAG through CSE Compiler, 8x8x8 interval brick pruner, and demand-driven VoxelPipeline to schematics, BuildingTool, and WorldGenerator">
   </picture>
 </figure>
 
@@ -484,10 +484,10 @@ Classify custom expressions honestly via `FieldDistanceKind` (`DistanceKind` in 
 gradient-painted volumes. For multi-material worlds, stratified cliffs, biome
 caps, water pools, and surface foliage, use **`VoxelPipeline`**:
 
-<figure class="sdf-diagram" data-adaptive-diagram data-dark="../../media/features/sdf-and-fields/sdf-material-facemask.svg" data-light="../../media/features/sdf-and-fields/sdf-material-facemask.light.svg">
+<figure class="sdf-diagram" data-adaptive-diagram data-dark="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-material-facemask.svg" data-light="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-material-facemask.light.svg">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../media/features/sdf-and-fields/sdf-material-facemask.svg">
-    <img src="../../media/features/sdf-and-fields/sdf-material-facemask.light.svg" alt="Left: voxel terrain cutaway showing ExposedFace moss cap, DepthBelowSurface dirt, WorldY rock strata, FluidLayer water pool, and Top/Bottom ScatterRule grass and vines. Right: isometric cube showing all six 6-bit face_mask bit positions.">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-material-facemask.svg">
+    <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/sdf-and-fields/sdf-material-facemask.light.svg" alt="Left: voxel terrain cutaway showing ExposedFace moss cap, DepthBelowSurface dirt, WorldY rock strata, FluidLayer water pool, and Top/Bottom ScatterRule grass and vines. Right: isometric cube showing all six 6-bit face_mask bit positions.">
   </picture>
 </figure>
 

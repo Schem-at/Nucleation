@@ -127,13 +127,13 @@ nucleation test crates/nucleation/tests/scenarios     # from the repository root
 ```
 
 The broadest check is the [oracle world](../../worlds/mc-tick-oracle/README.md),
-a Minecraft save with 330 small builds in 15 categories. Each build's chest holds
+a Minecraft save with 418 small builds in 15 categories. Each build's chest holds
 a written book with its inputs and expected results, and the same book drives
 both real Minecraft 26.2 and mc-tick. Every tick is compared.
 
 <p align="center">
 <img src="../../docs/media/oracle-world-map.png" width="860" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">
-<br><sub>The whole oracle world, one row per category. mc-tick matches Minecraft 26.2 on every tick of 327 of the 330 builds; the other three are <a href="../../worlds/mc-tick-oracle/ORACLE_REPORT.md">documented side effects of running them all in one server</a>.</sub>
+<br><sub>The whole oracle world, one row per category. mc-tick matches Minecraft 26.2 on every tick of 387 of the 418 builds. The other 31 are <a href="../../worlds/mc-tick-oracle/ORACLE_REPORT.md#open-divergences">listed with their causes</a>.</sub>
 </p>
 
 ```text
@@ -141,7 +141,8 @@ nucleation test worlds/mc-tick-oracle                 # from the repository root
 nucleation test worlds/mc-tick-oracle --filter breeze --render out/
 ```
 
-The first command checks each book's assertions; the
+The first command checks each book's assertions. It reports 401 passes, 16
+failures and 1 plot it can't run, all from the known differences. The
 [oracle tools](../../worlds/mc-tick-oracle/README.md#quickstart) do the
 tick-by-tick comparison. The second also
 [films the matching builds](../../docs/cli-scenes-and-video.md#film-a-test-run).

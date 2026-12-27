@@ -62,10 +62,10 @@ on or off, stream a `3×3` wave in canonical region-major order, or click
 
 ### How SDF world streaming works
 
-<figure class="sdf-diagram" data-adaptive-diagram data-dark="../../media/features/streaming-and-worlds/worldgen-sdf-streaming.svg" data-light="../../media/features/streaming-and-worlds/worldgen-sdf-streaming.light.svg">
+<figure class="sdf-diagram" data-adaptive-diagram data-dark="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/streaming-and-worlds/worldgen-sdf-streaming.svg" data-light="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/streaming-and-worlds/worldgen-sdf-streaming.light.svg">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../media/features/streaming-and-worlds/worldgen-sdf-streaming.svg">
-    <img src="../../media/features/streaming-and-worlds/worldgen-sdf-streaming.light.svg" alt="Four-stage WorldGenerator streaming architecture from VoxelPipeline and CellularSdfConfig layers through 16xYx16 brick-pruned chunk evaluation and region-major streaming to Anvil WorldSink">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/streaming-and-worlds/worldgen-sdf-streaming.svg">
+    <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/features/streaming-and-worlds/worldgen-sdf-streaming.light.svg" alt="Four-stage WorldGenerator streaming architecture from VoxelPipeline and CellularSdfConfig layers through 16xYx16 brick-pruned chunk evaluation and region-major streaming to Anvil WorldSink">
   </picture>
 </figure>
 

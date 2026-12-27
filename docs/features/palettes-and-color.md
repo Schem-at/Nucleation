@@ -7,8 +7,8 @@ separation matters: color matching answers *which candidate is nearest*;
 palette design decides *which candidates are acceptable*.
 
 <div class="bb-kineglyph" data-kineglyph="palettes-and-color" data-theme="nucleation" data-autoplay="false" data-controls="false" data-readout="false" aria-busy="true">
-  <img class="kg-fallback--dark" src="../../media/kineglyph/palettes-and-color.svg" alt="A target colour passing through Oklab measurement, a constrained block palette, and four selection methods">
-  <img class="kg-fallback--light" src="../../media/kineglyph/palettes-and-color.light.svg" alt="">
+  <img class="kg-fallback--dark" src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/kineglyph/palettes-and-color.svg" alt="A target colour passing through Oklab measurement, a constrained block palette, and four selection methods">
+  <img class="kg-fallback--light" src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/kineglyph/palettes-and-color.light.svg" alt="">
 </div>
 
 ## Try it live: Oklab gradient & dithering studio

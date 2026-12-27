@@ -38,7 +38,7 @@ npm install nucleation      # JavaScript and TypeScript, Node 18+ or a bundler
 | 🎨 | **[Color](#color)** | Measured block colors, OKLab gradients, ordered dithering, images and textures mapped onto builds |
 | 🌍 | **[Worlds](#worlds)** | Infinite generated terrain, real mountains and cities, and chunk streaming in flat memory |
 | 🔍 | **[Edit and analyze](#edit-and-analyze)** | Every common schematic format, regions, transforms, diffs, fingerprints, repeat detection and version migration |
-| ⏱️ | **[Simulate](#simulate)** | Redstone, pistons, fluids and entities in vanilla phase order, plus circuits compiled to native code |
+| ⏱️ | **[Simulate](#simulate)** | Redstone, pistons, fluids and entities in vanilla phase order, checked on 418 plots against Minecraft 26.2, plus flying-machine analysis and circuits compiled to native code |
 | 🔀 | **[Route](#route)** | Multi-bit redstone buses with matched delays, and Verilog compiled to working schematics |
 | 🎬 | **[Render and animate](#render-and-animate)** | Headless PNG, GIF and video, GLB and USDZ export, and construction animations |
 | 🤖 | **[Languages and agents](#languages-and-agents)** | Seven languages from one API, embedded Lua and JS, and an MCP server with a live 3D Studio |
@@ -444,32 +444,83 @@ Read more: [Redstone circuits](docs/features/redstone-simulation.md)
 
 ### Vanilla parity and self-testing datasets
 
-Nucleation ships two self-testing datasets directly in this repository — verified against real **Minecraft 26.2** and runnable from one command:
+Two datasets in this repository test themselves. Every build carries its inputs and expected results in written books, so there is no separate test file to lose.
 
-- **[`worlds/mc-tick-oracle/`](worlds/mc-tick-oracle/README.md)** — a playable **330-plot** Minecraft Anvil world where every plot's chest holds an Insign written book driving both real Minecraft 26.2 and `mc-tick` tick-for-tick across 15 categories (redstone, pistons, minecarts, Breeze/projectiles, sculk, fluids, falling blocks, TNT/explosions, contraptions, and bit-for-bit seeded `LegacyRandomSource` RNG). Currently **327 / 330 exact (99.1%)** on `interpreted` (0 real engine bugs; 3 documented Vanilla server-harness artifacts), **58 / 58 (100%)** on `compiled`, and **47 / 47 (100%)** on `jit` — see [PARITY.md](worlds/mc-tick-oracle/PARITY.md) and [ORACLE_REPORT.md](worlds/mc-tick-oracle/ORACLE_REPORT.md).
-- **[`benchmarks/schematics/`](benchmarks/schematics/README.md)** — **70 original MIT-licensed circuits** (105 tests, 6,953 checked steps, from full adders to a 32-bit Kogge-Stone adder and 4-bit CPU) with Insign chest books declaring typed I/O ports, unit tests, and benchmark profiles.
+**[The oracle world](worlds/mc-tick-oracle/README.md)** is a playable Minecraft save with **418 plots in 15 categories**. The same books drive real **Minecraft 26.2** and `mc-tick`, and every tick is compared.
+
+<p align="center">
+<a href="worlds/mc-tick-oracle/README.md"><img src="docs/media/oracle-world-map.png" width="900" alt="Isometric view of the oracle world: 15 labelled rows of small redstone builds on coloured floor tiles, one row per category"></a>
+<br><sub>All 418 plots, one row per category.</sub>
+</p>
+
+| Engine | Plots it can run | Exact on every tick |
+|---|---:|---:|
+| `interpreted`, the full simulator | 417 | **387** (92.6% of 418) |
+| `compiled` | 67 | **66** |
+| `jit`, dust strength not compared | 48 | **48** |
+
+The newest 88 plots were written to find gaps, and they did. Each of the 31 plots that don't match, or don't run, is listed with its cause in the [oracle report](worlds/mc-tick-oracle/ORACLE_REPORT.md#open-divergences). [PARITY.md](worlds/mc-tick-oracle/PARITY.md) has the result for every plot.
 
 <p align="center">
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/oracle/hero-cactus-minecart-test.png">
   <img src="docs/media/oracle/hero-cactus-minecart-test.gif" width="900" alt="A minecart rolling down rails, breaking on a cactus, and dropping into a hopper driving a comparator, repeater, and redstone lamp beside its Insign book">
 </picture>
-<br><sub>Real-3D tick render of an oracle plot alongside its Insign book — every block, cart, item, and signal verified tick-by-tick against Minecraft 26.2.</sub>
+<br><sub>One plot beside its book: a cart breaks on a cactus and drops into a hopper, which lights the lamp.</sub>
 </p>
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="docs/media/tnt-obsidian-shield.gif" alt="TNT beside a glass block disappears when lit; at tick 83 the blast removes the glass and leaves the obsidian, stone and lamp in place"></td>
+<td width="50%" align="center"><img src="docs/media/breeze-deflect-arrow.gif" alt="An arrow flies at a Breeze in a glass pen, bounces back the way it came, and sticks in the wall below a target block"></td>
+</tr>
+<tr>
+<td align="center"><sub>TNT: an 80-tick fuse, then a blast that obsidian stops. Cutaway view; lit TNT isn't drawn yet.</sub></td>
+<td align="center"><sub>A Breeze deflects an arrow. It falls short of the target, as it does in Minecraft.</sub></td>
+</tr>
+</table>
+
+**[The benchmark circuits](benchmarks/schematics/README.md)** are **121 original, MIT-licensed schematics** with 165 tests and 12,257 checked steps. They range from a full adder to a 32-bit Kogge-Stone adder, a FIFO, RAM and a 4-bit computer. Each declares typed ports, so you can test it, measure it or call it like a function.
+
+```bash
+nucleation test worlds/mc-tick-oracle                                 # check every plot's book
+nucleation test worlds/mc-tick-oracle --filter breeze --render out/   # film the plots that match
+nucleation port --format schem --out tests/ worlds/mc-tick-oracle     # one .schem per plot
+cargo oracle-run                                                      # compare each tick with Minecraft 26.2
+cargo schem-bench test benchmarks/schematics                          # run the benchmark circuits
+```
+
+The first command reports 401 passes, 16 failures and 1 plot it can't run, because of those same known gaps. It exits with 1.
 
 <p align="center">
 <img src="docs/media/oracle/cli-schematic-tests.gif" width="840" alt="nucleation test running a folder of self-testing schematics showing pass and fail diagnostics">
-<br><sub><code>nucleation test</code> runs folders of <code>.schem</code>/<code>.litematic</code> files, <code>.snbt</code> pairs, and Anvil oracle worlds — with opt-in 3D rendering.</sub>
+<br><sub><code>nucleation test</code> takes schematics, <code>.snbt</code> pairs and whole oracle worlds. <a href="docs/cli-scenes-and-video.md#film-a-test-run">Any run can be filmed</a>.</sub>
 </p>
 
-```bash
-nucleation test worlds/mc-tick-oracle                                       # run all 330 MC 26.2 parity plots
-nucleation test worlds/mc-tick-oracle/showcase --render out/ --yaw 34 --pitch 28  # opt-in 3D GIF/MP4 renders
-nucleation port --format schem --out ./schems worlds/mc-tick-oracle         # export standalone .schem tests
-cargo schem-bench test benchmarks/schematics                                # run all 70 benchmark circuits
+Read more: [Oracle world](worlds/mc-tick-oracle/README.md) · [Benchmark circuits](benchmarks/schematics/README.md) · [`mc-test` harness](crates/mc-test/README.md)
+
+### Design flying machines
+
+Write a slimestone machine as a few lines of text, see what every piston would move, then fly it. When it jams, the report names the tick, the piston and the block in the way.
+
+<p align="center">
+<img src="docs/media/slimestone-engine.gif" width="860" alt="An eight-block flying machine of slime, observers and sticky pistons crossing a stone runway one block at a time">
+<br><sub>The eight-block engine drawn below. It flies either way, at 2 blocks a second.</sub>
+</p>
+
+```text
+<O >S S  S       <O >O  observers, pointing at what they watch
+S  S  <S >O      <S >S  sticky pistons, pointing where they push
+                 S      slime
 ```
 
-Read more: [Oracle world dataset](worlds/mc-tick-oracle/README.md) · [Benchmark schematics](benchmarks/schematics/README.md) · [`mc-test` harness](crates/mc-test/README.md)
+- **For agents**, the MCP server has six `nuc.slime.*` tools, a [`slimestone` skill](services/mcp/skills/slimestone/SKILL.md) with recipes, and a [flying-machine panel](services/mcp/examples/panels/flying-machine.js) for the Studio.
+- **For Rust**, [`mc-lab`](crates/mc-lab/README.md) has the same ideas as a library: a text format, an adhesion graph, push previews, flight analysis and seven tested modules.
+
+```js
+const e = nuc.slime.place_module({module: "two_way_engine", facing: "east", sticky: "slime"});
+return nuc.slime.test_flight({trigger: e.trigger});   // flying east: 1 block every 10 gt, 2 blocks/s
+```
 
 ### Performance
 
@@ -587,7 +638,7 @@ Read more: [Bindings and languages](docs/features/bindings-and-languages.md) · 
 
 ### MCP server and Studio
 
-Agents build, route and simulate in shared workspaces while you watch the same scene in the browser. They can also publish control panels, so a build comes with its own sliders and buttons.
+Agents build, route and simulate in shared workspaces while you watch the same scene in the browser. They can also publish control panels, so a build comes with its own sliders and buttons. Skills teach them the harder jobs, from [redstone HDL](services/mcp/skills/redstone-hdl/SKILL.md) to [flying machines](services/mcp/skills/slimestone/SKILL.md).
 
 <table>
 <tr>
@@ -710,6 +761,9 @@ Kotlin/JVM, PHP, C and C++ ship as archives on [Releases](https://github.com/Sch
 git clone https://github.com/Schem-at/Nucleation && cd Nucleation
 cargo install --locked --path services/cli
 
+nucleation init my-lamp && nucleation test my-lamp      # a small build with passing tests, to edit
+nucleation test my-lamp --render films/                 # the same tests, as GIFs
+
 DOOR=crates/mc-tick/tests/corpus/litematics/6x6_sliding_door.litematic
 
 nucleation info $DOOR                                   # size, palette, metadata
@@ -719,6 +773,14 @@ nucleation sdf --expr 'smin(torus(p, 9, 3), sphere(p, 6), 3)' \
 nucleation render ring.schem -o ring.png                # headless render
 nucleation render $DOOR -o door.gif \
   --ticks 48 --use 4:9,3,0 --use 27:9,3,0               # flip the lever, film it
+```
+
+Tab completion covers every command and option:
+
+```bash
+eval "$(nucleation completions bash)"       # add to ~/.bashrc
+source <(nucleation completions zsh)        # add to ~/.zshrc, after compinit
+nucleation completions fish > ~/.config/fish/completions/nucleation.fish
 ```
 
 Rendering uses the textures of your newest installed Minecraft; pass `--pack` or set `NUCLEATION_PACK` to choose a resource pack. [Scenes and video](docs/cli-scenes-and-video.md) covers cameras, overlays and formats.
@@ -789,14 +851,14 @@ flowchart TB
 
 | Directory | Contents |
 |---|---|
-| [`crates/`](crates/) | Publishable & embeddable Rust libraries: `nucleation` (core schematic engine), `blockpedia-core`, `mc-tick` (`#![forbid(unsafe_code)]` vanilla-accurate tick simulator), `mc-tick-jit` (Cranelift native JIT), `mc-tick-trace`, `mc-test`, `mc-lab` (fuzzer & genetic optimizer), `mc-tick-jni`, `pnr-core`, `nucleation-routing`, `nucleation-hdl` |
+| [`crates/`](crates/) | Publishable & embeddable Rust libraries: `nucleation` (core schematic engine), `blockpedia-core`, `mc-tick` (`#![forbid(unsafe_code)]` vanilla-accurate tick simulator), `mc-tick-jit` (Cranelift native JIT), `mc-tick-trace`, `mc-test`, [`mc-lab`](crates/mc-lab/README.md) (fuzzer, genetic optimizer & slimestone toolkit), `mc-tick-jni`, `pnr-core`, `nucleation-routing`, `nucleation-hdl` |
 | [`services/`](services/) | Standalone Rust binaries & daemons: [`cli`](services/cli/) (`nucleation` CLI/TUI), [`mcp`](services/mcp/README.md) (MCP 2026 server + Studio UI), and [`worker`](services/worker/README.md) (`nucleation-worker` remote TCP compute daemon with `/healthz`, `/readyz`, `/metrics`) |
 | [`minecraft/`](minecraft/README.md) | Unified Gradle multi-project: [`common`](minecraft/common/) (shared pure-Java `RegionBackend`, pipelined `RemoteWorkerBackend`, 2× HiDPI `HudSpriteAssets`), [`fabric-server`](minecraft/fabric-server/README.md) (`nucleation-tick`), [`fabric-client`](minecraft/fabric-client/README.md) (`nucleation-client` G4mespeed per-region clock companion), [`spigot-plugin`](minecraft/spigot-plugin/README.md), and [`gametest`](minecraft/gametest/README.md) |
 | [`bindings/`](bindings/) | Diplomat-generated FFI & language SDKs (`c`, `cpp`, `js`, `npm`, `kotlin`, `php`, `python`) |
 | [`apps/`](apps/) | Web & WebAssembly applications (`eda-studio`, `door-cert`, `flying-ga`, `schematic-atlas`, `sim-lab-wasm`, `web`) |
 | [`deploy/`](deploy/) | Containers ([`docker/`](deploy/docker/)), Kubernetes manifests ([`k8s/nucleation-worker.yaml`](deploy/k8s/nucleation-worker.yaml)), systemd unit ([`systemd/`](deploy/systemd/)), and installers ([`install/`](deploy/install/)) |
 | [`research/`](research/) | Prototypes, EDA corpus, reference circuits, and design notes (`redstone-eda`, `circuit-adapters`, `computational-schematics`, `samples`, `notes`) |
-| [`docs/`](docs/) & [`tools/`](tools/) | Material for MkDocs documentation site (`docs/overrides/`) and developer/benchmark tooling (`tools/tick/`, `tools/docs/`, `tools/mc-data/`) |
+| [`docs/`](docs/) & [`tools/`](tools/) | Material for MkDocs documentation site (`docs/overrides/`) and developer/benchmark tooling (`tools/tick/`, `tools/docs/`, `tools/mc-data/`). [`docs/scripts/`](docs/scripts/README.md) renders GIFs and videos for the docs |
 
 ## Development
 

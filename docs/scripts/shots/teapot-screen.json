@@ -1,0 +1,8 @@
+{
+  "about": "Phase 3: the 128x128 lamp screen of the RISC-V teapot, one schematic per displayed frame. This size and zoom give exactly 8 pixels per lamp (6 in the GIF) for a flat 128x128 wall. Yaw 0 looks north at its south face.",
+  "schematic": null,
+  "size": [1088, 1088],
+  "fps": 20,
+  "camera": ["0:0,0,1.0364"],
+  "gif": {"width": 816, "colors": 64}
+}
