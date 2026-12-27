@@ -25,13 +25,17 @@ use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
 use super::app::{
-    draw_empty, draw_scrolled, fit_tail, spinner, theme, wrap_lines, Filter, Transition,
+    draw_empty, draw_scrolled, fit_tail, spinner, theme, wrap_lines, Filter, Transition, Words,
 };
 use super::inspector::InspectorState;
 use crate::commands::test::{
     discover, display_path, is_anvil_world, run_file_caught, CaseRun, FileOutcome, Options,
 };
 use mc_test::oracle_world::generate::CATEGORIES;
+use mc_test::oracle_world::ledger::Truth;
+use mc_test::oracle_world::run::{run_plot, Outcome};
+use mc_test::oracle_world::scan::{scan, Plot, Scan};
+use mc_test::Engine;
 
 pub(crate) enum RowState {
     Pending,
@@ -45,7 +49,17 @@ pub(crate) enum UiEvent {
     Started(PathBuf),
     /// The category of each plot in an oracle world, by the name its case has.
     Grouped(PathBuf, HashMap<String, String>),
+    /// How far into an oracle world the run is.
+    Progress(PathBuf, Progress),
     Done(PathBuf, FileOutcome),
+}
+
+/// Where a run over one world's plots has got to.
+pub(crate) struct Progress {
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    /// The plot being run now.
+    pub(crate) plot: String,
 }
 
 /// What a render came to: the file made for each case it covered, or why not.
@@ -118,6 +132,9 @@ fn never_ran(case: &CaseRun) -> bool {
 
 pub(crate) struct TestsState {
     pub(crate) rows: Vec<(PathBuf, RowState)>,
+    /// Each row's path as shown and searched. Working it out asks the system
+    /// for the working directory, which adds up over a corpus every frame.
+    names: Vec<String>,
     /// The selected row, as an index into `rows` rather than into the
     /// filtered view: results arriving under a filter must not move it.
     pub(crate) cursor: usize,
@@ -143,6 +160,8 @@ pub(crate) struct TestsState {
     rendering: Option<RenderJob>,
     /// The last render that came to nothing: its file, its case, and why.
     render_failed: Option<(PathBuf, String, String)>,
+    /// The world being run, and how far that has got.
+    progress: Option<(PathBuf, Progress)>,
     /// Plot categories of the oracle worlds seen so far.
     groups: HashMap<PathBuf, HashMap<String, String>>,
     started: Instant,
@@ -155,6 +174,8 @@ pub(crate) struct TestsState {
     refocus: Option<PathBuf>,
     list_offset: usize,
     case_offset: usize,
+    /// Rows the list being steered had last frame: what a page is.
+    page: usize,
     /// The case list as last drawn; `None` is a category heading.
     pub(crate) case_lines: Vec<Option<usize>>,
     /// Last frame's list areas and scroll offsets, for resolving clicks.
@@ -181,6 +202,9 @@ impl TestsState {
     pub(crate) fn parked() -> Self {
         Self {
             rows: Vec::new(),
+            names: Vec::new(),
+            progress: None,
+            page: 20,
             cursor: 0,
             expanded: None,
             case_cursor: 0,
@@ -270,10 +294,11 @@ impl TestsState {
 
     fn start(&mut self) {
         self.refocus = self.rows.get(self.cursor).map(|(path, _)| path.clone());
-        self.rows.clear();
+        self.set_rows(Vec::new());
         self.roots.clear();
         self.cursor = 0;
         self.close_report();
+        self.progress = None;
         self.discovering = true;
         self.started = Instant::now();
         self.took = None;
@@ -351,10 +376,12 @@ impl TestsState {
         match event {
             UiEvent::Discovered(files) => {
                 self.discovering = false;
-                (self.roots, self.rows) = files
+                let (roots, rows) = files
                     .into_iter()
                     .map(|(root, file)| (root, (file, RowState::Pending)))
                     .unzip();
+                self.roots = roots;
+                self.set_rows(rows);
                 if let Some(path) = self.refocus.take() {
                     self.focus(&path);
                 }
@@ -363,7 +390,17 @@ impl TestsState {
             UiEvent::Grouped(path, groups) => {
                 self.groups.insert(path, groups);
             }
+            UiEvent::Progress(path, progress) => {
+                self.progress = Some((path, progress));
+                // Nothing listed has changed.
+                return;
+            }
             UiEvent::Done(path, mut outcome) => {
+                // Said of a run in progress; next to its result it is wrong.
+                if self.notice.as_deref() == Some(NOT_FINISHED) {
+                    self.notice = None;
+                }
+                self.progress = None;
                 if let (FileOutcome::Ran(cases), Some(groups)) =
                     (&mut outcome, self.groups.get(&path))
                 {
@@ -382,6 +419,11 @@ impl TestsState {
         self.settle();
     }
 
+    fn set_rows(&mut self, rows: Vec<(PathBuf, RowState)>) {
+        self.names = rows.iter().map(|(path, _)| display_path(path)).collect();
+        self.rows = rows;
+    }
+
     fn set_row(&mut self, path: &Path, state: RowState) {
         if let Some(row) = self.rows.iter_mut().find(|(p, _)| p == path) {
             row.1 = state;
@@ -391,12 +433,13 @@ impl TestsState {
     /// A state with hand-authored rows and no worker — for screen tests.
     #[cfg(test)]
     pub(crate) fn for_test(rows: Vec<(PathBuf, RowState)>) -> Self {
-        Self {
+        let mut state = Self {
             roots: vec![PathBuf::new(); rows.len()],
-            rows,
             took: Some(Duration::ZERO),
             ..Self::parked()
-        }
+        };
+        state.set_rows(rows);
+        state
     }
 
     /// The inspector prepared by `i`, once its worker is done.
@@ -414,11 +457,12 @@ impl TestsState {
     /// The cases of `row` that the search and status filter keep. Words that
     /// all match the file's own path keep every case in it.
     pub(crate) fn visible_cases(&self, row: usize) -> Vec<usize> {
-        let Some((path, _)) = self.rows.get(row) else {
-            return Vec::new();
-        };
-        let path = display_path(path);
-        let whole_file = self.filter.matches(&path);
+        self.kept_cases(row, &self.filter.words()).collect()
+    }
+
+    fn kept_cases<'a>(&'a self, row: usize, words: &'a Words) -> impl Iterator<Item = usize> + 'a {
+        let name = self.names.get(row).map_or("", String::as_str);
+        let whole_file = words.found_in(name);
         self.results(row)
             .iter()
             .enumerate()
@@ -428,15 +472,13 @@ impl TestsState {
                 Show::Passed => case.outcome.is_ok(),
                 Show::Untested => false,
             })
-            .filter(|(index, case)| {
-                let category = self.category(row, *index).unwrap_or_default();
-                whole_file
-                    || self
-                        .filter
-                        .matches(&format!("{path} {category} {}", case.name))
+            .filter(move |(index, case)| {
+                whole_file || {
+                    let category = self.category(row, *index).unwrap_or_default();
+                    words.found_in(&format!("{name} {category} {}", case.name))
+                }
             })
             .map(|(index, _)| index)
-            .collect()
     }
 
     /// The category of an oracle world's plot.
@@ -447,11 +489,15 @@ impl TestsState {
     }
 
     fn row_visible(&self, row: usize) -> bool {
-        let Some((path, state)) = self.rows.get(row) else {
+        self.keeps_row(row, &self.filter.words())
+    }
+
+    fn keeps_row(&self, row: usize, words: &Words) -> bool {
+        let Some((_, state)) = self.rows.get(row) else {
             return false;
         };
         if matches!(state, RowState::Done(FileOutcome::Ran(cases)) if !cases.is_empty()) {
-            return !self.visible_cases(row).is_empty();
+            return self.kept_cases(row, words).next().is_some();
         }
         let shown = match state {
             RowState::Done(FileOutcome::Broken(_)) => {
@@ -462,12 +508,13 @@ impl TestsState {
             }
             _ => self.show == Show::All,
         };
-        shown && self.filter.matches(&display_path(path))
+        shown && words.found_in(&self.names[row])
     }
 
     pub(crate) fn visible_rows(&self) -> Vec<usize> {
+        let words = self.filter.words();
         (0..self.rows.len())
-            .filter(|row| self.row_visible(*row))
+            .filter(|row| self.keeps_row(*row, &words))
             .collect()
     }
 
@@ -790,7 +837,7 @@ impl TestsState {
             return Err("nothing to render".into());
         };
         match state {
-            RowState::Pending | RowState::Running => return Err("not finished yet".into()),
+            RowState::Pending | RowState::Running => return Err(NOT_FINISHED.into()),
             RowState::Done(FileOutcome::Broken(_)) => {
                 return Err("this file never ran, so there is nothing to render".into());
             }
@@ -975,7 +1022,7 @@ impl TestsState {
             self.settle();
             return Transition::Stay;
         }
-        let page = 20;
+        let page = self.page.max(2) as isize - 1;
         match key {
             // One layer at a time. Leaving the screen entirely is the app's
             // job — it restores whatever the user tabbed in from.
@@ -989,8 +1036,10 @@ impl TestsState {
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
-            KeyCode::PageUp if self.open_row().is_some() => self.scroll_report(-page),
-            KeyCode::PageDown if self.open_row().is_some() => self.scroll_report(page),
+            KeyCode::Char('K') => self.move_by(-page),
+            KeyCode::Char('J') => self.move_by(page),
+            KeyCode::PageUp if self.open_row().is_some() => self.scroll_report(-20),
+            KeyCode::PageDown if self.open_row().is_some() => self.scroll_report(20),
             KeyCode::PageUp => self.move_by(-page),
             KeyCode::PageDown => self.move_by(page),
             KeyCode::Home | KeyCode::Char('g') => self.move_by(-(isize::MAX / 2)),
@@ -1005,7 +1054,7 @@ impl TestsState {
                         Some((_, RowState::Done(_))) => {
                             Some("no test in this file; i inspects it".into())
                         }
-                        Some(_) => Some("not finished yet".into()),
+                        Some(_) => Some(NOT_FINISHED.into()),
                         None => None,
                     };
                 }
@@ -1039,7 +1088,7 @@ impl TestsState {
     pub(crate) fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.open_row().is_some() {
             vec![
-                ("↑↓", "case"),
+                ("↑↓ J K", "case"),
                 ("f", "next failure"),
                 ("c", "category"),
                 ("r", "render 3D"),
@@ -1086,38 +1135,111 @@ impl TestsState {
 
 fn run_files(files: Vec<(PathBuf, PathBuf)>, options: &Options, sender: &mpsc::Sender<UiEvent>) {
     for (root, file) in files {
-        let _ = sender.send(UiEvent::Started(file.clone()));
-        // Reading the categories means scanning the world a second time. Done
-        // beside the run, that costs no waiting.
-        let grouping = is_anvil_world(&file).then(|| {
-            let world = file.clone();
-            std::thread::spawn(move || categories(&world))
-        });
-        let outcome = run_file_caught(&root, &file, options);
-        if let Some(groups) = grouping.and_then(|thread| thread.join().ok()) {
-            let _ = sender.send(UiEvent::Grouped(file.clone(), groups));
-        }
         // A dropped receiver means the UI moved on; stopping is correct.
+        if sender.send(UiEvent::Started(file.clone())).is_err() {
+            return;
+        }
+        let outcome = if is_anvil_world(&file) {
+            match caught(|| run_world(&file, sender)) {
+                Some(outcome) => outcome,
+                None => return,
+            }
+        } else {
+            run_file_caught(&root, &file, options)
+        };
         if sender.send(UiEvent::Done(file, outcome)).is_err() {
             return;
         }
     }
 }
 
+/// A panic outside any one plot breaks the world, not the screen.
+fn caught(run: impl FnOnce() -> Option<FileOutcome>) -> Option<FileOutcome> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Some(FileOutcome::Broken("the harness panicked".into())))
+}
+
+/// The answer to asking for a report or a render before there is one.
+const NOT_FINISHED: &str = "not finished yet";
+
+/// Run an oracle world, reporting before every plot: a few hundred of them
+/// take half a minute, and the runner the command line uses says nothing until
+/// they are all done. `None` when nobody is listening any more.
+fn run_world(world: &Path, sender: &mpsc::Sender<UiEvent>) -> Option<FileOutcome> {
+    match scan(world) {
+        Ok(scanned) => run_plots(world, &scanned, sender),
+        Err(why) => Some(FileOutcome::Broken(why)),
+    }
+}
+
+/// The outcome has to be the one `run_file_caught` would give; a test holds
+/// the two together.
+pub(crate) fn run_plots(
+    world: &Path,
+    scanned: &Scan,
+    sender: &mpsc::Sender<UiEvent>,
+) -> Option<FileOutcome> {
+    let grouped = UiEvent::Grouped(world.to_path_buf(), categories(&scanned.plots));
+    sender.send(grouped).ok()?;
+    let truth = Truth::load(world).ok().flatten();
+    let fallback = format!("data-version-{}", scanned.data_version);
+    let version = truth
+        .as_ref()
+        .map_or((fallback.as_str(), scanned.data_version), |truth| {
+            (truth.mc_version.as_str(), truth.data_version)
+        });
+    let refused = |name: String, why: String| CaseRun {
+        name,
+        ticks: 0,
+        wall: Duration::ZERO,
+        outcome: Err(why),
+        render_path: None,
+    };
+    let mut cases: Vec<CaseRun> = scanned
+        .broken
+        .iter()
+        .map(|([x, y, z], why)| refused(format!("chest@{x},{y},{z}"), why.clone()))
+        .collect();
+    for (done, plot) in scanned.plots.iter().enumerate() {
+        let progress = Progress {
+            done,
+            total: scanned.plots.len(),
+            plot: plot.spec.id.clone(),
+        };
+        let event = UiEvent::Progress(world.to_path_buf(), progress);
+        sender.send(event).ok()?;
+        let started = Instant::now();
+        let outcome = match run_plot(plot, Engine::Interpreted, version) {
+            Outcome::Pass(_) => Ok(()),
+            Outcome::Fail(_, why) => Err(why),
+            Outcome::Unsupported(why) => {
+                cases.push(refused(plot.spec.id.clone(), why));
+                continue;
+            }
+        };
+        cases.push(CaseRun {
+            name: plot.spec.case.name.clone(),
+            ticks: plot.spec.horizon,
+            wall: started.elapsed(),
+            outcome,
+            render_path: None,
+        });
+    }
+    Some(if cases.is_empty() {
+        FileOutcome::Unported
+    } else {
+        FileOutcome::Ran(cases)
+    })
+}
+
 /// The category of every plot in a world, under both names a case may have:
 /// the plot's own, and the id a refused plot is reported by.
-fn categories(world: &Path) -> HashMap<String, String> {
-    let plots = mc_test::oracle_world::scan::scan(world)
-        .map(|scanned| scanned.plots)
-        .unwrap_or_default();
+fn categories(plots: &[Plot]) -> HashMap<String, String> {
     plots
-        .into_iter()
+        .iter()
         .flat_map(|plot| {
-            let spec = plot.spec;
-            [
-                (spec.id, spec.category.clone()),
-                (spec.case.name, spec.category),
-            ]
+            let spec = &plot.spec;
+            [&spec.id, &spec.case.name].map(|name| (name.clone(), spec.category.clone()))
         })
         .collect()
 }
@@ -1667,19 +1789,32 @@ fn draw_summary(frame: &mut Frame, area: Rect, state: &TestsState) {
 fn draw_gauge(frame: &mut Frame, area: Rect, state: &TestsState) {
     let total = state.rows.len();
     let done = total - state.tally().pending;
+    let mut ratio = done as f64 / total.max(1) as f64;
+    let spin = spinner(state.step);
+    let took = duration(state.started.elapsed());
     let label = if state.discovering {
-        format!("{} looking for tests…", spinner(state.step))
-    } else {
+        format!("{spin} looking for tests…")
+    } else if let Some((_, at)) = &state.progress {
+        // The world counts for as much of its file as it has got through.
+        ratio += at.done as f64 / (at.total * total).max(1) as f64;
+        let files = if total > 1 {
+            format!("{done}/{total} files · ")
+        } else {
+            String::new()
+        };
         format!(
-            "{} {done}/{total} files · {}",
-            spinner(state.step),
-            duration(state.started.elapsed())
+            "{spin} {files}plot {} of {} · {took} · {}",
+            at.done + 1,
+            at.total,
+            at.plot
         )
+    } else {
+        format!("{spin} {done}/{total} files · {took}")
     };
     frame.render_widget(
         Gauge::default()
             .gauge_style(theme::gauge())
-            .ratio(done as f64 / total.max(1) as f64)
+            .ratio(ratio.clamp(0.0, 1.0))
             .label(Span::styled(label, bold(theme::text()))),
         area,
     );
@@ -1745,58 +1880,93 @@ fn draw_files(
     }
 
     let width = usize::from(inner.width);
-    let items: Vec<ListItem> = visible
-        .iter()
-        .map(|&index| {
-            let (path, row) = &state.rows[index];
-            let cases = state.results(index);
-            let stats = if cases.is_empty() {
-                String::new()
-            } else {
+    let item = |at: usize| {
+        let index = visible[at];
+        let row = &state.rows[index].1;
+        let cases = state.results(index);
+        let stats = match &state.progress {
+            Some((path, at)) if *path == state.rows[index].0 => {
+                format!(" {}/{} plots ", at.done, at.total)
+            }
+            _ if cases.is_empty() => String::new(),
+            _ => {
                 let passed = cases.iter().filter(|c| c.outcome.is_ok()).count();
                 let wall: Duration = cases.iter().map(|c| c.wall).sum();
                 format!(" {passed}/{} · {} ", cases.len(), duration(wall))
-            };
-            let badge = badge(row, state.step);
-            let room = width.saturating_sub(badge.width() + Span::raw(&stats).width());
-            let path = fit_tail(&display_path(path), room);
-            let gap = room.saturating_sub(Span::raw(&path).width());
-            ListItem::new(Line::from(vec![
-                badge,
-                Span::styled(path, theme::text()),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(stats, theme::muted()),
-            ]))
-        })
-        .collect();
+            }
+        };
+        let badge = badge(row, state.step);
+        let room = width.saturating_sub(badge.width() + Span::raw(&stats).width());
+        let path = fit_tail(&state.names[index], room);
+        let gap = room.saturating_sub(Span::raw(&path).width());
+        ListItem::new(Line::from(vec![
+            badge,
+            Span::styled(path, theme::text()),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(stats, theme::muted()),
+        ]))
+    };
     let at = visible.iter().position(|row| *row == state.cursor);
-    state.list_offset = draw_list(frame, area, block, items, at, state.list_offset);
-    state.hit_rows = Some((area, state.list_offset));
+    let list = Listing {
+        len: visible.len(),
+        selected: at,
+        offset: state.list_offset,
+        place: at.map(|at| (at + 1, visible.len())),
+    };
+    let offset = list.draw(frame, area, block, item);
+    state.list_offset = offset;
+    state.hit_rows = Some((area, offset));
+    if focused {
+        state.page = usize::from(inner.height);
+    }
 }
 
-/// Draw a list and return the offset it settled on. Carrying it across frames
-/// is what lets the selection move within the window instead of dragging it.
-fn draw_list(
-    frame: &mut Frame,
-    area: Rect,
-    block: Block<'static>,
-    items: Vec<ListItem>,
+/// A list drawn from the rows in sight alone, so that scrolling a few hundred
+/// plots or a few thousand files costs the same as scrolling ten.
+struct Listing {
+    len: usize,
     selected: Option<usize>,
+    /// Where the last frame left it. Carrying it across frames is what lets
+    /// the selection move within the window instead of dragging it.
     offset: usize,
-) -> usize {
-    let mut list_state = ListState::default()
-        .with_offset(offset)
-        .with_selected(selected);
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(theme::selected());
-    frame.render_stateful_widget(list, area, &mut list_state);
-    list_state.offset()
+    /// The selection as `3 of 40`, shown when not everything fits.
+    place: Option<(usize, usize)>,
+}
+
+impl Listing {
+    /// Draw it and return the offset it settled on.
+    fn draw<'a>(
+        self,
+        frame: &mut Frame,
+        area: Rect,
+        block: Block<'static>,
+        item: impl Fn(usize) -> ListItem<'a>,
+    ) -> usize {
+        let height = usize::from(block.inner(area).height);
+        // A list that got shorter must not leave the window hanging past it.
+        let mut offset = self.offset.min(self.len.saturating_sub(height));
+        if let Some(at) = self.selected {
+            offset = offset.min(at).max((at + 1).saturating_sub(height.max(1)));
+        }
+        let block = match self.place.filter(|_| self.len > height) {
+            Some((at, of)) => block
+                .title_bottom(Line::styled(format!(" {at}/{of} "), theme::muted()).right_aligned()),
+            None => block,
+        };
+        let items: Vec<ListItem> = (offset..self.len).take(height).map(item).collect();
+        let mut list_state =
+            ListState::default().with_selected(self.selected.map(|at| at - offset));
+        let list = List::new(items)
+            .block(block)
+            .highlight_style(theme::selected());
+        frame.render_stateful_widget(list, area, &mut list_state);
+        offset
+    }
 }
 
 fn draw_report(frame: &mut Frame, area: Rect, state: &mut TestsState, row: usize) {
     let (path, outcome) = &state.rows[row];
-    let name = display_path(path);
+    let name = state.names[row].clone();
     if let RowState::Done(FileOutcome::Broken(why)) = outcome {
         let mut lines = vec![
             Line::styled("! could not run", bold(theme::broken())),
@@ -1823,35 +1993,39 @@ fn draw_report(frame: &mut Frame, area: Rect, state: &mut TestsState, row: usize
             Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(area)
         };
         report_area = rest;
-        let grouped = state.groups.contains_key(path);
-        let mut lines = Vec::with_capacity(cases.len());
-        let mut items: Vec<ListItem> = Vec::with_capacity(cases.len());
-        let mut above = None;
-        for &index in &cases {
-            let category = state.category(row, index);
-            if grouped && above != Some(category) {
-                above = Some(category);
-                let of = |c: &&usize| state.category(row, **c) == category;
-                items.push(ListItem::new(Line::from(vec![
-                    Span::styled(heading(category).to_string(), bold(theme::accent())),
-                    Span::styled(
-                        format!(" {}", cases.iter().filter(of).count()),
-                        theme::muted(),
-                    ),
-                ])));
+        // Plots under a heading for each category; `None` is a heading.
+        let mut lines: Vec<Option<usize>> = Vec::with_capacity(cases.len());
+        let mut headings: HashMap<usize, (&str, usize)> = HashMap::new();
+        if state.groups.contains_key(path) {
+            let category = |case: &usize| state.category(row, *case);
+            for group in cases.chunk_by(|a, b| category(a) == category(b)) {
+                headings.insert(lines.len(), (heading(category(&group[0])), group.len()));
                 lines.push(None);
+                lines.extend(group.iter().copied().map(Some));
             }
-            let case = &results[index];
-            let mut spans = vec![
-                case_glyph(case),
-                Span::styled(case.name.clone(), theme::text()),
-            ];
-            if case.render_path.is_some() {
-                spans.insert(1, Span::styled("▣ ", theme::accent()));
-            }
-            items.push(ListItem::new(Line::from(spans)));
-            lines.push(Some(index));
+        } else {
+            lines.extend(cases.iter().copied().map(Some));
         }
+        let item = |at: usize| match lines[at] {
+            None => {
+                let (name, count) = headings[&at];
+                ListItem::new(Line::from(vec![
+                    Span::styled(name.to_string(), bold(theme::accent())),
+                    Span::styled(format!(" {count}"), theme::muted()),
+                ]))
+            }
+            Some(index) => {
+                let case = &results[index];
+                let mut spans = vec![
+                    case_glyph(case),
+                    Span::styled(case.name.clone(), theme::text()),
+                ];
+                if case.render_path.is_some() {
+                    spans.insert(1, Span::styled("▣ ", theme::accent()));
+                }
+                ListItem::new(Line::from(spans))
+            }
+        };
         let title = if cases.len() == results.len() {
             format!(" {} cases ", results.len())
         } else {
@@ -1861,13 +2035,26 @@ fn draw_report(frame: &mut Frame, area: Rect, state: &mut TestsState, row: usize
             .iter()
             .position(|line| *line == Some(state.case_cursor));
         // Selecting the first case of a category should show its heading too.
+        let mut offset = state.case_offset;
         if let Some(at) = at.filter(|at| *at > 0 && lines[at - 1].is_none()) {
-            state.case_offset = state.case_offset.min(at - 1);
+            offset = offset.min(at - 1);
         }
-        state.case_lines = lines;
         let block = theme::focused_panel().title(title);
-        state.case_offset = draw_list(frame, list_area, block, items, at, state.case_offset);
-        state.hit_cases = Some((list_area, state.case_offset));
+        let page = usize::from(block.inner(list_area).height);
+        let list = Listing {
+            len: lines.len(),
+            selected: at,
+            offset,
+            place: cases
+                .iter()
+                .position(|case| *case == state.case_cursor)
+                .map(|at| (at + 1, cases.len())),
+        };
+        let offset = list.draw(frame, list_area, block, item);
+        state.case_lines = lines;
+        state.case_offset = offset;
+        state.hit_cases = Some((list_area, offset));
+        state.page = page;
     }
     let results = state.results(row);
     let mut lines = results

@@ -19,7 +19,7 @@ use crate::tui::app::{
 use crate::tui::browser::{BrowserState, Kind};
 use crate::tui::inspector::{draw as draw_inspector, InspectorState};
 use crate::tui::tests_screen::{
-    self, state_spans, Rendered, RowState, Show, Side, TestsState, UiEvent,
+    self, state_spans, Progress, Rendered, RowState, Show, Side, TestsState, UiEvent,
 };
 use crate::tui::voxel::Camera;
 
@@ -343,7 +343,7 @@ fn the_preview_renders_visible_pixels_for_a_real_litematic() {
         occupied > 100,
         "the grid must hold the build, got {occupied} cells"
     );
-    let frame = crate::tui::voxel::render(grid, Camera::HOME, 320, 240);
+    let frame = crate::tui::voxel::render(grid, Camera::HOME, 320, 240, 1);
     let visible = frame.pixels().filter(|p| p.0[3] != 0).count();
     assert!(
         visible > 500,
@@ -1279,11 +1279,203 @@ fn asking_to_inspect_a_whole_world_explains_itself() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// ---- a world of hundreds of plots -----------------------------------------
+
+/// The oracle world's size and shape: 469 plots in 15 categories, reported in
+/// an order that scatters them, one failing and one refused.
+fn big_world() -> TestsState {
+    let categories = mc_test::oracle_world::generate::CATEGORIES.map(|(id, ..)| id);
+    let names: Vec<String> = (0..469).map(|i| format!("mc_plot_{i:03}")).collect();
+    let mut state = TestsState::for_test(Vec::new());
+    state.absorb(UiEvent::Discovered(vec![("".into(), "w".into())]));
+    state.absorb(UiEvent::Grouped(
+        "w".into(),
+        (names.iter().enumerate())
+            .map(|(i, name)| (name.clone(), categories[i % 15].to_string()))
+            .collect(),
+    ));
+    let cases = names.iter().enumerate().map(|(i, name)| match i {
+        100 => failed(name, "tick 3: expected air, got stone"),
+        200 => refused(name, "no behaviour for dragon_egg"),
+        _ => ok(name),
+    });
+    state.absorb(UiEvent::Done("w".into(), FileOutcome::Ran(cases.collect())));
+    state
+}
+
+/// The line the selection is drawn on, found by its bold background.
+fn drawn_selection(state: &mut TestsState) -> Option<String> {
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal
+        .draw(|frame| tests_screen::draw(frame, frame.area(), state))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let selected = theme::selected().bg;
+    (0..buffer.area.height).rev().find_map(|y| {
+        let lit = |x: &u16| buffer.cell((*x, y)).is_some_and(|c| Some(c.bg) == selected);
+        let line: String = (0..buffer.area.width)
+            .filter(lit)
+            .map(|x| buffer.cell((x, y)).unwrap().symbol())
+            .collect();
+        (!line.is_empty()).then(|| line.trim_end().to_string())
+    })
+}
+
+/// Only the rows in sight are built, so the arithmetic that picks them has to
+/// keep the selection among them wherever the keys go.
+#[test]
+fn the_selected_plot_stays_in_sight_all_the_way_through_a_big_world() {
+    let mut state = big_world();
+    let check = |state: &mut TestsState| {
+        let line = drawn_selection(state).expect("something is selected");
+        assert!(line.ends_with(selected(state)), "{line:?}");
+    };
+    press(&mut state, "g");
+    check(&mut state);
+    for keys in ["j", "J", "k", "G", "K", "c", "C", "f", "F", "n", "p"] {
+        for _ in 0..12 {
+            press(&mut state, keys);
+            check(&mut state);
+        }
+    }
+}
+
+#[test]
+fn a_page_of_plots_is_what_fits_and_the_title_says_where_it_is() {
+    let mut state = big_world();
+    press(&mut state, "g");
+    let text = rendered_at(120, 40, |f| tests_screen::draw(f, f.area(), &mut state));
+    assert!(text.contains(" 1/469 "), "{text}");
+    assert!(text.contains("469 cases"), "{text}");
+    press(&mut state, "J");
+    let text = rendered_at(120, 40, |f| tests_screen::draw(f, f.area(), &mut state));
+    let page = state.case_cursor;
+    assert!((20..40).contains(&page), "a page moved {page}");
+    assert!(text.contains(&format!(" {}/469 ", page + 1)), "{text}");
+    press(&mut state, "K");
+    assert_eq!(state.case_cursor, 0);
+}
+
+/// A filter that shortens the list must not leave the window past its end.
+#[test]
+fn filtering_from_the_far_end_fills_the_list_from_the_top() {
+    let mut state = big_world();
+    press(&mut state, "G");
+    assert!(drawn_selection(&mut state).is_some());
+    press(&mut state, "/mc_plot_10");
+    let text = rendered_at(120, 40, |f| tests_screen::draw(f, f.area(), &mut state));
+    assert!(text.contains("10 of 469 cases"), "{text}");
+    for i in 100..110 {
+        assert!(text.contains(&format!("mc_plot_{i}")), "{i}: {text}");
+    }
+}
+
+#[test]
+fn a_big_world_filters_by_category_and_status_together() {
+    let mut state = big_world();
+    press(&mut state, "/pistons");
+    state.on_key(KeyCode::Enter);
+    assert_eq!(state.visible_cases(0).len(), 31);
+    state.on_key(KeyCode::Esc);
+    state.on_key(KeyCode::Esc);
+    press(&mut state, "s");
+    let names: Vec<usize> = state.visible_cases(0);
+    assert_eq!(names.len(), 2, "the failure and the refusal");
+}
+
+/// One file holds all 469 plots, so counting files said 0/1 for half a minute.
+#[test]
+fn a_running_world_says_which_plot_it_is_on() {
+    let mut state = TestsState::for_test(vec![
+        ran("a.schem", vec![ok("a")]),
+        ("w".into(), RowState::Running),
+    ]);
+    let progress = |done| {
+        let plot = "cart_cactus".to_string();
+        UiEvent::Progress(
+            "w".into(),
+            Progress {
+                done,
+                total: 469,
+                plot,
+            },
+        )
+    };
+    state.absorb(progress(136));
+    let text = tests_text(&mut state);
+    assert!(text.contains("1/2 files · plot 137 of 469"), "{text}");
+    assert!(text.contains("cart_cactus"), "{text}");
+    assert!(text.contains(" 136/469 plots "), "beside its row: {text}");
+
+    state.on_key(KeyCode::Down);
+    state.on_key(KeyCode::Enter);
+    let text = tests_text(&mut state);
+    assert!(text.contains("not finished yet"), "{text}");
+
+    state.absorb(UiEvent::Done("w".into(), FileOutcome::Ran(vec![ok("b")])));
+    let text = tests_text(&mut state);
+    assert!(!text.contains("469"), "gone once it is done: {text}");
+    assert!(!text.contains("not finished yet"), "and so is this: {text}");
+
+    // A world alone needs no count of files.
+    let mut state = TestsState::for_test(vec![("w".into(), RowState::Running)]);
+    state.absorb(progress(0));
+    let text = tests_text(&mut state);
+    assert!(
+        text.contains("plot 1 of 469") && !text.contains("files ·"),
+        "{text}"
+    );
+}
+
 // ---- the committed oracle world -------------------------------------------
 
 fn oracle_world() -> Option<PathBuf> {
     let world = PathBuf::from("../../worlds/mc-tick-oracle");
     world.join("level.dat").is_file().then_some(world)
+}
+
+/// The screen runs a world's plots itself to report on each. What it makes of
+/// them must be what `nucleation test` makes of them.
+#[test]
+fn plots_run_one_by_one_come_out_as_the_command_line_has_them() {
+    let Some(world) = oracle_world() else { return };
+    let mut scanned = mc_test::oracle_world::scan::scan(&world).expect("scans");
+    assert!(scanned.plots.len() >= 469, "{}", scanned.plots.len());
+    scanned.plots.truncate(3);
+    let (sender, receiver) = mpsc::channel();
+    let Some(FileOutcome::Ran(ours)) = tests_screen::run_plots(&world, &scanned, &sender) else {
+        panic!("it ran")
+    };
+    drop(sender);
+    let steps: Vec<(usize, usize)> = receiver
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::Progress(_, at) => Some((at.done, at.total)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steps, [(0, 3), (1, 3), (2, 3)]);
+    let options = crate::commands::test::Options {
+        filter: scanned.plots[0].spec.id.clone(),
+        specs: None,
+        json: false,
+        trace_window: 2,
+        paths: Vec::new(),
+        render: None,
+    };
+    let FileOutcome::Ran(theirs) = crate::commands::test::run_file_caught(&world, &world, &options)
+    else {
+        panic!("it ran")
+    };
+    let theirs = theirs.iter().find(|case| case.name == ours[0].name);
+    let theirs = theirs.expect("the same name");
+    assert_eq!(ours[0].ticks, theirs.ticks);
+    assert_eq!(ours[0].outcome, theirs.outcome);
+
+    // Nobody listening: stop, rather than finish a run nobody will see.
+    let (sender, receiver) = mpsc::channel();
+    drop(receiver);
+    assert!(tests_screen::run_plots(&world, &scanned, &sender).is_none());
 }
 
 /// `i` on a plot lifts its box out of the world's regions; the preview must
@@ -1457,7 +1649,7 @@ fn the_test_tab_shows_the_run_it_was_opened_from() {
     });
     assert!(text.contains("did not pass"), "{text}");
     state.tab = 2;
-    let mut draw = |state: &mut InspectorState| {
+    let draw = |state: &mut InspectorState| {
         rendered_at(100, 30, |frame| draw_inspector(frame, frame.area(), state))
     };
     let text = draw(&mut state);
@@ -1503,6 +1695,88 @@ fn camera_keys_ease_and_held_keys_add_up() {
     }
     assert!(frames > 3, "it moved in steps, not one jump");
     assert_eq!(state.camera, goal);
+}
+
+/// How much of a pane's width shows the build and not the background.
+fn painted_width(state: &mut InspectorState, width: u16, height: u16) -> f32 {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| draw_inspector(frame, frame.area(), state))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let pane = state.hit_view;
+    let empty = buffer.cell((pane.x, pane.y)).expect("a corner").bg;
+    let painted = |x: &u16| {
+        (pane.y..pane.y + pane.height).any(|y| {
+            let cell = buffer.cell((*x, y)).unwrap();
+            cell.symbol() == "▀" || cell.bg != empty
+        })
+    };
+    let columns = (pane.x..pane.x + pane.width).filter(painted).count();
+    columns as f32 / f32::from(pane.width)
+}
+
+/// The two builds this was tuned on: a machine on a 60-block track and a
+/// processor behind a 128×128 display.
+#[test]
+fn the_cruiser_and_the_teapot_fill_the_preview() {
+    for (file, dims) in [
+        ("slimestone-cruiser/flagship_cruiser.schem", (70, 12, 16)),
+        ("riscv-teapot/synth/riscv_teapot_v1.schem", (128, 128, 130)),
+    ] {
+        let path = PathBuf::from("../../research").join(file);
+        if !path.exists() {
+            continue;
+        }
+        let report = crate::model::gather(&path).expect("gathers");
+        assert_eq!(report.voxels.as_ref().expect("fits the preview").dims, dims);
+        let mut state = InspectorState::new(report);
+        state.tab = 3;
+        // The track spans the pane; the cube is as tall as it.
+        let wide = painted_width(&mut state, 120, 40);
+        let least = if dims.0 == 70 { 0.7 } else { 0.4 };
+        assert!(wide > least, "{file}: {wide} of the pane's width");
+        // The overview's small pane was drawn at a fixed shape and shrunk.
+        if dims.0 == 70 {
+            state.tab = 0;
+            let small = painted_width(&mut state, 120, 40);
+            assert!(small > 0.6, "{file}: {small} of the small pane");
+        }
+    }
+}
+
+#[test]
+fn shifted_letters_pan_along_the_build_and_zero_brings_it_back() {
+    let mut state = with_voxels();
+    rendered(|frame| draw_inspector(frame, frame.area(), &mut state));
+    press_all(&mut state, "f+++L");
+    let goal = state.goal.expect("a movement is under way");
+    assert!(goal.pan[0] > 0.0, "looking north, right is east: {goal:?}");
+    assert_eq!(goal.pan[1], 0.0);
+    press_all(&mut state, "K");
+    assert!(state.goal.unwrap().pan[1] > 0.0);
+    press_all(&mut state, "0");
+    assert_eq!(state.goal.unwrap().pan, [0.0; 3]);
+}
+
+#[test]
+fn asking_for_the_front_twice_shows_the_back() {
+    let mut state = with_voxels();
+    press_all(&mut state, "f");
+    let front = state.goal.unwrap();
+    assert_eq!(front.looking(), "looking north");
+    press_all(&mut state, "f");
+    assert_eq!(state.goal.unwrap().looking(), "looking south");
+    press_all(&mut state, "f");
+    assert!(state.goal.unwrap().faces_like(front));
+    press_all(&mut state, "t");
+    assert_eq!(state.goal.unwrap().looking(), "looking down");
+}
+
+fn press_all(state: &mut InspectorState, keys: &str) {
+    for key in keys.chars() {
+        state.on_key(KeyCode::Char(key));
+    }
 }
 
 #[test]
