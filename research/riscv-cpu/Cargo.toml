@@ -13,11 +13,22 @@ nucleation = { path = "../../crates/nucleation" }
 # `mc-tick-jit` calls functions that exist only with this feature.
 mc-tick = { path = "../../crates/mc-tick", features = ["live-wire-plans"] }
 mc-tick-jit = { path = "../../crates/mc-tick-jit", features = ["native"] }
+astra-alu = { path = "components/alu" }
+astra-decoder = { path = "components/decoder" }
+astra-gpu = { path = "components/gpu" }
+astra-memory = { path = "components/memory" }
+astra-regfile = { path = "components/regfile" }
 
 # The tests search, build and tick thousands of blocks; unoptimised they take minutes.
+[dev-dependencies]
+serde_json = "1"
+
 [profile.dev]
 debug = "line-tables-only"
 opt-level = 1
+
+[profile.dev.package.riscv-cpu]
+opt-level = 2
 
 [profile.dev.package."*"]
 debug = 0

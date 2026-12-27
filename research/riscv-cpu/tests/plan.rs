@@ -1,36 +1,44 @@
-//! The floorplan and the timing budget add up.
+//! The components keep their contract and the machine as it is routed keeps its clock.
 
-use riscv_cpu::clock::{ClockConfig, RELAUNCH_GT};
+use riscv_cpu::clock::ClockConfig;
 use riscv_cpu::contract::EAST;
-use riscv_cpu::plan::{accept, budgets, component, COMPONENTS};
-use riscv_cpu::BuiltTile;
+use riscv_cpu::cpu::{build_cpu, CpuConfig};
+use riscv_cpu::plan::{accept, component};
+use riscv_cpu::{parts, BuiltTile};
 
 #[test]
-fn components_do_not_overlap() {
-    const AISLE: i32 = 8;
-    for (i, a) in COMPONENTS.iter().enumerate() {
-        for b in &COMPONENTS[i + 1..] {
-            let apart =
-                |ao: i32, ae: i32, bo: i32, be: i32| ao + ae + AISLE <= bo || bo + be + AISLE <= ao;
-            assert!(
-                apart(a.origin.0, a.envelope.0, b.origin.0, b.envelope.0)
-                    || apart(a.origin.1, a.envelope.1, b.origin.1, b.envelope.1)
-                    || apart(a.origin.2, a.envelope.2, b.origin.2, b.envelope.2),
-                "{} and {}",
-                a.name,
-                b.name
-            );
+fn the_real_components_are_accepted() {
+    let tiles = [
+        ("imem", parts::imem(2048)),
+        ("dmem", parts::dmem(2048)),
+        ("decoder", parts::decoder()),
+        ("imm_gen", parts::imm_gen()),
+        ("regfile", parts::regfile()),
+        ("pc_unit", parts::pc_unit()),
+        ("alu", parts::alu()),
+    ];
+    for (name, mut tile) in tiles {
+        // `parts` takes the test levers off the pins.
+        let pins: Vec<_> = tile.inputs.values().flatten().copied().collect();
+        for p in pins
+            .into_iter()
+            .filter(|&p| tile.is_free(p))
+            .collect::<Vec<_>>()
+        {
+            tile.set(p, "minecraft:lever[face=floor,facing=east,powered=false]");
         }
+        assert_eq!(
+            accept(component(name), &tile),
+            Vec::<String>::new(),
+            "{name}"
+        );
     }
 }
 
 #[test]
 fn an_instruction_fits_the_clock() {
-    let clock = ClockConfig::MACHINE;
-    clock.validate().unwrap();
-    println!("{clock:?} period {}", clock.slots() + RELAUNCH_GT);
-    let budgets = budgets(&clock);
-    for b in &budgets {
+    let cpu = build_cpu(CpuConfig::default()).unwrap();
+    for b in cpu.budgets() {
         println!(
             "{:5} of {:5}, margin {:4}  {}",
             b.needed(),
@@ -38,13 +46,17 @@ fn an_instruction_fits_the_clock() {
             b.margin(),
             b.path
         );
+        assert!(b.margin() >= 0, "{}", b.path);
     }
-    let tight: Vec<_> = budgets
-        .iter()
-        .filter(|b| b.margin() < 40)
-        .map(|b| b.path)
-        .collect();
-    assert!(tight.is_empty(), "less than 40 gt left: {tight:?}");
+    // The build refuses a clock that is too fast for its wires.
+    let clock = ClockConfig::FASTEST;
+    let refused = build_cpu(CpuConfig {
+        clock,
+        ..cpu.config
+    });
+    assert!(refused
+        .err()
+        .is_some_and(|e| e.contains("instruction latch")));
 }
 
 #[test]

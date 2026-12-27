@@ -193,6 +193,33 @@ pub fn pc_select() -> (Vec<&'static str>, Vec<Sum>) {
     )
 }
 
+/// What the ALU's operands are, and copies of `is_branch`.
+///
+/// A branch needs the ALU twice. Until `EXEC` it compares `rs1` with `rs2`; `br_taken` is latched
+/// then, `again` rises, and it adds PC and immediate for the target. All other instructions keep
+/// what the decoder asks for throughout.
+pub fn operand_select() -> (Vec<&'static str>, Vec<Sum>) {
+    let pick = |name, src| {
+        Sum::new(
+            name,
+            &[
+                &[(src, true), ("is_branch", false)],
+                &[(src, true), ("again", true)],
+            ],
+        )
+    };
+    (
+        vec!["src_a", "src_b", "is_branch", "again"],
+        vec![
+            pick("pick_a_rs1", "src_a"),
+            pick("pick_a_pc", "src_a"),
+            pick("pick_b_rs2", "src_b"),
+            pick("pick_b_imm", "src_b"),
+            Sum::new("branch_south", &[&[("is_branch", true)]]),
+        ],
+    )
+}
+
 /// Byte write mask from the two low address bits and the access size (0 byte, 1 half, 2 word).
 pub fn write_mask() -> (Vec<&'static str>, Vec<Sum>) {
     const NAMES: [&str; 4] = ["mask0", "mask1", "mask2", "mask3"];
