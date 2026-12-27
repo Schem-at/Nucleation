@@ -51,7 +51,7 @@ The MCP operation `sim.test_cycles` works from a private in-world copy of a load
 
 ## Piston doors
 
-The [door harness](../../../benches/door_plans.rs) ran 101 paired cycles per door after ten warmups. Both paths use the same release binary, alternate which runs first, and start each pair from the saved state with a cold cache. Each cycle includes two clicks. The timer runs from each click through the last block change of that stroke. The gap between strokes and trailing idle time still run outside the timer. [Raw stroke times in nanoseconds](doors.csv).
+The [door harness](../../nucleation/benches/door_plans.rs) ran 101 paired cycles per door after ten warmups. Both paths use the same release binary, alternate which runs first, and start each pair from the saved state with a cold cache. Each cycle includes two clicks. The timer runs from each click through the last block change of that stroke. The gap between strokes and trailing idle time still run outside the timer. [Raw stroke times in nanoseconds](doors.csv).
 
 | Door | Close + reopen game ticks | Before ms | Planned ms | Before RTPS | Planned RTPS | Plans built / evicted |
 |---|---:|---:|---:|---:|---:|---:|

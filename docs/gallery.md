@@ -278,7 +278,7 @@ nucleation test worlds/mc-tick-oracle --filter tnt_fuse_and_obsidian_shield --re
   --pack client.jar
 ```
 
-### 330 tests in one world
+### 418 tests in one world
 
 The [oracle world](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/README.md)
 is a Minecraft save where every build is a test. Each row is a category, and each

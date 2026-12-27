@@ -10,8 +10,8 @@ strength 0 to 15. The 480 barrels form a memory bank two blocks thick, thirty
 tall, and forty-nine deep.
 
 <div class="bb-kineglyph bb-kineglyph--rom" data-kineglyph="data-driven-generation" data-theme="nucleation" data-autoplay="false" data-controls="false" data-readout="false" aria-busy="true">
-  <img class="kg-fallback--dark" src="../../media/kineglyph/data-driven-generation.svg" alt="The 16 by 10 creeper image with pixel (6, 1) outlined, its three channel bytes reduced to signal strengths 3, 11, and 4, and a sample of the barrel layout">
-  <img class="kg-fallback--light" src="../../media/kineglyph/data-driven-generation.light.svg" alt="">
+  <img class="kg-fallback--dark" src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/kineglyph/data-driven-generation.svg" alt="The 16 by 10 creeper image with pixel (6, 1) outlined, its three channel bytes reduced to signal strengths 3, 11, and 4, and a sample of the barrel layout">
+  <img class="kg-fallback--light" src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/kineglyph/data-driven-generation.light.svg" alt="">
 </div>
 
 The barrel sample is the top-left 8 by 4 pixels, built by Nucleation's WASM
@@ -58,8 +58,8 @@ because it also runs in browsers; Node writes them, a page would hand the
 `Uint8Array` to a download or upload.
 
 <figure class="bb-rom-result">
-  <img src="../../media/readme/data-driven-generation/image-rom.gif" alt="The 480-barrel ROM assembling one image row at a time, three levels per row, under a slowly turning isometric camera">
-  <figcaption>The saved schematic, assembling one image row per step. <a href="../../media/readme/data-driven-generation/rom-input.png">rom-input.png</a> · <a href="../../downloads/readme/data-driven-generation/image-rom.schem">image-rom.schem</a></figcaption>
+  <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/readme/data-driven-generation/image-rom.gif" alt="The 480-barrel ROM assembling one image row at a time, three levels per row, under a slowly turning isometric camera">
+  <figcaption>The saved schematic, assembling one image row per step. <a href="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/readme/data-driven-generation/rom-input.png">rom-input.png</a> · <a href="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/downloads/readme/data-driven-generation/image-rom.schem">image-rom.schem</a></figcaption>
 </figure>
 
 ## `barrel_position`

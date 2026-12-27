@@ -1,0 +1,30 @@
+{
+  "about": "The eight-block two-way engine from crates/mc-lab, flying along a runway. Builds its own schematic, so it also serves as a check that the whole pipeline works.",
+  "scene": [
+    "--name", "Slimestone engine",
+    "--cuboid", "0,0,0:22,0,2",
+    "--block", "minecraft:smooth_stone",
+    "--set", "3,0,0=minecraft:sea_lantern",
+    "--set", "8,0,0=minecraft:sea_lantern",
+    "--set", "13,0,0=minecraft:sea_lantern",
+    "--set", "18,0,0=minecraft:sea_lantern",
+    "--set", "3,0,2=minecraft:sea_lantern",
+    "--set", "8,0,2=minecraft:sea_lantern",
+    "--set", "13,0,2=minecraft:sea_lantern",
+    "--set", "18,0,2=minecraft:sea_lantern",
+    "--set", "3,3,1=minecraft:observer[facing=west,powered=false]",
+    "--set", "4,3,1=minecraft:sticky_piston[facing=east,extended=false]",
+    "--set", "5,3,1=minecraft:slime_block",
+    "--set", "6,3,1=minecraft:slime_block",
+    "--set", "3,2,1=minecraft:slime_block",
+    "--set", "4,2,1=minecraft:slime_block",
+    "--set", "5,2,1=minecraft:sticky_piston[facing=west,extended=false]",
+    "--set", "6,2,1=minecraft:observer[facing=east,powered=false]"
+  ],
+  "size": [960, 320],
+  "ticks": 140,
+  "render_args": ["--place", "5:2,3,1=minecraft:obsidian", "--tight"],
+  "camera": ["0:16,20,1"],
+  "poster_tick": 62,
+  "gif": {"colors": 96}
+}
