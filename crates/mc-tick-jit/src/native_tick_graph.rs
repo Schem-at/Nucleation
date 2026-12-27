@@ -893,11 +893,11 @@ fn new_arena_jit_module() -> Result<JITModule, CompileError> {
     let mut jit_builder =
         JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
             .map_err(|e| CompileError::Other(e.to_string()))?;
-    // Reserve a single contiguous 16 MiB virtual arena (pages are demand-committed
+    // Reserve a single contiguous 64 MiB virtual arena (pages are demand-committed
     // by the OS so RSS stays tiny) so colocated `Linkage::Local` helper calls
-    // (`X86CallPCRel4` ±2 GiB / `Arm64Call` ±128 MiB) can never overflow even inside
-    // a JVM with fragmented virtual address space on Linux x86_64.
-    if let Ok(arena) = ArenaMemoryProvider::new_with_size(16 << 20) {
+    // (`X86CallPCRel4` ±2 GiB / `Arm64Call` ±128 MiB) can never overflow even for
+    // multi-million-block redstone computers or fragmented JVM address spaces.
+    if let Ok(arena) = ArenaMemoryProvider::new_with_size(64 << 20) {
         jit_builder.memory_provider(Box::new(arena));
     }
     jit_builder.symbol("host_cold_fire", host_cold_fire as *const u8);
