@@ -37,7 +37,6 @@ const MAX_WORLD_CELLS: usize = 36 * 1024 * 1024;
 const RING_SLOTS: usize = 64;
 const RING_MASK_BITS: u64 = (RING_SLOTS as u64) - 1;
 const NO_NODE: u32 = u32::MAX;
-const MIN_LOGIC_NODES: usize = 1;
 
 /// Compact input edge from a dynamic driver node with wire-distance attenuation.
 #[derive(Clone, Copy, Debug)]
@@ -337,6 +336,31 @@ fn perp_dirs(facing: Dir) -> [Dir; 2] {
     }
 }
 
+/// What a board gives the compiled engine to do, dust aside.
+#[derive(Default)]
+struct Work {
+    gates: usize,
+    inputs: usize,
+}
+
+impl Work {
+    fn add(&mut self, kind: CompiledCellKind) {
+        match kind {
+            CompiledCellKind::Repeater { .. }
+            | CompiledCellKind::Comparator { .. }
+            | CompiledCellKind::Torch { .. }
+            | CompiledCellKind::Lamp { .. }
+            | CompiledCellKind::Observer { .. } => self.gates += 1,
+            _ => self.inputs += 1,
+        }
+    }
+
+    /// A lone lever or button drives nothing here, so compiling it would be all cost.
+    fn is_enough(&self) -> bool {
+        self.gates > 0 || self.inputs >= 4
+    }
+}
+
 /// Whether `kind` emits weak signal toward `toward` when powered.
 #[inline]
 fn node_emits_weak(kind: CompiledCellKind, toward: Dir) -> bool {
@@ -533,7 +557,7 @@ impl CompiledTickEngine {
             let pre_pistons = counts[3];
             let pre_boundaries = counts[3] + counts[4];
             pre_wires = counts[1];
-            if pre_logic < MIN_LOGIC_NODES {
+            if pre_logic == 0 {
                 return TryCompileOutcome::Ineligible;
             }
             // Allow large mega-machines (e.g. full Sudoku generator + piston map
@@ -555,7 +579,7 @@ impl CompiledTickEngine {
         let mut raw_nodes: Vec<(Pos, usize, CompiledCellKind)> = Vec::with_capacity(pre_nodes);
         let mut wire_indices: Vec<(Pos, usize)> = Vec::with_capacity(pre_wires);
         let mut halo_active_indices: Vec<usize> = Vec::new();
-        let mut logic_count = 0usize;
+        let mut work = Work::default();
 
         let min_x = bounds.min.x;
         let min_y = bounds.min.y;
@@ -615,7 +639,7 @@ impl CompiledTickEngine {
                             if !yz_ok || dx < 2 || dx >= interior_x_hi {
                                 return TryCompileOutcome::Ineligible;
                             }
-                            logic_count += 1;
+                            work.add(kind);
                             let nid = raw_nodes.len() as u32;
                             cell_to_node[idx + dx] = nid;
                             raw_nodes.push((pos, idx + dx, kind));
@@ -626,7 +650,7 @@ impl CompiledTickEngine {
             }
         }
 
-        if logic_count < MIN_LOGIC_NODES {
+        if wire_indices.is_empty() && !work.is_enough() {
             return TryCompileOutcome::Ineligible;
         }
 
@@ -1275,16 +1299,15 @@ impl CompiledTickEngine {
                     is_d_seam[nid_usize] = true;
                 }
             }
-            let compiled_remaining = raw_nodes
-                .iter()
-                .enumerate()
-                .filter(|&(i, &(_, _, rk))| {
-                    !is_d_seam[i] && !matches!(rk, CompiledCellKind::Boundary { .. })
-                })
-                .count();
-            if compiled_remaining < MIN_LOGIC_NODES {
-                return TryCompileOutcome::Ineligible;
+        }
+        let mut work = Work::default();
+        for (&(_, _, kind), &seam) in raw_nodes.iter().zip(&is_d_seam) {
+            if !seam && !matches!(kind, CompiledCellKind::Boundary { .. }) {
+                work.add(kind);
             }
+        }
+        if dust_cell_drivers.is_empty() && !work.is_enough() {
+            return TryCompileOutcome::Ineligible;
         }
 
         // Pre-populate initial power/powered/locked for all raw nodes so we can
