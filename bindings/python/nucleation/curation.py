@@ -57,20 +57,28 @@ class MetricRule:
 
     def __post_init__(self) -> None:
         if self.operator not in _OPERATORS:
-            raise ValueError("unsupported curation operator: {}".format(self.operator))
+            raise ValueError(
+                "unsupported curation operator: {} (use one of {})".format(
+                    self.operator, ", ".join(_OPERATORS)
+                )
+            )
         if self.source not in ("metric", "catalog"):
             raise ValueError("curation rule source must be metric or catalog")
 
     def accepts(self, metric: Mapping[str, Any], catalog: Mapping[str, Any]) -> bool:
+        """Whether the record this rule reads satisfies it."""
         record = metric if self.source == "metric" else catalog
         return bool(_OPERATORS[self.operator](_resolve(record, self.field), self.value))
 
     def as_dict(self) -> Dict[str, Any]:
+        """The rule as plain JSON-ready data."""
         return dataclasses.asdict(self)
 
 
 @dataclasses.dataclass(frozen=True)
 class CurationDecision:
+    """Whether a schematic is kept, and if not, every reason why."""
+
     accepted: bool
     reasons: Tuple[str, ...] = ()
 
@@ -97,6 +105,7 @@ class CurationPolicy:
         min_palette_names: int = 1,
         name: str = "minimum-complexity",
     ) -> "CurationPolicy":
+        """Keep builds with at least this many blocks and distinct block names."""
         if min_blocks < 0 or min_palette_names < 0:
             raise ValueError("curation minima cannot be negative")
         return cls(
@@ -117,6 +126,7 @@ class CurationPolicy:
         metric: Mapping[str, Any],
         catalog: Optional[Mapping[str, Any]] = None,
     ) -> CurationDecision:
+        """Apply every rule and predicate to one schematic's records."""
         catalog = catalog or {}
         reasons = [rule.reason for rule in self.rules if not rule.accepts(metric, catalog)]
         for name, predicate in self.predicates:
@@ -125,6 +135,7 @@ class CurationPolicy:
         return CurationDecision(not reasons, tuple(reasons))
 
     def as_dict(self) -> Dict[str, Any]:
+        """The policy as plain JSON-ready data; predicates by name only."""
         return {
             "schema_version": self.schema_version,
             "name": self.name,
@@ -133,12 +144,15 @@ class CurationPolicy:
         }
 
     def content_id(self) -> str:
+        """A hash of the policy: equal rules give equal ids."""
         encoded = json.dumps(self.as_dict(), sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclasses.dataclass
 class CuratedCorpus:
+    """What :func:`curate_corpus` kept, as ``(metric, catalog)`` records."""
+
     root: Path
     policy: CurationPolicy
     accepted: List[Tuple[Dict[str, Any], Dict[str, Any]]]

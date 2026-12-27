@@ -38,7 +38,8 @@ case "$cmd" in
 esac
 
 benches=("$@")
+# bash 3.2 (macOS) calls an empty array unbound under `set -u`; hence ${x[@]+...}.
 [ ${#benches[@]} -eq 0 ] && benches=("${ALL[@]}")
 for bench in "${benches[@]}"; do
-  cargo bench --features "$FEATURES" --bench "$bench" -- --noplot "${extra[@]}"
+  cargo bench --features "$FEATURES" --bench "$bench" -- --noplot ${extra[@]+"${extra[@]}"}
 done

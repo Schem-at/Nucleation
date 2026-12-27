@@ -21,10 +21,18 @@
 // small value objects (plain objects accepted anywhere these are)
 // --------------------------------------------------------------------------
 
+/** `value` as three numbers, or a TypeError that names the argument. */
+function vec3(value, what) {
+  if (value == null || typeof value[Symbol.iterator] !== "function" || [...value].length !== 3) {
+    throw new TypeError(`${what} must be three integers [x, y, z], not ${JSON.stringify(value)}`);
+  }
+  return [...value];
+}
+
 /** A bus gate: `Gate([x, y, z], [sx, sy, sz], name?)`.
  *  Unnamed gates are auto-named `g0`, `g1`, ... in declaration order. */
 export function Gate(anchor, step, name = null) {
-  return { anchor: [...anchor], step: [...step], name };
+  return { anchor: vec3(anchor, "anchor"), step: vec3(step, "step"), name };
 }
 
 /** Per-bus routing style; omitted fields fall back to router defaults. */
@@ -46,16 +54,24 @@ function styleJson(style) {
 /** -> [wire JSON, [gate names]] with `g<i>` auto-naming. */
 function gatesJson(gates) {
   const items = (gates ?? []).map((g, i) => {
-    if (typeof g !== "object" || !g.anchor || !g.step) {
-      throw new TypeError("gates must be Gate(...) results or {anchor, step, name?} objects");
+    if (g === null || typeof g !== "object" || !g.anchor || !g.step) {
+      throw new TypeError(`gates[${i}] must be a Gate(...) or {anchor, step, name?} object`);
     }
-    return { name: g.name ?? `g${i}`, anchor: [...g.anchor], step: [...g.step] };
+    return {
+      name: g.name ?? `g${i}`,
+      anchor: vec3(g.anchor, `gates[${i}].anchor`),
+      step: vec3(g.step, `gates[${i}].step`),
+    };
   });
   return [JSON.stringify(items), items.map((g) => g.name)];
 }
 
+function nameList(names) {
+  return typeof names === "string" ? [names] : [...names];
+}
+
 function namesJson(names) {
-  return JSON.stringify(typeof names === "string" ? [names] : [...names]);
+  return JSON.stringify(nameList(names));
 }
 
 function unwrap(schematic) {
@@ -115,11 +131,12 @@ function toValue(core, v) {
     return core.Value.fromF32(v);
   }
   if (typeof v === "string") return core.Value.fromString(v);
-  throw new TypeError(`cannot convert ${v} to a port Value`);
+  throw new TypeError(`a port takes a number, boolean, string or Value, not ${v === null ? "null" : typeof v}`);
 }
 
+/** The plain JS value; a Boolean port reads as 0 or 1 (`asU32` accepts it). */
 function fromValue(value) {
-  for (const conv of ["asU32", "asI32", "asBool", "asF32"]) {
+  for (const conv of ["asU32", "asI32", "asF32", "asString"]) {
     try {
       return value[conv]();
     } catch {
@@ -167,6 +184,7 @@ class FlatBase {
   /** Artifact bytes; `format` from the path suffix in `.save()`. */
   toBytes(format = "schem") {
     const b64 = {
+      __proto__: null, // so "toString" is not a format
       schem: () => this.raw.toSchematicB64(),
       schematic: () => this.raw.toSchematicB64(),
       litematic: () => this.raw.toLitematicB64(),
@@ -174,7 +192,10 @@ class FlatBase {
       nuc: () => this.raw.toSnapshotB64(),
       mcstructure: () => this.raw.toMcstructureB64(),
     }[format];
-    if (!b64) throw new Error(`unknown artifact format ${JSON.stringify(format)}`);
+    if (!b64) {
+      throw new Error(`unknown artifact format ${JSON.stringify(format)}; `
+        + "use schem, litematic, snapshot or mcstructure");
+    }
     return b64ToBytes(b64());
   }
   /** Node-only path save (browsers: use `.toBytes()` + a download). */
@@ -230,6 +251,8 @@ export class Bus {
   }
   rule(rule = {}) { this.design.setBusRule(this.name, rule); }
   rip() { this.design.rip(this.name); }
+  /** Route again from the declaration; -> the new state. */
+  reroute() { return this.design.reroute(this.name); }
   toString() { return `Bus(${JSON.stringify(this.name)}, ${this.state})`; }
 }
 
@@ -252,11 +275,11 @@ class DesignBase {
   // -- ports ---------------------------------------------------------------
 
   declareInput(name, { anchor, step, width, ty = "uint" }) {
-    const [ax, ay, az] = anchor, [sx, sy, sz] = step;
+    const [ax, ay, az] = vec3(anchor, "anchor"), [sx, sy, sz] = vec3(step, "step");
     this._d.declareInput(name, ax, ay, az, sx, sy, sz, width, ty);
   }
   declareOutput(name, { anchor, step, width, ty = "uint" }) {
-    const [ax, ay, az] = anchor, [sx, sy, sz] = step;
+    const [ax, ay, az] = vec3(anchor, "anchor"), [sx, sy, sz] = vec3(step, "step");
     this._d.declareOutput(name, ax, ay, az, sx, sy, sz, width, ty);
   }
 
@@ -291,7 +314,7 @@ class DesignBase {
       throw new TypeError(`align must be "lsb", "msb" or "shift" (got ${JSON.stringify(align)})`);
     }
     const raw = this._d.routeBusAdapted(
-      name, driver, [...sinks].join(","), gj, styleJson(style), code, shift | 0, !!truncate);
+      name, driver, nameList(sinks).join(","), gj, styleJson(style), code, shift | 0, !!truncate);
     return new Bus(this, name, gateNames, optionalReport(raw));
   }
   /** How a bus's bits line up: `{driver, width, sinks: [{port, width, bits}]}`
@@ -305,11 +328,11 @@ class DesignBase {
     }
   }
   addGate(bus, gate, anchor, step) {
-    const [x, y, z] = anchor, [sx, sy, sz] = step;
+    const [x, y, z] = vec3(anchor, "anchor"), [sx, sy, sz] = vec3(step, "step");
     return this._d.addGate(bus, gate, x, y, z, sx, sy, sz);
   }
   moveGate(bus, gate, anchor) {
-    const [x, y, z] = anchor;
+    const [x, y, z] = vec3(anchor, "anchor");
     return JSON.parse(this._d.moveGate(bus, gate, x, y, z));
   }
   setBusRule(bus, rule = {}) { this._d.setBusRule(bus, JSON.stringify(rule)); }
@@ -325,11 +348,11 @@ class DesignBase {
 
   addCell(name, schematic) { return this._d.addCell(name, unwrap(schematic)); }
   place(name, cell, at, rot = 0) {
-    const [x, y, z] = at;
+    const [x, y, z] = vec3(at, "at");
     this._d.place(name, cell, x, y, z, rot);
   }
   moveInstance(name, at, rot = 0) {
-    const [x, y, z] = at;
+    const [x, y, z] = vec3(at, "at");
     return JSON.parse(this._d.moveInstance(name, x, y, z, rot));
   }
   /** Remove an instance. Buses that terminated on one of its ports are

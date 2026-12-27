@@ -25,6 +25,14 @@ from .design import (
     Gate as Gate,
     Style as Style,
 )
+from .helpers import (
+    PlacedBlock as PlacedBlock,
+    block as block,
+    block_counts as block_counts,
+    fill as fill,
+    iter_blocks as iter_blocks,
+    to_bytes as to_bytes,
+)
 from .processing import (
     ContentPolicy as ContentPolicy,
     DecodeLimits as DecodeLimits,

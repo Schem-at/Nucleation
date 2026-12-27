@@ -9,8 +9,20 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
+if TYPE_CHECKING:
+    from .nucleation import Schematic
 
 PolicyMapping = Mapping[str, Any]
 
@@ -33,6 +45,7 @@ class DecodeLimits:
     max_nbt_nodes: int = 64_000_000
 
     def to_json(self) -> str:
+        """The limits as the JSON the core reads."""
         return json.dumps(dataclasses.asdict(self), sort_keys=True, separators=(",", ":"))
 
 
@@ -68,6 +81,7 @@ class UuidPolicy:
     )
 
     def as_dict(self) -> Dict[str, Any]:
+        """The policy as plain JSON-ready data."""
         result = dataclasses.asdict(self)
         result["definition_keys"] = list(self.definition_keys)
         result["reference_keys"] = list(self.reference_keys)
@@ -87,6 +101,7 @@ class MaterialProfile:
     safety: str = "behavior_preserving"
 
     def as_dict(self) -> Dict[str, Any]:
+        """The profile as plain JSON-ready data."""
         return {
             "name": self.name,
             "version": self.version,
@@ -113,6 +128,7 @@ class ContentPolicy:
     uuids: Union[UuidPolicy, PolicyMapping] = dataclasses.field(default_factory=UuidPolicy)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The policy as plain JSON-ready data."""
         uuids = self.uuids.as_dict() if isinstance(self.uuids, UuidPolicy) else dict(self.uuids)
         return {
             "allowed_namespaces": (
@@ -131,6 +147,17 @@ class ContentPolicy:
 
 @dataclasses.dataclass(frozen=True)
 class TransformPlan:
+    """A named list of passes for :func:`apply_transform`.
+
+    Start from :meth:`canonical` or :meth:`registry_safe`, or give your own
+    passes to :meth:`from_passes`::
+
+        plan = TransformPlan.registry_safe()
+        report = inspect_transform(schematic, plan)  # changes nothing
+        if not report.rejected:
+            apply_transform(schematic, plan)
+    """
+
     name: str
     passes: Tuple[Mapping[str, Any], ...]
     schema_version: int = 1
@@ -138,10 +165,13 @@ class TransformPlan:
 
     @classmethod
     def canonical(cls) -> "TransformPlan":
+        """Only put the palette in canonical order; no block changes."""
         return cls("canonical", ({"type": "canonicalize_palette"},))
 
     @classmethod
     def registry_safe(cls) -> "TransformPlan":
+        """For files from strangers: drops commands, player profiles, custom
+        text and volatile state, and regenerates UUIDs."""
         # The core owns the exact bundled preset. This representation is useful
         # when callers want to customize it before applying it.
         return cls(
@@ -221,9 +251,11 @@ class TransformPlan:
     def from_passes(
         cls, name: str, passes: Iterable[Mapping[str, Any]]
     ) -> "TransformPlan":
+        """A plan from pass objects such as ``{"type": "canonicalize_palette"}``."""
         return cls(name, tuple(dict(item) for item in passes))
 
     def as_dict(self) -> Dict[str, Any]:
+        """The plan as plain JSON-ready data."""
         return {
             "schema_version": self.schema_version,
             "name": self.name,
@@ -232,11 +264,17 @@ class TransformPlan:
         }
 
     def to_json(self) -> str:
+        """The plan as the JSON the core reads."""
         return json.dumps(self.as_dict(), sort_keys=True, separators=(",", ":"))
 
 
 @dataclasses.dataclass(frozen=True)
 class TransformReport:
+    """What a plan did, or with :func:`inspect_transform` would do.
+
+    ``summary`` counts findings by code and ``findings`` lists each one.
+    """
+
     schema_version: int
     plan: str
     dry_run: bool
@@ -247,6 +285,7 @@ class TransformReport:
 
     @classmethod
     def from_json(cls, value: str) -> "TransformReport":
+        """Parse a report written by the core."""
         data = json.loads(value)
         data["findings"] = tuple(data.get("findings", ()))
         return cls(**data)
@@ -278,6 +317,7 @@ class RegistryPipelineConfig:
     hooks: Tuple[RegistryHookRule, ...] = ()
 
     def to_json(self) -> str:
+        """The configuration as the JSON the pipeline reads."""
         plan = self.plan.as_dict() if isinstance(self.plan, TransformPlan) else dict(self.plan)
         value = {
             "decode_limits": dataclasses.asdict(self.decode_limits),
@@ -299,21 +339,21 @@ def _plan_json(plan: Union[TransformPlan, PolicyMapping, str]) -> str:
     return json.dumps(dict(plan), sort_keys=True, separators=(",", ":"))
 
 
-def inspect_transform(schematic: Any, plan: Union[TransformPlan, PolicyMapping, str]) -> TransformReport:
+def inspect_transform(schematic: "Schematic", plan: Union[TransformPlan, PolicyMapping, str]) -> TransformReport:
     """Dry-run ``plan`` using the same core path as a real transformation."""
 
     return TransformReport.from_json(schematic.inspect_transform_plan_json(_plan_json(plan)))
 
 
-def apply_transform(schematic: Any, plan: Union[TransformPlan, PolicyMapping, str]) -> TransformReport:
+def apply_transform(schematic: "Schematic", plan: Union[TransformPlan, PolicyMapping, str]) -> TransformReport:
     """Atomically apply ``plan`` and return its audit report."""
 
     return TransformReport.from_json(schematic.apply_transform_plan_json(_plan_json(plan)))
 
 
-def decode_bounded(data: bytes, limits: Optional[DecodeLimits] = None) -> Any:
+def decode_bounded(data: bytes, limits: Optional[DecodeLimits] = None) -> "Schematic":
     """Decode untrusted bytes without permitting unbounded parser allocations."""
 
-    from . import Schematic
+    from .nucleation import Schematic as schematic_type
 
-    return Schematic.from_data_bounded(data, (limits or DecodeLimits()).to_json())
+    return schematic_type.from_data_bounded(data, (limits or DecodeLimits()).to_json())

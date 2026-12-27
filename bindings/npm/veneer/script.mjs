@@ -19,6 +19,9 @@
 // `self.onmessage` attaches and causes duplicate WASM instances. Pass `{ nuc }` to
 // `new NucleationScriptSession({ nuc })` from your lazy `await import("nucleation")`.
 
+// `helpers.mjs` imports nothing, so it is fine.
+import { fill } from "./helpers.mjs";
+
 const BATCH_FLUSH_THRESHOLD = 4096;
 
 /** Normalize `"stone"` or `"repeater[delay=2]"` -> `"minecraft:..."`, preserving explicit namespaces. */
@@ -393,16 +396,9 @@ export class NucleationScriptSession {
       },
 
       buildBox: (id, x1, y1, z1, x2, y2, z2, block) => {
-        const schem = s.getSchematicMut(id);
-        schem.fillCuboid(
-          Math.trunc(Number(x1)),
-          Math.trunc(Number(y1)),
-          Math.trunc(Number(z1)),
-          Math.trunc(Number(x2)),
-          Math.trunc(Number(y2)),
-          Math.trunc(Number(z2)),
-          normalizeBlockId(block),
-        );
+        const corner = (...at) => at.map((v) => Math.trunc(Number(v)));
+        // Not `fillCuboid`, which takes "oak_log[axis=x]" for a block's name.
+        fill(s.getSchematicMut(id), corner(x1, y1, z1), corner(x2, y2, z2), normalizeBlockId(block));
         return true;
       },
 
@@ -433,13 +429,11 @@ export class NucleationScriptSession {
         ),
 
       buildSphere: (id, cx, cy, cz, r, block) => {
-        s.getSchematicMut(id).fillSphere(
-          Number(cx),
-          Number(cy),
-          Number(cz),
-          Number(r),
-          normalizeBlockId(block),
-        );
+        const schem = s.getSchematicMut(id);
+        const name = normalizeBlockId(block);
+        schem.fillSphere(Number(cx), Number(cy), Number(cz), Number(r), name);
+        // `fillSphere` takes "oak_log[axis=x]" for a block's name; put it right.
+        if (name.includes("[")) schem.replaceBlocksJson(JSON.stringify({ [name]: name }));
         return true;
       },
 

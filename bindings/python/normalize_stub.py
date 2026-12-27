@@ -33,11 +33,14 @@ def normalize(source: str) -> tuple[str, int, int, int]:
     # signature cannot express the callback's ABI more precisely.
     source = re.sub(r"(?<=: )Callable(?=[,)])", "Callable[..., object]", source)
     # The native exception is a Python class, while its constants originate
-    # in Diplomat's nested enum. Stubgen cannot discover instance-only `code`.
+    # in Diplomat's nested enum. Stubgen cannot discover instance attributes.
     error = re.search(r"^class NucleationError\(Exception\):\n.*?(?=^class |\Z)", source, re.M | re.S)
     if error:
         constants = re.findall(r"^    (\w+): NucleationErrorCode", error[0], re.M)
-        replacement = "class NucleationError(Exception):\n    code: NucleationErrorCode\n"
+        docstring = re.search(r'^    """.*?"""\n', error[0], re.M | re.S)
+        replacement = "class NucleationError(Exception):\n"
+        replacement += docstring[0] + "\n" if docstring else ""
+        replacement += "    code: NucleationErrorCode\n    detail: str\n"
         replacement += "".join(f"    {name}: NucleationErrorCode\n" for name in constants)
         source = source[:error.start()] + replacement + "\n" + source[error.end():]
     source = re.sub(r"^    __exception_type__:.*\n", "", source, flags=re.M)
