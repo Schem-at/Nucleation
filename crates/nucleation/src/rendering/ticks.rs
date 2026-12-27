@@ -1099,4 +1099,381 @@ mod tests {
             camera_at(&keys, 80., &config)
         );
     }
+
+    #[test]
+    fn camera_without_keys_is_the_render_config() {
+        let config = RenderConfig {
+            yaw: 30.,
+            pitch: 20.,
+            zoom: 2.,
+            ..RenderConfig::isometric()
+        };
+        for t in [0., 3.5, 1e6] {
+            assert_eq!(camera_at(&[], t, &config), CameraPose::default());
+        }
+    }
+
+    #[test]
+    fn camera_keyframes_interpolate_per_segment_relative_to_the_config() {
+        let key = |tick, values| CameraKey { tick, values };
+        // Unwrapped yaw: a turn past 360 degrees must not take the short way.
+        let keys = [
+            key(10, [0., 10., 1., 0., 0., 0.]),
+            key(20, [360., 20., 3., 10., -10., 1.]),
+            key(24, [450., 20., 1., 10., 0., 5.]),
+        ];
+        let config = RenderConfig {
+            yaw: 30.,
+            pitch: 10.,
+            zoom: 2.,
+            ..RenderConfig::isometric()
+        };
+        let pose = |yaw, pitch, zoom, target_offset| CameraPose {
+            yaw,
+            pitch,
+            zoom,
+            target_offset,
+        };
+        for (t, expected) in [
+            // The first and last keys hold outside the range.
+            (0., pose(-30., 0., 0.5, [0., 0., 0.])),
+            (10., pose(-30., 0., 0.5, [0., 0., 0.])),
+            (12.5, pose(60., 2.5, 0.75, [2.5, -2.5, 0.25])),
+            (15., pose(150., 5., 1., [5., -5., 0.5])),
+            // On a key, its own values; after it, the next segment's slope.
+            (20., pose(330., 10., 1.5, [10., -10., 1.])),
+            (21., pose(352.5, 10., 1.25, [10., -7.5, 2.])),
+            (24., pose(420., 10., 0.5, [10., 0., 5.])),
+            (1000., pose(420., 10., 0.5, [10., 0., 5.])),
+        ] {
+            assert_eq!(camera_at(&keys, t, &config), expected, "tick {t}");
+        }
+    }
+
+    #[test]
+    fn camera_keys_are_sorted_anchored_and_validated_for_playback() {
+        let key = |tick, zoom| CameraKey {
+            tick,
+            values: [0., 0., zoom, 0., 0., 0.],
+        };
+        let config = RenderConfig::isometric();
+        let prepare = |camera: Vec<CameraKey>| {
+            Playback {
+                camera,
+                ..Default::default()
+            }
+            .prepare(&config, 40, std::path::Path::new("clip.gif"))
+            .map(|(_, _, keys)| keys)
+        };
+        // A late first key eases in from the configured camera.
+        let keys = prepare(vec![key(40, 3.), key(20, 2.)]).unwrap();
+        assert_eq!(keys.iter().map(|k| k.tick).collect::<Vec<_>>(), [0, 20, 40]);
+        assert_eq!(camera_at(&keys, 0., &config), CameraPose::default());
+        assert_eq!(camera_at(&keys, 30., &config).zoom, 2.5 / config.zoom);
+        assert_eq!(prepare(vec![key(0, 2.)]).unwrap().len(), 1);
+
+        for invalid in [
+            vec![key(41, 1.)],
+            vec![key(5, 1.), key(5, 2.)],
+            vec![key(5, 0.)],
+            vec![key(5, f32::NAN)],
+        ] {
+            assert!(prepare(invalid).unwrap_err().contains("Camera keys"));
+        }
+    }
+
+    /// Authored low corner of [`arena`], which the simulation moves to zero.
+    const ORIGIN: [i32; 3] = [-8, -2, 3];
+
+    /// A stone floor, a barrel on it, and air up to one high corner block.
+    fn arena() -> UniversalSchematic {
+        let [x, y, z] = ORIGIN;
+        let mut s = UniversalSchematic::new("arena".into());
+        for dx in 0..9 {
+            for dz in 0..9 {
+                s.set_block_from_string(x + dx, y, z + dz, "minecraft:stone")
+                    .unwrap();
+            }
+        }
+        for (at, state) in [
+            ([0, 8, 0], "minecraft:stone"),
+            ([1, 1, 1], "minecraft:barrel[facing=up,open=false]"),
+        ] {
+            s.set_block_from_string(x + at[0], y + at[1], z + at[2], state)
+                .unwrap();
+        }
+        s
+    }
+
+    fn plan(ticks: u64, extra_actions: serde_json::Value) -> TickPlan {
+        serde_json::from_value(serde_json::json!({
+            "ticks": ticks,
+            "extra_actions": extra_actions,
+        }))
+        .unwrap()
+    }
+
+    fn run(plan: &TickPlan) -> (Simulation, RunVisuals) {
+        let (sim, visuals, offset, _) = simulate(&arena(), plan).unwrap();
+        assert_eq!(offset, ORIGIN);
+        (sim, visuals)
+    }
+
+    /// `simulate` has no `Debug` output to unwrap an error from.
+    fn refusal(plan: &TickPlan) -> String {
+        simulate(&arena(), plan).err().expect("the plan is refused")
+    }
+
+    fn close(a: [f64; 3], b: [f64; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
+    }
+
+    #[test]
+    fn extra_actions_parse_with_their_defaults() {
+        let plan = plan(
+            9,
+            serde_json::json!([
+                {"kind": "insert", "tick": 1, "pos": [1, 2, 3], "slot": 4, "item": "minecraft:egg", "count": 5},
+                {"kind": "drop-item", "tick": 2, "at": [0.5, 1.0, 0.5], "item": "minecraft:egg", "count": 1},
+                {"kind": "stand", "tick": 3, "pos": [0, 0, 0]},
+                {"kind": "arrow", "tick": 4, "at": [0.0, 0.0, 0.0]},
+                {"kind": "arrow", "tick": 5, "at": [0.0, 0.0, 0.0], "motion": [1.0, 0.0, 0.0], "owner": [1, 2, 3, 4]},
+                {"kind": "wind-charge", "tick": 6, "at": [0.0, 0.0, 0.0]},
+            ]),
+        );
+        let ticks: Vec<_> = plan.extra_actions.iter().map(ExtraAction::tick).collect();
+        assert_eq!(ticks, [1, 2, 3, 4, 5, 6]);
+        assert!(matches!(
+            &plan.extra_actions[3],
+            ExtraAction::Arrow { motion, owner: None, .. } if *motion == [0.; 3]
+        ));
+        assert!(matches!(
+            &plan.extra_actions[4],
+            ExtraAction::Arrow { motion, owner: Some([1, 2, 3, 4]), .. } if motion[0] == 1.
+        ));
+        assert!(matches!(
+            &plan.extra_actions[5],
+            ExtraAction::WindCharge { motion, entity_kind, .. }
+                if *motion == [0.; 3] && entity_kind == "minecraft:wind_charge"
+        ));
+        for invalid in [
+            serde_json::json!({"kind": "wind_charge", "tick": 0, "at": [0.0, 0.0, 0.0]}),
+            serde_json::json!({"kind": "stand", "pos": [0, 0, 0]}),
+            serde_json::json!({"kind": "insert", "tick": 0, "pos": [0, 0, 0], "slot": 256, "item": "a", "count": 1}),
+        ] {
+            assert!(serde_json::from_value::<ExtraAction>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn insert_replaces_and_clears_container_slots() {
+        let [x, y, z] = ORIGIN;
+        let barrel = [x + 1, y + 1, z + 1];
+        let insert = |tick, slot, item, count| {
+            serde_json::json!({"kind": "insert", "tick": tick, "pos": barrel,
+                "slot": slot, "item": item, "count": count})
+        };
+        // Listed out of order: the ticks decide, not the list.
+        let (sim, visuals) = run(&plan(
+            4,
+            serde_json::json!([
+                insert(2, 3, "minecraft:egg", 7),
+                insert(0, 9, "minecraft:stone", 64),
+                insert(0, 3, "minecraft:dirt", 1),
+                insert(1, 0, "minecraft:sand", 2),
+                insert(3, 9, "minecraft:stone", 0),
+            ]),
+        ));
+        let inventory = sim.inventory(Pos::new(1, 1, 1)).unwrap();
+        assert_eq!(inventory.slots, 27);
+        let stacks: Vec<_> = inventory
+            .stacks
+            .iter()
+            .map(|s| (s.slot, s.id.as_str(), s.count))
+            .collect();
+        assert_eq!(stacks, [(0, "minecraft:sand", 2), (3, "minecraft:egg", 7)]);
+        assert!(visuals.entities.is_empty());
+
+        let mut stone = plan(1, serde_json::json!([insert(0, 0, "minecraft:egg", 1)]));
+        let ExtraAction::Insert { pos, .. } = &mut stone.extra_actions[0] else {
+            unreachable!()
+        };
+        *pos = ORIGIN;
+        assert!(refusal(&stone).contains("No container"));
+    }
+
+    #[test]
+    fn spawned_entities_are_tracked_in_simulation_coordinates() {
+        let [x, y, z] = ORIGIN.map(f64::from);
+        let (_, visuals) = run(&plan(
+            6,
+            serde_json::json!([
+                {"kind": "drop-item", "tick": 0, "at": [x + 5.5, y + 1.0, z + 5.5], "item": "minecraft:egg", "count": 3},
+                {"kind": "stand", "tick": 1, "pos": [ORIGIN[0] + 3, ORIGIN[1] + 1, ORIGIN[2] + 6]},
+                {"kind": "arrow", "tick": 2, "at": [x + 2.5, y + 5.0, z + 2.5], "motion": [0.5, 0.0, 0.0]},
+                {"kind": "wind-charge", "tick": 3, "at": [x + 2.5, y + 6.0, z + 6.5], "motion": [0.25, 0.0, -0.125]},
+                {"kind": "wind-charge", "tick": 4, "at": [x + 6.5, y + 6.0, z + 6.5], "entity_kind": "breeze_wind_charge"},
+            ]),
+        ));
+        let tracks: Vec<_> = visuals.entities.iter().map(|(k, t)| (k.0, t)).collect();
+        let kinds: Vec<_> = tracks.iter().map(|(c, t)| (*c, t.kind.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                (1, "minecraft:item"),
+                (2, "minecraft:armor_stand"),
+                (3, "minecraft:arrow"),
+                (4, "minecraft:wind_charge"),
+                (4, "minecraft:breeze_wind_charge"),
+            ]
+        );
+        let first = |i: usize| {
+            let (tick, position) = tracks[i].1.samples.first_key_value().unwrap();
+            (*tick, *position)
+        };
+        // An action before tick n is first seen in the capture after it.
+        assert_eq!([0, 1, 2, 3, 4].map(|i| first(i).0), [1, 2, 3, 4, 5]);
+        assert!(tracks.iter().all(|(_, track)| track.last_tick == 6));
+
+        assert_eq!(tracks[0].1.item.as_deref(), Some("minecraft:egg"));
+        assert!(tracks[1..].iter().all(|(_, track)| track.item.is_none()));
+        let item = first(0).1;
+        assert!((item[0] - 5.5).abs() < 0.01 && (item[2] - 5.5).abs() < 0.01);
+
+        // The stand never moves: one sample covers its whole life.
+        assert!(close(first(1).1, [3.5, 1.0, 6.5]));
+        assert_eq!(tracks[1].1.samples.len(), 1);
+
+        // Projectile models are centred on the body, not on its feet.
+        assert!(close(first(2).1, [3.0, 5.0 - 0.125, 2.5]));
+        for (tick, steps) in [(4, 1.), (5, 2.), (6, 3.)] {
+            assert!(close(
+                tracks[3].1.samples[&tick],
+                [2.5 + 0.25 * steps, 6.0 - 0.15625, 6.5 - 0.125 * steps]
+            ));
+        }
+        assert!(close(first(4).1, [6.5, 6.0 - 0.15625, 6.5]));
+    }
+
+    #[test]
+    fn invalid_extra_actions_are_refused() {
+        let charge = |tick, kind: &str| {
+            serde_json::json!([{"kind": "wind-charge", "tick": tick, "at": [0.0, 0.0, 6.0],
+                "entity_kind": kind}])
+        };
+        assert!(refusal(&plan(2, charge(0, "minecraft:fireball"))).contains("minecraft:fireball"));
+        assert!(refusal(&plan(2, charge(2, "wind_charge"))).contains("precede the end tick"));
+        let overflow = serde_json::json!([{"kind": "stand", "tick": 0, "pos": [i32::MAX, 0, 0]}]);
+        assert!(refusal(&plan(1, overflow)).contains("overflow"));
+    }
+
+    /// Entity ids are only unique within one of the engine's lists.
+    #[test]
+    fn equal_ids_in_different_classes_keep_separate_tracks() {
+        let [x, y, z] = ORIGIN.map(f64::from);
+        let spawn = plan(
+            1,
+            serde_json::json!([
+                {"kind": "stand", "tick": 0, "pos": [ORIGIN[0] + 3, ORIGIN[1] + 1, ORIGIN[2] + 6]},
+                {"kind": "arrow", "tick": 0, "at": [x + 2.5, y + 5.0, z + 2.5]},
+                {"kind": "wind-charge", "tick": 0, "at": [x + 6.5, y + 6.0, z + 6.5]},
+            ]),
+        );
+        let (mut sim, _) = run(&spawn);
+        let stand = sim.entity_bodies()[0].id;
+        let arrow = sim.arrows()[0].id;
+        let charge = sim.wind_charges()[0].id;
+        for (id, item) in [(stand, "egg"), (arrow, "dirt"), (charge, "sand")] {
+            let item = (format!("minecraft:{item}"), 1);
+            sim.spawn_item_with_id(id, item, [5.5, 1., 5.5], [0.; 3], 10);
+        }
+
+        let mut visuals = RunVisuals::default();
+        visuals.capture(&sim, 0).unwrap();
+        let expected = [
+            (1, stand),
+            (1, arrow),
+            (1, charge),
+            (2, stand),
+            (3, arrow),
+            (4, charge),
+        ];
+        assert_eq!(visuals.entities.keys().copied().collect::<Vec<_>>(), expected);
+        for (class, id) in expected {
+            let track = &visuals.entities[&(class, id)];
+            assert_eq!(track.kind == "minecraft:item", class == 1);
+            assert_eq!(track.item.is_some(), class == 1);
+            assert_eq!(track.samples.len(), 1);
+        }
+        assert_eq!(visuals.samples, expected.len());
+
+        // A later capture extends every track; nothing leaks between classes.
+        visuals.capture(&sim, 1).unwrap();
+        assert_eq!(visuals.entities.len(), expected.len());
+        assert_eq!(visuals.samples, expected.len());
+        assert!(visuals.entities.values().all(|track| track.last_tick == 1));
+    }
+
+    #[test]
+    fn a_movie_shows_entities_only_while_they_live_and_moves_them_smoothly() {
+        let [x, y, z] = ORIGIN.map(f64::from);
+        let plan = plan(
+            12,
+            serde_json::json!([
+                {"kind": "stand", "tick": 0, "pos": [ORIGIN[0] + 3, ORIGIN[1] + 1, ORIGIN[2] + 6]},
+                // Drops half a block a tick and bursts on the floor.
+                {"kind": "wind-charge", "tick": 2, "at": [x + 5.5, y + 4.0, z + 3.5], "motion": [0.0, -0.5, 0.0]},
+            ]),
+        );
+        let pack = ResourcePackSource::builtin_procedural();
+        let movie = TickMovie::capture(&arena(), &pack, &plan).unwrap();
+        assert_eq!(movie.input_origin(), ORIGIN);
+        assert!(movie.has_static);
+        assert!(movie.final_simulation().wind_charges().iter().all(|w| w.removed));
+        assert_eq!(movie.tracks.len(), 2);
+
+        let config = RenderConfig::isometric();
+        let camera = [
+            CameraKey {
+                tick: 0,
+                values: [config.yaw, config.pitch, 1., 0., 0., 0.],
+            },
+            CameraKey {
+                tick: 10,
+                values: [config.yaw + 90., config.pitch, 1., 0., 0., 0.],
+            },
+        ];
+        let frame = |t: f64| movie.frame(0., t, false, &camera, &config);
+        let pose = |t: f64, track: usize| {
+            let slot = movie.tracks[track].0;
+            let (group, pose) = frame(t).poses[slot];
+            assert_eq!(group as usize, slot);
+            pose
+        };
+        let charge = movie
+            .tracks
+            .iter()
+            .position(|(_, _, track)| track.kind == "minecraft:wind_charge")
+            .unwrap();
+        let stand = 1 - charge;
+
+        assert_eq!(pose(0., stand).opacity, 0.);
+        for t in [1., 5.5, 12.] {
+            assert_eq!(pose(t, stand), Pose::IDENTITY);
+        }
+
+        let last = movie.tracks[charge].2.last_tick;
+        assert!((4..12).contains(&last), "burst after tick {last}");
+        assert_eq!(pose(2.5, charge).opacity, 0.);
+        assert_eq!(pose(3., charge).translate, [0.; 3]);
+        assert_eq!(pose(3.5, charge).translate, [0., -0.25, 0.]);
+        assert_eq!(pose(4., charge).translate, [0., -0.5, 0.]);
+        assert_eq!(pose(last as f64 + 1., charge).opacity, 0.);
+        assert_eq!(pose(12., charge).scale, [0.; 3]);
+
+        // Static blocks stay put, and the camera follows its keys.
+        assert_eq!(frame(6.).poses[0].1, Pose::IDENTITY);
+        assert_eq!(frame(5.).camera.unwrap().yaw, 45.);
+        assert_eq!(frame(12.).camera.unwrap().yaw, 90.);
+    }
 }
