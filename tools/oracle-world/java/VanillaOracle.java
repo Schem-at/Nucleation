@@ -275,7 +275,13 @@ public final class VanillaOracle {
         for (Plot plot : plots) {
             plot.last = look(level, plot);
         }
+        // Nor may anything at rest draw from the world random, or no seeded plot
+        // would start where its seed says. (An idle hopper under a container
+        // minecart does, on every tick.) Eight ticks cover a hopper's cooldown.
         for (int i = 0; i < REST_TICKS; i++) {
+            if (i == REST_TICKS - 8) {
+                level.getRandom().setSeed(0);
+            }
             tick(server);
             for (Plot plot : plots) {
                 Frame now = look(level, plot);
@@ -288,6 +294,12 @@ public final class VanillaOracle {
                 note(plot.unrest, plot.last.bodies, now.bodies);
                 plot.last = now;
             }
+        }
+        long next = level.getRandom().nextLong();
+        level.getRandom().setSeed(0);
+        if (next != level.getRandom().nextLong() && plots.stream().anyMatch(plot -> plot.seed != null)) {
+            throw new IllegalStateException("something in the resting world draws from its random,"
+                    + " which would shift every seeded plot");
         }
 
         List<Plot> unseeded = new ArrayList<>();
