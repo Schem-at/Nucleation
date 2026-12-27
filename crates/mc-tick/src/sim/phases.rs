@@ -849,6 +849,11 @@ impl Simulation {
                 // Zero-sync fast path for item-entity and projectile motion:
                 // collision queries never read compiled redstone power states.
                 if !self.item_entities.items.is_empty() {
+                    let in_flight = if has_moves {
+                        self.blocks_in_flight_to_ordinary_motion()
+                    } else {
+                        Vec::new()
+                    };
                     let collision = SimCollision {
                         world: &self.world,
                         solidity: &self.solidity,
@@ -883,6 +888,7 @@ impl Simulation {
                         let alive = crate::entity::tick_item_versioned(
                             &mut self.item_entities.items[index],
                             &collision,
+                            &in_flight,
                             self.data_version,
                             self.item_entities.rest_phase.get(&id).copied(),
                             escape_rng,
@@ -909,6 +915,9 @@ impl Simulation {
                 }
                 if has_projectiles {
                     let (target_hits, wind_bursts) = self.step_breezes_and_projectiles_motion();
+                    // A sculk sensor ticks, which keeps this engine from taking
+                    // over: nothing here can hear.
+                    self.item_entities.heard.clear();
                     if !target_hits.is_empty() || !wind_bursts.is_empty() {
                         if eng.has_seam_dirty() {
                             eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
@@ -1896,8 +1905,10 @@ impl Simulation {
         ));
         self.propagate();
 
-        // 3. markAndNotifyBlock, flag 3: neighbours and the observer pass.
+        // 3. markAndNotifyBlock, flag 3: neighbours, comparators that can read
+        //    the block, and the observer pass.
         self.queue_neighbors_at(pos);
+        self.queue_analog_output(pos);
         self.queue_neighbor_shapes(pos);
         self.propagate();
     }
@@ -1909,6 +1920,14 @@ impl Simulation {
         self.flush_and_drop_compiled();
         self.update_neighbour_for_output_signal(pos);
         self.propagate();
+    }
+
+    /// The comparator half of `Level.markAndNotifyBlock`, for a block that has
+    /// an analog output.
+    fn queue_analog_output(&mut self, pos: Pos) {
+        if self.behaviours.has_analog_output(self.world.get(pos)) {
+            self.update_neighbour_for_output_signal(pos);
+        }
     }
 
     /// `Level.updateNeighbourForOutputSignal`: the *comparator* notification a
@@ -1925,9 +1944,9 @@ impl Simulation {
     fn update_neighbour_for_output_signal(&mut self, pos: Pos) {
         const HORIZONTAL: [crate::pos::Dir; 4] = [
             crate::pos::Dir::North,
+            crate::pos::Dir::East,
             crate::pos::Dir::South,
             crate::pos::Dir::West,
-            crate::pos::Dir::East,
         ];
         for dir in HORIZONTAL {
             let side = pos.offset(dir);
@@ -2222,8 +2241,10 @@ impl Simulation {
         // observer blind to placed and removed blocks — the repro is
         // `a_placed_block_pulses_the_watching_observer`, and vanilla's own
         // record of the same write (`--at` uses setBlock flag 3) shows the
-        // pulse. Queue both, drain once: the documented flag-3 order.
+        // pulse. Queue both, drain once: the documented flag-3 order. Between
+        // them come the comparators, if the block is one they can read.
         self.queue_neighbors_at(pos);
+        self.queue_analog_output(pos);
         self.queue_neighbor_shapes(pos);
         // When a host-world block 2 cells outside `sim_bounds` changes (e.g. a
         // vanilla repeater strongly powering an opaque block at distance 1, or
@@ -2806,13 +2827,13 @@ impl Simulation {
                             if !direct_ok {
                                 if land_interior && ctx.world.bounds_gen() == land_bounds_gen {
                                     ctx.update_neighbors_and_drain_at(pos, land_base);
-                                    if ctx.world.bounds_gen() == land_bounds_gen {
-                                        ctx.update_neighbour_shapes_and_drain_at(pos, land_base);
-                                    } else {
-                                        ctx.update_neighbour_shapes_and_drain(pos);
-                                    }
                                 } else {
                                     ctx.update_neighbors_and_drain(pos);
+                                }
+                                ctx.poke_analog_output(pos, post_shape_state);
+                                if land_interior && ctx.world.bounds_gen() == land_bounds_gen {
+                                    ctx.update_neighbour_shapes_and_drain_at(pos, land_base);
+                                } else {
                                     ctx.update_neighbour_shapes_and_drain(pos);
                                 }
                                 let final_state = if ctx.world.bounds_gen() == land_bounds_gen {
@@ -2869,13 +2890,13 @@ impl Simulation {
                                 if !direct_ok {
                                     if land_interior && ctx.world.bounds_gen() == land_bounds_gen {
                                         ctx.update_neighbors_and_drain_at(pos, land_base);
-                                        if ctx.world.bounds_gen() == land_bounds_gen {
-                                            ctx.update_neighbour_shapes_and_drain_at(pos, land_base);
-                                        } else {
-                                            ctx.update_neighbour_shapes_and_drain(pos);
-                                        }
                                     } else {
                                         ctx.update_neighbors_and_drain(pos);
+                                    }
+                                    ctx.poke_analog_output(pos, post_shape_state);
+                                    if land_interior && ctx.world.bounds_gen() == land_bounds_gen {
+                                        ctx.update_neighbour_shapes_and_drain_at(pos, land_base);
+                                    } else {
                                         ctx.update_neighbour_shapes_and_drain(pos);
                                     }
                                 }
@@ -3122,15 +3143,8 @@ impl Simulation {
                     let pos_after = self.minecarts[index].pos;
                     if !was_removed && self.minecarts[index].removed {
                         let drop_kind = self.minecarts[index].kind.clone();
-                        let drop_vel = match self.item_entities.rng.as_mut() {
-                            Some(rng) => [
-                                rng.next_double() * 0.2 - 0.1,
-                                0.2,
-                                rng.next_double() * 0.2 - 0.1,
-                            ],
-                            None => [0.0, 0.2, 0.0],
-                        };
-                        self.item_entities.spawn((drop_kind, 1), pos_after, drop_vel, 10);
+                        let throw = crate::entity::MEAN_ITEM_THROW;
+                        self.item_entities.spawn((drop_kind, 1), pos_after, throw, 10);
                     }
                     if pos_after[0].to_bits() != pos_before[0].to_bits()
                         || pos_after[1].to_bits() != pos_before[1].to_bits()
@@ -3242,6 +3256,11 @@ impl Simulation {
                 }
                 let items_to_tick = items_ticked_len.min(items_before_falling);
                 if items_to_tick > 0 {
+                    let in_flight = if self.moves.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.blocks_in_flight_to_ordinary_motion()
+                    };
                     for index in 0..items_to_tick {
                         if self.item_entities.items[index].removed {
                             continue;
@@ -3276,6 +3295,7 @@ impl Simulation {
                             let alive = crate::entity::tick_item_versioned(
                                 &mut self.item_entities.items[index],
                                 &collision,
+                                &in_flight,
                                 self.data_version,
                                 self.item_entities.rest_phase.get(&id).copied(),
                                 escape_rng,
@@ -3297,6 +3317,11 @@ impl Simulation {
                             continue;
                         }
                         let after = self.item_entities.items[index].pos;
+                        let item = &self.item_entities.items[index];
+                        if item.landed && !crate::sculk::dampens(&item.item.0) {
+                            let (min, max) = crate::entity::item_aabb(after);
+                            self.hear_landing(after, min, max);
+                        }
                         if self.behaviours.any_entity_inside {
                             let (pmin, pmax) = crate::entity::item_aabb(before);
                             let (amin, amax) = crate::entity::item_aabb(after);

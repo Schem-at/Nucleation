@@ -1612,6 +1612,10 @@ impl<'a> TickCtx<'a> {
         let Some(table) = self.behaviours else {
             return false;
         };
+        // Comparators hear of these two cells away.
+        if table.has_analog_output(self.world.raw_states()[base]) {
+            return false;
+        }
         let Some(pump) = self.drain.take() else {
             return false;
         };
@@ -2242,30 +2246,56 @@ impl<'a> TickCtx<'a> {
         self.updates.push(UpdateEntry::own_shapes(pos));
     }
 
+    /// The pitch of a sound: one `nextFloat` of the level random.
+    pub(crate) fn draw_sound_pitch(&mut self) {
+        if let Some(rng) = self.item_entities.rng.as_mut() {
+            rng.skip_float();
+        }
+    }
+
     /// `Block.popResource`: throw `item` out of the middle of `pos`, returning
     /// the entity. Without a seeded random, at the mean of the scatter.
+    ///
+    /// The level random places the item. How it is thrown comes out of the new
+    /// entity's own random, which no seed reaches, so that is always the mean.
     pub(crate) fn pop_item(&mut self, pos: Pos, item: &str) -> u32 {
-        let (offset, velocity) = match self.item_entities.rng.as_mut() {
-            Some(rng) => (
-                [
-                    rng.next_double_between(-0.25, 0.25),
-                    rng.next_double_between(-0.25, 0.25) - 0.125,
-                    rng.next_double_between(-0.25, 0.25),
-                ],
-                [
-                    rng.next_double() * 0.2 - 0.1,
-                    0.2,
-                    rng.next_double() * 0.2 - 0.1,
-                ],
-            ),
-            None => ([0.0, -0.125, 0.0], [0.0, 0.2, 0.0]),
+        let offset = match self.item_entities.rng.as_mut() {
+            Some(rng) => [
+                rng.next_double_between(-0.25, 0.25),
+                rng.next_double_between(-0.25, 0.25) - 0.125,
+                rng.next_double_between(-0.25, 0.25),
+            ],
+            None => [0.0, -0.125, 0.0],
         };
         let at = [
             f64::from(pos.x) + 0.5 + offset[0],
             f64::from(pos.y) + 0.5 + offset[1],
             f64::from(pos.z) + 0.5 + offset[2],
         ];
-        self.item_entities.spawn((item.to_string(), 1), at, velocity, 10)
+        self.item_entities
+            .spawn((item.to_string(), 1), at, crate::entity::MEAN_ITEM_THROW, 10)
+    }
+
+    /// What is left of `pos` without its block: a source if it was waterlogged.
+    pub(crate) fn state_without_block(&self, pos: Pos) -> StateId {
+        let wet = self
+            .states
+            .descriptor(self.world.get(pos))
+            .is_some_and(|d| crate::state::prop(d, "waterlogged") == Some("true"));
+        let water = wet.then(|| self.states.get("minecraft:water[level=0]")).flatten();
+        water.unwrap_or(StateId::AIR)
+    }
+
+    /// `Level.destroyBlock` with drops, for a block that lost its support.
+    pub(crate) fn drop_unsupported(&mut self, pos: Pos) {
+        let Some(descriptor) = self.states.descriptor(self.world.get(pos)) else {
+            return;
+        };
+        let item = crate::state::block_name(descriptor).to_string();
+        let left = self.state_without_block(pos);
+        self.pop_item(pos, &item);
+        self.set(pos, left);
+        self.vibrate(pos, crate::sculk::DESTROYED);
     }
 
     /// Queue a single notification (`level.neighborChanged` directly).
@@ -2350,6 +2380,7 @@ impl<'a> TickCtx<'a> {
             }
         }
         self.update_neighbors_and_drain(pos);
+        self.poke_analog_output(pos, state);
         self.indirect_shapes(pos, previous);
         self.update_neighbour_shapes(pos);
         self.indirect_shapes(pos, state);
@@ -2392,6 +2423,7 @@ impl<'a> TickCtx<'a> {
         let moves_after_placed = self.moves.len();
         if self.world.get(pos) == state && !self.try_direct_set_notify(pos) {
             self.update_neighbors_and_drain(pos);
+            self.poke_analog_output(pos, state);
             self.update_neighbour_shapes_and_drain(pos);
         }
         let final_state = self.world.get(pos);
@@ -3017,6 +3049,35 @@ impl<'a> TickCtx<'a> {
         true
     }
 
+    /// The half of `Level.markAndNotifyBlock` for a block a comparator can
+    /// read (`hasAnalogOutputSignal`), between its neighbour and shape updates.
+    pub(crate) fn poke_analog_output(&mut self, pos: Pos, state: StateId) {
+        if self.behaviours.is_some_and(|table| table.has_analog_output(state)) {
+            self.poke_comparators(pos);
+            self.drain();
+        }
+    }
+
+    /// `Level.updateNeighbourForOutputSignal`: tell the comparators beside
+    /// `pos`, or one solid block further out.
+    pub(crate) fn poke_comparators(&mut self, pos: Pos) {
+        let is_comparator = |ctx: &Self, at| {
+            ctx.states
+                .descriptor(ctx.world.get(at))
+                .is_some_and(|d| crate::state::block_name(d) == "minecraft:comparator")
+        };
+        for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
+            let mut target = pos.offset(dir);
+            let solid = self.conductors.get(self.world.get(target).raw() as usize) == Some(&true);
+            if solid {
+                target = target.offset(dir);
+            }
+            if is_comparator(self, target) {
+                self.notify(target, dir.opposite());
+            }
+        }
+    }
+
     /// Update comparator outputs even on a failed hopper pull. Vanilla's
     /// tryTakeInItemFromSlot removes and replaces an item, calling setChanged
     /// twice, including when the final slot contents are unchanged.
@@ -3486,7 +3547,7 @@ enum RegisteredBehaviour {
     VanillaTorch(crate::components::Torch<std::sync::Arc<crate::vanilla::VanillaRules>>),
     VanillaObserver(crate::observer::Observer),
     VanillaLamp(crate::components::Lamp<std::sync::Arc<crate::vanilla::VanillaRules>>),
-    VanillaLever(crate::components::Lever),
+    VanillaLever(crate::components::Lever<std::sync::Arc<crate::vanilla::VanillaRules>>),
     VanillaButton(crate::components::Button<std::sync::Arc<crate::vanilla::VanillaRules>>),
     VanillaPiston(
         Box<
@@ -3544,6 +3605,9 @@ pub struct BehaviourTable {
     /// Per-`StateId` packed `u32`: low 16 bits = `power_emit` (`0x0001` non-wire,
     /// `0x0100` lit wire), bits `16..20` = `CHUNK_HAS_*` listener bits.
     power_emit_mask: Vec<u32>,
+    /// Per `StateId`, whether the block has an analog output for comparators
+    /// to read. Empty if no vanilla rules are installed.
+    analog_output: Vec<bool>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
     /// The rules `register_all` read off this build.
@@ -3574,6 +3638,7 @@ impl BehaviourTable {
             power_rules_ptr: 0,
             chunk_meta_version: 1,
             power_emit_mask: Vec::new(),
+            analog_output: Vec::new(),
             any_tickers: false,
             installed_rules: None,
             any_listeners: false,
@@ -3824,12 +3889,12 @@ impl BehaviourTable {
     pub(crate) fn register_vanilla_lever(
         &mut self,
         state: StateId,
-        lever: crate::components::Lever,
+        lever: crate::components::Lever<std::sync::Arc<crate::vanilla::VanillaRules>>,
     ) {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaLever(lever),
-            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
+            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_HAS_ON_REMOVED,
         );
     }
 
@@ -4118,6 +4183,15 @@ impl BehaviourTable {
         self.flags_of(state) & FLAG_INDIRECT_SHAPES != 0
     }
 
+    pub(crate) fn set_analog_output(&mut self, analog_output: Vec<bool>) {
+        self.analog_output = analog_output;
+    }
+
+    #[inline]
+    pub(crate) fn has_analog_output(&self, state: StateId) -> bool {
+        self.analog_output.get(state.raw() as usize) == Some(&true)
+    }
+
     #[inline]
     pub(crate) fn has_on_removed(&self, state: StateId) -> bool {
         self.flags_of(state) & FLAG_HAS_ON_REMOVED != 0
@@ -4220,6 +4294,9 @@ impl BehaviourTable {
             }
             RegisteredBehaviour::VanillaButton(button) => {
                 button.on_shape_update(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaLever(lever) => {
+                lever.on_shape_update(ctx, pos, from);
             }
             RegisteredBehaviour::VanillaPistonHead(head) => {
                 head.on_shape_update(ctx, pos, from);

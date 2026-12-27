@@ -1,8 +1,9 @@
 //! Vibrations and the sculk sensors that hear them.
 //!
-//! Heard here is what blocks do: levers, buttons, plates, doors, gates,
-//! pistons, note blocks, tripwire hooks and explosions. The steps, throws and
-//! landings of entities make no vibration in this engine.
+//! Heard here is what blocks do (levers, buttons, plates, doors, gates,
+//! pistons, note blocks, tripwire hooks, composters, jukeboxes, dispensers and
+//! explosions), the landing of a falling block, item or arrow, and an arrow
+//! being shot. The steps of entities make no vibration in this engine.
 
 use crate::behaviour::{BlockBehaviour, TickCtx};
 use crate::components::PowerSource;
@@ -14,9 +15,14 @@ use crate::world::{Working, World};
 use std::sync::Arc;
 
 /// `VibrationSystem.VIBRATION_FREQUENCY_FOR_EVENT`, for the events made here.
+pub(crate) const LANDS: u8 = 2;
+pub(crate) const SHOOTS: u8 = 3;
 pub(crate) const CLOSES: u8 = 9;
 pub(crate) const OPENS: u8 = 10;
+pub(crate) const CHANGES: u8 = 11;
 pub(crate) const DESTROYED: u8 = 12;
+pub(crate) const FLUID_TAKEN: u8 = 12;
+pub(crate) const PLACED: u8 = 13;
 pub(crate) const EXPLODES: u8 = 15;
 
 /// Ticks a sensor stays deaf after it was active.
@@ -25,8 +31,12 @@ const COOLDOWN_TICKS: u64 = 10;
 /// A vibration a sensor has caught.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Vibration {
-    /// Blocks from its source to the sensor.
+    /// Blocks from its source to the sensor, which it takes as many ticks to
+    /// cross.
     distance: f32,
+    /// The same between the two block positions, which sets the signal strength
+    /// (`Listener.distanceBetweenInBlocks`).
+    in_blocks: f32,
     frequency: u8,
 }
 
@@ -39,6 +49,11 @@ pub(crate) enum Listening {
     Travelling { vibration: Vibration, left: u32 },
     /// Arrived. A comparator reads the frequency while the sensor is active.
     Active { frequency: u8 },
+}
+
+/// Whether a block or item is tagged `dampens_vibrations`: wool and its carpets.
+pub(crate) fn dampens(name: &str) -> bool {
+    name.ends_with("_wool") || name.ends_with("_carpet") && !name.ends_with("moss_carpet")
 }
 
 /// The middle of a block, where its vibrations come from.
@@ -120,14 +135,14 @@ impl Sensor {
     }
 
     fn receive(&self, ctx: &mut TickCtx<'_>, pos: Pos, vibration: Vibration) {
-        let Vibration { distance, frequency } = vibration;
+        let Vibration { in_blocks, frequency, .. } = vibration;
         if self.phase != Phase::Inactive {
             ctx.world.working.remove(&pos);
             return;
         }
         ctx.world.working.insert(pos, Working::Sculk(Listening::Active { frequency }));
         // `getRedstoneStrengthForDistance`.
-        let lost = (15.0 / f64::from(self.radius()) * f64::from(distance)).floor() as i32;
+        let lost = (15.0 / f64::from(self.radius()) * f64::from(in_blocks)).floor() as i32;
         let power = (15 - lost).max(1) as usize;
         let delay = if self.calibrated.is_some() { 10 } else { 30 };
         self.write(ctx, pos, self.active[power], delay);
@@ -161,7 +176,8 @@ impl BlockBehaviour for Sensor {
         };
         let source = block_at(origin);
         let apart = [source.x - pos.x, source.y - pos.y, source.z - pos.z];
-        if apart.iter().map(|d| d * d).sum::<i32>() > self.radius() * self.radius()
+        let apart_sqr = apart.iter().map(|d| d * d).sum::<i32>();
+        if apart_sqr > self.radius() * self.radius()
             || (source == pos && frequency == DESTROYED)
             || !self.tuned_to(ctx, pos, frequency)
             || muffled(&self.rules, ctx.world, middle(source), middle(pos))
@@ -175,7 +191,8 @@ impl BlockBehaviour for Sensor {
             distance < best.distance || (distance == best.distance && frequency > best.frequency)
         });
         if better {
-            let vibration = Vibration { distance, frequency };
+            let in_blocks = f64::from(apart_sqr).sqrt() as f32;
+            let vibration = Vibration { distance, in_blocks, frequency };
             ctx.world.working.insert(pos, Working::Sculk(Listening::Heard { vibration, at: now }));
         }
     }

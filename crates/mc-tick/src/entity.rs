@@ -69,6 +69,10 @@ pub struct ItemEntityState {
     /// Position before the current tick's move (`xo, yo, zo`), used by
     /// swept `entityInside` checks (e.g. fast items crossing a tripwire).
     pub prev_pos: [f64; 3],
+    /// Whether it has fallen since it last stood (`Entity.fallDistance > 0`).
+    pub fell: bool,
+    /// Whether this tick's move ended a fall, which a sculk sensor can hear.
+    pub landed: bool,
 }
 
 /// A non-item entity as *blocks* see it: an id, a kind, and a world-space box.
@@ -707,6 +711,11 @@ pub fn mob_health(kind: &str) -> Option<f32> {
     }
 }
 
+/// `ItemEntity`'s constructor throws a stack up at 0.2 and up to 0.1 sideways,
+/// out of the new entity's own random. No seed reaches that one, so this engine
+/// throws at the mean.
+pub(crate) const MEAN_ITEM_THROW: [f64; 3] = [0.0, 0.2, 0.0];
+
 /// An entity a command block asked for, waiting for the entity pass.
 ///
 /// A block behaviour runs with a `TickCtx` that cannot reach the
@@ -837,6 +846,8 @@ pub struct ItemEntities {
     /// Container contents carried *by an item* — a dropped shulker box keeps
     /// its slots. Keyed by entity id; moves with the item through hoppers.
     pub contents: std::collections::HashMap<u32, Vec<crate::inventory::ItemStack>>,
+    /// What entities did this tick for a sculk sensor to hear, with where.
+    pub(crate) heard: Vec<([f64; 3], u8)>,
     /// Entities queued by `summon`, drained by the simulation's entity pass.
     pub pending_spawns: Vec<PendingSpawn>,
     /// The seeded random source, when the simulation opted in
@@ -904,6 +915,8 @@ impl ItemEntities {
             removed: false,
             stuck: None,
             prev_pos: pos,
+            fell: false,
+            landed: false,
         });
     }
 }
@@ -1187,7 +1200,7 @@ fn is_fire_resistant_item(id: &str) -> bool {
 
 /// Advance one item entity by one tick. Returns `true` while it lives.
 pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bool {
-    tick_item_versioned(entity, world, None, None, None)
+    tick_item_versioned(entity, world, &[], None, None, None)
 }
 
 /// Legacy ItemEntity.tick widened the horizontal drag from a float,
@@ -1195,6 +1208,7 @@ pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bo
 pub(crate) fn tick_item_versioned(
     entity: &mut ItemEntityState,
     world: &dyn CollisionWorld,
+    in_flight: &[([f64; 3], [f64; 3])],
     version: Option<i32>,
     rest_phase: Option<u32>,
     escape_rng: Option<&mut crate::rng::JavaRandom>,
@@ -1205,6 +1219,7 @@ pub(crate) fn tick_item_versioned(
         return false;
     }
     entity.tick_count += 1;
+    entity.landed = false;
     if entity.pickup_delay > 0 && entity.pickup_delay != 32767 {
         entity.pickup_delay -= 1;
     }
@@ -1215,6 +1230,9 @@ pub(crate) fn tick_item_versioned(
     // 0.014 push lands every tick — the stream capture's velocities prove
     // both, exactly).
     let (water_height, flow_sum) = water_interaction(entity, world);
+    if water_height > 0.0 {
+        entity.fell = false;
+    }
     apply_water_current(entity, flow_sum);
     let lava_h = lava_height(entity, world);
     if lava_h > 0.0 && !is_fire_resistant_item(&entity.item.0) {
@@ -1286,7 +1304,7 @@ pub(crate) fn tick_item_versioned(
                 *coordinate += distance;
             }
         } else {
-            move_with_collision(entity, world, movement);
+            move_with_collision(entity, world, in_flight, movement);
         }
         // Bubble columns and webs act during the move (`checkInsideBlocks`),
         // before drag.
@@ -1414,9 +1432,11 @@ pub fn item_aabb(pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 /// larger horizontal axis — `Entity.collideBoundingBox`'s order. A clipped
 /// axis zeroes its velocity component; a downward Y clip sets `on_ground`.
 /// `movement` is usually the velocity, but a stuck multiplier scales it.
+/// `in_flight` are the boxes of blocks that pistons are moving.
 fn move_with_collision(
     entity: &mut ItemEntityState,
     world: &dyn CollisionWorld,
+    in_flight: &[([f64; 3], [f64; 3])],
     movement: [f64; 3],
 ) {
     let (mut min, mut max) = item_aabb(entity.pos);
@@ -1425,6 +1445,7 @@ fn move_with_collision(
     let attempted_y = movement[1];
     let clipped_y = {
         let clipped = world.clip_block_axis(min, max, 1, movement[1]);
+        let clipped = clip_boxes(min, max, 1, clipped, in_flight);
         let hit = clipped != movement[1];
         min[1] += clipped;
         max[1] += clipped;
@@ -1436,6 +1457,7 @@ fn move_with_collision(
     let mut clipped_horizontal = [false, false];
     for (index, &axis) in order.iter().enumerate() {
         let clipped = world.clip_block_axis(min, max, axis, movement[axis]);
+        let clipped = clip_boxes(min, max, axis, clipped, in_flight);
         clipped_horizontal[index] = if world.has_partial_shapes() {
             // Entity.move uses Mth.equal for horizontal collision.
             (clipped - movement[axis]).abs() >= 1.0e-5
@@ -1462,10 +1484,15 @@ fn move_with_collision(
     // vertical collision of the attempted movement. Landing on a slime block
     // applies MC 26.2 bounce restitution (0.8 for non-living entities, with
     // partial gravity and linear partial air drag until landing, stopping
-    // cleanly when `|vy| <= gravity`).
+    // cleanly when `|vy| < gravity`).
     entity.on_ground = clipped_y && attempted_y < 0.0;
+    // `Entity.checkFallDamage`.
+    entity.fell |= movement[1] < 0.0;
+    if entity.on_ground {
+        entity.landed = std::mem::take(&mut entity.fell);
+    }
     if clipped_y {
-        let bounced = if entity.on_ground && entity.vel[1] < -ITEM_GRAVITY && attempted_y < 0.0 {
+        let bounced = if entity.on_ground && entity.vel[1] <= -ITEM_GRAVITY && attempted_y < 0.0 {
             let below = Pos::new(
                 entity.pos[0].floor() as i32,
                 (entity.pos[1] - 0.2).floor() as i32,
@@ -1786,14 +1813,19 @@ pub fn merge_neighbours(entities: &mut ItemEntities, index: usize) {
         if total > 64 {
             continue; // areMergable refuses over-full merges
         }
-        // The larger (or equal, favouring the ticking entity) stack receives.
-        let (receiver, giver) = if entities.items[index].item.1 < entities.items[other_index].item.1
+        // `tryToMerge`: the larger stack receives, and of two equal ones the
+        // stack that is not looking.
+        let (receiver, giver) = if entities.items[other_index].item.1 < entities.items[index].item.1
         {
-            (other_index, index)
-        } else {
             (index, other_index)
+        } else {
+            (other_index, index)
         };
-        entities.items[receiver].item.1 = total as u8;
+        let (delay, age) = (entities.items[giver].pickup_delay, entities.items[giver].age);
+        let kept = &mut entities.items[receiver];
+        kept.item.1 = total as u8;
+        kept.pickup_delay = kept.pickup_delay.max(delay);
+        kept.age = kept.age.min(age);
         entities.items[giver].item.1 = 0;
         entities.items[giver].removed = true;
         if entities.items[index].removed {
@@ -1850,6 +1882,8 @@ mod tests {
             removed: false,
             stuck: None,
             prev_pos: [0.5, y, 0.5],
+            fell: false,
+            landed: false,
         }
     }
 

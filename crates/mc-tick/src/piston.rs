@@ -2410,6 +2410,7 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
     fn on_block_event(&self, ctx: &mut TickCtx<'_>, pos: Pos, id: u8, _param: u8) -> bool {
         let moved = self.trigger(ctx, pos, id);
         if moved {
+            ctx.draw_sound_pitch();
             let out = id == TRIGGER_EXTEND;
             ctx.vibrate(pos, if out { crate::sculk::OPENS } else { crate::sculk::CLOSES });
         }

@@ -35,14 +35,14 @@ pub use companions::{
     validate_dispenser_contents, validate_dispenser_contents_for_version, BucketDispense,
     BucketPickupOutcome, ParsedCommand,
 };
-pub(crate) use companions::{is_projectile_egg, measured_egg_version};
+pub(crate) use companions::{is_projectile_egg, measured_egg_version, with_water, without_water};
 pub use descriptor::Descriptor;
 pub use environment::{
     blast_resistance, container_slots, entity_table, environment_tables, fluid_tables,
     has_dynamic_shape, instrument_below, is_collision_full_cube, is_simulation_component,
     lava_table, max_stack, note_instrument_id, physics_tables, rail_tables, NOTE_INSTRUMENTS,
 };
-pub(crate) use environment::{legacy_minecart_seat, washed_item};
+pub(crate) use environment::{is_shulker_box, legacy_minecart_seat, washed_item};
 pub use register::{register_all, register_all_at};
 
 use crate::blockpedia::physics::Physics;
@@ -95,7 +95,7 @@ pub(crate) const fn code_to_dir(code: u32) -> Option<Dir> {
     }
 }
 
-/// Java supplies two independent horizontal predicates. A connection is
+/// Java supplies two independent predicates. A connection is horizontal and
 /// queried in the direction from the wire, a support face on the neighbour.
 #[derive(Clone, Copy, Debug, Default)]
 struct WireFaces {
@@ -110,6 +110,8 @@ impl WireFaces {
             if physics.wire_connects(dir.name()) {
                 faces.connects |= 1 << dir as u8;
             }
+        }
+        for dir in crate::pos::ALL_DIRS {
             if physics.sturdy(dir.name()) {
                 faces.sturdy |= 1 << dir as u8;
             }

@@ -190,7 +190,8 @@ pub fn move_box(
 
 /// `ServerExplosion.calculateExplodedPositions`: the sixteen-cubed boundary
 /// rays, 0.3-step march, per-block resistance — returning the cells the
-/// blast clears, sorted. `resistance` answers per *cell* (`None` is air) and
+/// blast reaches, air included, in the order it first reaches them.
+/// `resistance` answers per *cell* (`None` is air) and
 /// `destructible` is the damage calculator's `shouldBlockExplode` — a primed
 /// TNT cart answers `false` for every rail and everything directly under
 /// one, which is the whole of lithium's rail-shielding machine.
@@ -201,7 +202,8 @@ pub fn destruction_set(
     mut resistance: impl FnMut(Pos) -> Option<f32>,
     mut destructible: impl FnMut(Pos) -> bool,
 ) -> Vec<Pos> {
-    let mut cleared: Vec<Pos> = Vec::new();
+    let mut reached: Vec<Pos> = Vec::new();
+    let mut seen = std::collections::HashSet::<Pos, crate::pos::PosBuildHasher>::default();
     for jx in 0..16 {
         for jy in 0..16 {
             for jz in 0..16 {
@@ -226,12 +228,8 @@ pub fn destruction_set(
                     if let Some(resist) = resistance(cell) {
                         intensity -= (resist + 0.3) * 0.3;
                     }
-                    if intensity > 0.0
-                        && !cleared.contains(&cell)
-                        && resistance(cell).is_some()
-                        && destructible(cell)
-                    {
-                        cleared.push(cell);
+                    if intensity > 0.0 && destructible(cell) && seen.insert(cell) {
+                        reached.push(cell);
                     }
                     point[0] += dir[0] * 0.3;
                     point[1] += dir[1] * 0.3;
@@ -241,8 +239,43 @@ pub fn destruction_set(
             }
         }
     }
-    cleared.sort_unstable_by_key(|p| (p.y, p.z, p.x));
-    cleared
+    reached
+}
+
+/// The order `ServerExplosion.interactWithBlocks` goes through the cells a
+/// blast `reached`: out of a `HashSet<BlockPos>`, and through `Util.shuffle`
+/// with one `nextInt` for each cell but one, air or not.
+///
+/// The set orders by hashed world coordinates, which the simulation knows only
+/// if it was given its `origin` in the world. The number of draws is exact
+/// either way. Without a seeded random the order is by height, then z, then x.
+pub(crate) fn interaction_order(
+    mut reached: Vec<Pos>,
+    origin: [f64; 3],
+    rng: Option<&mut JavaRandom>,
+) -> Vec<Pos> {
+    let Some(rng) = rng else {
+        reached.sort_unstable_by_key(|p| (p.y, p.z, p.x));
+        return reached;
+    };
+    // `java.util.HashMap`: 16 buckets, doubled when over three quarters full,
+    // each in order of insertion.
+    let mut buckets = 16usize;
+    while reached.len() * 4 > buckets * 3 {
+        buckets *= 2;
+    }
+    let [ox, oy, oz] = origin.map(|c| c as i32);
+    reached.sort_by_key(|p| {
+        // `Vec3i.hashCode`, spread as `HashMap.hash` does.
+        let (x, y, z) = (p.x + ox, p.y + oy, p.z + oz);
+        let hash = z.wrapping_mul(31).wrapping_add(y).wrapping_mul(31).wrapping_add(x) as u32;
+        (hash ^ (hash >> 16)) as usize & (buckets - 1)
+    });
+    for i in (2..=reached.len()).rev() {
+        let j = rng.next_int(i as i32) as usize;
+        reached.swap(i - 1, j);
+    }
+    reached
 }
 
 /// `Explosion.getSeenPercent`: the fraction of a sample grid over `bb` with

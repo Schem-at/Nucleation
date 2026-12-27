@@ -2184,6 +2184,24 @@ fn sensor_signal(world: &World, pos: Pos) -> u8 {
 }
 
 impl PowerSource for VanillaRules {
+    /// A block in flight holds nothing until it has arrived. A retracting piston
+    /// keeps its back.
+    fn holds_attachment(&self, ctx: &crate::TickCtx<'_>, pos: Pos, face: Dir) -> bool {
+        let state = ctx.world.get(pos);
+        if !self.moving_pistons.contains(&state) {
+            return self.sturdy_face(state, face);
+        }
+        let Some(movement) = ctx.moves.iter().find(|m| m.resolve_on != u64::MAX && m.pos == pos)
+        else {
+            return false;
+        };
+        if movement.source_piston && movement.sweep.is_some_and(|sweep| !sweep.extending) {
+            let base = ctx.states.descriptor(movement.state).unwrap_or_default();
+            return crate::state::prop(base, "facing") == Some(face.opposite().name());
+        }
+        movement.resolve_on <= ctx.tick && self.sturdy_face(movement.state, face)
+    }
+
     fn analog_signal(
         &self,
         world: &World,
@@ -3071,6 +3089,10 @@ impl PowerSource for VanillaRules {
 }
 
 impl PowerSource for Arc<VanillaRules> {
+    fn holds_attachment(&self, ctx: &crate::TickCtx<'_>, pos: Pos, face: Dir) -> bool {
+        self.as_ref().holds_attachment(ctx, pos, face)
+    }
+
     fn control_input_signal(
         &self,
         world: &World,

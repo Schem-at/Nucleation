@@ -629,7 +629,7 @@ pub fn has_dynamic_shape(descriptor: &str) -> bool {
     physics::descriptor(descriptor).is_some_and(|p| p.dynamic_shape())
 }
 
-pub(super) fn is_shulker_box(name: &str) -> bool {
+pub(crate) fn is_shulker_box(name: &str) -> bool {
     physics::descriptor(name).is_some_and(|p| p.kind() == "minecraft:shulker_box")
 }
 
