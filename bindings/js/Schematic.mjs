@@ -3320,7 +3320,9 @@ export class Schematic {
     }
 
     /**
-     * Fill a cuboid with a block.
+     * Fill a cuboid with a block string: an id with optional
+     * `[properties]` and `{nbt}`. Errors with `InvalidArgument`, leaving
+     * the schematic alone, if it is malformed.
      */
     fillCuboid(minX, minY, minZ, maxX, maxY, maxZ, blockName) {
         let functionCleanupArena = new diplomatRuntime.CleanupArena();
@@ -3347,7 +3349,7 @@ export class Schematic {
     }
 
     /**
-     * Fill a sphere with a block.
+     * Fill a sphere with a block string, as `fill_cuboid` does.
      */
     fillSphere(cx, cy, cz, radius, blockName) {
         let functionCleanupArena = new diplomatRuntime.CleanupArena();

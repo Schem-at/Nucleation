@@ -53,9 +53,11 @@ export class WorldChunkView {
 
     /**
      * Set a block at absolute world coordinates inside this chunk view.
-     * `block_name` must be a valid Minecraft block identifier (e.g.
-     * `minecraft:stone`). Errors with `InvalidArgument` if (x, z) is outside
-     * this chunk's column.
+     * `block_name` is a block string: an id with optional `[properties]`
+     * (e.g. `minecraft:oak_stairs[facing=north]`). Errors with
+     * `InvalidArgument`, leaving the chunk alone, if the string is
+     * malformed or carries `{nbt}`, or if (x, z) is outside this chunk's
+     * column.
      */
     setBlock(x: number, y: number, z: number, blockName: string): void;
 

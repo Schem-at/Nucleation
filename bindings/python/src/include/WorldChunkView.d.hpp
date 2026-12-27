@@ -71,9 +71,11 @@ public:
 
   /**
    * Set a block at absolute world coordinates inside this chunk view.
-   * `block_name` must be a valid Minecraft block identifier (e.g.
-   * `minecraft:stone`). Errors with `InvalidArgument` if (x, z) is outside
-   * this chunk's column.
+   * `block_name` is a block string: an id with optional `[properties]`
+   * (e.g. `minecraft:oak_stairs[facing=north]`). Errors with
+   * `InvalidArgument`, leaving the chunk alone, if the string is
+   * malformed or carries `{nbt}`, or if (x, z) is outside this chunk's
+   * column.
    */
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> set_block(int32_t x, int32_t y, int32_t z, std::string_view block_name);
 

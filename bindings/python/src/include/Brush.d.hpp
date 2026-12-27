@@ -37,7 +37,8 @@ class Brush {
 public:
 
   /**
-   * Every point becomes `block_name` (a block-state string).
+   * Every point becomes `block_name` (a block-state string). A brush
+   * places states only, so `{nbt}` is an `InvalidArgument`.
    */
   inline static nucleation::diplomat::result<std::unique_ptr<nucleation::Brush>, nucleation::NucleationError> solid(std::string_view block_name);
 

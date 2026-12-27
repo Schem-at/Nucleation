@@ -2477,7 +2477,9 @@ class Schematic internal constructor (
         }
     }
 
-    /** Fill a cuboid with a block.
+    /** Fill a cuboid with a block string: an id with optional
+    *`[properties]` and `{nbt}`. Errors with `InvalidArgument`, leaving
+    *the schematic alone, if it is malformed.
     */
     fun fillCuboid(minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, blockName: String): Result<Unit> {
         val blockNameSliceMemory = PrimitiveArrayTools.borrowUtf8(blockName)
@@ -2495,7 +2497,7 @@ class Schematic internal constructor (
         }
     }
 
-    /** Fill a sphere with a block.
+    /** Fill a sphere with a block string, as `fill_cuboid` does.
     */
     fun fillSphere(cx: Float, cy: Float, cz: Float, radius: Float, blockName: String): Result<Unit> {
         val blockNameSliceMemory = PrimitiveArrayTools.borrowUtf8(blockName)

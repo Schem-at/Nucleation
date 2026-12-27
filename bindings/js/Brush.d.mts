@@ -18,7 +18,8 @@ export class Brush {
 
 
     /**
-     * Every point becomes `block_name` (a block-state string).
+     * Every point becomes `block_name` (a block-state string). A brush
+     * places states only, so `{nbt}` is an `InvalidArgument`.
      */
     static solid(blockName: string): Brush;
 

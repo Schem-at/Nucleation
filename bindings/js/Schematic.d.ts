@@ -867,12 +867,14 @@ export class Schematic {
     translateSchematic(dx: number, dy: number, dz: number): void;
 
     /**
-     * Fill a cuboid with a block.
+     * Fill a cuboid with a block string: an id with optional
+     * `[properties]` and `{nbt}`. Errors with `InvalidArgument`, leaving
+     * the schematic alone, if it is malformed.
      */
     fillCuboid(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, blockName: string): void;
 
     /**
-     * Fill a sphere with a block.
+     * Fill a sphere with a block string, as `fill_cuboid` does.
      */
     fillSphere(cx: number, cy: number, cz: number, radius: number, blockName: string): void;
 

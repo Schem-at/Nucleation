@@ -48,7 +48,8 @@ class Brush internal constructor (
         internal val lib: BrushLib = Native.load("nucleation", libClass)
         @JvmStatic
 
-        /** Every point becomes `block_name` (a block-state string).
+        /** Every point becomes `block_name` (a block-state string). A brush
+        *places states only, so `{nbt}` is an `InvalidArgument`.
         */
         fun solid(blockName: String): Result<Brush> {
             val blockNameSliceMemory = PrimitiveArrayTools.borrowUtf8(blockName)
