@@ -51,6 +51,7 @@ CHECKS: list[tuple[str, list[str]]] = [
     ("smoke: C", ["./crates/nucleation/examples/bridge_smoke/c/run.sh"]),
     ("smoke: C++", ["./crates/nucleation/examples/bridge_smoke/cpp/run.sh"]),
     ("smoke: PHP", ["./crates/nucleation/examples/bridge_smoke/php/run.sh"]),
+    ("quickstarts: C++, PHP, Kotlin", ["./tools/check-quickstarts.sh"]),
     ("smoke: JS", ["./crates/nucleation/examples/bridge_smoke/js/run.sh"]),
     ("smoke: Python", ["./crates/nucleation/examples/bridge_smoke/python/run.sh"]),
 ]

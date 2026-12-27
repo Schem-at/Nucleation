@@ -25,12 +25,12 @@ kotlin {
     }
 }
 
-// Smoke program (smoke/Smoke.kt) lives outside src/ because
+// The smoke program (smoke/Smoke.kt) and the quickstart live outside src/ because
 // tools/gen-bindings.sh wipes bindings/kotlin/src wholesale on regeneration.
 val smoke: SourceSet by sourceSets.creating {
     java.setSrcDirs(listOf("smoke-java"))
     resources.setSrcDirs(emptyList<String>())
-    kotlin.setSrcDirs(listOf("smoke"))
+    kotlin.setSrcDirs(listOf("smoke", "examples"))
 }
 
 dependencies {
@@ -44,8 +44,25 @@ dependencies {
 // current platform (JNA extracts the cdylib from the jar's resources).
 tasks.register<JavaExec>("smokeRun") {
     group = "verification"
-    description = "Runs smoke/Smoke.kt against the assembled jar."
-    dependsOn(tasks.jar)
+    description = "Runs smoke/Smoke.kt and the quickstart against the assembled jar."
+    dependsOn(tasks.jar, "quickstart")
     classpath = files(tasks.jar) + smoke.output + configurations["smokeRuntimeClasspath"]
     mainClass.set("SmokeKt")
+}
+
+// `gradle quickstart` runs examples/Quickstart.kt. A local jar bundles no
+// native library, so point it at one with
+// -PnucleationLibraryDir=../../target/release.
+tasks.register<JavaExec>("quickstart") {
+    group = "application"
+    description = "Runs examples/Quickstart.kt."
+    dependsOn(tasks.jar)
+    classpath = files(tasks.jar) + smoke.output + configurations["smokeRuntimeClasspath"]
+    mainClass.set("QuickstartKt")
+}
+
+(findProperty("nucleationLibraryDir") as String?)?.let { dir ->
+    tasks.withType<JavaExec>().configureEach {
+        systemProperty("jna.library.path", file(dir).absolutePath)
+    }
 }
