@@ -75,6 +75,13 @@ pub trait WireWorld: Send + Sync {
         self.full_block(world, pos)
     }
 
+    /// Whether the shape updates of the wire at `pos` would turn other dust. Dust
+    /// that already lies as it should ignores them, so only dust saved with the
+    /// wrong arms turns. Rule sets that do not know say no.
+    fn turns_dust(&self, _world: &World, _pos: Pos) -> bool {
+        false
+    }
+
     /// `getIncomingWireSignal`: the strongest neighbouring wire, minus one.
     ///
     /// Concrete rule tables may override this to fuse world reads without
@@ -110,7 +117,7 @@ pub const WIRE_SIDES: [Dir; 4] = [Dir::North, Dir::South, Dir::West, Dir::East];
 
 /// The index into a connection array for a horizontal direction.
 #[inline]
-fn side_index(dir: Dir) -> Option<usize> {
+pub(crate) fn side_index(dir: Dir) -> Option<usize> {
     match dir {
         Dir::North => Some(0),
         Dir::South => Some(1),
@@ -216,31 +223,11 @@ pub fn connection_state(
     pos: Pos,
     current: [WireSide; 4],
 ) -> [WireSide; 4] {
-    let was_dot = current.iter().all(|s| !s.connected());
     let can_connect_up = !rules.conductor(world, pos.offset(Dir::Up));
-    let mut sides = [WireSide::None; 4];
-    for (index, dir) in WIRE_SIDES.iter().enumerate() {
-        sides[index] = connecting_side(rules, world, pos, *dir, can_connect_up);
-    }
-    if was_dot && sides.iter().all(|s| !s.connected()) {
-        return sides;
-    }
-    let [north, south, west, east] = sides;
-    let no_north_south = !north.connected() && !south.connected();
-    let no_west_east = !west.connected() && !east.connected();
-    if !west.connected() && no_north_south {
-        sides[2] = WireSide::Side;
-    }
-    if !east.connected() && no_north_south {
-        sides[3] = WireSide::Side;
-    }
-    if !north.connected() && no_west_east {
-        sides[0] = WireSide::Side;
-    }
-    if !south.connected() && no_west_east {
-        sides[1] = WireSide::Side;
-    }
-    sides
+    spread(
+        current,
+        WIRE_SIDES.map(|dir| connecting_side(rules, world, pos, dir, can_connect_up)),
+    )
 }
 
 #[inline]
@@ -283,19 +270,11 @@ fn connecting_side_vanilla(
     out
 }
 
+/// The arms of a wire whose faces connect as `sides` say, having had `current`:
+/// connected on one axis only, it spreads across the other.
 #[inline]
-fn connection_state_vanilla(
-    rules: &crate::vanilla::VanillaRules,
-    world: &World,
-    pos: Pos,
-    current: [WireSide; 4],
-    can_connect_up: bool,
-) -> [WireSide; 4] {
+fn spread(current: [WireSide; 4], mut sides: [WireSide; 4]) -> [WireSide; 4] {
     let was_dot = current.iter().all(|s| !s.connected());
-    let mut sides = [WireSide::None; 4];
-    for (index, dir) in WIRE_SIDES.iter().enumerate() {
-        sides[index] = connecting_side_vanilla(rules, world, pos, *dir, can_connect_up);
-    }
     if was_dot && sides.iter().all(|s| !s.connected()) {
         return sides;
     }
@@ -315,6 +294,120 @@ fn connection_state_vanilla(
         sides[1] = WireSide::Side;
     }
     sides
+}
+
+/// `RedStoneWireBlock.updateShape`, called from the side or from above. `facing`
+/// says what a face of the wire connects to now.
+#[inline]
+fn updated_shape(
+    current: [WireSide; 4],
+    from: Dir,
+    facing: impl Fn(Dir) -> WireSide,
+) -> [WireSide; 4] {
+    if let Some(index) = side_index(from) {
+        let is_cross = current.iter().all(|s| s.connected());
+        let side = facing(from);
+        if side.connected() == current[index].connected() && !is_cross {
+            let mut sides = current;
+            sides[index] = side;
+            return sides;
+        }
+    }
+    spread(current, WIRE_SIDES.map(facing))
+}
+
+/// [`WireWorld::turns_dust`] for vanilla dust: asks each wire that
+/// `updateNeighbourShapes` and `updateIndirectNeighbourShapes` would reach.
+pub(crate) fn turns_dust_vanilla(
+    rules: &crate::vanilla::VanillaRules,
+    world: &World,
+    pos: Pos,
+) -> bool {
+    use crate::vanilla::{INFO_CONDUCTOR, INFO_WIRE, SHIFT_WIRE_SIDES};
+    let turns = |at: Pos, from: Dir| {
+        let code = rules.wire_shape_code_of(world.get(at));
+        if code >= 81 {
+            return false;
+        }
+        let arms = crate::vanilla::wire_sides_of_code(code);
+        let can_connect_up = rules.info(world.get(at.offset(Dir::Up))) & INFO_CONDUCTOR == 0;
+        let facing = |dir| connecting_side_vanilla(rules, world, at, dir, can_connect_up);
+        updated_shape(arms, from, facing) != arms
+    };
+    let Some(reader) = world.local_reader(pos) else {
+        let connected = rules.info(world.get(pos)) >> SHIFT_WIRE_SIDES;
+        return WIRE_SIDES.into_iter().enumerate().any(|(index, dir)| {
+            let (side, from) = (pos.offset(dir), dir.opposite());
+            if rules.info(world.get(side)) & INFO_WIRE != 0 {
+                return turns(side, from);
+            }
+            connected & (1 << index) != 0
+                && (turns(side.offset(Dir::Down), from) || turns(side.offset(Dir::Up), from))
+        });
+    };
+    let info = |step: isize| rules.info(reader.states[reader.base.wrapping_add_signed(step)]);
+    let connected = info(0) >> SHIFT_WIRE_SIDES;
+    // As `WIRE_SIDES`; the arm back at us is the other of its pair.
+    [-reader.row, reader.row, -1, 1].into_iter().enumerate().any(|(index, step)| {
+        let dir = WIRE_SIDES[index];
+        let beside = info(step);
+        if beside & INFO_WIRE != 0 {
+            // Dust with an arm to us keeps it, and only a cross looks further.
+            let arms = (beside >> SHIFT_WIRE_SIDES) & 0b1111;
+            let settled = arms & (1 << (index ^ 1)) != 0 && arms != 0b1111;
+            return !settled && turns(pos.offset(dir), dir.opposite());
+        }
+        connected & (1 << index) != 0
+            && [(Dir::Down, -reader.layer), (Dir::Up, reader.layer)].into_iter().any(
+                |(vertical, layer)| {
+                    info(step + layer) & INFO_WIRE != 0
+                        && turns(pos.offset(dir).offset(vertical), dir.opposite())
+                },
+            )
+    })
+}
+
+/// Dust in a saved world with arms its neighbours do not justify. It keeps them,
+/// whatever its power does, until the first shape update.
+#[cfg(feature = "live-wire-plans")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BentWire {
+    arms: [WireSide; 4],
+    facing: [WireSide; 4],
+}
+
+#[cfg(feature = "live-wire-plans")]
+impl BentWire {
+    /// The wire at `pos`, if a shape update from above would change it.
+    pub(crate) fn find(
+        rules: &crate::vanilla::VanillaRules,
+        world: &World,
+        pos: Pos,
+        shape_code: u8,
+    ) -> Option<Self> {
+        let can_connect_up =
+            rules.info(world.get(pos.offset(Dir::Up))) & crate::vanilla::INFO_CONDUCTOR == 0;
+        let arms = crate::vanilla::wire_sides_of_code(shape_code);
+        let facing =
+            WIRE_SIDES.map(|dir| connecting_side_vanilla(rules, world, pos, dir, can_connect_up));
+        (spread(arms, facing) != arms).then_some(Self { arms, facing })
+    }
+
+    /// Give the wire a shape update. The code of its new shape, if that changed.
+    pub(crate) fn update(&mut self, from: Dir) -> Option<u8> {
+        if from == Dir::Down {
+            return None;
+        }
+        let facing = self.facing;
+        let arms = updated_shape(self.arms, from, |dir| {
+            facing[side_index(dir).expect("a horizontal face")]
+        });
+        if arms == self.arms {
+            return None;
+        }
+        self.arms = arms;
+        Some(crate::vanilla::wire_shape_code(arms))
+    }
 }
 
 /// Preview toggling one horizontal neighbor (`from` relative to `wire_pos`)
@@ -848,7 +941,11 @@ fn update_power_strength_with<R: WireWorld + ?Sized>(
     if let Some(state) = rules.wire_with_power(ctx.world, pos, target) {
         // setBlock flag 2: no neighbour updates, but the shape pass still
         // runs — which is how an observer watching dust sees the change.
-        ctx.set_wire_power_only(pos, state);
+        if rules.turns_dust(ctx.world, pos) {
+            ctx.set_shape_only(pos, state);
+        } else {
+            ctx.set_wire_power_only(pos, state);
+        }
     }
     // Seven updateNeighborsAt entries, in the HashSet's iteration order.
     if crate::diagnostics::trace_updates_enabled() {
@@ -1114,6 +1211,13 @@ fn try_compress_falling_edge(
                 }
             }
 
+            let known = ctx.world.memo_wire_plan_get(rules_ptr, u_idx);
+            if !matches!(known, Some((_, _, false))) && turns_dust_vanilla(rules, ctx.world, u_pos)
+            {
+                failed = true;
+                break 'bfs;
+            }
+
             // 2. Check for any comparator directly adjacent or reading through an
             //    adjacent conductor block (skipped in O(1) when zero comparators
             //    exist in the surrounding 2×2×2 subchunk neighborhood!).
@@ -1361,15 +1465,19 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
                 let cur_state = ctx.world.raw_states()[base];
                 if let Some(new_state) = rules.wire_with_power_state(cur_state, final_target) {
                     let power_crossed = (self.power_level == 0) != (final_target == 0);
-                    ctx.set_wire_power_only_at(
-                        pos,
-                        base,
-                        row,
-                        layer,
-                        new_state,
-                        power_crossed,
-                        !has_watcher,
-                    );
+                    if has_watcher && turns_dust_vanilla(rules, ctx.world, pos) {
+                        ctx.set_shape_only(pos, new_state);
+                    } else {
+                        ctx.set_wire_power_only_at(
+                            pos,
+                            base,
+                            row,
+                            layer,
+                            new_state,
+                            power_crossed,
+                            !has_watcher,
+                        );
+                    }
                 }
                 ctx.world.mark_wire_settled(base);
                 if crate::diagnostics::trace_updates_enabled() {
@@ -1494,22 +1602,9 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
         };
         let can_connect_up =
             rules.info(ctx.world.get(pos.offset(Dir::Up))) & crate::vanilla::INFO_CONDUCTOR == 0;
-        let sides = if from == Dir::Up {
-            connection_state_vanilla(rules, ctx.world, pos, current, can_connect_up)
-        } else {
-            let Some(index) = side_index(from) else {
-                return;
-            };
-            let is_cross = current.iter().all(|s| s.connected());
-            let side = connecting_side_vanilla(rules, ctx.world, pos, from, can_connect_up);
-            if side.connected() == current[index].connected() && !is_cross {
-                let mut sides = current;
-                sides[index] = side;
-                sides
-            } else {
-                connection_state_vanilla(rules, ctx.world, pos, current, can_connect_up)
-            }
-        };
+        let sides = updated_shape(current, from, |dir| {
+            connecting_side_vanilla(rules, ctx.world, pos, dir, can_connect_up)
+        });
         if sides == current {
             return;
         }

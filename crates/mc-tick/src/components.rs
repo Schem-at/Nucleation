@@ -2418,6 +2418,14 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                 return;
             }
         }
+        // The behaviour of `Blocks.TNT`: lit, with the hop of its constructor.
+        if self.dispenser && id == "minecraft:tnt" {
+            let front = pos.offset(self.facing);
+            Tnt::<P>::light(ctx, front);
+            ctx.vibrate(front, crate::sculk::SPAWNED);
+            ctx.set_inventory_slot(pos, slot, (count > 1).then(|| (id, count - 1)));
+            return;
+        }
         // `ArmorStandItem`'s dispense behaviour: the stand appears at the
         // front cell's floor centre, facing away — a real entity spawn, the
         // one non-block thing a dispenser produces that this engine models.
@@ -3014,19 +3022,24 @@ impl<P: PowerSource> Tnt<P> {
         if self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos) {
             ctx.set(pos, StateId::AIR);
             ctx.vibrate(pos, crate::sculk::OPENS);
-            let vel = crate::explosion::ignition_hop(ctx.item_entities.rng.as_mut());
-            ctx.item_entities
-                .pending_spawns
-                .push(crate::entity::PendingSpawn::IgnitedTnt {
-                    pos: [
-                        f64::from(pos.x) + 0.5,
-                        f64::from(pos.y),
-                        f64::from(pos.z) + 0.5,
-                    ],
-                    vel,
-                    fuse: 80,
-                });
+            Self::light(ctx, pos);
         }
+    }
+
+    /// `new PrimedTnt(level, x + 0.5, y, z + 0.5, null)`.
+    fn light(ctx: &mut TickCtx<'_>, pos: Pos) {
+        let vel = crate::explosion::ignition_hop(ctx.item_entities.rng.as_mut());
+        ctx.item_entities
+            .pending_spawns
+            .push(crate::entity::PendingSpawn::IgnitedTnt {
+                pos: [
+                    f64::from(pos.x) + 0.5,
+                    f64::from(pos.y),
+                    f64::from(pos.z) + 0.5,
+                ],
+                vel,
+                fuse: 80,
+            });
     }
 }
 

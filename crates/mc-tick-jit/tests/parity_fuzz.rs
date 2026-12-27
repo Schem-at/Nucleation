@@ -604,6 +604,61 @@ fn sim_run(b: &Board) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Dust saved with the wrong arms turns at its first shape update, on the same
+/// tick in both engines.
+#[test]
+fn bent_dust_straightens_like_the_interpreters() {
+    let turned = AtomicU64::new(0);
+    sweep(200, Mix::Logic, |b| {
+        if exact_graph(b).is_none() {
+            return Ok(false);
+        }
+        let (Some(mut want), Some(mut got)) = (settled(b), settled(b)) else {
+            return Ok(false);
+        };
+        let bent = "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]";
+        for sim in [&mut want, &mut got] {
+            let wires: Vec<Pos> = (0..sim.world().states_slice().len())
+                .filter(|&i| {
+                    let id = sim.world().states_slice()[i];
+                    let name = sim.registry().descriptor(id).unwrap_or("");
+                    name.starts_with("minecraft:redstone_wire") && name.contains("power=0,")
+                })
+                .map(|i| sim.world().pos_of_flat_index(i))
+                .collect();
+            let bent = sim.registry_mut().intern(bent).expect("intern");
+            for pos in wires.into_iter().step_by(3) {
+                sim.world_mut().set(pos, bent);
+            }
+        }
+        got.set_compiled_tick_suppressed(false);
+        let mut engaged = false;
+        for (t, presses) in b.script.iter().enumerate() {
+            for &p in presses {
+                want.use_block(p);
+                got.use_block(p);
+            }
+            let before = want.world().states_slice().to_vec();
+            want.step();
+            got.run(1);
+            engaged |= got.compiled_tick_active();
+            if let Some(d) = first_difference(&want, &got, true) {
+                return Err(format!("tick {t}: {d}"));
+            }
+            let is_bent = |id: StateId| {
+                want.registry().descriptor(id).is_some_and(|d| {
+                    is_wire(&want, id) && d.contains("east=none,north=side") && d.contains("west=none")
+                })
+            };
+            let now = want.world().states_slice();
+            let count = before.iter().zip(now).filter(|(a, b)| is_bent(**a) && !is_bent(**b)).count();
+            turned.fetch_add(count as u64, Relaxed);
+        }
+        Ok(engaged)
+    });
+    assert!(turned.load(Relaxed) > 50, "only {turned:?} turned");
+}
+
 #[test]
 fn tick_graph_with_observers_matches_interpreter() {
     sweep(400, Mix::Static, tick_graph);

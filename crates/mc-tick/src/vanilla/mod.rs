@@ -325,5 +325,21 @@ fn wire_shape_index(power: u8, sides: [crate::wire::WireSide; 4]) -> usize {
     })
 }
 
+/// `VanillaRules::wire_shape_code` of a wire with these arms.
+#[cfg(feature = "live-wire-plans")]
+pub(crate) fn wire_shape_code(sides: [crate::wire::WireSide; 4]) -> u8 {
+    wire_shape_index(0, sides) as u8
+}
+
+/// The arms behind a shape code below 81.
+pub(crate) fn wire_sides_of_code(code: u8) -> [crate::wire::WireSide; 4] {
+    use crate::wire::WireSide;
+    [27, 9, 3, 1].map(|place| match code / place % 3 {
+        0 => WireSide::None,
+        1 => WireSide::Side,
+        _ => WireSide::Up,
+    })
+}
+
 /// The values a wire's four side properties take — `RedstoneSide`.
 const WIRE_SIDE_VALUES: [&str; 3] = ["none", "side", "up"];

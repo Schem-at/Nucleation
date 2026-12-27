@@ -61,8 +61,38 @@ pub(crate) fn ignition_hop(rng: Option<&mut JavaRandom>) -> [f64; 3] {
 /// One tick of `PrimedTnt.tick`, up to but not including the explosion:
 /// gravity 0.04, move, 0.98 drag, 0.7/-0.5 ground response, fuse countdown.
 /// Returns `true` when the fuse ran out — the caller owns the explosion,
-/// because the explosion needs the whole simulation.
-pub fn tick_tnt(tnt: &mut PrimedTnt, world: &dyn CollisionWorld) -> bool {
+/// because the explosion needs the whole simulation. `obstacles` are the boxes
+/// in the way that are not in `world`, such as blocks a piston is moving.
+pub fn tick_tnt(
+    tnt: &mut PrimedTnt,
+    world: &dyn CollisionWorld,
+    obstacles: &[([f64; 3], [f64; 3])],
+) -> bool {
+    tnt.vel[1] -= 0.04;
+    let (min, max) = tnt_aabb(tnt.pos);
+    let (moved, hit) =
+        crate::entity::collide_move_among(world, min, max, tnt.vel, obstacles);
+    let on_ground = hit[1] && tnt.vel[1] < 0.0;
+    for axis in 0..3 {
+        tnt.pos[axis] += moved[axis];
+        // An axis the move clipped keeps no velocity — `Entity.move` zeroes
+        // the component that hit.
+        if hit[axis] {
+            tnt.vel[axis] = 0.0;
+        }
+        // `getAirDrag` is a float.
+        tnt.vel[axis] *= f64::from(0.98_f32);
+    }
+    if on_ground {
+        tnt.vel[0] *= 0.7;
+        tnt.vel[2] *= 0.7;
+        tnt.vel[1] *= -0.5;
+    }
+    tnt.fuse -= 1;
+    if tnt.fuse <= 0 {
+        return true;
+    }
+    // The current pushes last, so a new charge's first move is its own.
     let (wmin, wmax) = tnt_aabb(tnt.pos);
     let (_water_h, flow_sum) = crate::entity::water_in_box(wmin, wmax, world);
     let flow_len_sq =
@@ -75,26 +105,7 @@ pub fn tick_tnt(tnt: &mut PrimedTnt, world: &dyn CollisionWorld) -> bool {
             }
         }
     }
-    tnt.vel[1] -= 0.04;
-    let (min, max) = tnt_aabb(tnt.pos);
-    let (moved, on_ground) = move_box(world, min, max, tnt.vel);
-    for axis in 0..3 {
-        tnt.pos[axis] += moved[axis];
-        // An axis the move clipped keeps no velocity — `Entity.move` zeroes
-        // the component that hit.
-        if moved[axis] != tnt.vel[axis] {
-            tnt.vel[axis] = 0.0;
-        }
-        // `getAirDrag` is a float.
-        tnt.vel[axis] *= f64::from(0.98_f32);
-    }
-    if on_ground {
-        tnt.vel[0] *= 0.7;
-        tnt.vel[2] *= 0.7;
-        tnt.vel[1] *= -0.5;
-    }
-    tnt.fuse -= 1;
-    tnt.fuse <= 0
+    false
 }
 
 /// Axis-by-axis box move against full-cube solidity — the slice of
