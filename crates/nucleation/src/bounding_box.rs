@@ -77,28 +77,45 @@ impl BoundingBox {
         }
     }
 
+    /// Index of a cell inside the box, x fastest, then z, then y.
     pub fn coords_to_index(&self, x: i32, y: i32, z: i32) -> usize {
-        let (width, _, length) = self.get_dimensions();
-        let dx = x - self.min.0;
-        let dy = y - self.min.1;
-        let dz = z - self.min.2;
-        (dx + dz * width + dy * width * length) as usize
+        let (width, _, length) = self.extents();
+        let delta = |value: i32, min: i32| i128::from(value) - i128::from(min);
+        let (width, length) = (i128::from(width), i128::from(length));
+        let row = delta(z, self.min.2) + delta(y, self.min.1) * length;
+        (delta(x, self.min.0) + row * width) as usize
     }
 
+    /// Inverse of [`Self::coords_to_index`].
     pub fn index_to_coords(&self, index: usize) -> (i32, i32, i32) {
-        let (width, _, length) = self.get_dimensions();
-        let dx = (index % width as usize) as i32;
-        let dy = (index / (width * length) as usize) as i32;
-        let dz = ((index / width as usize) % length as usize) as i32;
-        (dx + self.min.0, dy + self.min.1, dz + self.min.2)
+        let (width, _, length) = self.extents();
+        let (index, width, length) = (index as i128, i128::from(width), i128::from(length));
+        let row = index / width;
+        let at = |min: i32, delta: i128| (i128::from(min) + delta) as i32;
+        (
+            at(self.min.0, index % width),
+            at(self.min.1, row / length),
+            at(self.min.2, row % length),
+        )
     }
 
-    pub fn get_dimensions(&self) -> (i32, i32, i32) {
+    /// Exact size along each axis. A box can span up to 2^32 cells, one more
+    /// bit than [`Self::get_dimensions`] can report.
+    pub fn extents(&self) -> (i64, i64, i64) {
+        let extent = |min: i32, max: i32| i64::from(max) - i64::from(min) + 1;
         (
-            (self.max.0 - self.min.0 + 1),
-            (self.max.1 - self.min.1 + 1),
-            (self.max.2 - self.min.2 + 1),
+            extent(self.min.0, self.max.0),
+            extent(self.min.1, self.max.1),
+            extent(self.min.2, self.max.2),
         )
+    }
+
+    /// Size along each axis, saturating at the `i32` limits. Use
+    /// [`Self::extents`] where a box may span 2^31 cells or more.
+    pub fn get_dimensions(&self) -> (i32, i32, i32) {
+        let saturate = |extent: i64| extent.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        let (width, height, length) = self.extents();
+        (saturate(width), saturate(height), saturate(length))
     }
 
     pub fn to_position_and_size(&self) -> ((i32, i32, i32), (i32, i32, i32)) {
@@ -140,9 +157,14 @@ impl BoundingBox {
         Self::try_from_position_and_size(position, size)
             .expect("bounding box position and size exceed i32 coordinates")
     }
+
+    /// Number of cells, saturating at `u64::MAX`. An inverted box holds none.
     pub fn volume(&self) -> u64 {
-        let (width, height, length) = self.get_dimensions();
-        width as u64 * height as u64 * length as u64
+        let (width, height, length) = self.extents();
+        [width, height, length]
+            .into_iter()
+            .map(|extent| extent.max(0) as u64)
+            .fold(1, u64::saturating_mul)
     }
 }
 
@@ -159,5 +181,63 @@ mod tests {
         let max = BoundingBox::from_position_and_size((i32::MAX, 0, 0), (1, 1, 1));
         assert_eq!(max.min, (i32::MAX, 0, 0));
         assert_eq!(max.max, (i32::MAX, 0, 0));
+    }
+
+    #[test]
+    fn dimensions_saturate_when_corners_are_2_pow_31_apart() {
+        // One cell short of the limit is still exact.
+        let fits = BoundingBox::new((-1, 0, 0), (i32::MAX - 2, 0, 0));
+        assert_eq!(fits.get_dimensions(), (i32::MAX, 1, 1));
+
+        for (min, max, extent) in [
+            (0, i32::MAX, 1i64 << 31),
+            (-(1 << 30), 1 << 30, (1 << 31) + 1),
+            (i32::MIN, i32::MAX, 1 << 32),
+        ] {
+            let x = BoundingBox::new((min, 5, -3), (max, 6, -1));
+            let y = BoundingBox::new((5, min, -3), (6, max, -1));
+            let z = BoundingBox::new((5, -3, min), (6, -1, max));
+            assert_eq!(x.get_dimensions(), (i32::MAX, 2, 3));
+            assert_eq!(y.get_dimensions(), (2, i32::MAX, 3));
+            assert_eq!(z.get_dimensions(), (2, 3, i32::MAX));
+            assert_eq!(x.extents(), (extent, 2, 3));
+            assert_eq!(y.extents(), (2, extent, 3));
+            assert_eq!(z.extents(), (2, 3, extent));
+            assert_eq!(x.to_position_and_size(), (x.min, (i32::MAX, 2, 3)));
+            for bounds in [x, y, z] {
+                assert_eq!(bounds.volume(), extent as u64 * 6);
+            }
+        }
+    }
+
+    #[test]
+    fn volume_saturates_and_ignores_inverted_boxes() {
+        let all = BoundingBox::new(
+            (i32::MIN, i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX, i32::MAX),
+        );
+        assert_eq!(all.volume(), u64::MAX);
+
+        assert_eq!(BoundingBox::new((0, 0, 0), (-1, 4, 4)).volume(), 0);
+        let inverted = BoundingBox::new((i32::MAX, 0, 0), (i32::MIN, 0, 0));
+        assert_eq!(inverted.volume(), 0);
+        assert_eq!(inverted.get_dimensions(), (i32::MIN, 1, 1));
+    }
+
+    #[test]
+    fn cell_indices_round_trip_across_the_whole_coordinate_range() {
+        let small = BoundingBox::new((-1, 10, 4), (1, 13, 5));
+        for index in 0..small.volume() as usize {
+            let (x, y, z) = small.index_to_coords(index);
+            assert!(small.contains((x, y, z)));
+            assert_eq!(small.coords_to_index(x, y, z), index);
+        }
+        assert_eq!(small.index_to_coords(3 * 2 + 3 + 1), (0, 11, 5));
+
+        let wide = BoundingBox::new((i32::MIN, 0, i32::MIN), (i32::MAX, 0, 0));
+        for cell in [wide.min, wide.max, (0, 0, -7), (i32::MAX, 0, i32::MIN)] {
+            let (x, y, z) = cell;
+            assert_eq!(wide.index_to_coords(wide.coords_to_index(x, y, z)), cell);
+        }
     }
 }

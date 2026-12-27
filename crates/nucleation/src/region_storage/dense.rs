@@ -528,8 +528,8 @@ impl Dense {
     pub(super) fn translate(&mut self, dx: i32, dy: i32, dz: i32) {
         let (min, max) = (self.bounds.min, self.bounds.max);
         self.bounds = BoundingBox::new(
-            (min.0 + dx, min.1 + dy, min.2 + dz),
-            (max.0 + dx, max.1 + dy, max.2 + dz),
+            (min.0.wrapping_add(dx), min.1.wrapping_add(dy), min.2.wrapping_add(dz)),
+            (max.0.wrapping_add(dx), max.1.wrapping_add(dy), max.2.wrapping_add(dz)),
         );
     }
 

@@ -481,8 +481,8 @@ pub(crate) struct Chunked {
 impl Chunked {
     /// Storage over `bounds`, every cell `background`.
     pub(super) fn new(bounds: BoundingBox, background: u32) -> Result<Self, String> {
-        let (w, h, l) = bounds.get_dimensions();
-        let dims = (chunks_for(w as i64), chunks_for(h as i64), chunks_for(l as i64));
+        let (w, h, l) = bounds.extents();
+        let dims = (chunks_for(w), chunks_for(h), chunks_for(l));
         let count = dims
             .0
             .checked_mul(dims.1)
