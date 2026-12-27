@@ -43,6 +43,8 @@ def load(path):
     """Read `{"imem": words, "dmem": words}` from a .S source, a ROM .json file or a .bin image.
 
     A .bin of 16 KiB or less is code only, such as `objcopy -O binary` writes.
+    In a longer one the zeros that pad IMEM to 16 KiB are dropped, because the
+    memory of a build may be smaller than that.
     """
     if path.endswith(".S"):
         p = assemble_file(path)
@@ -52,7 +54,10 @@ def load(path):
             blob = f.read()
         if not blob or len(blob) % 4 or len(blob) > hw.IMEM_SIZE + hw.DMEM_SIZE:
             raise ValueError(f"{path}: {len(blob)} bytes is not a program image")
-        return {"imem": words(blob[: hw.IMEM_SIZE]), "dmem": words(blob[hw.IMEM_SIZE :])}
+        code, data = words(blob[: hw.IMEM_SIZE]), words(blob[hw.IMEM_SIZE :])
+        while data and code and code[-1] == 0:
+            code.pop()
+        return {"imem": code, "dmem": data}
     with open(path, encoding="utf-8") as f:
         info = json.load(f)
     out = {}

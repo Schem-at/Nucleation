@@ -14,7 +14,7 @@ python3 run_tests.py
 
 | | |
 |---|---|
-| `NAME.bin` | The whole program: IMEM padded to 16 KiB, then DMEM |
+| `NAME.bin` | The whole program: IMEM padded to 16 KiB, then DMEM. The flasher ignores the padding. |
 | `NAME.imem.bin`, `NAME.dmem.bin` | Each memory on its own, not padded |
 | `NAME.imem.hex`, `NAME.dmem.hex` | One word per line, for Verilog's `$readmemh` |
 | `NAME.json` | Sizes, checksums, and every instruction the program uses |
@@ -36,6 +36,17 @@ By default the graphics unit is never busy, like the RTL model. `--line-cycles` 
 ## Teapot mesh
 
 `tools/gen_teapot.py` samples Newell's Bézier control points into `programs/teapot_data.inc`. Points are stored as radius, angle and height, so turning the pot is an addition. The comments in `teapot.S` explain the painting order.
+
+## 3D render
+
+`gallery/teapot_3d_screen.gif` shows each frame on the screen of the real schematic. `build.py` does not make it, because it needs Nucleation, ffmpeg and a few minutes:
+
+```sh
+cargo build --release -p nucleation-cli        # in the repository root
+python3 tools/render_3d.py --nucleation ../../../target/release/nucleation --pack client.jar
+```
+
+`--pack` is a resource pack or Minecraft client jar for the block textures. The bulbs that are lit come from the emulator, and the glow around them is added to the finished render.
 
 ## Flash maps
 
