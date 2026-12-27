@@ -316,7 +316,8 @@ Nucleation promotes each region automatically with zero user configuration:
 
 On Fabric, server config lives at `<server>/config/nucleation/config.json` (created on first run). The Paper/Spigot plugin uses [`plugins/NucleationTick/config.yml`](spigot-plugin/README.md#configuration-pluginsnucleationtickconfigyml). Key Fabric options:
 - Built-in HTTP server: `packEnabled`, `packPort`, `packPublicHost`, `packUrl`. It sends the GLSL shaders, HUD sprites and wand models to joining clients, and hosts the [web workbench](#web-workbench).
-- Live API access: `apiEnabled`, `apiToken`, `apiAllowRemote`.
+- Live API access: `apiEnabled`, `apiToken`, `apiAllowRemote`. The API shares the pack's port, and either works with the other turned off.
+- Tick history: `historyMaxFrames` (4096) and `historyMaxMemoryMb` (512) limit what `/nuc record` and breakpoints keep for each region. A long recording of a large region is cut short to fit.
 - Optional startup remote worker settings (`workerEndpoint`, `workerToken`, `workerDefault`) — also configurable via `NUCLEATION_WORKER_ENDPOINT`, `NUCLEATION_WORKER_TOKEN`, and `NUCLEATION_WORKER_DEFAULT`.
 
 ---

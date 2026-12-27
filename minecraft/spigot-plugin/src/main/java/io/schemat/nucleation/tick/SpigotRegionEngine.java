@@ -946,12 +946,18 @@ public final class SpigotRegionEngine {
         return tick[0];
     }
 
-    public void setHistoryRecording(boolean enabled, int capacity) {
+    /** Returns the ticks that will be kept, which the limits in the config may reduce. */
+    public int setHistoryRecording(boolean enabled, int capacity) {
+        SpigotConfig cfg = plugin.getPluginConfig();
+        int granted = HistoryLimits.capacity(capacity,
+                box.maxX() - box.minX() + 1, box.maxY() - box.minY() + 1, box.maxZ() - box.minZ() + 1,
+                cfg.historyMaxFrames, cfg.historyMaxMemoryMb);
         withNativeLock(() -> {
             if (handle == 0) return;
             flushPendingEditsLocked();
-            NativeTickBridge.nativeSetHistoryRecording(handle, enabled, capacity);
+            NativeTickBridge.nativeSetHistoryRecording(handle, enabled, granted);
         });
+        return granted;
     }
 
     public void clearHistory() {

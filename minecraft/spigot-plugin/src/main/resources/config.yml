@@ -10,6 +10,15 @@ default-flush-budget-ms: 12
 default-visual-mode: all
 default-shader-style: frame
 
+# Limits on the recorded tick history of each region (/nuc record, breakpoints). A long
+# recording of a large region is cut short to fit.
+history:
+  # Most ticks kept (0 = the engine's limit of 4096)
+  max-frames: 4096
+  # Most memory used, in megabytes (0 = no limit)
+  max-memory-mb: 512
+
+# The resource pack. Turning it off leaves the HTTP API below running, on the same port.
 shader-pack:
   enabled: true
   # 0 = auto (server-port - 1, or 25596)

@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
@@ -38,10 +39,13 @@ final class SpigotLiveBridgeApi {
 
     private SpigotLiveBridgeApi() {}
 
-    static void register(HttpServer http, NucleationSpigotPlugin plugin, SpigotConfig cfg) {
+    static boolean isEnabled(SpigotConfig cfg) {
         String enabledProp = System.getProperty("nucleation.api.enabled");
-        boolean enabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.apiEnabled;
-        if (!enabled) {
+        return enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.apiEnabled;
+    }
+
+    static void register(HttpServer http, NucleationSpigotPlugin plugin, SpigotConfig cfg, Logger log) {
+        if (!isEnabled(cfg)) {
             return;
         }
         String tokenProp = System.getProperty("nucleation.api.token");
@@ -186,7 +190,7 @@ final class SpigotLiveBridgeApi {
                 exchange.close();
             }
         });
-        plugin.getLogger().info("Live bridge API & Web Workbench mounted at /, /workbench, /api/v1/* (auth="
+        log.info("Live bridge API & Web Workbench mounted at /, /workbench, /api/v1/* (auth="
                 + (token.isEmpty() ? (allowRemote ? "open" : "loopback-only") : "bearer-token") + ")");
     }
 

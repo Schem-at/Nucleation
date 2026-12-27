@@ -54,8 +54,8 @@ class RemoteWorkerBackendTest {
         }
     }
 
-    private static void readRequest(DataInputStream in) throws IOException {
-        in.readNBytes(Integer.reverseBytes(in.readInt()));
+    private static byte readRequest(DataInputStream in) throws IOException {
+        return in.readNBytes(Integer.reverseBytes(in.readInt()))[0];
     }
 
     private static void reply(OutputStream out, int status, byte[] body) throws IOException {
@@ -110,6 +110,43 @@ class RemoteWorkerBackendTest {
             RuntimeException e = assertThrows(RuntimeException.class, () -> worker.connect("wrong"));
             assertTrue(e.getMessage().contains("invalid worker auth token"));
             assertTrue(worker.closed.get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void anIdleConnectionSendsHeartbeats() throws Exception {
+        CompletableFuture<Integer> interval = new CompletableFuture<>();
+        try (FakeWorker worker = new FakeWorker((in, out) -> {
+            for (int i = 0; i < 3; i++) {
+                byte[] frame = in.readNBytes(Integer.reverseBytes(in.readInt()));
+                assertEquals(0x04, frame[0]);
+                reply(out, 0, new byte[0]);
+                if (i == 2) {
+                    interval.complete(ByteBuffer.wrap(frame, 9, 4).order(ByteOrder.LITTLE_ENDIAN).getInt());
+                }
+            }
+            assertEquals(0x70, readRequest(in));
+            reply(out, 0, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(42).array());
+        }); RemoteWorkerBackend backend = new RemoteWorkerBackend("127.0.0.1", worker.server.getLocalPort(), null, 300)) {
+            assertEquals(300, interval.get(5, TimeUnit.SECONDS));
+            assertEquals(42L, backend.nativeSaveCheckpoint(7L), "heartbeats leave the stream in step");
+        }
+    }
+
+    @Test
+    void anOlderWorkerIsPingedInstead() throws Exception {
+        CompletableFuture<Void> pingedTwice = new CompletableFuture<>();
+        try (FakeWorker worker = new FakeWorker((in, out) -> {
+            assertEquals(0x04, readRequest(in));
+            reply(out, 1, message("unknown opcode 0x04"));
+            for (int i = 0; i < 2; i++) {
+                assertEquals(0x01, readRequest(in));
+                reply(out, 0, new byte[0]);
+            }
+            pingedTwice.complete(null);
+        }); RemoteWorkerBackend backend = new RemoteWorkerBackend("127.0.0.1", worker.server.getLocalPort(), null, 50)) {
+            pingedTwice.get(5, TimeUnit.SECONDS);
+            assertTrue(backend.isRemote());
         }
     }
 }

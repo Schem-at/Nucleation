@@ -117,7 +117,7 @@ Example LuckPerms setup for a creative redstone server:
 When **PlotSquared v7** is installed, Nucleation hooks cleanly via reflection (no extra jars or addons needed):
 
 - **One-command plot bind:** Run `/nuc bind` or `/nuc bind plot [name]` while standing in your plot (supports merged plots!) to automatically bind the plot bounds without needing a WorldEdit selection.
-- **Plot boundary & ownership protection:** Players can only bind, rebind, unbind, or control regions inside plots where they are an owner, trusted, or (configurable) member. Admins or players with `nucleation.bypass.plot` can bypass this check.
+- **Plot boundary & ownership protection:** Players can only bind, rebind, unbind, or control regions inside plots where they are an owner, trusted, or (configurable) member. Admins or players with `nucleation.bypass.plot` can bypass this check. Every column of the region is checked against the plots, so roads and other players' plots inside a selection are found however small they are. If PlotSquared cannot be asked, the action is refused.
 - **Automatic cleanup on plot events:** Clearing (`/plot clear`), deleting (`/plot delete`), or unlinking (`/plot unlink`) a plot automatically unbinds any overlapping Nucleation regions so no stale native simulation state is left behind.
 
 ---
@@ -229,8 +229,12 @@ default-flush-budget-ms: 12
 default-visual-mode: all       # all | nodust | display | map
 default-shader-style: frame    # field | frame | grid | corners | wavefront | heatmap | off
 
+history:                       # limits on the recorded tick history of each region
+  max-frames: 4096             # 0 = the engine's limit of 4096
+  max-memory-mb: 512           # 0 = no limit
+
 shader-pack:
-  enabled: true
+  enabled: true                # false leaves the HTTP API below running, on the same port
   port: 0                      # 0 = Minecraft port - 1
   public-host: ""              # set public IP/domain if behind NAT or reverse proxy
   url: ""                      # optional external pack URL override

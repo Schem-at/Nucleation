@@ -19,6 +19,10 @@ import java.nio.charset.StandardCharsets;
 public final class RemoteWorkerBackend implements RegionBackend {
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 60_000;
+    /** How long a connection may be silent before a heartbeat checks it. */
+    static final int HEARTBEAT_INTERVAL_MS = 15_000;
+    /** A heartbeat costs the worker nothing, so an answer this late means it is gone. */
+    private static final int HEARTBEAT_TIMEOUT_MS = 10_000;
 
     private static final int MAX_RESPONSE_BYTES = 1 << 30;
     private static final System.Logger LOG = System.getLogger("nucleation-worker");
@@ -28,6 +32,7 @@ public final class RemoteWorkerBackend implements RegionBackend {
     private static final byte OP_PING = 0x01;
     private static final byte OP_AUTH = 0x02;
     private static final byte OP_STATS = 0x03;
+    private static final byte OP_KEEPALIVE = 0x04;
 
     private static final byte OP_CREATE = 0x10;
     private static final byte OP_CREATE_FROM_SNBT = 0x11;
@@ -116,8 +121,18 @@ public final class RemoteWorkerBackend implements RegionBackend {
     private final ByteArrayOutputStream reqBuf = new ByteArrayOutputStream(4096);
     private byte[] pendingStepBytes = null;
     private volatile long lastRttMicros = 0L;
+    private final int heartbeatIntervalMs;
+    private volatile long lastAnswerNs;
+    private volatile Thread heartbeat;
+    /** Guarded by {@code this}. False once a worker from before OP_KEEPALIVE has refused it. */
+    private boolean workerKnowsKeepalive = true;
 
     public RemoteWorkerBackend(String host, int port, String token) throws IOException {
+        this(host, port, token, HEARTBEAT_INTERVAL_MS);
+    }
+
+    RemoteWorkerBackend(String host, int port, String token, int heartbeatIntervalMs) throws IOException {
+        this.heartbeatIntervalMs = heartbeatIntervalMs;
         this.host = host;
         this.port = port;
         this.token = token;
@@ -125,6 +140,7 @@ public final class RemoteWorkerBackend implements RegionBackend {
         try {
             this.socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
             this.socket.setTcpNoDelay(true);
+            this.socket.setKeepAlive(true);
             this.socket.setSoTimeout(READ_TIMEOUT_MS);
             this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 * 1024));
             this.out = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024);
@@ -134,6 +150,65 @@ public final class RemoteWorkerBackend implements RegionBackend {
         } catch (IOException | RuntimeException e) {
             close();
             throw e;
+        }
+        lastAnswerNs = System.nanoTime();
+        heartbeat = new Thread(this::heartbeatLoop, "nucleation-heartbeat-" + host + ":" + port);
+        heartbeat.setDaemon(true);
+        heartbeat.start();
+    }
+
+    /**
+     * A paused region sends nothing, so a NAT or firewall on the way may drop its connection, and
+     * a worker that vanished would go unnoticed until a player next touches the region. The worker
+     * in turn frees the regions of a client whose heartbeats stop.
+     */
+    private void heartbeatLoop() {
+        long interval = heartbeatIntervalMs * 1_000_000L;
+        long wait = interval;
+        boolean announced = false;
+        while (true) {
+            try {
+                Thread.sleep(wait / 1_000_000L + 1L);
+            } catch (InterruptedException e) {
+                return; // Closed.
+            }
+            wait = lastAnswerNs + interval - System.nanoTime();
+            // The first one also tells the worker to expect more, so even a busy connection sends it.
+            if (!announced || wait <= 0L) {
+                if (!sendHeartbeat()) {
+                    return;
+                }
+                announced = true;
+                wait = interval;
+            }
+        }
+    }
+
+    /** Returns false once the connection is gone. */
+    private synchronized boolean sendHeartbeat() {
+        if (socket.isClosed()) {
+            return false;
+        }
+        try {
+            socket.setSoTimeout(HEARTBEAT_TIMEOUT_MS);
+            if (workerKnowsKeepalive) {
+                try {
+                    call(OP_KEEPALIVE, 0L, ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+                            .putInt(heartbeatIntervalMs).array());
+                } catch (RefusedException e) {
+                    workerKnowsKeepalive = false;
+                }
+            }
+            if (!workerKnowsKeepalive) {
+                call(OP_PING, 0L, null);
+            }
+            socket.setSoTimeout(READ_TIMEOUT_MS);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            close();
+            LOG.log(System.Logger.Level.WARNING,
+                    "Lost remote worker " + host + ":" + port + ": " + e.getMessage());
+            return false;
         }
     }
 
@@ -194,6 +269,9 @@ public final class RemoteWorkerBackend implements RegionBackend {
         try {
             socket.close();
         } catch (IOException ignored) {
+        }
+        if (heartbeat != null) {
+            heartbeat.interrupt();
         }
     }
 
@@ -263,7 +341,8 @@ public final class RemoteWorkerBackend implements RegionBackend {
             writeFrame(opcode, handle, body);
             out.flush();
             byte[] payload = readFrame();
-            lastRttMicros = (System.nanoTime() - t0) / 1000L;
+            lastAnswerNs = System.nanoTime();
+            lastRttMicros = (lastAnswerNs - t0) / 1000L;
             return payload;
         } catch (IOException e) {
             throw connectionLost(e);
@@ -313,7 +392,8 @@ public final class RemoteWorkerBackend implements RegionBackend {
                 }
             }
             byte[] frame = readFrame();
-            lastRttMicros = (System.nanoTime() - t0) / 1000L;
+            lastAnswerNs = System.nanoTime();
+            lastRttMicros = (lastAnswerNs - t0) / 1000L;
             if (outDirectBuffer.capacity() < frame.length) {
                 pendingStepBytes = frame;
                 return frame.length;

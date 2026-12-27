@@ -73,6 +73,8 @@ public final class NucleationRegionManager {
         int shaderStyle = NucleationPackServer.STYLE_FRAME;
         boolean shaderActivity = false;
         String snbtPath = null;
+        /** For a region loaded from {@code snbtPath}, once it has been shut down properly. */
+        SavedEntities entities = null;
         List<SavedProbeEntry> probes;
         boolean scopeVisible = false;
         double scopeX, scopeY, scopeZ;
@@ -555,7 +557,6 @@ public final class NucleationRegionManager {
         int flushBudgetMs = old.getFlushBudgetMs();
         int shaderStyle = old.getShaderStyle();
         boolean shaderActivity = old.isShaderActivityEnabled();
-        String snbtPath = old.getSourceSnbtPath();
         List<ProbeScopeOverlay.SavedProbe> savedProbes = old.exportSavedProbes();
         List<PinnedHudOverlay.SavedPin> savedPins = old.exportPinnedHuds();
 
@@ -565,24 +566,15 @@ public final class NucleationRegionManager {
 
         RegionEngine fresh;
         try {
-            if (snbtPath != null && Files.isRegularFile(Path.of(snbtPath))) {
-                try {
-                    String snbt = Files.readString(Path.of(snbtPath));
-                    fresh = RegionEngine.loadFromSnbt(
-                            name, level, new BlockPos(box.minX(), box.minY(), box.minZ()), snbt, snbtPath, targetBackend,
-                            loadedBox -> {});
-                } catch (IOException ex) {
-                    fresh = RegionEngine.bind(name, level, box, targetBackend);
-                }
-            } else {
-                fresh = RegionEngine.bind(name, level, box, targetBackend);
-            }
+            fresh = restoreFromWorld(
+                    name, level, box, old.getSourceSnbtPath(), old.getFinalEntities(), targetBackend);
         } catch (RuntimeException ex) {
             targetBackend.close();
             // Never lose a region on a failed remote migration: restore it cleanly on local JNI!
             if (targetBackend.isRemote()) {
                 try {
-                    RegionEngine restored = RegionEngine.bind(name, level, box, LocalJniBackend.INSTANCE);
+                    RegionEngine restored = restoreFromWorld(name, level, box,
+                            old.getSourceSnbtPath(), old.getFinalEntities(), LocalJniBackend.INSTANCE);
                     restored.setRate(rate);
                     restored.setPaused(paused);
                     restored.setShaderStyle(level, shaderStyle);
@@ -622,6 +614,25 @@ public final class NucleationRegionManager {
         rebuildRegionArray();
         saveRegions(server);
         return fresh;
+    }
+
+    /**
+     * Continues a region from what it left in the world. A region that came from an {@code .snbt}
+     * is never loaded from that file again: that would undo everything it has done since.
+     */
+    private static RegionEngine restoreFromWorld(
+            String name, ServerLevel level, BoundingBox box, String snbtPath, SavedEntities entities,
+            RegionBackend backend) {
+        if (snbtPath == null) {
+            return RegionEngine.bind(name, level, box, backend);
+        }
+        if (entities == null) {
+            // A crash, a lost worker, or a file saved by an older version.
+            NucleationTickMod.LOGGER.warn("[nucleation-tick] Region '{}' was not shut down properly. It continues "
+                    + "from the blocks and entities in the world; to start over, load {} again.", name, snbtPath);
+            return RegionEngine.bind(name, level, box, backend);
+        }
+        return RegionEngine.restoreSnbtManaged(name, level, box, snbtPath, entities, backend);
     }
 
     public static RegionEngine unbind(String name, MinecraftServer server) {
@@ -714,7 +725,10 @@ public final class NucleationRegionManager {
         if (server == null) {
             return;
         }
-        Path path = server.getWorldPath(LevelResource.ROOT).resolve(REGIONS_FILENAME);
+        writeEntries(server, collectEntries());
+    }
+
+    private static List<SavedRegionEntry> collectEntries() {
         List<SavedRegionEntry> list = new ArrayList<>(REGIONS.size());
         for (RegionEngine r : REGIONS.values()) {
             SavedRegionEntry e = new SavedRegionEntry();
@@ -771,6 +785,11 @@ public final class NucleationRegionManager {
                 list.add(e);
             }
         }
+        return list;
+    }
+
+    private static void writeEntries(MinecraftServer server, List<SavedRegionEntry> list) {
+        Path path = server.getWorldPath(LevelResource.ROOT).resolve(REGIONS_FILENAME);
         try {
             if (list.isEmpty()) {
                 Files.deleteIfExists(path);
@@ -827,13 +846,12 @@ public final class NucleationRegionManager {
                     }
                 }
                 RegionEngine engine;
-                if (e.snbtPath != null && Files.isRegularFile(Path.of(e.snbtPath))) {
-                    String snbt = Files.readString(Path.of(e.snbtPath));
-                    engine = RegionEngine.loadFromSnbt(
-                            e.name, level, new BlockPos(e.minX, e.minY, e.minZ), snbt, e.snbtPath,
-                            loadedBox -> {});
-                } else {
-                    engine = RegionEngine.bind(e.name, level, box);
+                RegionBackend backend = NucleationWorkerManager.openDefaultBackend();
+                try {
+                    engine = restoreFromWorld(e.name, level, box, e.snbtPath, e.entities, backend);
+                } catch (RuntimeException ex) {
+                    backend.close();
+                    throw ex;
                 }
                 engine.setRate(e.rate);
                 engine.setPaused(e.paused);
@@ -959,7 +977,10 @@ public final class NucleationRegionManager {
 
     public static void onServerStopping(MinecraftServer server) {
         // Save persisted state BEFORE unbinding so bound regions auto-restore on next boot!
-        saveRegions(server);
+        List<SavedRegionEntry> entries = collectEntries();
+        if (server != null) {
+            writeEntries(server, entries);
+        }
         List<RegionEngine> copy = new ArrayList<>(REGIONS.values());
         REGIONS.clear();
         rebuildRegionArray();
@@ -967,6 +988,21 @@ public final class NucleationRegionManager {
         NucleationHudManager.clearAll();
         for (RegionEngine r : copy) {
             r.unbind(server != null ? server.getLevel(r.getDimension()) : null);
+        }
+        // Only now is it known where the entities of regions loaded from .snbt ended up.
+        boolean anyEntities = false;
+        for (RegionEngine r : copy) {
+            if (r.getFinalEntities() != null) {
+                for (SavedRegionEntry e : entries) {
+                    if (r.getName().equals(e.name)) {
+                        e.entities = r.getFinalEntities();
+                        anyEntities = true;
+                    }
+                }
+            }
+        }
+        if (server != null && anyEntities) {
+            writeEntries(server, entries);
         }
     }
 }

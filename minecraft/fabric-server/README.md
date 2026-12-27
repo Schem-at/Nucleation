@@ -109,7 +109,7 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 | `/nuc unbind [name\|all]` | Flush final blocks & pending ticks back to vanilla and unbind |
 | `/nuc paste <file>` (alias `/nuc load`) | Aim & preview `.schem`, `.litematic`, or `.snbt` and other schematic files from `config/nucleation/structures/`, `config/worldedit/schematics/` or `<server>/schematics/` |
 | `/nuc confirm` · `/nuc rotate` · `/nuc lock` · `/nuc nudge <dx dy dz>` · `/nuc cancel` · `/nuc undo` | Place, rotate, lock, nudge, cancel, or undo the 3D ghost |
-| `/nuc set follow <true\|false> [name]` | Auto-expand & shift region bounds to track flying machines |
+| `/nuc set follow <true\|false> [name]` | Auto-expand & shift region bounds to track flying machines. `/nuc rewind` takes a moved region back to where it was saved and puts the terrain it crossed back; its tick history starts over at each move |
 
 ### Speed, Warping, Checkpoints & Time-Travel Scrubbing
 | Command | Description |
@@ -195,10 +195,11 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 ## Configuration
 
 Created automatically at `<server>/config/nucleation/config.json`:
-- Built-in HTTP resource-pack server (`packEnabled`, `packPort`, `packPublicHost`, `packUrl`) serving GLSL shaders and 2× HiDPI `HudKit` sprites automatically to joining players. It also hosts the [web workbench](../README.md#web-workbench) and live API (`apiEnabled`, `apiToken`, `apiAllowRemote`).
+- Built-in HTTP resource-pack server (`packEnabled`, `packPort`, `packPublicHost`, `packUrl`) serving GLSL shaders and 2× HiDPI `HudKit` sprites automatically to joining players. It also hosts the [web workbench](../README.md#web-workbench) and live API (`apiEnabled`, `apiToken`, `apiAllowRemote`), which keep running with the pack turned off.
+- Tick history: `historyMaxFrames` (4096) and `historyMaxMemoryMb` (512) limit what `/nuc record` and breakpoints keep for each region. A long recording of a large region is cut short to fit.
 - Optional **LuckPerms Fabric** default rank limits (`defaultMaxRegions`, `defaultMaxTps`, `defaultMaxVolume`, `defaultMaxWarp`), dynamically overridable per group via LuckPerms meta (`nucleation.max-tps`, `nucleation.max-volume`, `nucleation.max-warp`, `nucleation.max-regions`) or permission suffixes (`nucleation.limit.tps.<N>`, etc.). Bypassed by `nucleation.admin` / `nucleation.bypass.limits` or OP level 2 when LuckPerms is absent.
 - Optional startup remote worker (`workerEndpoint`, `workerToken`, `workerDefault`, or env vars `NUCLEATION_WORKER_ENDPOINT`, `NUCLEATION_WORKER_TOKEN`, `NUCLEATION_WORKER_DEFAULT`).
-- Persisted regions & 3D pinned HUDs are saved automatically per world in `nucleation-regions.json`.
+- Persisted regions & 3D pinned HUDs are saved automatically per world in `nucleation-regions.json`. A restarted server continues each region from the blocks in the world, also one that was loaded from a `.snbt` file. The simulated entities of such a region are saved at shutdown, with these exceptions: arrows, wind charges, riders on riders, furnace minecart fuel, and the egg timer of chickens. After a crash the region goes on without its entities' contents.
 
 ---
 

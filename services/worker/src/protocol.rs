@@ -18,6 +18,9 @@ pub const STATUS_ERR: u8 = 1;
 pub const OP_PING: u8 = 0x01;
 pub const OP_AUTH: u8 = 0x02;
 pub const OP_STATS: u8 = 0x03;
+/// Body: `u32` milliseconds between heartbeats. Once a client has sent one, a
+/// connection that then falls silent is closed and its regions are freed.
+pub const OP_KEEPALIVE: u8 = 0x04;
 
 // Region lifecycle
 pub const OP_CREATE: u8 = 0x10;

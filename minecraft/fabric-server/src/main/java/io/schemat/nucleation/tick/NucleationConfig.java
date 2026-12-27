@@ -35,6 +35,10 @@ public final class NucleationConfig {
     public long maxRegionVolume = 128_000_000L;
     /** Maximum ticks accepted by /nuc warp. */
     public long maxWarpTicks = 10_000_000L;
+    /** Most ticks one region's recorded history may hold (0 = the engine's limit of 4096). */
+    public int historyMaxFrames = HistoryLimits.DEFAULT_MAX_FRAMES;
+    /** Most memory one region's recorded history may use, in megabytes (0 = no limit). */
+    public int historyMaxMemoryMb = HistoryLimits.DEFAULT_MAX_MEMORY_MB;
     /** Enable the /api/v1/* JSON bridge for Nucleation Studio & MCP (loopback-only unless apiToken is set). */
     public boolean apiEnabled = true;
     /** Optional Bearer token for /api/v1/* remote access. */
@@ -98,6 +102,8 @@ public final class NucleationConfig {
         if (defaultFlushBudgetMs < 0) defaultFlushBudgetMs = 12;
         if (maxRegionVolume < 1024L || maxRegionVolume > 256_000_000L) maxRegionVolume = 128_000_000L;
         if (maxWarpTicks < 100L || maxWarpTicks > 100_000_000L) maxWarpTicks = 10_000_000L;
+        if (historyMaxFrames < 0) historyMaxFrames = HistoryLimits.DEFAULT_MAX_FRAMES;
+        if (historyMaxMemoryMb < 0) historyMaxMemoryMb = HistoryLimits.DEFAULT_MAX_MEMORY_MB;
         if (apiToken == null) apiToken = "";
         if (workerEndpoint == null) workerEndpoint = "";
         if (workerToken == null) workerToken = "";

@@ -2787,7 +2787,7 @@ public final class NucleationCommand {
                 NucleationUi.okRegion(ctx.getSource(), n,
                         Component.literal(String.format(Locale.ROOT,
                                 "● Recording history (up to %dt, from #%,d)  ",
-                                RegionEngine.DEFAULT_HISTORY_CAPACITY, info[3])).withStyle(ChatFormatting.GOLD)
+                                r.getHistoryCapacity(), info[3])).withStyle(ChatFormatting.GOLD)
                                 .append(NucleationUi.pill("◀ -1t", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
                                 .append(NucleationUi.sp())
                                 .append(NucleationUi.pill("■ Stop", "/nuc record off " + n, "Stop recording", ChatFormatting.YELLOW)));
