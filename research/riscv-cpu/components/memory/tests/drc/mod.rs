@@ -98,9 +98,13 @@ pub fn check(t: &BuiltTile, sparse_rom: bool) {
     {
         // An unpopulated ROM collector before the first booster has
         // no source. Never excuse a run falling off the end of SS 1.
+        let (x, y, z) = (i % row - 2, i / layer - 2, i % layer / row - 2);
         if sparse_rom
-            && i / layer - 2 >= 13
-            && i % layer / row - 2 >= 24
+            && (21..=51).contains(&y)
+            && y % 2 == 1
+            && x >= 23
+            && (x - 23) % 4 == 0
+            && (40..=50).contains(&z)
             && [i + 1, i - 1, i - row, i + row]
                 .iter()
                 .all(|&j| !(1..=15).contains(&grid[j]))
