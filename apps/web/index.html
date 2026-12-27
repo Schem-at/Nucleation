@@ -3,511 +3,600 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d1117">
   <title>Nucleation Mesh Viewer</title>
   <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/3.3.0/model-viewer.min.js"></script>
   <style>
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
+    :root {
+      --bg: #0d1117; --panel: #161b22; --raised: #21262d; --edge: #30363d; --control: #6e7681;
+      --text: #e6edf3; --muted: #9da7b3; --accent: #58a6ff; --primary: #1f6feb;
+      --ok: #56d364; --ok-bg: #12261e; --bad: #ff938a; --bad-bg: #2d1518;
     }
 
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    [hidden] { display: none !important; }
+
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      background: #1a1a2e;
-      color: #eee;
-      min-height: 100vh;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      height: 100dvh;
       display: flex;
       flex-direction: column;
     }
 
     header {
-      background: #16213e;
-      padding: 1rem 2rem;
-      border-bottom: 1px solid #0f3460;
-    }
-
-    header h1 {
-      font-size: 1.5rem;
-      font-weight: 500;
-    }
-
-    main {
-      display: flex;
-      flex: 1;
-      gap: 1rem;
-      padding: 1rem;
-    }
-
-    .panel {
-      background: #16213e;
-      border-radius: 8px;
-      padding: 1rem;
-      border: 1px solid #0f3460;
-    }
-
-    .controls {
-      width: 400px;
-      display: flex;
-      flex-direction: column;
-      gap: 1rem;
-    }
-
-    .viewer-container {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-    }
-
-    model-viewer {
-      width: 100%;
-      flex: 1;
-      min-height: 400px;
-      background: #0a0a14;
-      border-radius: 8px;
-    }
-
-    .section {
-      margin-bottom: 1rem;
-    }
-
-    .section-title {
-      font-size: 0.875rem;
-      font-weight: 600;
-      text-transform: uppercase;
-      color: #888;
-      margin-bottom: 0.5rem;
-    }
-
-    label {
-      display: block;
-      font-size: 0.875rem;
-      margin-bottom: 0.25rem;
-      color: #aaa;
-    }
-
-    input[type="file"],
-    select {
-      width: 100%;
-      padding: 0.5rem;
-      background: #0f3460;
-      border: 1px solid #1a4a7a;
-      border-radius: 4px;
-      color: #fff;
-      font-family: 'Monaco', 'Menlo', monospace;
-      font-size: 0.875rem;
-    }
-
-    input[type="file"] {
-      padding: 0.375rem;
-    }
-
-    input:focus,
-    select:focus {
-      outline: none;
-      border-color: #4a9eff;
-    }
-
-    button {
-      background: #4a9eff;
-      color: #fff;
-      border: none;
-      padding: 0.75rem 1.5rem;
-      border-radius: 4px;
-      font-size: 1rem;
-      cursor: pointer;
-      transition: background 0.2s;
-    }
-
-    button:hover {
-      background: #3a8eef;
-    }
-
-    button:disabled {
-      background: #444;
-      cursor: not-allowed;
-    }
-
-    .status {
-      padding: 0.5rem;
-      border-radius: 4px;
-      font-size: 0.875rem;
-      margin-top: 0.5rem;
-    }
-
-    .status.error {
-      background: #3d1515;
-      color: #ff6b6b;
-    }
-
-    .status.success {
-      background: #153d15;
-      color: #6bff6b;
-    }
-
-    .status.info {
-      background: #15293d;
-      color: #6bb3ff;
-    }
-
-    .checkbox-group {
-      display: flex;
-      flex-direction: column;
-      gap: 0.5rem;
-    }
-
-    .checkbox-group label {
       display: flex;
       align-items: center;
-      gap: 0.5rem;
-      cursor: pointer;
+      gap: 12px;
+      padding: 12px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--edge);
+    }
+    h1 { font-size: 16px; font-weight: 600; margin-right: auto; }
+
+    main { display: flex; flex: 1; min-height: 0; }
+
+    .controls {
+      width: 340px;
+      flex-shrink: 0;
+      overflow-y: auto;
+      padding: 20px;
+      border-right: 1px solid var(--edge);
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
     }
 
-    .checkbox-group input[type="checkbox"] {
-      width: 1rem;
-      height: 1rem;
+    h2 { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+    p, .note { color: var(--muted); font-size: 13px; }
+
+    /* The file input covers its card, so the card is the click target, the
+       drop target and the keyboard stop, with the browser's own semantics. */
+    .file {
+      position: relative;
+      display: block;
+      padding: 12px 14px;
+      border: 1px dashed var(--control);
+      border-radius: 8px;
+      background: var(--panel);
+    }
+    .file:hover { border-color: var(--accent); background: var(--raised); }
+    .file input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+    .file input:disabled { cursor: progress; }
+    .file strong { display: block; font-weight: 600; overflow-wrap: anywhere; }
+    .file span { display: block; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+    .file[data-state="ready"] { border-style: solid; border-color: #2ea043; }
+    .file[data-state="ready"] strong { color: var(--ok); }
+    .file[data-state="error"] { border-style: solid; border-color: var(--bad); }
+    .file[data-state="error"] span { color: var(--bad); }
+
+    fieldset { border: 0; display: grid; gap: 14px; }
+    label { display: block; }
+    .check { display: flex; align-items: center; gap: 8px; }
+    .check input { width: 16px; height: 16px; accent-color: var(--primary); }
+    .field > span { display: flex; justify-content: space-between; margin-bottom: 4px; }
+    output { color: var(--muted); font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; accent-color: var(--primary); }
+
+    select, button {
+      font: inherit;
+      color: var(--text);
+      background: var(--raised);
+      border: 1px solid var(--control);
+      border-radius: 6px;
+      padding: 7px 12px;
+    }
+    select { width: 100%; }
+    button { cursor: pointer; }
+    button:hover:not(:disabled) { border-color: var(--text); }
+    button.primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+    button.primary:hover:not(:disabled) { background: #1a62d6; }
+    button:disabled, fieldset:disabled { opacity: 0.5; }
+    button:disabled { cursor: not-allowed; }
+    :is(button, select, input):focus-visible, .file:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .actions { display: grid; gap: 10px; }
+
+    .stage { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    model-viewer { flex: 1; width: 100%; min-height: 0; background: #0a0d12; --poster-color: transparent; }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 16px;
+      padding: 10px 16px;
+      border-top: 1px solid var(--edge);
+      background: var(--panel);
+    }
+    .bar .stats { margin-right: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .parts { display: flex; align-items: center; gap: 6px; }
+    .parts select { width: auto; max-width: 220px; }
+
+    .state {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-content: center;
+      justify-items: center;
+      gap: 6px;
+      padding: 24px;
+      text-align: center;
+      background: #0a0d12;
+    }
+    .state strong { font-size: 18px; font-weight: 600; }
+    .state p { max-width: 46ch; overflow-wrap: anywhere; }
+    .state code { color: var(--text); font: 13px ui-monospace, Menlo, monospace; }
+    .state button { margin-top: 10px; }
+    .state[data-kind="error"] strong { color: var(--bad); }
+    .spinner {
+      width: 26px;
+      height: 26px;
+      margin-bottom: 8px;
+      border: 2px solid var(--edge);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #toasts {
+      position: fixed;
+      right: 16px;
+      bottom: 72px;
+      z-index: 5;
+      display: grid;
+      gap: 8px;
+      width: min(380px, calc(100vw - 32px));
+    }
+    .toast {
+      display: flex;
+      gap: 12px;
+      align-items: start;
+      padding: 10px 14px;
+      border: 1px solid #2ea043;
+      border-radius: 8px;
+      background: var(--ok-bg);
+      box-shadow: 0 8px 24px #0008;
+    }
+    .toast.error { border-color: var(--bad); background: var(--bad-bg); }
+    .toast span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .toast button { border: 0; background: none; padding: 0 4px; }
+
+    #veil {
+      position: fixed;
+      inset: 12px;
+      z-index: 10;
+      display: grid;
+      place-content: center;
+      text-align: center;
+      border: 2px dashed var(--accent);
+      border-radius: 12px;
+      background: #0d1117e0;
+      pointer-events: none;
+    }
+    #veil strong { font-size: 20px; }
+
+    dialog {
+      margin: auto;
+      width: min(420px, calc(100vw - 32px));
+      padding: 20px 24px;
+      border: 1px solid var(--edge);
+      border-radius: 12px;
+      background: var(--panel);
+      color: var(--text);
+    }
+    dialog::backdrop { background: #010409b0; }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; margin: 14px 0 18px; }
+    kbd {
+      font: 12px ui-monospace, Menlo, monospace;
+      padding: 2px 7px;
+      border: 1px solid var(--control);
+      border-radius: 5px;
+      background: var(--raised);
     }
 
-    .stats {
-      font-size: 0.75rem;
-      color: #888;
-      margin-top: 0.5rem;
+    @media (max-width: 760px) {
+      body { height: auto; min-height: 100dvh; }
+      main { flex-direction: column-reverse; justify-content: flex-end; }
+      .controls { width: auto; overflow: visible; border-right: 0; }
+      .stage { flex: none; height: 62vh; border-bottom: 1px solid var(--edge); }
     }
-
-    .file-info {
-      font-size: 0.75rem;
-      color: #6b9;
-      margin-top: 0.25rem;
-    }
-
-    .supported-formats {
-      font-size: 0.7rem;
-      color: #666;
-      margin-top: 0.25rem;
-    }
-
-    .download-btn {
-      background: #2d8659;
-      margin-top: 0.5rem;
-    }
-
-    .download-btn:hover {
-      background: #3d9669;
-    }
-
-    .download-btn:disabled {
-      background: #444;
-    }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } }
   </style>
 </head>
 <body>
   <header>
     <h1>Nucleation Mesh Viewer</h1>
+    <button id="helpBtn" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
   </header>
 
   <main>
-    <div class="controls panel">
-      <div class="section">
-        <div class="section-title">Resource Pack</div>
-        <label for="resourcePack">Load resource pack (.zip)</label>
-        <input type="file" id="resourcePack" accept=".zip">
-        <div id="packStatus" class="status info">No resource pack loaded</div>
-      </div>
-
-      <div class="section">
-        <div class="section-title">Schematic</div>
-        <label for="schematic">Load schematic file</label>
-        <input type="file" id="schematic" accept=".litematic,.schem,.schematic,.nbt,.mcstructure">
-        <div class="supported-formats">Supported: .litematic, .schem, .schematic, .nbt, .mcstructure</div>
-        <div id="schematicStatus" class="status info">No schematic loaded</div>
-        <div id="schematicInfo" class="file-info"></div>
-      </div>
-
-      <div class="section">
-        <div class="section-title">Mesh Options</div>
-        <div class="checkbox-group">
-          <label>
-            <input type="checkbox" id="optCulling" checked> Face culling
-          </label>
-          <label>
-            <input type="checkbox" id="optAO" checked> Ambient occlusion
-          </label>
+    <div class="controls">
+      <section>
+        <h2 id="packTitle">Resource pack</h2>
+        <div class="file" id="packCard">
+          <strong id="packName">Built-in blocks</strong>
+          <span id="packStatus" role="status">Choose or drop a .zip for your own textures</span>
+          <input type="file" id="resourcePack" accept=".zip" aria-labelledby="packTitle packName" aria-describedby="packStatus" disabled>
         </div>
-        <label for="optAoIntensity" style="margin-top: 0.5rem;">AO Intensity</label>
-        <input type="range" id="optAoIntensity" min="0" max="100" value="40" style="width: 100%;">
-        <div style="font-size: 0.75rem; color: #888;" id="aoIntensityLabel">0.4</div>
+      </section>
 
-        <label for="optBiome" style="margin-top: 0.5rem;">Biome</label>
-        <select id="optBiome">
-          <option value="">Default</option>
-          <option value="plains">Plains</option>
-          <option value="forest">Forest</option>
-          <option value="swamp">Swamp</option>
-          <option value="jungle">Jungle</option>
-          <option value="taiga">Taiga</option>
-          <option value="desert">Desert</option>
-          <option value="savanna">Savanna</option>
-          <option value="badlands">Badlands</option>
-        </select>
+      <section>
+        <h2 id="schematicTitle">Schematic</h2>
+        <div class="file" id="schematicCard">
+          <strong id="schematicName">Choose or drop a schematic</strong>
+          <span id="schematicStatus" role="status">.litematic, .schem, .schematic, .nbt or .mcstructure</span>
+          <input type="file" id="schematic" accept=".litematic,.schem,.schematic,.nbt,.mcstructure" aria-labelledby="schematicTitle schematicName" aria-describedby="schematicStatus" disabled>
+        </div>
+      </section>
+
+      <section>
+        <h2>Mesh options</h2>
+        <fieldset id="options" aria-label="Mesh options">
+          <label class="check"><input type="checkbox" id="optCulling" checked> Skip hidden faces</label>
+          <label class="check"><input type="checkbox" id="optAO" checked> Ambient occlusion</label>
+          <label class="field"><span>Occlusion strength <output id="aoIntensityLabel">40%</output></span>
+            <input type="range" id="optAoIntensity" min="0" max="100" step="5" value="40"></label>
+          <label class="field"><span>Biome</span>
+            <select id="optBiome">
+              <option value="">Default</option>
+              <option value="plains">Plains</option>
+              <option value="forest">Forest</option>
+              <option value="swamp">Swamp</option>
+              <option value="jungle">Jungle</option>
+              <option value="taiga">Taiga</option>
+              <option value="desert">Desert</option>
+              <option value="savanna">Savanna</option>
+              <option value="badlands">Badlands</option>
+            </select></label>
+          <label class="field"><span>Split into</span>
+            <select id="meshMode">
+              <option value="single">One mesh</option>
+              <option value="region">One mesh per region</option>
+              <option value="chunk">One mesh per 16×16×16 chunk</option>
+            </select></label>
+          <button id="resetBtn" type="button">Reset options</button>
+        </fieldset>
+      </section>
+
+      <div class="actions">
+        <button id="meshBtn" class="primary" type="button" disabled>Generate mesh</button>
+        <p id="meshHint" role="status"></p>
       </div>
-
-      <div class="section">
-        <div class="section-title">Mesh Mode</div>
-        <select id="meshMode">
-          <option value="single">Single mesh (entire schematic)</option>
-          <option value="region">By region</option>
-          <option value="chunk">By chunk (16x16x16)</option>
-        </select>
-      </div>
-
-      <button id="meshBtn" disabled>Generate Mesh</button>
-      <div id="meshStatus" class="status info">Load a resource pack and schematic to begin</div>
-      <div id="meshStats" class="stats"></div>
-
-      <button id="downloadBtn" class="download-btn" disabled>Download GLB</button>
     </div>
 
-    <div class="viewer-container panel">
-      <model-viewer
-        id="viewer"
-        camera-controls
-        auto-rotate
-        shadow-intensity="1"
-        environment-image="neutral"
-        exposure="1"
-      >
-        <div slot="poster" style="display: flex; align-items: center; justify-content: center; height: 100%; color: #666;">
-          Generate a mesh to view it here
+    <div class="stage">
+      <model-viewer id="viewer" camera-controls shadow-intensity="1" environment-image="neutral" exposure="1" alt="Generated schematic mesh"></model-viewer>
+      <div class="state" id="state" role="status">
+        <div class="spinner" id="stateSpinner"></div>
+        <strong id="stateTitle">Loading the engine</strong>
+        <p id="stateText">Meshing runs in this page. Your files are not uploaded.</p>
+        <button id="retryBtn" type="button" hidden>Try again</button>
+      </div>
+      <div class="bar" id="bar" hidden>
+        <span class="stats" id="meshStats"></span>
+        <div class="parts" id="parts" hidden>
+          <button id="prevPart" type="button" aria-label="Previous part" title="Previous part ([)">←</button>
+          <select id="partSelect" aria-label="Part shown"></select>
+          <button id="nextPart" type="button" aria-label="Next part" title="Next part (])">→</button>
         </div>
-      </model-viewer>
+        <button id="spinBtn" type="button" aria-pressed="false">Auto-rotate</button>
+        <button id="recenterBtn" type="button">Reset view</button>
+        <button id="downloadBtn" type="button">Download GLB</button>
+      </div>
     </div>
   </main>
 
+  <div id="toasts" role="log" aria-label="Notifications"></div>
+  <div id="veil" hidden><strong>Drop to load</strong><p>A .zip is the resource pack. Anything else is the schematic.</p></div>
+  <dialog id="help" aria-labelledby="helpTitle">
+    <h2 id="helpTitle">Keyboard shortcuts</h2>
+    <dl>
+      <dt><kbd>G</kbd></dt><dd>Generate mesh</dd>
+      <dt><kbd>D</kbd></dt><dd>Download GLB</dd>
+      <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous or next region or chunk</dd>
+      <dt><kbd>R</kbd></dt><dd>Start or stop rotating</dd>
+      <dt><kbd>0</kbd></dt><dd>Reset view</dd>
+      <dt><kbd>?</kbd></dt><dd>Show this list</dd>
+    </dl>
+    <form method="dialog"><button>Close</button></form>
+  </dialog>
+
   <script type="module">
-    // State
-    let resourcePack = null;
+    const $ = (id) => document.getElementById(id);
+    const viewer = $('viewer');
+    const reason = (e) => String(e?.message ?? e).replace(/^Error:\s*/, '');
+    const plural = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
+    /** Two frames: one to commit the new text, one so it is on screen before the engine blocks the page. */
+    const painted = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
+
+    let engine = null;
+    let pack = null;
     let schematic = null;
-    let wasmModule = null;
-    let currentGlbData = null;
-    let currentFileName = "mesh";
+    let baseName = 'mesh';
+    /** What is on the stage: [{ label, mesh, glb }]. */
+    let parts = [];
+    let current = 0;
+    let shownUrl = null;
+    let busy = false;
+    /** The options or inputs changed since the mesh on the stage was made. */
+    let stale = false;
 
-    // Elements
-    const resourcePackInput = document.getElementById('resourcePack');
-    const schematicInput = document.getElementById('schematic');
-    const packStatus = document.getElementById('packStatus');
-    const schematicStatus = document.getElementById('schematicStatus');
-    const schematicInfo = document.getElementById('schematicInfo');
-    const meshBtn = document.getElementById('meshBtn');
-    const meshStatus = document.getElementById('meshStatus');
-    const meshStats = document.getElementById('meshStats');
-    const viewer = document.getElementById('viewer');
-    const optCulling = document.getElementById('optCulling');
-    const optAO = document.getElementById('optAO');
-    const optAoIntensity = document.getElementById('optAoIntensity');
-    const aoIntensityLabel = document.getElementById('aoIntensityLabel');
-    const optBiome = document.getElementById('optBiome');
-    const meshMode = document.getElementById('meshMode');
-    const downloadBtn = document.getElementById('downloadBtn');
+    // ---- messages ----------------------------------------------------------
 
-    // AO intensity slider
-    optAoIntensity.addEventListener('input', () => {
-      aoIntensityLabel.textContent = (optAoIntensity.value / 100).toFixed(2);
-    });
+    function toast(text, kind = 'ok') {
+      const node = document.createElement('div');
+      node.className = `toast ${kind}`;
+      const message = document.createElement('span');
+      message.textContent = text;
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.textContent = '✕';
+      close.setAttribute('aria-label', 'Dismiss');
+      close.onclick = () => node.remove();
+      node.append(message, close);
+      $('toasts').append(node);
+      while ($('toasts').children.length > 3) $('toasts').firstChild.remove();
+      setTimeout(() => node.remove(), kind === 'error' ? 9000 : 3500);
+    }
 
-    // Check if both resource pack and schematic are loaded
-    function updateMeshButton() {
-      meshBtn.disabled = !resourcePack || !schematic;
-      if (resourcePack && schematic) {
-        meshStatus.textContent = 'Ready to generate mesh';
-        meshStatus.className = 'status info';
+    function stage(title, text, kind = 'empty') {
+      $('state').hidden = false;
+      $('state').dataset.kind = kind;
+      $('stateSpinner').hidden = kind !== 'busy';
+      $('stateTitle').textContent = title;
+      $('stateText').textContent = text;
+      $('retryBtn').hidden = kind !== 'fatal';
+      if (kind === 'fatal') $('state').dataset.kind = 'error';
+    }
+
+    function card(id, state, name, status) {
+      $(`${id}Card`).dataset.state = state;
+      if (name) $(`${id}Name`).textContent = name;
+      $(`${id}Status`).textContent = status;
+    }
+
+    function refresh() {
+      const missing = !schematic;
+      $('meshBtn').disabled = busy || !engine || missing;
+      $('meshBtn').textContent = parts.length ? 'Regenerate mesh' : 'Generate mesh';
+      $('meshHint').textContent = !engine || busy ? '' : missing ? 'Add a schematic to begin.'
+        : parts.length && stale ? 'Something changed. Regenerate to see it.' : '';
+      $('resourcePack').disabled = $('schematic').disabled = busy || !engine;
+      if (engine && !busy && !parts.length) {
+        stage(missing ? 'Nothing to show yet' : 'Ready', missing ? 'Choose a schematic, or drop one anywhere on this page.' : 'Generate the mesh to see it here.');
       }
     }
 
-    // Load WASM module
-    async function loadWasm() {
+    // ---- engine ------------------------------------------------------------
+
+    async function loadEngine() {
+      stage('Loading the engine', 'Meshing runs in this page. Your files are not uploaded.', 'busy');
       try {
-        meshStatus.textContent = 'Loading WASM module...';
-        meshStatus.className = 'status info';
-
-        const wasm = await import('/pkg/nucleation.js');
-        await wasm.default();
-        wasmModule = wasm;
-
-        // Check if meshing feature is available
-        if (!wasm.ResourcePackWrapper) {
-          meshStatus.textContent = 'WASM loaded but meshing feature not enabled. Rebuild with: wasm-pack build --target web --features "wasm,meshing"';
-          meshStatus.className = 'status error';
-          return false;
-        }
-
-        meshStatus.textContent = 'WASM loaded. Load a resource pack and schematic to begin.';
-        return true;
+        // A failed import is remembered by URL, so a retry needs a new one.
+        const module = await import(`/engine/index.mjs?t=${Date.now()}`);
+        if (!module.MeshResult || !module.ResourcePack) throw new Error('This engine was built without the meshing feature.');
+        engine = module;
+        // Drawn by the engine itself, so a schematic is all anyone needs to start.
+        pack ??= engine.ResourcePack.builtinProcedural();
+        refresh();
       } catch (e) {
-        console.error('Failed to load WASM:', e);
-        meshStatus.textContent = `WASM not available: ${e.message}. Build with: wasm-pack build --target web --features "wasm,meshing"`;
-        meshStatus.className = 'status error';
-        return false;
+        console.error('Engine failed to load:', e);
+        stage('The engine did not load', `${reason(e)} Build it with tools/package-npm.sh dist/npm-eda, including the bridge and meshing features.`, 'fatal');
       }
     }
 
-    // Load resource pack
-    resourcePackInput.addEventListener('change', async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
+    // ---- files -------------------------------------------------------------
 
-      packStatus.textContent = 'Loading resource pack...';
-      packStatus.className = 'status info';
-
+    /** Read `file` and hand its bytes to `parse`, keeping what was loaded before if that fails. */
+    async function open(id, file, parse) {
+      if (!engine || busy) return;
+      busy = true;
+      refresh();
+      card(id, 'busy', null, `Loading ${file.name}…`);
       try {
-        const arrayBuffer = await file.arrayBuffer();
-        const bytes = new Uint8Array(arrayBuffer);
-
-        resourcePack = new wasmModule.ResourcePackWrapper(bytes);
-
-        packStatus.textContent = `Loaded: ${resourcePack.blockstateCount} blockstates, ${resourcePack.modelCount} models, ${resourcePack.textureCount} textures`;
-        packStatus.className = 'status success';
-        updateMeshButton();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!bytes.length) throw new Error('The file is empty.');
+        await painted();
+        card(id, 'ready', file.name, parse(bytes));
+        stale = true;
       } catch (e) {
-        console.error('Failed to load resource pack:', e);
-        packStatus.textContent = `Error: ${e.message || e}`;
-        packStatus.className = 'status error';
-        resourcePack = null;
-        updateMeshButton();
+        console.error(`Failed to load ${file.name}:`, e);
+        const kept = id === 'pack' || schematic;
+        const why = /NucleationError/.test(e) ? 'it may be damaged or another format.' : reason(e);
+        card(id, 'error', null, `Could not read ${file.name}: ${why}${kept ? ' The previous one is still loaded.' : ''}`);
+        toast(`${file.name} could not be read.`, 'error');
       }
+      busy = false;
+      refresh();
+    }
+
+    const openPack = (file) => open('pack', file, (bytes) => {
+      // Blocks the pack leaves out still get a built-in look.
+      pack = engine.ResourcePack.fromBytesWithFallback(bytes);
+      return `${plural(pack.blockstateCount(), 'blockstate')}, ${plural(pack.modelCount(), 'model')}, ${plural(pack.textureCount(), 'texture')}`;
+    });
+    const openSchematic = (file) => open('schematic', file, (bytes) => {
+      schematic = engine.Schematic.fromData(bytes);
+      baseName = file.name.replace(/\.[^/.]+$/, '');
+      const { x, y, z } = schematic.dimensions();
+      return `${x} × ${y} × ${z}, ${plural(schematic.blockCount(), 'block')}`;
     });
 
-    // Load schematic
-    schematicInput.addEventListener('change', async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
+    for (const [id, load] of [['resourcePack', openPack], ['schematic', openSchematic]]) {
+      $(id).addEventListener('change', async (e) => {
+        if (e.target.files[0]) await load(e.target.files[0]);
+        e.target.value = ''; // so an edited file can be chosen again
+      });
+    }
 
-      schematicStatus.textContent = 'Loading schematic...';
-      schematicStatus.className = 'status info';
-      schematicInfo.textContent = '';
-      currentFileName = file.name.replace(/\.[^/.]+$/, "");
+    let depth = 0;
+    const veil = (n) => { depth = Math.max(0, n); $('veil').hidden = !depth; };
+    const hasFiles = (e) => e.dataTransfer?.types.includes('Files');
+    addEventListener('dragenter', (e) => { if (hasFiles(e)) { e.preventDefault(); veil(depth + 1); } });
+    addEventListener('dragleave', (e) => { if (hasFiles(e)) veil(depth - 1); });
+    addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+    addEventListener('drop', async (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      veil(0);
+      if (!engine || busy) { toast('Not ready for files yet. Try again in a moment.', 'error'); return; }
+      const files = [...e.dataTransfer.files];
+      const zip = files.find((f) => /\.zip$/i.test(f.name));
+      const other = files.find((f) => !/\.zip$/i.test(f.name));
+      if (files.length > [zip, other].filter(Boolean).length) toast('Only one pack and one schematic are used at a time.', 'error');
+      if (zip) await openPack(zip);
+      if (other) await openSchematic(other);
+    });
 
+    // ---- options -----------------------------------------------------------
+
+    function syncOptions() {
+      $('aoIntensityLabel').textContent = `${$('optAoIntensity').value}%`;
+      $('optAoIntensity').disabled = !$('optAO').checked;
+    }
+    $('options').addEventListener('input', () => { stale = true; syncOptions(); refresh(); });
+    $('resetBtn').addEventListener('click', () => {
+      $('optCulling').checked = $('optAO').checked = true;
+      $('optAoIntensity').value = 40;
+      $('optBiome').value = '';
+      $('meshMode').value = 'single';
+      stale = true;
+      syncOptions();
+      refresh();
+    });
+
+    // ---- meshing -----------------------------------------------------------
+
+    function glbOf(mesh) {
+      const text = atob(mesh.glbDataB64());
+      const bytes = new Uint8Array(text.length);
+      for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+      return bytes;
+    }
+
+    /** Mesh with the chosen options. A split keeps the engine's result and only
+        serialises the part being looked at. */
+    function build() {
+      const config = engine.MeshConfig.create();
+      config.setCullHiddenFaces($('optCulling').checked);
+      config.setAmbientOcclusion($('optAO').checked);
+      config.setAoIntensity($('optAoIntensity').value / 100);
+      if ($('optBiome').value) config.setBiome($('optBiome').value);
+
+      const mode = $('meshMode').value;
+      if (mode === 'region') {
+        const result = engine.MultiMeshResult.create(schematic, pack, config);
+        return JSON.parse(result.regionNamesJson()).sort((a, b) => a.localeCompare(b))
+          .map((name) => ({ label: name || 'Unnamed region', mesh: result.getMesh(name) }));
+      }
+      if (mode === 'chunk') {
+        const result = engine.ChunkMeshResult.create(schematic, pack, config);
+        return Array.from({ length: result.chunkCount() }, (_, i) => result.chunkCoordinateAt(i))
+          .sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x)
+          .map(({ x, y, z }) => ({ label: `Chunk ${x}, ${y}, ${z}`, mesh: result.getMesh(x, y, z) }));
+      }
+      return [{ label: '', mesh: engine.MeshResult.create(schematic, pack, config) }];
+    }
+
+    async function generate() {
+      if ($('meshBtn').disabled) return;
+      const before = $('state').hidden;
+      busy = true;
+      refresh();
+      stage('Generating the mesh', 'A large schematic can take a while. The page may not respond until it is done.', 'busy');
+      await painted();
       try {
-        const arrayBuffer = await file.arrayBuffer();
-        const bytes = new Uint8Array(arrayBuffer);
-
-        schematic = new wasmModule.SchematicWrapper();
-        schematic.from_data(bytes);
-
-        // Get schematic info
-        const bounds = schematic.get_bounding_box();
-        const blockCount = schematic.get_block_count();
-        const width = bounds.max[0] - bounds.min[0] + 1;
-        const height = bounds.max[1] - bounds.min[1] + 1;
-        const length = bounds.max[2] - bounds.min[2] + 1;
-
-        schematicStatus.textContent = `Loaded: ${file.name}`;
-        schematicStatus.className = 'status success';
-        schematicInfo.textContent = `Size: ${width}x${height}x${length}, Blocks: ${blockCount}`;
-        updateMeshButton();
+        const made = build();
+        if (!made.length || !made.some((part) => part.mesh.triangleCount())) throw new Error('This schematic has no visible blocks.');
+        parts = made;
+        stale = false;
+        $('partSelect').replaceChildren(...parts.map((part, i) => new Option(part.label, i)));
+        $('parts').hidden = parts.length < 2;
+        $('bar').hidden = false;
+        show(0);
+        toast(parts.length > 1 ? `Mesh ready, in ${parts.length} parts.` : 'Mesh ready.');
       } catch (e) {
-        console.error('Failed to load schematic:', e);
-        schematicStatus.textContent = `Error: ${e.message || e}`;
-        schematicStatus.className = 'status error';
-        schematicInfo.textContent = '';
-        schematic = null;
-        updateMeshButton();
+        console.error('Meshing failed:', e);
+        toast(`Meshing failed: ${reason(e)}`, 'error');
+        // An earlier mesh is still good to look at.
+        if (before && parts.length) $('state').hidden = true;
       }
+      busy = false;
+      refresh();
+    }
+
+    function show(index) {
+      if (!parts[index]) return;
+      current = index;
+      const part = parts[index];
+      part.glb ??= glbOf(part.mesh);
+      const url = URL.createObjectURL(new Blob([part.glb], { type: 'model/gltf-binary' }));
+      viewer.src = url;
+      if (shownUrl) URL.revokeObjectURL(shownUrl);
+      shownUrl = url;
+      $('state').hidden = true;
+      $('partSelect').value = index;
+      $('prevPart').disabled = index === 0;
+      $('nextPart').disabled = index === parts.length - 1;
+      const size = part.glb.length < 1048576 ? `${Math.ceil(part.glb.length / 1024)} KB` : `${(part.glb.length / 1048576).toFixed(1)} MB`;
+      $('meshStats').textContent = [
+        parts.length > 1 && `Part ${index + 1} of ${parts.length}`,
+        plural(part.mesh.triangleCount(), 'triangle'), `${part.mesh.vertexCount().toLocaleString()} vertices`,
+        size, part.mesh.hasTransparency() && 'transparent blocks',
+      ].filter(Boolean).join(' · ');
+    }
+
+    function download() {
+      const part = parts[current];
+      if (!part) return;
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(new Blob([part.glb], { type: 'model/gltf-binary' }));
+      link.href = url;
+      link.download = `${[baseName, part.label].filter(Boolean).join(' ').replace(/[\\/:*?"<>|]+/g, '-')}.glb`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function recenter() {
+      viewer.cameraOrbit = 'auto auto auto';
+      viewer.cameraTarget = 'auto auto auto';
+      viewer.fieldOfView = 'auto';
+      viewer.jumpCameraToGoal?.();
+    }
+    function spin() {
+      const on = viewer.toggleAttribute('auto-rotate');
+      $('spinBtn').setAttribute('aria-pressed', String(on));
+      $('spinBtn').textContent = on ? 'Stop rotating' : 'Auto-rotate';
+    }
+
+    viewer.addEventListener('error', () => {
+      if (parts.length) toast('The viewer could not display this mesh. The GLB can still be downloaded.', 'error');
+    });
+    $('meshBtn').addEventListener('click', generate);
+    $('downloadBtn').addEventListener('click', download);
+    $('retryBtn').addEventListener('click', loadEngine);
+    $('partSelect').addEventListener('change', (e) => show(Number(e.target.value)));
+    $('prevPart').addEventListener('click', () => show(current - 1));
+    $('nextPart').addEventListener('click', () => show(current + 1));
+    $('recenterBtn').addEventListener('click', recenter);
+    $('spinBtn').addEventListener('click', spin);
+    $('helpBtn').addEventListener('click', () => $('help').showModal());
+
+    addEventListener('keydown', (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || $('help').open || e.target.closest('input, select')) return;
+      const action = {
+        g: generate, d: download, r: () => parts.length && spin(), 0: () => parts.length && recenter(),
+        '[': () => show(current - 1), ']': () => show(current + 1), '?': () => $('help').showModal(),
+      }[e.key.toLowerCase()];
+      if (action && !busy) { e.preventDefault(); action(); }
     });
 
-    // Generate mesh
-    meshBtn.addEventListener('click', async () => {
-      if (!resourcePack || !schematic || !wasmModule) return;
-
-      meshBtn.disabled = true;
-      meshStatus.textContent = 'Generating mesh...';
-      meshStatus.className = 'status info';
-      meshStats.textContent = '';
-      downloadBtn.disabled = true;
-      currentGlbData = null;
-
-      try {
-        // Create mesh config
-        const config = new wasmModule.MeshConfigWrapper();
-        config.setCullHiddenFaces(optCulling.checked);
-        config.setAmbientOcclusion(optAO.checked);
-        config.setAoIntensity(optAoIntensity.value / 100);
-        if (optBiome.value) {
-          config.setBiome(optBiome.value);
-        }
-
-        let result;
-        const mode = meshMode.value;
-
-        if (mode === 'single') {
-          result = schematic.toMesh(resourcePack, config);
-          currentGlbData = result.glbData;
-
-          meshStats.textContent = `Vertices: ${result.vertexCount}, Triangles: ${result.triangleCount}${result.hasTransparency ? ' (has transparency)' : ''}`;
-        } else if (mode === 'region') {
-          result = schematic.meshByRegion(resourcePack, config);
-          const regions = result.getRegionNames();
-
-          if (regions.length > 0) {
-            // Use first region for display
-            const firstMesh = result.getMesh(regions[0]);
-            currentGlbData = firstMesh.glbData;
-            meshStats.textContent = `Regions: ${regions.length}, Total vertices: ${result.totalVertexCount}, Total triangles: ${result.totalTriangleCount}`;
-          }
-        } else if (mode === 'chunk') {
-          result = schematic.meshByChunk(resourcePack, config);
-          const chunks = result.getChunkCoordinates();
-
-          if (chunks.length > 0) {
-            // Use first chunk for display
-            const firstCoord = chunks[0];
-            const firstMesh = result.getMesh(firstCoord[0], firstCoord[1], firstCoord[2]);
-            currentGlbData = firstMesh.glbData;
-            meshStats.textContent = `Chunks: ${chunks.length}, Total vertices: ${result.totalVertexCount}, Total triangles: ${result.totalTriangleCount}`;
-          }
-        }
-
-        if (currentGlbData) {
-          // Create blob URL for GLB
-          const glbBlob = new Blob([currentGlbData], { type: 'model/gltf-binary' });
-          const glbUrl = URL.createObjectURL(glbBlob);
-
-          // Update viewer
-          viewer.src = glbUrl;
-
-          meshStatus.textContent = 'Mesh generated successfully';
-          meshStatus.className = 'status success';
-          downloadBtn.disabled = false;
-        } else {
-          meshStatus.textContent = 'No mesh data generated';
-          meshStatus.className = 'status error';
-        }
-
-      } catch (e) {
-        console.error('Mesh generation failed:', e);
-        meshStatus.textContent = `Error: ${e.message || e}`;
-        meshStatus.className = 'status error';
-      }
-
-      meshBtn.disabled = false;
-    });
-
-    // Download GLB
-    downloadBtn.addEventListener('click', () => {
-      if (!currentGlbData) return;
-
-      const blob = new Blob([currentGlbData], { type: 'model/gltf-binary' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${currentFileName}.glb`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    });
-
-    // Initialize
-    loadWasm();
+    syncOptions();
+    loadEngine();
   </script>
 </body>
 </html>

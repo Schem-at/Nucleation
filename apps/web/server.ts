@@ -3,7 +3,7 @@ import { join } from "path";
 
 const PORT = 3001;
 const PUBLIC_DIR = import.meta.dir;
-const WASM_DIR = join(import.meta.dir, "..", "pkg");
+const ENGINE_DIR = join(import.meta.dir, "..", "..", "dist", "npm-eda");
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html",
@@ -45,9 +45,9 @@ serve({
       pathname = "/index.html";
     }
 
-    // Try to serve from pkg directory (WASM files)
-    if (pathname.startsWith("/pkg/")) {
-      const filePath = join(WASM_DIR, pathname.replace("/pkg/", ""));
+    // The engine: generated JS glue and the wasm beside it
+    if (pathname.startsWith("/engine/")) {
+      const filePath = join(ENGINE_DIR, pathname.replace("/engine/", ""));
       const f = file(filePath);
       if (await f.exists()) {
         return new Response(f, {
@@ -76,6 +76,5 @@ serve({
 });
 
 console.log(`Nucleation Mesh Viewer running at http://localhost:${PORT}`);
-console.log(`\nMake sure to build WASM with both wasm AND meshing features:`);
-console.log(`  wasm-pack build --target web --features "wasm,meshing"`);
-console.log(`\nThe pkg/ directory should contain nucleation.js and nucleation_bg.wasm`);
+console.log(`\nThe engine is served from dist/npm-eda. To build it:`);
+console.log(`  NUCLEATION_WASM_FEATURES=bridge,simulation,mc-tick,routing,hdl,meshing tools/package-npm.sh dist/npm-eda`);
