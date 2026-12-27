@@ -14,6 +14,8 @@ mod batch;
 pub mod camera;
 pub mod gpu;
 pub mod hdri;
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
 #[cfg(all(feature = "mc-tick", not(target_arch = "wasm32")))]
 pub mod ticks;
 #[cfg(not(target_arch = "wasm32"))]
@@ -533,16 +535,22 @@ pub fn write_animation_gif(
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::UniversalSchematic {
     /// Render this schematic to RGBA pixels.
+    ///
+    /// Schematics over 250,000 blocks are meshed, drawn and freed one piece at a
+    /// time, so memory does not grow with the amount of opaque geometry.
     pub fn render(
         &self,
         pack: &crate::meshing::ResourcePackSource,
         config: &RenderConfig,
     ) -> Result<Vec<u8>, RenderError> {
         let mesh_config = crate::meshing::MeshConfig::default();
-        let meshes = self
-            .mesh_chunks_parallel(pack, &mesh_config, 64, num_cpus())
+        if self.total_blocks() > STREAM_ABOVE_BLOCKS {
+            return stream::render_streamed(self, pack, &mesh_config, config);
+        }
+        let mesh = self
+            .to_mesh(pack, &mesh_config)
             .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
-        render_meshes(&meshes, config, None)
+        render_meshes(&[mesh], config, None)
     }
 
     /// Render this schematic to PNG bytes.
@@ -567,12 +575,9 @@ impl crate::UniversalSchematic {
     }
 }
 
+/// Block count above which [`crate::UniversalSchematic::render`] streams.
 #[cfg(not(target_arch = "wasm32"))]
-fn num_cpus() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-}
+const STREAM_ABOVE_BLOCKS: i32 = 250_000;
 
 #[cfg(test)]
 mod config_tests {

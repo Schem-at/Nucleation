@@ -49,6 +49,7 @@ use super::{
 /// - `uv`: `u16` UV pair (`[0..65535]` direct atlas, or `[0..32*1024]` greedy tile repeats)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "rendering", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct CompactVertex {
     pub pos: [i16; 3],
     pub tile_id: u16,
@@ -801,6 +802,9 @@ impl LayerBuilder {
             return Ok(());
         }
         let [bx, by, bz] = sub_origin;
+        // `(layer index, batch index)` of the last triangle kept, so the two
+        // triangles of a quad share its four vertices.
+        let mut previous: [Option<(u32, u16)>; 3] = [None; 3];
         for tri in layer.indices.as_chunks::<3>().0 {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             let p0 = layer.positions[i0];
@@ -852,8 +856,21 @@ impl LayerBuilder {
                 continue;
             }
             self.ensure_space(3, 3)?;
-            let base = self.cur_verts.len() as u16;
-            for &vi in &[i0, i1, i2] {
+            if self.cur_verts.is_empty() {
+                // A new batch: earlier vertices are out of reach.
+                previous = [None; 3];
+            }
+            let mut current = [None; 3];
+            for (slot, &source) in current.iter_mut().zip(tri) {
+                if let Some(shared) = previous.iter().flatten().find(|(i, _)| *i == source) {
+                    *slot = Some(*shared);
+                    self.cur_indices.push(shared.1);
+                    continue;
+                }
+                let index = self.cur_verts.len() as u16;
+                *slot = Some((source, index));
+                self.cur_indices.push(index);
+                let vi = source as usize;
                 let p = layer.positions[vi];
                 let n = layer.normals[vi];
                 let uv = layer.uvs[vi];
@@ -890,8 +907,7 @@ impl LayerBuilder {
                     ],
                 });
             }
-            self.cur_indices
-                .extend_from_slice(&[base, base + 1, base + 2]);
+            previous = current;
         }
         Ok(())
     }
@@ -2453,6 +2469,41 @@ mod tests {
             total_tris <= 256,
             "expected heavy greedy compression on flat 64^3 cube, got {total_tris} tris"
         );
+    }
+
+    #[test]
+    fn quads_from_the_mesher_share_vertices_across_batches() {
+        // More quads than one u16-indexed batch can hold.
+        let mut layer = MeshLayer::new();
+        for quad in 0..20_000u32 {
+            let y = (quad % 16) as f32;
+            for corner in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+                layer.positions.push([corner[0], y, corner[1]]);
+                layer.normals.push([0.0, 1.0, 0.0]);
+                layer.uvs.push(corner);
+                layer.colors.push([1.0; 4]);
+            }
+            layer.indices.extend([0, 1, 2, 0, 2, 3].map(|i| quad * 4 + i));
+        }
+        let mut builder = LayerBuilder::new();
+        let keep_all = [CELL_KEEP; 18 * 18 * 18];
+        builder
+            .push_mesher_layer(&layer, [0.0; 3], 512.0, [0; 3], &keep_all, true)
+            .unwrap();
+        let (batches, _, _) = builder.finish().unwrap();
+        assert!(batches.len() > 1);
+
+        let vertices: usize = batches.iter().map(|b| b.vertices.len()).sum();
+        // At most one quad per batch boundary is cut in two.
+        assert!(vertices <= layer.positions.len() + 2 * batches.len(), "{vertices}");
+        let drawn = batches
+            .iter()
+            .flat_map(|b| b.indices.iter().map(|&i| b.vertices[i as usize].pos));
+        let expected = layer
+            .indices
+            .iter()
+            .map(|&i| layer.positions[i as usize].map(|v| (v * 512.0) as i16));
+        assert!(drawn.eq(expected));
     }
 
     #[test]

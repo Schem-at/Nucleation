@@ -77,8 +77,12 @@ fn hdri_diffuse(normal: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex_color = textureSample(atlas_texture, atlas_sampler, in.uv);
-    let material_alpha = tex_color.a * in.color.a;
-    let base_color = tex_color * in.color * draw.tint;
+    return shade(tex_color, in.color, in.world_normal);
+}
+
+fn shade(tex_color: vec4<f32>, color: vec4<f32>, world_normal: vec3<f32>) -> vec4<f32> {
+    let material_alpha = tex_color.a * color.a;
+    let base_color = tex_color * color * draw.tint;
     if base_color.a <= 0.0001 {
         discard;
     }
@@ -89,7 +93,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let n = normalize(in.world_normal);
+    let n = normalize(world_normal);
     let hdri_enabled = uniforms.params.y > 0.5;
     let hdri_intensity = uniforms.params.z;
     let light_dir = normalize(uniforms.light.xyz);
@@ -116,6 +120,58 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         lighting = ambient + (1.0 - ambient) * directional_intensity * n_dot_l;
         return vec4<f32>(base_color.rgb * lighting + draw.emissive.rgb, base_color.a);
     }
+}
+
+// ─── Compact streamed chunks ────────────────────────────────────────────────
+// `meshing::CompactVertex`: positions quantized relative to their chunk, and
+// greedy-merged faces that repeat one atlas tile.
+
+// Atlas rectangles `(u, v, width, height)`, indexed by tile id - 1.
+@group(3) @binding(1) var<storage, read> tile_rects: array<vec4<f32>>;
+
+struct CompactInput {
+    // xyz: quantized position, w: tile id (0 = `uv` addresses the atlas).
+    @location(0) pos_tile: vec4<i32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) uv: vec2<u32>,
+    // Per chunk. xyz: world origin, w: position scale.
+    @location(4) chunk: vec4<f32>,
+};
+
+struct CompactOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    // Zero-sized when `uv` addresses the atlas directly.
+    @location(3) @interpolate(flat) tile: vec4<f32>,
+};
+
+@vertex
+fn vs_compact(in: CompactInput) -> CompactOutput {
+    var out: CompactOutput;
+    let world = in.chunk.xyz + vec3<f32>(in.pos_tile.xyz) * in.chunk.w;
+    out.clip_position = uniforms.view_proj * vec4<f32>(world, 1.0);
+    out.world_normal = in.normal.xyz;
+    out.color = in.color;
+    let tile_id = u32(in.pos_tile.w) & 0xffffu;
+    if tile_id == 0u {
+        out.uv = vec2<f32>(in.uv) / 65535.0;
+        out.tile = vec4<f32>(0.0);
+    } else {
+        out.uv = vec2<f32>(in.uv) / 1024.0;
+        out.tile = tile_rects[tile_id - 1u];
+    }
+    return out;
+}
+
+@fragment
+fn fs_compact(in: CompactOutput) -> @location(0) vec4<f32> {
+    let tiled = in.tile.xy + fract(in.uv) * in.tile.zw;
+    let uv = select(in.uv, tiled, in.tile.z > 0.0);
+    let tex_color = textureSampleLevel(atlas_texture, atlas_sampler, uv, 0.0);
+    return shade(tex_color, in.color, in.world_normal);
 }
 
 // ─── Grid / axis lines ──────────────────────────────────────────────────────

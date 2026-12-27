@@ -12,7 +12,7 @@ use super::camera::{compute_view_proj, merged_bounds, CameraConfig};
 use super::hdri::HdriData;
 use super::RenderError;
 
-const SHADER_SRC: &str = include_str!("shader.wgsl");
+pub(super) const SHADER_SRC: &str = include_str!("shader.wgsl");
 
 /// Choose the render-pass clear color. A custom `background` (linear RGBA)
 /// always wins; otherwise black when an HDRI sky is drawn, else the default
@@ -57,7 +57,7 @@ struct Uniforms {
 /// as three padded `vec4`s rather than three `vec3`s.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct DrawUniforms {
+pub(super) struct DrawUniforms {
     model: [[f32; 4]; 4],
     normal_mat: [[f32; 4]; 3],
     tint: [f32; 4],
@@ -65,7 +65,7 @@ struct DrawUniforms {
 }
 
 impl DrawUniforms {
-    fn from_pose(p: &crate::animation::Pose) -> Self {
+    pub(super) fn from_pose(p: &crate::animation::Pose) -> Self {
         let n = p.normal_matrix();
         let mut tint = p.tint;
         // Opacity folds into tint alpha so the shader has one alpha source.
@@ -315,6 +315,16 @@ mod grid_tests {
         );
         assert!(!v.is_empty());
     }
+}
+
+/// Bind groups holding one frame's view and lighting; they differ in alpha
+/// cutoff only.
+pub(super) struct FrameUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub opaque: wgpu::BindGroup,
+    pub cutout: wgpu::BindGroup,
+    pub transparent: wgpu::BindGroup,
+    sky: wgpu::BindGroup,
 }
 
 struct LayerBuffers {
@@ -1141,16 +1151,32 @@ impl GpuRenderer {
         Ok(renderer)
     }
 
-    /// Encode the full render pass into `encoder`.
-    pub fn render_to_view(
+    /// Frame the camera on these bounds instead of those of the meshes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_bounds(&mut self, (min, max): ([f32; 3], [f32; 3])) {
+        self.bounds_min = min;
+        self.bounds_max = max;
+    }
+
+    /// Layouts of bind groups 0 to 2 of every mesh pipeline: frame uniforms,
+    /// atlas, and HDRI.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn mesh_bind_group_layouts(&self) -> [wgpu::BindGroupLayout; 3] {
+        [0, 1, 2].map(|group| self.opaque_pipeline.get_bind_group_layout(group))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn hdri_bind_group(&self) -> &wgpu::BindGroup {
+        &self.hdri_bg
+    }
+
+    /// The view and lighting uniforms of one frame, per kind of layer.
+    pub(super) fn frame_uniforms(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        color_view: &wgpu::TextureView,
-        depth_view: &wgpu::TextureView,
         camera: &CameraConfig,
         width: u32,
         height: u32,
-    ) {
+    ) -> FrameUniforms {
         let aspect = width as f32 / height as f32;
         let (view_proj, inv_view_proj) =
             compute_view_proj(self.bounds_min, self.bounds_max, aspect, camera);
@@ -1177,38 +1203,35 @@ impl GpuRenderer {
             }
         };
 
-        let make_ub = |uniforms: &Uniforms, label: &str| -> (wgpu::Buffer, wgpu::BindGroup) {
+        let make_bg = |alpha_cutoff: f32, label: &str| -> wgpu::BindGroup {
             let buf = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
-                    contents: bytemuck::bytes_of(uniforms),
+                    contents: bytemuck::bytes_of(&make_uniforms(alpha_cutoff)),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &self.uniform_bgl,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: buf.as_entire_binding(),
                 }],
-            });
-            (buf, bg)
+            })
         };
 
-        let opaque_u = make_uniforms(0.0);
-        let cutout_u = make_uniforms(0.5);
-        let transparent_u = make_uniforms(0.0);
-        let sky_u = make_uniforms(0.0);
+        FrameUniforms {
+            view_proj,
+            opaque: make_bg(0.0, "opaque_ub"),
+            cutout: make_bg(0.5, "cutout_ub"),
+            transparent: make_bg(0.0, "transparent_ub"),
+            sky: make_bg(0.0, "sky_ub"),
+        }
+    }
 
-        let (_ob, opaque_bg) = make_ub(&opaque_u, "opaque_ub");
-        let (_cb, cutout_bg) = make_ub(&cutout_u, "cutout_ub");
-        let (_tb, transparent_bg) = make_ub(&transparent_u, "transparent_ub");
-        let (_sb, sky_bg) = make_ub(&sky_u, "sky_ub");
-
-        let clear_color = clear_color_for(camera.background, self.hdri_enabled);
-
-        // Build the world-space line buffer before the pass so it outlives it.
+    /// The grid and gizmo lines as a vertex buffer and its vertex count.
+    pub(super) fn world_lines(&self) -> Option<(wgpu::Buffer, u32)> {
         let mut line_vertices = self
             .grid
             .get()
@@ -1227,7 +1250,7 @@ impl GpuRenderer {
                 ]);
             }
         }
-        let world_lines = (!line_vertices.is_empty()).then(|| {
+        (!line_vertices.is_empty()).then(|| {
             let count = (line_vertices.len() / 7) as u32;
             let buf = self
                 .device
@@ -1237,8 +1260,26 @@ impl GpuRenderer {
                     usage: wgpu::BufferUsages::VERTEX,
                 });
             (buf, count)
-        });
+        })
+    }
 
+    /// Begin a pass over the frame's targets: cleared, with the sky drawn, when
+    /// `first`; otherwise on top of what earlier passes drew.
+    pub(super) fn begin_pass<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &CameraConfig,
+        uniforms: &FrameUniforms,
+        first: bool,
+    ) -> wgpu::RenderPass<'e> {
+        let (color_load, depth_load) = if first {
+            let color = clear_color_for(camera.background, self.hdri_enabled);
+            (wgpu::LoadOp::Clear(color), wgpu::LoadOp::Clear(1.0))
+        } else {
+            (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1246,14 +1287,14 @@ impl GpuRenderer {
                 view: color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color),
+                    load: color_load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: depth_load,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -1261,16 +1302,46 @@ impl GpuRenderer {
             ..Default::default()
         });
 
-        // 1) Skybox
-        if let Some(ref sky_pl) = self.sky_pipeline {
+        if let Some(sky_pl) = self.sky_pipeline.as_ref().filter(|_| first) {
             pass.set_pipeline(sky_pl);
-            pass.set_bind_group(0, &sky_bg, &[]);
+            pass.set_bind_group(0, &uniforms.sky, &[]);
             pass.set_bind_group(1, &self.dummy_atlas_bg, &[]);
             pass.set_bind_group(2, &self.hdri_bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        // 2) Mesh layers
+        pass
+    }
+
+    /// Draw the lines of [`Self::world_lines`].
+    pub(super) fn draw_lines(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        uniforms: &FrameUniforms,
+        lines: &Option<(wgpu::Buffer, u32)>,
+    ) {
+        if let Some((buf, count)) = lines {
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, &uniforms.opaque, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+    }
+
+    /// Encode the full render pass into `encoder`.
+    pub fn render_to_view(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &CameraConfig,
+        width: u32,
+        height: u32,
+    ) {
+        let uniforms = self.frame_uniforms(camera, width, height);
+        let world_lines = self.world_lines();
+        let mut pass = self.begin_pass(encoder, color_view, depth_view, camera, &uniforms, true);
+
         let draws = self.draws.borrow();
         let draw_slots = self.draw_slots.borrow();
         let draw_layer = |pass: &mut wgpu::RenderPass,
@@ -1300,18 +1371,13 @@ impl GpuRenderer {
             }
         };
 
-        draw_layer(&mut pass, &self.opaque_pipeline, &opaque_bg, |c| &c.opaque);
-        draw_layer(&mut pass, &self.cutout_pipeline, &cutout_bg, |c| &c.cutout);
+        draw_layer(&mut pass, &self.opaque_pipeline, &uniforms.opaque, |c| &c.opaque);
+        draw_layer(&mut pass, &self.cutout_pipeline, &uniforms.cutout, |c| &c.cutout);
         // Grid after the opaque/cutout depth is laid down (so blocks occlude it)
         // but before transparent geometry (so glass blends over it).
-        if let Some((buf, count)) = &world_lines {
-            pass.set_pipeline(&self.line_pipeline);
-            pass.set_bind_group(0, &opaque_bg, &[]);
-            pass.set_vertex_buffer(0, buf.slice(..));
-            pass.draw(0..*count, 0..1);
-        }
+        self.draw_lines(&mut pass, &uniforms, &world_lines);
 
-        draw_layer(&mut pass, &self.transparent_pipeline, &transparent_bg, |c| &c.transparent);
+        draw_layer(&mut pass, &self.transparent_pipeline, &uniforms.transparent, |c| &c.transparent);
     }
 
     /// Number of independently posable meshes in this renderer.
@@ -1381,12 +1447,7 @@ impl GpuRenderer {
 
     /// Render a single frame and return RGBA pixels. Headless mode only.
     pub fn render_frame(&self, camera: &CameraConfig) -> Result<Vec<u8>, RenderError> {
-        let render_target = self.render_target.as_ref().ok_or_else(|| {
-            RenderError::RenderFailed("render_frame requires headless mode".into())
-        })?;
-        let render_target_view = self.render_target_view.as_ref().unwrap();
-        let staging_buffer = self.staging_buffer.as_ref().unwrap();
-
+        let target_view = self.headless_view()?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1395,12 +1456,32 @@ impl GpuRenderer {
 
         self.render_to_view(
             &mut encoder,
-            render_target_view,
+            target_view,
             &self.depth_view,
             camera,
             self.width,
             self.height,
         );
+        self.read_target(encoder)
+    }
+
+    /// The offscreen colour target.
+    pub(super) fn headless_view(&self) -> Result<&wgpu::TextureView, RenderError> {
+        self.render_target_view.as_ref().ok_or_else(|| {
+            RenderError::RenderFailed("render_frame requires headless mode".into())
+        })
+    }
+
+    /// Submit `encoder`, then read the offscreen target back as RGBA pixels.
+    pub(super) fn read_target(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> Result<Vec<u8>, RenderError> {
+        let (Some(render_target), Some(staging_buffer)) =
+            (&self.render_target, &self.staging_buffer)
+        else {
+            return Err(RenderError::RenderFailed("no offscreen target to read".into()));
+        };
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
