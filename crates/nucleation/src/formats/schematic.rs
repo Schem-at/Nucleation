@@ -3,8 +3,6 @@ use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::fmt;
 #[cfg(test)]
-use std::io::BufReader;
-#[cfg(test)]
 use std::io::Read;
 
 use super::nbt_stream;
@@ -15,12 +13,10 @@ use crate::region::Region;
 use crate::{BlockState, UniversalSchematic};
 use crate::nbt::{NbtMap, NbtValue};
 #[cfg(test)]
-use flate2::read::GzDecoder;
-#[cfg(test)]
 use flate2::write::GzEncoder;
 use flate2::Compression;
 #[cfg(test)]
-use quartz_nbt::io::{read_nbt, Flavor};
+use quartz_nbt::io::Flavor;
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
 // enum for versions of schematics
@@ -1205,6 +1201,11 @@ mod tests {
 
     use super::*;
 
+    fn read_root(bytes: &[u8]) -> NbtCompound {
+        let limits = crate::formats::limits::DecodeLimits::default();
+        crate::formats::limits::parse_gzip_nbt(bytes, &limits).expect("decode .schem")
+    }
+
     #[test]
     fn already_compact_single_region_round_trips_in_both_versions() {
         let mut original = UniversalSchematic::new("compact-export".into());
@@ -1261,8 +1262,7 @@ mod tests {
         let mut build = UniversalSchematic::new("palette".into());
         build.set_block(0, 0, 0, &BlockState::new("minecraft:stone".to_string()));
         let bytes = to_schematic_version(&build, SchematicVersion::V2).unwrap();
-        let (mut root, name) =
-            read_nbt(&mut GzDecoder::new(&bytes[..]), Flavor::Uncompressed).unwrap();
+        let mut root = read_root(&bytes);
         let schem = match root.get_mut::<_, &mut NbtCompound>("Schematic") {
             Ok(schem) => schem,
             Err(_) => &mut root,
@@ -1272,7 +1272,7 @@ mod tests {
         let mut out = Vec::new();
         quartz_nbt::io::write_nbt(
             &mut out,
-            Some(&name),
+            None,
             &root,
             Flavor::GzCompressedWith(Compression::fast()),
         )
@@ -1350,10 +1350,7 @@ mod tests {
         schematic.set_block(0, 0, 0, &BlockState::new("minecraft:stone".to_string()));
 
         let bytes = to_schematic(&schematic).expect("write .schem");
-        let (mut root, root_name) = {
-            let mut gz = GzDecoder::new(BufReader::new(&bytes[..]));
-            read_nbt(&mut gz, Flavor::Uncompressed).expect("decode .schem")
-        };
+        let mut root = read_root(&bytes);
 
         {
             let schem = root
@@ -1377,7 +1374,7 @@ mod tests {
         }
 
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        quartz_nbt::io::write_nbt(&mut encoder, Some(&root_name), &root, Flavor::Uncompressed)
+        quartz_nbt::io::write_nbt(&mut encoder, None, &root, Flavor::Uncompressed)
             .expect("re-encode .schem");
         let without_block_entities = encoder.finish().expect("finish gzip");
 
@@ -1751,9 +1748,7 @@ mod tests {
         let schem_data = to_schematic_v3(&schematic, DEFAULT_COMPRESSION).unwrap();
 
         // Parse back the raw NBT
-        let reader = std::io::BufReader::new(schem_data.as_slice());
-        let mut gz = GzDecoder::new(reader);
-        let (root, _) = read_nbt(&mut gz, Flavor::Uncompressed).unwrap();
+        let root = read_root(&schem_data);
         let schem = root.get::<_, &NbtCompound>("Schematic").unwrap();
 
         // Offset should be at (10, 20, 30) - the compact region position
@@ -1780,9 +1775,7 @@ mod tests {
         // Test entity positions via v2 (v3 has a pre-existing bug where entities
         // are filtered out due to case-sensitive "Id" vs "id" check)
         let schem_v2_data = to_schematic_v2(&schematic, DEFAULT_COMPRESSION).unwrap();
-        let reader_v2 = std::io::BufReader::new(schem_v2_data.as_slice());
-        let mut gz_v2 = GzDecoder::new(reader_v2);
-        let (root_v2, _) = read_nbt(&mut gz_v2, Flavor::Uncompressed).unwrap();
+        let root_v2 = read_root(&schem_v2_data);
         let schem_v2 = root_v2.get::<_, &NbtCompound>("Schematic").unwrap();
 
         let entities_v2 = schem_v2.get::<_, &NbtList>("Entities").unwrap();

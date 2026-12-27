@@ -499,6 +499,99 @@ fn deep_nesting_in_a_chunk_is_refused() {
     }
 }
 
+/// Arrays and lists whose length is negative, or far more than the file holds.
+#[test]
+fn impossible_lengths_are_refused() {
+    let readers: &[(&str, Reader)] = &[
+        ("any", read_and_use),
+        ("litematic", |b| litematic::from_litematic(b).is_ok()),
+        ("schem", |b| schematic::from_schematic(b).is_ok()),
+        ("structure_nbt", |b| {
+            structure_nbt::from_structure_nbt(b).is_ok()
+        }),
+        ("classic", |b| {
+            classic_schematic::from_classic_schematic(b).is_ok()
+        }),
+        #[cfg(feature = "routing")]
+        ("layered", |b| {
+            nucleation::design::Design::from_litematic_layered_bytes(b).is_ok()
+        }),
+    ];
+    let mut failures = Vec::new();
+    for length in [-1, i32::MIN, i32::MAX] {
+        let length = length.to_be_bytes();
+        // Byte, int and long arrays, then lists of bytes, compounds and lists.
+        let payloads = [7u8, 11, 12]
+            .map(|kind| (kind, length.to_vec()))
+            .into_iter()
+            .chain([1u8, 10, 9].map(|of| (9, [&[of][..], &length].concat())));
+        for (kind, payload) in payloads {
+            let chunk = compound("", &[tag(kind, "Blocks", &payload)]);
+            let file = gzip(&chunk);
+            for (name, read) in readers {
+                match misbehaves(|| read(&file)) {
+                    Ok(read) => assert!(!read, "{name} read tag {kind} of {length:?}"),
+                    Err(why) => failures.push(format!("{name} tag {kind} {length:?}: {why}")),
+                }
+            }
+            if let Err(why) = misbehaves(|| read_and_use(&region_of(&chunk))) {
+                failures.push(format!("mca tag {kind} {length:?}: {why}"));
+            }
+        }
+    }
+    report(failures);
+}
+
+/// A few KB of gzip that inflate past the limit are cut off, not buffered.
+#[test]
+fn a_decompression_bomb_is_refused() {
+    // The array itself is allowed, so that only the byte limit can stop it.
+    let limits = DecodeLimits {
+        max_nbt_collection_items: usize::MAX,
+        ..limits()
+    };
+    let size = limits.max_decompressed_bytes as i32 + 1;
+    let zeros = [&size.to_be_bytes()[..], &vec![0; size as usize]].concat();
+    let bomb = gzip(&compound("", &[tag(7, "Blocks", &zeros)]));
+    assert!(bomb.len() < limits.max_input_bytes);
+    let manager = get_manager();
+    let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(manager.read_bounded(&bomb, &limits).is_err());
+    for error in [
+        litematic::from_litematic_bounded(&bomb, &limits).unwrap_err(),
+        schematic::from_schematic_bounded(&bomb, &limits).unwrap_err(),
+    ] {
+        let error = error.to_string();
+        assert!(error.contains("decompressed byte limit"), "{error}");
+    }
+}
+
+/// Exporting a layered design reads its own litematic back to add the manifest.
+/// Block entity data nested too deep for any reader stops the export there.
+#[cfg(feature = "routing")]
+#[test]
+fn a_layered_design_nobody_could_read_is_not_written() {
+    use nucleation::design::Design;
+    use nucleation::nbt::{NbtMap, NbtValue};
+    let design = |depth: usize| {
+        let mut value = NbtValue::Int(1);
+        for _ in 0..depth {
+            let mut map = NbtMap::new();
+            map.insert("a".to_string(), value);
+            value = NbtValue::Compound(map);
+        }
+        let mut chest = BlockEntity::new("minecraft:chest".to_string(), (0, 1, 0));
+        std::sync::Arc::make_mut(&mut chest.nbt).insert("extra".to_string(), value);
+        let mut build = build();
+        build.default_region.add_block_entity(chest);
+        Design::for_schematic("deep", build)
+    };
+    let shallow = design(8).to_litematic_layered_bytes().unwrap();
+    assert!(Design::from_litematic_layered_bytes(&shallow).is_ok());
+    let error = design(200).to_litematic_layered_bytes().unwrap_err();
+    assert!(error.contains("depth"), "{error}");
+}
+
 #[test]
 fn a_wrong_palette_max_is_refused() {
     for palette_max in [-2i32, 20_000_000] {

@@ -553,10 +553,9 @@ fn is_layer_region(name: &str) -> bool {
 // ---------------------------------------------------------------------
 
 fn read_litematic_root(data: &[u8]) -> Result<quartz_nbt::NbtCompound, String> {
-    let mut gz = flate2::read::GzDecoder::new(std::io::Cursor::new(data));
-    let (root, _) = quartz_nbt::io::read_nbt(&mut gz, quartz_nbt::io::Flavor::Uncompressed)
-        .map_err(|e| format!("not a litematic (gzip NBT): {e}"))?;
-    Ok(root)
+    let limits = crate::formats::limits::DecodeLimits::default();
+    crate::formats::limits::parse_gzip_nbt(data, &limits)
+        .map_err(|e| format!("not a litematic (gzip NBT): {e}"))
 }
 
 fn write_litematic_root(root: &quartz_nbt::NbtCompound) -> Result<Vec<u8>, String> {
@@ -793,10 +792,7 @@ impl Design {
     /// states (including `FAILED(reason)`) and runs survive, so rerouting
     /// works on the imported design.
     pub fn from_litematic_layered_bytes(data: &[u8]) -> Result<Design, String> {
-        // Bounded, unlike `read_litematic_root`: these bytes are somebody's file.
-        let limits = crate::formats::limits::DecodeLimits::default();
-        let root = crate::formats::limits::parse_gzip_nbt(data, &limits)
-            .map_err(|e| format!("not a litematic (gzip NBT): {e}"))?;
+        let root = read_litematic_root(data)?;
         let manifest = root
             .get::<_, &str>(DESIGN_MANIFEST_TAG)
             .map_err(|_| {

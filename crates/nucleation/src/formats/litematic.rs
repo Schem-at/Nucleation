@@ -5,8 +5,6 @@ use crate::formats::error::Result;
 use crate::region::Region;
 use crate::{BlockState, UniversalSchematic};
 #[cfg(test)]
-use flate2::read::GzDecoder;
-#[cfg(test)]
 use quartz_nbt::io::Flavor;
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 use std::borrow::Cow;
@@ -825,9 +823,8 @@ mod tests {
 
     // Read the root NBT compound back out of produced .litematic bytes (header check).
     fn read_root(bytes: &[u8]) -> NbtCompound {
-        let mut gz = GzDecoder::new(bytes);
-        let (root, _) = quartz_nbt::io::read_nbt(&mut gz, Flavor::Uncompressed).unwrap();
-        root
+        let limits = crate::formats::limits::DecodeLimits::default();
+        crate::formats::limits::parse_gzip_nbt(bytes, &limits).unwrap()
     }
 
     /// A litematic must carry entity state a tick simulation depends on.
@@ -1543,14 +1540,7 @@ mod tests {
         let litematic_data = to_litematic(&schematic).unwrap();
 
         // Parse back the raw NBT to inspect stored positions
-        let mut decoder = flate2::read::GzDecoder::new(litematic_data.as_slice());
-        let mut decompressed = Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut decompressed).unwrap();
-        let (root, _) = quartz_nbt::io::read_nbt(
-            &mut std::io::Cursor::new(decompressed),
-            quartz_nbt::io::Flavor::Uncompressed,
-        )
-        .unwrap();
+        let root = read_root(&litematic_data);
 
         let regions = root.get::<_, &NbtCompound>("Regions").unwrap();
         // Get the first (and only) region
