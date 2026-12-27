@@ -1,0 +1,28 @@
+[workspace]
+exclude = ["components", "firmware"]
+
+[package]
+name = "riscv-cpu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Redstone RV32I-G backplane: component contract, DRC, buses, clock sequencer and data loop"
+
+[dependencies]
+nucleation = { path = "../../crates/nucleation" }
+# `mc-tick-jit` calls functions that exist only with this feature.
+mc-tick = { path = "../../crates/mc-tick", features = ["live-wire-plans"] }
+mc-tick-jit = { path = "../../crates/mc-tick-jit", features = ["native"] }
+
+# The tests search, build and tick thousands of blocks; unoptimised they take minutes.
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+lto = false
