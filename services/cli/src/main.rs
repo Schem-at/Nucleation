@@ -5,6 +5,7 @@
 //! nucleation init <name>        scaffold a self-testing schematic to start from
 //! nucleation test [--path P]... [--filter S] [--specs DIR] [--json] [--trace-window N] [paths...]
 //! nucleation port [--path P]... [--specs DIR] [--max-ticks N] --out DIR
+//! nucleation doctor [--json]    check ffmpeg, the resource pack, disk space and the engine
 //! ```
 //!
 //! `test` runs schematic-embedded and sidecar test suites. `port` converts a
@@ -27,6 +28,8 @@
 //! `!` unreadable. Exit 0 only when nothing failed or errored; 2 for usage.
 
 mod commands;
+#[path = "commands/doctor.rs"]
+mod doctor;
 mod model;
 mod tui;
 
@@ -111,6 +114,7 @@ fn main() {
         }
         Some("init") => commands::init::init_main(args),
         Some("completions") => commands::completions::completions_main(args),
+        Some("doctor") => doctor::doctor_main(args),
         // `run` stays as a quiet alias for muscle memory from the harness's
         // first life as `nucleation-test run`.
         Some("test") | Some("run") => commands::test::test_main(args),
