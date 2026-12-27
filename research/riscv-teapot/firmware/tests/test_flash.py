@@ -13,14 +13,16 @@ from rvkit.flash import FlashError, FlashMap, flash
 from rvkit.schem import Schem, SchemError, parse_state, varint
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-MAP = os.path.join(ROOT, "maps", "example.map.json")
+MAP = os.path.join(ROOT, "tests", "comparator.map.json")  # a harder cell than the real one
+TEAPOT_MAP = os.path.join(ROOT, "maps", "teapot-1.map.json")
+TEAPOT_SCHEM = os.path.join(ROOT, "..", "synth", "riscv_teapot_v1.schem")
 CORPUS = os.path.join(ROOT, "..", "..", "..", "benchmarks", "schematics")
 FACING = "minecraft:comparator[facing=north,mode=subtract,powered=false]"
 REPEATER = "minecraft:repeater[delay=1,facing=west,locked=true,powered=false]"
 
 
 def blank(path, version=3, wide=False, offset=(0, 0, 0)):
-    """A stand-in for the CPU build: both memories of the example map, all bits 0, amid other blocks.
+    """A stand-in for the CPU build: both memories of the test map, all bits 0, amid other blocks.
 
     With `wide`, the palette is large enough that block indices take two bytes.
     """
@@ -74,7 +76,7 @@ class Flashing(Base):
     def flash_and_compare(self, **kw):
         blank(self.hw, **kw)
         fmap = FlashMap.load(MAP)
-        code = rom.load(os.path.join(ROOT, "programs", "teapot.S"))
+        code = rom.load(os.path.join(ROOT, "programs", "life.S"))
         flash(self.hw, fmap, code, self.out)
         before, after = Schem(self.hw), Schem(self.out)
         self.assertEqual(fmap.read(after, "imem")[: len(code["imem"])], code["imem"])
@@ -108,10 +110,10 @@ class Reprogramming(Base):
     def test_programs_replace_each_other(self):
         blank(self.hw)
         fmap = FlashMap.load(MAP)
-        teapot, life = (rom.load(os.path.join(ROOT, "programs", f"{n}.S")) for n in ("teapot", "life"))
+        cube, life = (rom.load(os.path.join(ROOT, "programs", f"{n}.S")) for n in ("bouncing_cube", "life"))
         flash(self.hw, fmap, life, self.out)
         direct = Schem(self.out)
-        flash(self.hw, fmap, teapot, self.out)
+        flash(self.hw, fmap, cube, self.out)
         flash(self.out, fmap, life, self.out)
         again = Schem(self.out)
         for name in fmap.banks:
@@ -190,21 +192,91 @@ class NucleationFiles(Base):
                 self.assertEqual(c.get(p), "minecraft:test_block[a=b]" if p == pos else a.get(p), (path, p))
 
 
+class Teapot1(Base):
+    """The real build, riscv_teapot_v1.schem, which is never written to."""
+
+    split = True
+
+    # SPEC.md 5.2, 5.3, 5.4 and 5.1, copied by hand: block of bit b of word w.
+    SPEC = {
+        "imem": lambda w, b: ((w % 64) * 2, b * 2, w // 64),
+        "dmem": lambda w, b: ((w % 64) * 2, 64 + b * 2, w // 64),
+        "registers": lambda r, b: (r * 2, b * 2, 68),
+        "front": lambda py, px: (px, 127 - py, 128),
+        "back": lambda py, px: (px, 127 - py, 124),
+    }
+
+    def test_map_follows_the_specification(self):
+        fmap = FlashMap.load(TEAPOT_MAP)
+        self.assertEqual({n: (b.words, b.bits) for n, b in fmap.banks.items()}, {
+            "imem": (4096, 32), "dmem": (4096, 32), "registers": (32, 32), "front": (128, 128), "back": (128, 128),
+        })  # fmt: skip
+        for name, bank in fmap.banks.items():
+            for w in range(bank.words):
+                for b in range(bank.bits):
+                    ((pos, part),) = bank.cell(w, b)
+                    self.assertEqual(pos, self.SPEC[name](w, b))
+                    bulbs = [("minecraft:waxed_copper_bulb", {"lit": v, "powered": "false"}) for v in ("false", "true")]
+                    self.assertEqual(list(part.states), bulbs)
+
+    def reprogram(self, first, second):
+        """Flash one image over another; every block must be what SPEC.md says, and no other may change."""
+        for name, source in ((first, TEAPOT_SCHEM), (second, self.out)):
+            code = rom.load(os.path.join(ROOT, "roms", f"{name}.bin"))
+            flash(source, FlashMap.load(TEAPOT_MAP), code, self.out)
+        want = {}
+        for bank in ("imem", "dmem"):
+            for w in range(4096):
+                value = code[bank][w] if w < len(code[bank]) else 0
+                for b in range(32):
+                    want[self.SPEC[bank](w, b)] = value >> b & 1
+        before, after = Schem(TEAPOT_SCHEM), Schem(self.out)
+        self.assertEqual((after.size, after.offset, after.palette), (before.size, before.offset, before.palette))
+        w, _, n = after.size
+        bulbs = [after.palette[f"minecraft:waxed_copper_bulb[lit={v},powered=false]"] for v in ("false", "true")]
+        self.assertTrue(before.compact and after.compact)  # one byte per block
+        expected = bytearray(before.data)
+        for (x, y, z), bit in want.items():
+            expected[x + z * w + y * w * n] = bulbs[bit]
+        self.assertTrue(bytes(expected) == after.data)
+
+    def test_teapot_then_life(self):
+        self.reprogram("teapot", "life")
+
+    def test_life_then_teapot(self):
+        self.reprogram("life", "teapot")
+
+    def test_bouncing_cube_then_selftest(self):
+        self.reprogram("bouncing_cube", "selftest")
+
+
 class CommandLine(Base):
     def run_tool(self, *args):
         return subprocess.run([sys.executable, *args], cwd=ROOT, capture_output=True, text=True)
 
     def test_write_check_read(self):
         blank(self.hw)
-        life, teapot = "programs/life.S", "programs/teapot.S"
+        life, cube = "programs/life.S", "programs/bouncing_cube.S"
         r = self.run_tool("flash_program.py", "write", "--map", MAP, self.hw, life, self.out)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertIn("read-back verified", r.stdout)
         self.assertEqual(self.run_tool("flash_program.py", "check", "--map", MAP, self.out, life).returncode, 0)
-        r = self.run_tool("flash_program.py", "check", "--map", MAP, self.out, teapot)
+        r = self.run_tool("flash_program.py", "check", "--map", MAP, self.out, cube)
         self.assertRegex(r.stderr, r"error: imem\[\d+\] holds")
         r = self.run_tool("flash_program.py", "read", "--map", MAP, self.out, "imem")
         self.assertEqual(int(r.stdout.split()[0], 16), rom.load(os.path.join(ROOT, life))["imem"][0])
+
+    def test_default_map_and_screen(self):
+        tool, png = "flash_program.py", os.path.join(self.dir, "screen.png")
+        r = self.run_tool(tool, "read", TEAPOT_SCHEM, "front")
+        lit = sum(int(row, 16).bit_count() for row in r.stdout.split())
+        self.assertEqual(lit, 621)  # the picture the hardware build ships with (SPEC.md 7)
+        r = self.run_tool(tool, "write", "--clear-screen", TEAPOT_SCHEM, "roms/teapot.bin", self.out)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("front: 621 bits changed", r.stdout)
+        self.assertEqual(self.run_tool(tool, "screen", self.out, png).returncode, 0)
+        with open(png, "rb") as f:
+            self.assertEqual(f.read(4), b"\x89PNG")
 
 
 if __name__ == "__main__":

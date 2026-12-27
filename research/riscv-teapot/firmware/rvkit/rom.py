@@ -1,7 +1,8 @@
 """ROM images on disk.
 
-`NAME.json` describes a program; next to it, each section is stored as a raw
-little-endian binary (`NAME.imem.bin`) and as one hex word per line
+`NAME.json` describes a program and `NAME.bin` holds all of it: IMEM padded to
+its full 16 KiB, then DMEM. Next to them, each section is stored on its own as a
+raw little-endian binary (`NAME.imem.bin`) and as one hex word per line
 (`NAME.imem.hex`, the format Verilog's $readmemh reads).
 """
 
@@ -34,14 +35,24 @@ def files(name, program):
         blob += b"\0" * (-len(blob) % 4)
         out[f"{name}.{key}.bin"] = blob
         out[f"{name}.{key}.hex"] = "".join(f"{w:08x}\n" for w in words(blob)).encode()
+    out[f"{name}.bin"] = out[f"{name}.imem.bin"].ljust(hw.IMEM_SIZE, b"\0") + out[f"{name}.dmem.bin"]
     return out
 
 
 def load(path):
-    """Read `{"imem": words, "dmem": words}` from a .S source or a ROM .json file."""
+    """Read `{"imem": words, "dmem": words}` from a .S source, a ROM .json file or a .bin image.
+
+    A .bin of 16 KiB or less is code only, such as `objcopy -O binary` writes.
+    """
     if path.endswith(".S"):
         p = assemble_file(path)
         return {"imem": p.text_words(), "dmem": p.data_words()}
+    if path.endswith(".bin"):
+        with open(path, "rb") as f:
+            blob = f.read()
+        if not blob or len(blob) % 4 or len(blob) > hw.IMEM_SIZE + hw.DMEM_SIZE:
+            raise ValueError(f"{path}: {len(blob)} bytes is not a program image")
+        return {"imem": words(blob[: hw.IMEM_SIZE]), "dmem": words(blob[hw.IMEM_SIZE :])}
     with open(path, encoding="utf-8") as f:
         info = json.load(f)
     out = {}

@@ -8,7 +8,6 @@
     "andi",
     "beq",
     "bge",
-    "blt",
     "bne",
     "jal",
     "jalr",
@@ -16,21 +15,22 @@
     "lw",
     "or",
     "slli",
-    "slt",
     "srai",
     "srl",
     "srli",
     "sub",
-    "sw"
+    "sw",
+    "xor",
+    "xori"
   ],
   "imem": {
     "base": "0x00000000",
-    "words": 201,
-    "sha256": "ef74566a79d5b8f14c9f47bd1908f418305264c04df3f632f9d64e686826c185"
+    "words": 275,
+    "sha256": "f4b9bf033ca29cd7d04b9a586458831f5c1778f16d7bfe75fe4b566be2a36f08"
   },
   "dmem": {
-    "base": "0x00010000",
-    "words": 225,
-    "sha256": "43ec50d8cda979efda36b76ee65954ded6b06a905b4851118c88a64528f5f329"
+    "base": "0x10000000",
+    "words": 570,
+    "sha256": "37e37f15fca3b1bac7e34f9778a3961c16d701c02d4e43e647e7a66a29de202f"
   }
 }

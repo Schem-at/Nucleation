@@ -9,6 +9,7 @@ import argparse
 import os
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 
 from rvkit import image, rom
 from rvkit.asm import assemble_file
@@ -16,10 +17,16 @@ from rvkit.emu import Machine
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Program -> (frames to render, columns of the overview image, GIF frame time in 1/100 s)
-PROGRAMS = {"teapot": (32, 8, 8), "life": (30, 6, 10), "selftest": (1, 1, 100)}
+PROGRAMS = {"teapot": (24, 6, 8), "life": (30, 6, 10), "bouncing_cube": (64, 8, 5), "selftest": (1, 1, 100)}
 
 
-def render(name, folder):
+def render(name):
+    """{path: contents} of everything derived from one program."""
+    with tempfile.TemporaryDirectory() as folder:
+        return render_in(name, folder)
+
+
+def render_in(name, folder):
     program = assemble_file(os.path.join(HERE, "programs", f"{name}.S"))
     out = {f"roms/{file}": blob for file, blob in rom.files(name, program).items()}
     count, columns, delay = PROGRAMS[name]
@@ -46,9 +53,9 @@ def main():
     ap.add_argument("--check", action="store_true", help="fail if any committed file is out of date")
     args = ap.parse_args()
     stale = []
-    with tempfile.TemporaryDirectory() as folder:
-        for name in PROGRAMS:
-            for path, blob in render(name, folder).items():
+    with ProcessPoolExecutor(len(PROGRAMS)) as pool:
+        for files in pool.map(render, PROGRAMS):
+            for path, blob in files.items():
                 path = os.path.join(HERE, path)
                 if args.check:
                     try:

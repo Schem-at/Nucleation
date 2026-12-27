@@ -1,7 +1,7 @@
-# RV32I self-test ROM. Flash this first on new hardware.
+# Teapot-1 self-test ROM. Flash this first on new hardware.
 #
-# Every RV32I computational, memory and control instruction is checked against
-# a literal expected value. The result is drawn on the screen and left in DMEM:
+# Every RV32I computational, memory and control instruction, the sine table, the
+# multiplier and the drawing registers are checked against literal expected values. The result is drawn on the screen and left in DMEM:
 #
 #     pass   word 0 = 0        a check mark
 #     fail   word 0 = test     a cross, with the test number as 8 binary dots
@@ -19,7 +19,7 @@ scratch: .word  0x8000F17F, 0x7FFF0180, 0, 0
         .text
 start:
         li      sp, STACK_TOP
-        li      gp, 0
+        li      gp, 255                         # reported if this jump does not work
         j       tests
 
 # t2 = actual, t3 = expected
@@ -70,12 +70,20 @@ start:
         CHECK
         .endm
 
+        .macro  MM reg, value, from, want       # write one MMIO register, read another
+        li      t0, \value
+        sw      t0, \reg(s0)
+        lw      t2, \from(s0)
+        li      t3, \want
+        CHECK
+        .endm
+
 # The failure path sits mid-program so every conditional branch can reach it.
 fail:
         la      t0, result
         sw      gp, 0(t0)
         la      s2, cross
-        j       report
+        beqz    zero, report                    # not a jump, which may be what failed
 pass:
         la      t0, result
         sw      zero, 0(t0)
@@ -83,26 +91,24 @@ pass:
         la      s2, tick
 report:
         li      s0, MMIO_BASE
-        GPU_WAIT s0, t0
-        sw      zero, FB_CLEAR(s0)
+        FRAME_BEGIN s0, t0
         lw      t1, 0(s2)
         GPU_WAIT s0, t0
-        sw      t1, DRAW_LINE(s0)
+        sw      t1, FB_LINE_PACKED(s0)
         lw      t1, 4(s2)
         GPU_WAIT s0, t0
-        sw      t1, DRAW_LINE(s0)
-        li      t1, 92 | 110 << 8               # dots from the low bit leftwards
+        sw      t1, FB_LINE_PACKED(s0)
+        li      t1, 92 | 110 << 8 | 1 << 16     # dots from the low bit leftwards
 1:      beqz    gp, 3f
         andi    t2, gp, 1
         beqz    t2, 2f
         GPU_WAIT s0, t0
-        sw      t1, PLOT(s0)
+        sw      t1, FB_PLOT_PACKED(s0)
 2:      srli    gp, gp, 1
         addi    t1, t1, -8
         j       1b
-3:      GPU_WAIT s0, t0
-        sw      zero, FB_SWAP(s0)
-        j       .
+3:      FRAME_END s0, t0
+        ebreak                                  # lights HALT_LAMP
 
         .data
 cross:  .word   32 | 32 << 8 | 96 << 16 | 96 << 24, 96 | 32 << 8 | 32 << 16 | 96 << 24
@@ -110,6 +116,7 @@ tick:   .word   32 | 64 << 8 | 56 << 16 | 88 << 24, 56 | 88 << 8 | 96 << 16 | 32
 
         .text
 tests:
+        li      gp, 0
         RR      add,  0x7FFFFFFF, 1, 0x80000000
         RR      add,  0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFE
         RR      sub,  0, 1, 0xFFFFFFFF
@@ -230,15 +237,35 @@ pcrel:  auipc   t2, 0x12345
         CHECK
 
         fence
-        li      s0, MMIO_BASE + SIN_LUT         # sine and cosine tables
-        lw      t2, 64 * 4(s0)
-        li      t3, 256
+        lw      t2, 0(zero)                     # IMEM can be read as data
+        li      t3, 0x10004137                  # lui sp, 0x10004
         CHECK
-        lw      t2, 160 * 4(s0)
-        li      t3, -181
+
+        li      s0, MMIO_BASE
+        MM      TRIG_ANGLE, 64, TRIG_SIN, 256
+        MM      TRIG_ANGLE, 0x100 + 160, TRIG_SIN, -181 # only bits 7:0 count
+        MM      TRIG_ANGLE, 128, TRIG_COS, -256
+        MM      TRIG_ANGLE, 224, TRIG_SINCOS, 0x00B5FF4B
+        MM      MUL_A, -3, MUL_A, -3
+        MM      MUL_B, 0x7FFFFFFF, MUL_LO, 0x80000003
+        lw      t2, MUL_Q8(s0)
+        li      t3, 0xFE800000
         CHECK
-        lw      t2, COS_LUT - SIN_LUT + 128 * 4(s0)
-        li      t3, -256
+        MM      FB_X0, -5, FB_X0, -5
+        MM      FB_Y1, 300, FB_Y1, 300
+        MM      FB_COLOR, 0, FB_COLOR, 0
+        lw      t2, FRAME_COUNT(s0)             # no frame shown yet
+        li      t3, 0
+        CHECK
+        lw      t0, CYCLE_LO(s0)                # counts instructions
+        nop
+        lw      t2, CYCLE_LO(s0)
+        sub     t2, t2, t0
+        li      t3, 2
+        CHECK
+        lw      t2, FB_STATUS(s0)               # size and revision
+        srli    t2, t2, 8
+        li      t3, 0x018080
         CHECK
         j       pass
 

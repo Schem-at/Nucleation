@@ -1,6 +1,5 @@
-# A rotating wireframe Utah teapot on the 128x128 redstone screen.
-#
-# RV32I only: no multiply instruction, and memory is touched with LW/SW alone.
+# A rotating wireframe Utah teapot, with hidden lines removed, on the 128x128
+# redstone screen of Teapot-1.
 #
 # The view is orthographic, tilted by asin(1/4) = 14.5 degrees. With a point at
 # radius r, angle a and height h, turned by theta:
@@ -8,261 +7,315 @@
 #     dx = r * cos(a + theta)              screen x = 64 + dx
 #     dz = r * sin(a + theta)  (to viewer) screen y = Y(h) + dz / 4
 #
-# Y(h) is precomputed, so a vertex costs one shift-and-add loop. A face is
-# visible when sin(face angle + theta) exceeds a precomputed threshold, so
-# back-face removal is one table lookup and one compare. An edge is drawn when
-# either face beside it is visible.
+# Hidden lines are removed with the painter's algorithm. Body, spout and handle
+# are stacks of convex segments, painted from far to near. Painting a segment
+# means blanking the area of its visible faces, then drawing their edges, so
+# whatever was drawn behind it disappears:
 #
-# Everything is drawn as a stack of closed rings. draw_band joins the previous
-# ring to the current one:
+#   1. spout and handle faces on the far side of the axis
+#   2. the body, bottom to top: the viewer looks down, so upper parts are nearer
+#   3. spout and handle faces on the near side of the axis
 #
-#     s0  MMIO base            s6  visible faces above the previous ring
-#     s1  theta, 0..255        s7  visible faces between previous and current
-#     s2  SIN_LUT address      s8  points per ring
-#     s4  previous ring        s9  which points get a line to the next ring
-#     s5  current ring             gp  coordinate bits of a DRAW_LINE word
+# A face is visible when sin(face angle + theta) exceeds a precomputed
+# threshold. programs/teapot_data.inc describes the mesh format.
+#
+#     s0  MMIO base            s6  visible faces of the segment, one bit each
+#     s1  theta, 0..255        s7  first row of the area to blank
+#     s2  edge routine         s8  faces around the segment
+#     s3  segment record       s9  points with a line along the segment
+#     s4  screen points        s10 segments left
+#     s5  rows                 s11 distance to the next segment record
+#     gp, tp   paint only faces with (center angle + theta) & gp == tp
 
         .include "platform.inc"
 
-        .equ    THETA_STEP, 8                   # 32 frames per turn
-        .equ    HIDDEN,     0x8000              # point flag: behind the body
-        .equ    BODY_SIDES, 16
-        .equ    BODY_RIBS,  0x5555              # a rib at every second point
+        .equ    FRAMES,    24                   # per turn
+        .equ    TURN_STEP, 0x4000 / FRAMES + 1  # theta with 6 fraction bits
+        .equ    FAR,       0x80                 # sin is negative for these angles
 
         .data
+turn:   .word   0
         .include "teapot_data.inc"
-ring_a: .space  4 * (BODY_SIDES + 1)
-ring_b: .space  4 * (BODY_SIDES + 1)
+        .align  2
+# Working memory after the program's data.
+        .equ    rows,      .                    # per screen row: leftmost x - 128, rightmost x
+        .equ    points,    rows + 129 * 8       # x | y << 8 of every vertex
 
         .text
 start:
         li      sp, STACK_TOP
         li      s0, MMIO_BASE
-        li      s2, MMIO_BASE + SIN_LUT
-        li      s1, 0
-        li      gp, 0x7F7F7F7F
-
+        la      s5, rows
 frame:
-        GPU_WAIT s0, t0
-        sw      zero, FB_CLEAR(s0)
-        la      s4, ring_a
-        la      s5, ring_b
-        call    draw_body
-        la      s3, tubes
-        call    draw_tube                       # spout
-        call    draw_tube                       # handle
-        GPU_WAIT s0, t0
-        sw      zero, FB_SWAP(s0)
-        addi    s1, s1, THETA_STEP
-        andi    s1, s1, 255
+        la      t0, turn
+        lw      t1, 0(t0)
+        srli    s1, t1, 6
+        li      t2, TURN_STEP
+        add     t1, t1, t2
+        li      t2, TURN_STEP * FRAMES
+        bne     t1, t2, 1f
+        li      t1, 0
+1:      sw      t1, 0(t0)
+
+        FRAME_BEGIN s0, t0
+        call    transform
+        li      gp, 0x80
+        li      tp, FAR
+        call    draw_tubes
+        li      gp, 0
+        li      tp, 0
+        la      a0, body
+        li      a1, 0
+        call    draw_mesh
+        li      gp, 0x80
+        call    draw_tubes
+        FRAME_END s0, t0
         j       frame
 
 # ---------------------------------------------------------------------------
-# Body and lid: RING_COUNT rings of 16 points. Four products give a quarter of
-# the ring; the rest follows by turning (dx, dz) to (-dz, dx).
-draw_body:
-        addi    sp, sp, -4
-        sw      ra, 0(sp)
-        li      s8, BODY_SIDES
-        li      s9, BODY_RIBS
-        li      s6, 0
-        la      s3, rings
-        li      s10, RING_COUNT
-body_ring:
-        lw      s11, 0(s3)
-        addi    s3, s3, 4
-        li      a5, 0                           # byte offset of the point, 0..12
-body_point:
-        slli    a1, a5, 2                       # 16 angle units per point
-        add     a1, a1, s1
-        andi    a0, s11, 0xFF
-        call    rotate
-        srli    a2, s11, 8
-        andi    a2, a2, 0xFF
-        add     a4, s5, a5
-        addi    a6, a4, 64
-body_quarter:
-        call    to_screen
-        sw      a3, 0(a4)
-        neg     t0, a1
-        mv      a1, a0
-        mv      a0, t0
-        addi    a4, a4, 16
-        bne     a4, a6, body_quarter
-        addi    a5, a5, 4
-        li      t0, 16
-        bne     a5, t0, body_point
-
-        srai    t3, s11, 20                     # visibility of the band above
-        li      s7, 0
-        addi    t0, s1, 16 * 15 + 8             # middle of the last face
-        li      t1, BODY_SIDES
-1:      andi    t2, t0, 255
-        slli    t2, t2, 2
-        add     t2, t2, s2
-        lw      t2, 0(t2)
-        slt     t2, t3, t2
-        slli    s7, s7, 1
-        or      s7, s7, t2
-        addi    t0, t0, -16
-        addi    t1, t1, -1
-        bnez    t1, 1b
-
-        call    draw_band
-        addi    s10, s10, -1
-        bnez    s10, body_ring
-        j       last_ring
+# transform: turn and project every vertex into `points`.
+transform:
+        la      a2, vertices
+        la      a3, vertices_end
+        la      a4, points
+        li      a5, 64 << 11 | 1 << 10          # screen center, and rounding
+1:      lw      t0, 0(a2)
+        addi    a2, a2, 4
+        add     t1, t0, s1
+        sw      t1, TRIG_ANGLE(s0)              # only bits 7:0 count
+        slli    t1, t0, 14
+        srli    t1, t1, 22                      # radius, 3 fraction bits
+        sw      t1, MUL_A(s0)
+        lw      t1, TRIG_COS(s0)
+        sw      t1, MUL_B(s0)
+        lw      a0, MUL_LO(s0)                  # dx, 11 fraction bits
+        lw      t1, TRIG_SIN(s0)
+        sw      t1, MUL_B(s0)
+        lw      a1, MUL_LO(s0)                  # dz, 11 fraction bits
+        add     a0, a0, a5
+        srai    a0, a0, 11
+        srli    t0, t0, 22                      # Y(h), 3 fraction bits
+        slli    t0, t0, 8
+        srai    a1, a1, 2
+        add     t0, t0, a1
+        addi    t0, t0, 1 << 10
+        srai    t0, t0, 11
+        slli    t0, t0, 8
+        or      t0, t0, a0
+        sw      t0, 0(a4)
+        addi    a4, a4, 4
+        bne     a2, a3, 1b
+        ret
 
 # ---------------------------------------------------------------------------
-# Spout or handle. s3 points at the tube and is left at the next one.
-draw_tube:
+# Paint the parts of spout and handle selected by gp and tp. Their segments are
+# stored from the body outwards: far to near for the tube that points at the
+# viewer, near to far for the other one.
+draw_tubes:
         addi    sp, sp, -4
         sw      ra, 0(sp)
-        lw      s8, 0(s3)
-        lw      s10, 4(s3)
-        addi    s3, s3, 8
-        li      s9, -1
+        la      a0, spout
+        andi    a1, s1, 0x80
+        call    draw_mesh
+        la      a0, handle
+        andi    a1, s1, 0x80
+        xori    a1, a1, 0x80
+        call    draw_mesh
+        lw      ra, 0(sp)
+        addi    sp, sp, 4
+        ret
+
+# draw_mesh: a0 = mesh, a1 = nonzero to paint the last segment first.
+draw_mesh:
+        addi    sp, sp, -4
+        sw      ra, 0(sp)
+        lw      s8, 0(a0)
+        lw      s10, 4(a0)
+        addi    s3, a0, 8
+        slli    s11, s8, 2
+        addi    s11, s11, 4
+        beqz    a1, segment
+        addi    t0, s10, -1
+        sw      t0, MUL_A(s0)
+        sw      s11, MUL_B(s0)
+        lw      t0, MUL_LO(s0)
+        add     s3, s3, t0
+        neg     s11, s11
+
+segment:
         li      s6, 0
-tube_section:
-        mv      a4, s5
-        slli    a5, s8, 2
-        add     a5, a5, s5
-tube_point:
-        lw      t0, 0(s3)
-        addi    s3, s3, 4
-        srli    a2, t0, 16
-        srli    a1, t0, 8
-        add     a1, a1, s1
-        andi    a0, t0, 0xFF
-        call    rotate
-        call    to_screen
-        bgez    a1, 2f                          # nearer than the axis: visible
-        srli    t0, a3, 10                      # behind: compare with the outline
-        slli    t0, t0, 2
-        la      t1, outline
-        add     t0, t0, t1
-        lw      t0, 0(t0)
-        andi    t1, a3, 0xFF
-        addi    t1, t1, -64
-        bgez    t1, 1f
-        neg     t1, t1
-1:      bge     t1, t0, 2f
-        li      t0, HIDDEN
-        or      a3, a3, t0
-2:      sw      a3, 0(a4)
-        addi    a4, a4, 4
-        bne     a4, a5, tube_point
-
-        li      s7, 0
-        li      t1, 1
-1:      lw      t0, 0(s3)
-        addi    s3, s3, 4
-        add     t2, t0, s1
-        andi    t2, t2, 255
-        slli    t2, t2, 2
-        add     t2, t2, s2
-        lw      t2, 0(t2)
+        li      t2, 1
+        addi    a2, s3, 4
+1:      lw      t0, 0(a2)
+        addi    a2, a2, 4
+        srli    t1, t0, 8
+        add     t1, t1, s1
+        and     t1, t1, gp
+        bne     t1, tp, 2f                      # on the wrong side of the axis
+        add     t1, t0, s1
+        sw      t1, TRIG_ANGLE(s0)
+        lw      t1, TRIG_SIN(s0)
         srai    t0, t0, 20
-        bge     t0, t2, 2f
-        or      s7, s7, t1
-2:      slli    t1, t1, 1
-        srl     t2, t1, s8
-        beqz    t2, 1b
+        bge     t0, t1, 2f                      # turned away
+        or      s6, s6, t2
+2:      slli    t2, t2, 1
+        srl     t1, t2, s8
+        beqz    t1, 1b
+        beqz    s6, next_segment
 
-        call    draw_band
+        lw      s9, 0(s3)
+        slli    s4, s9, 16
+        srli    s4, s4, 16
+        la      t0, points
+        add     s4, s4, t0
+        srli    s9, s9, 16
+
+        addi    t0, s8, -1                      # bit j: face j - 1 is visible
+        srl     t0, s6, t0
+        slli    t1, s6, 1
+        or      t0, t0, t1
+        addi    t1, t2, -1                      # t2 is 1 << s8 after the loop above
+        and     t0, t0, t1
+        or      t1, s6, t0
+        and     t1, t1, s9
+        xor     a4, s6, t0                      # the outline: visible next to hidden
+        or      s9, a4, t1                      # is always drawn
+
+        la      s2, trace_edge                  # find the area of the visible faces
+        li      s7, 128
+        call    each_edge
+        call    blank_area
+
+        la      s2, draw_line
+        mv      a4, s9
+        call    each_edge
+
+next_segment:
+        add     s3, s3, s11
         addi    s10, s10, -1
-        bnez    s10, tube_section
+        bnez    s10, segment
+        lw      ra, 0(sp)
+        addi    sp, sp, 4
+        ret
 
-# Close the final ring: nothing below it is visible. Shared function epilogue.
-last_ring:
-        li      s7, 0
-        call    draw_band
+# each_edge: call s2 with a0, a1 = end points of both rings' edges of every
+# visible face, and of every lengthwise edge in the bit mask a4.
+each_edge:
+        addi    sp, sp, -4
+        sw      ra, 0(sp)
+        mv      a3, s6
+        mv      a5, s4
+        slli    a6, s8, 2
+        addi    a6, a6, 4
+        add     a6, a6, s4                      # the same point on the next ring
+1:      andi    t0, a3, 1
+        beqz    t0, 2f
+        lw      a0, 0(a5)
+        lw      a1, 4(a5)
+        jalr    s2
+        lw      a0, 0(a6)
+        lw      a1, 4(a6)
+        jalr    s2
+2:      andi    t0, a4, 1
+        beqz    t0, 3f
+        lw      a0, 0(a5)
+        lw      a1, 0(a6)
+        jalr    s2
+3:      addi    a5, a5, 4
+        addi    a6, a6, 4
+        srli    a3, a3, 1
+        srli    a4, a4, 1
+        or      t0, a3, a4
+        bnez    t0, 1b
         lw      ra, 0(sp)
         addi    sp, sp, 4
         ret
 
 # ---------------------------------------------------------------------------
-# rotate: a0 = radius, a1 = angle  ->  a0 = dx, a1 = dz, both with 8 fraction bits.
-# Clobbers t0-t2.
-rotate:
-        andi    a1, a1, 255
-        slli    a1, a1, 2
-        add     a1, a1, s2
-        lw      t0, COS_LUT - SIN_LUT(a1)
-        lw      t1, 0(a1)
-        mv      t2, a0
-        li      a0, 0
-        li      a1, 0
-        beqz    t2, 3f
-1:      slli    a7, t2, 31
-        bgez    a7, 2f
-        add     a0, a0, t0
-        add     a1, a1, t1
-2:      slli    t0, t0, 1
-        slli    t1, t1, 1
-        srli    t2, t2, 1
-        bnez    t2, 1b
-3:      ret
+# Edge routines: a0, a1 = end points. They clobber a0, a1 and t0-t6.
 
-# to_screen: a0 = dx, a1 = dz, a2 = Y(h)  ->  a3 = x | y << 8. Clobbers t0.
-to_screen:
-        addi    t0, a1, 512
-        srai    t0, t0, 10
-        add     t0, t0, a2
-        slli    a3, t0, 8
-        addi    t0, a0, 128
-        srai    t0, t0, 8
-        addi    t0, t0, 64
-        or      a3, a3, t0
-        ret
-
-# ---------------------------------------------------------------------------
-# draw_band: draw the previous ring, and the ribs from it to the current ring;
-# then the current ring becomes the previous one. Clobbers t0-t6, a0-a7.
-draw_band:
-        lw      t0, 0(s4)                       # close the previous ring
-        slli    t1, s8, 2
-        add     a5, s4, t1
-        sw      t0, 0(a5)
-        or      a0, s6, s7                      # bit j: ring edge j visible
-        addi    t1, s8, -1
-        srl     t1, s7, t1
-        slli    a1, s7, 1
-        or      a1, a1, t1
-        or      a1, a1, s7
-        and     a1, a1, s9                      # bit j: rib j visible
-        mv      a4, s4
-        sub     a6, s5, s4
-1:      lw      t0, 0(a4)
-        andi    t1, a0, 1
-        beqz    t1, 2f
-        lw      t1, 4(a4)
-        jal     a7, draw_line
-2:      andi    t1, a1, 1
-        beqz    t1, 3f
-        add     t1, a4, a6
-        lw      t1, 0(t1)
-        jal     a7, draw_line
-3:      srli    a0, a0, 1
-        srli    a1, a1, 1
-        addi    a4, a4, 4
-        bne     a4, a5, 1b
-        mv      t0, s4
-        mv      s4, s5
-        mv      s5, t0
-        mv      s6, s7
-        ret
-
-# draw_line: line from point t0 to point t1, unless they coincide or both are
-# hidden. Returns through a7. Clobbers t1-t2.
 draw_line:
-        beq     t0, t1, 1f
-        and     t2, t0, t1
-        slli    t2, t2, 16
-        bltz    t2, 1f
-        slli    t1, t1, 16
-        or      t1, t1, t0
-        and     t1, t1, gp                      # drop the HIDDEN flags
-        GPU_WAIT s0, t2
-        sw      t1, DRAW_LINE(s0)
-1:      jr      a7
+        beq     a0, a1, 1f
+        slli    a1, a1, 16
+        or      a0, a0, a1
+        GPU_WAIT s0, t0
+        sw      a0, FB_LINE_PACKED(s0)
+1:      ret
+
+# trace_edge: widen `rows` to include the edge, and lower s7 to its first row.
+trace_edge:
+        srli    t0, a0, 8
+        srli    t1, a1, 8
+        bge     t1, t0, 1f                      # go downwards
+        mv      t2, a0
+        mv      a0, a1
+        mv      a1, t2
+        mv      t2, t0
+        mv      t0, t1
+        mv      t1, t2
+1:      bge     t0, s7, 2f
+        mv      s7, t0
+2:      andi    a0, a0, 127
+        andi    a1, a1, 127
+        sub     a1, a1, a0
+        sub     t1, t1, t0
+        slli    t0, t0, 3
+        add     t0, t0, s5
+        slli    a0, a0, 16
+        slli    t2, a1, 16                      # step in x, 16 fraction bits
+        li      t6, 0                           # step in rows
+        beqz    t1, 4f                          # level: just visit both ends
+        slli    t2, t1, 2
+        la      t3, reciprocal
+        add     t2, t2, t3
+        lw      t2, 0(t2)
+        sw      t2, MUL_A(s0)
+        sw      a1, MUL_B(s0)
+        lw      t2, MUL_LO(s0)
+        li      t6, 8
+        lui     t3, 8                           # round to the nearest pixel
+        add     a0, a0, t3
+        j       3f
+4:      li      t1, 1
+3:      srli    t3, a0, 16
+        addi    t4, t3, -128
+        lw      t5, 0(t0)
+        bge     t4, t5, 5f
+        sw      t4, 0(t0)
+5:      lw      t5, 4(t0)
+        bge     t5, t3, 6f
+        sw      t3, 4(t0)
+6:      add     a0, a0, t2
+        add     t0, t0, t6
+        addi    t1, t1, -1
+        bgez    t1, 3b
+        ret
+
+# blank_area: clear the traced area to dark, and `rows` to empty.
+blank_area:
+        GPU_WAIT s0, t0
+        sw      zero, FB_COLOR(s0)
+        slli    t1, s7, 3
+        add     t1, t1, s5
+        slli    t2, s7, 24
+        slli    t0, s7, 8
+        or      t2, t2, t0                      # y of both ends
+        li      t6, 0x01000100
+1:      lw      t3, 4(t1)
+        beqz    t3, 2f                          # an empty row ends the area
+        lw      t4, 0(t1)
+        sw      zero, 0(t1)
+        sw      zero, 4(t1)
+        addi    t4, t4, 128
+        slli    t3, t3, 16
+        or      t3, t3, t4
+        or      t3, t3, t2
+        GPU_WAIT s0, t0
+        sw      t3, FB_LINE_PACKED(s0)
+        add     t2, t2, t6
+        addi    t1, t1, 8
+        j       1b
+2:      GPU_WAIT s0, t0
+        li      t0, 1
+        sw      t0, FB_COLOR(s0)
+        ret

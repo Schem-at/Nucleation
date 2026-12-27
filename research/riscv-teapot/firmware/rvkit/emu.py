@@ -1,8 +1,8 @@
 """Reference RV32I emulator with the graphics MMIO device.
 
-The machine is Harvard: instructions come only from IMEM, loads and stores
-reach only DMEM and MMIO. Every access the hardware contract leaves undefined
-is a `Fault`, so a program that runs clean here relies on nothing unspecified.
+Follows SPEC.md, but is stricter: where the hardware quietly tolerates something
+that can only be a mistake (a store to IMEM, an unmapped or misaligned access,
+an illegal instruction, unused register bits) this raises a `Fault`.
 """
 
 from collections import Counter
@@ -24,68 +24,113 @@ def sx(v, bits):
 
 
 class Gpu:
-    """Double-buffered 1-bit screen. A buffer is a list of 128 row integers, bit x = column x.
+    """Double-buffered 1-bit screen, sine table and multiplier (SPEC.md section 4).
 
-    `line_cycles` is the time per line pixel and `clear_cycles` the time for
-    FB_CLEAR and FB_SWAP. Issuing a command while busy is a fault, which proves
-    programs poll GPU_STATUS instead of depending on a particular speed.
+    A buffer is a list of 128 row integers, bit x = column x. `line_cycles` is
+    the time per line pixel and `strobe_cycles` the time for a clear or swap. At
+    the default of 0 the device is never busy, like the golden RTL model.
+    Touching the drawing registers while busy is a fault, which proves programs
+    poll FB_STATUS instead of depending on a particular speed.
     """
 
-    def __init__(self, line_cycles=1, clear_cycles=4):
-        self.line_cycles, self.clear_cycles = line_cycles, clear_cycles
-        self.back = None  # contents undefined until the first FB_CLEAR
+    PLAIN = (hw.FB_X0, hw.FB_Y0, hw.FB_X1, hw.FB_Y1, hw.FB_COLOR, hw.TRIG_ANGLE, hw.MUL_A, hw.MUL_B)
+    SINE = [hw.sine(a) for a in range(256)]
+
+    def __init__(self, line_cycles=0, strobe_cycles=0):
+        self.line_cycles, self.strobe_cycles = line_cycles, strobe_cycles
+        self.back = [0] * hw.SCREEN_H
         self.front = [0] * hw.SCREEN_H
-        self.frames = []
+        self.frames = []  # every front buffer shown so far
+        self.regs = dict.fromkeys(self.PLAIN, 0)
+        self.regs[hw.FB_COLOR] = 1
         self.busy_until = 0
         self.counts = Counter()
-        self.lines = []  # lines of the frame being drawn
-        self.frame_lines = []
-        self.rom = {}
-        for base, kind in ((hw.SIN_LUT, "sin"), (hw.COS_LUT, "cos")):
-            for i, v in enumerate(hw.lut(kind)):
-                self.rom[base + 4 * i] = v & MASK
 
-    def load(self, off, now):
-        if off == hw.GPU_STATUS:
-            return int(now < self.busy_until)
-        if off in self.rom:
-            return self.rom[off]
+    def load(self, off, now, instret=0):
+        r = self.regs
+        if off in r:
+            return r[off] & MASK
+        if off == hw.FB_STATUS:
+            return 1 << 24 | hw.SCREEN_H << 16 | hw.SCREEN_W << 8 | (len(self.frames) & 1) << 1 | (now < self.busy_until)
+        if off == hw.TRIG_SIN:
+            return self.SINE[r[hw.TRIG_ANGLE]] & MASK
+        if off == hw.TRIG_COS:
+            return self.SINE[r[hw.TRIG_ANGLE] + 64 & 255] & MASK
+        if off == hw.TRIG_SINCOS:
+            a = r[hw.TRIG_ANGLE]
+            return (self.SINE[a + 64 & 255] & 0xFFFF) << 16 | self.SINE[a] & 0xFFFF
+        if off == hw.MUL_LO:
+            return r[hw.MUL_A] * r[hw.MUL_B] & MASK
+        if off == hw.MUL_Q8:
+            return r[hw.MUL_A] * r[hw.MUL_B] >> 8 & MASK
+        if off == hw.CYCLE_LO:
+            return instret & MASK
+        if off == hw.FRAME_COUNT:
+            return len(self.frames) & MASK
         raise Fault(f"load from MMIO offset {off:#x}, which is not readable")
 
     def store(self, off, v, now):
-        if off not in (hw.FB_CLEAR, hw.FB_SWAP, hw.PLOT, hw.DRAW_LINE):
+        r = self.regs
+        if off in (hw.MUL_A, hw.MUL_B):
+            r[off] = sx(v, 32)
+            return
+        if off == hw.TRIG_ANGLE:
+            r[off] = v & 255
+            return
+        if off not in (*self.PLAIN, hw.FB_CMD, hw.FB_PLOT_PACKED, hw.FB_LINE_PACKED):
             raise Fault(f"store to MMIO offset {off:#x}, which is not writable")
         if now < self.busy_until:
-            raise Fault("graphics command issued while GPU_STATUS.busy is set")
-        if off == hw.FB_CLEAR:
-            self.back = [0] * hw.SCREEN_H
-            self.lines = []
-            self.counts["clear"] += 1
-            self.busy_until = now + self.clear_cycles
-            return
-        if self.back is None:
-            raise Fault("the back buffer is undefined until FB_CLEAR")
-        if off == hw.FB_SWAP:
-            self.front, self.back = self.back, None
-            self.frames.append(self.front)
-            self.frame_lines.append(self.lines)
-            self.counts["swap"] += 1
-            self.busy_until = now + self.clear_cycles
-        elif off == hw.PLOT:
-            if v & ~0x7F7F:
-                raise Fault(f"PLOT value {v:#x} has bits outside x[6:0], y[14:8]")
-            self.back[v >> 8] |= 1 << (v & 0x7F)
-            self.counts["plot"] += 1
+            raise Fault("drawing register written while FB_STATUS.BUSY is set")
+        unused = {hw.FB_CMD: ~0xF, hw.FB_COLOR: ~1, hw.FB_PLOT_PACKED: ~0x17F7F, hw.FB_LINE_PACKED: ~0x7F7F7F7F}
+        if v & unused.get(off, 0):
+            raise Fault(f"value {v:#x} sets unused bits of MMIO offset {off:#x}")
+        if off == hw.FB_CMD:
+            self.command(v, now)
+        elif off == hw.FB_PLOT_PACKED:
+            r[hw.FB_X0], r[hw.FB_Y0], r[hw.FB_COLOR] = v & 0x7F, v >> 8 & 0x7F, v >> 16
+            self.command(hw.CMD_PLOT, now)
+        elif off == hw.FB_LINE_PACKED:
+            r[hw.FB_X0], r[hw.FB_Y0], r[hw.FB_X1], r[hw.FB_Y1] = v & 0x7F, v >> 8 & 0x7F, v >> 16 & 0x7F, v >> 24
+            self.command(hw.CMD_LINE, now)
         else:
-            if v & ~0x7F7F7F7F:
-                raise Fault(f"DRAW_LINE value {v:#x} has bits outside the coordinates")
-            line = (v & 0x7F, v >> 8 & 0x7F, v >> 16 & 0x7F, v >> 24)
-            pts = hw.line_points(*line)
-            for x, y in pts:
-                self.back[y] |= 1 << x
-            self.lines.append(line)
+            r[off] = sx(v, 32)
+
+    def command(self, bits, now):
+        r = self.regs
+        x, y, color = r[hw.FB_X0], r[hw.FB_Y0], r[hw.FB_COLOR]
+        busy = 0
+        if bits & hw.CMD_CLEAR:
+            self.back = [-color & (1 << hw.SCREEN_W) - 1] * hw.SCREEN_H
+            self.counts["clear"] += 1
+            busy += self.strobe_cycles
+        if bits & hw.CMD_SWAP:
+            self.front = self.back[:]
+            self.frames.append(self.front)
+            self.counts["swap"] += 1
+            busy += self.strobe_cycles
+        if bits & hw.CMD_PLOT:
+            self.span(x, x, y, color)
+            self.counts["plot"] += 1
+        if bits & hw.CMD_LINE:
+            x1, y1 = r[hw.FB_X1], r[hw.FB_Y1]
+            if y == y1 and abs(x1 - x) < hw.LINE_MAX_STEPS:
+                self.span(min(x, x1), max(x, x1), y, color)
+                length = abs(x1 - x) + 1
+            else:
+                points = hw.line_points(x, y, x1, y1)
+                for px, py in points:
+                    self.span(px, px, py, color)
+                length = len(points)
             self.counts["line"] += 1
-            self.busy_until = now + self.line_cycles * len(pts)
+            busy += self.line_cycles * length
+        self.busy_until = now + busy
+
+    def span(self, x0, x1, y, color):
+        """Set pixels x0..x1 of row y, clipped to the screen."""
+        x0, x1 = max(x0, 0), min(x1, hw.SCREEN_W - 1)
+        if x0 <= x1 and 0 <= y < hw.SCREEN_H:
+            mask = (2 << x1) - (1 << x0)
+            self.back[y] = self.back[y] | mask if color else self.back[y] & ~mask
 
 
 class Machine:
@@ -96,7 +141,7 @@ class Machine:
             raise ValueError(f"program is {len(text)} bytes, IMEM is {imem_size}")
         if len(data) > dmem_size:
             raise ValueError(f"data is {len(data)} bytes, DMEM is {dmem_size}")
-        self.imem = bytes(text)
+        self.imem, self.imem_size = bytes(text), imem_size
         self.dmem = bytearray(data) + bytearray(dmem_size - len(data))
         self.gpu = gpu or Gpu()
         self.cpi = {"load": 1, "store": 1, "taken": 1, "other": 1, **(cpi or {})}
@@ -115,10 +160,13 @@ class Machine:
         off = addr - hw.DMEM_BASE
         if 0 <= off < len(self.dmem):
             return int.from_bytes(self.dmem[off : off + size], "little", signed=signed) & MASK
+        if 0 <= addr - hw.IMEM_BASE < self.imem_size:
+            off = addr - hw.IMEM_BASE
+            return int.from_bytes(self.imem[off : off + size], "little", signed=signed) & MASK
         if addr >= hw.MMIO_BASE:
             if size != 4:
                 raise Fault("MMIO supports only word access")
-            return self.gpu.load(addr - hw.MMIO_BASE, self.cycles)
+            return self.gpu.load(addr - hw.MMIO_BASE, self.cycles, self.instret)
         raise Fault(f"load from unmapped address {addr:#010x}")
 
     def store(self, addr, size, v):
@@ -131,6 +179,8 @@ class Machine:
             if size != 4:
                 raise Fault("MMIO supports only word access")
             self.gpu.store(addr - hw.MMIO_BASE, v, self.cycles)
+        elif 0 <= addr - hw.IMEM_BASE < self.imem_size:
+            raise Fault(f"store to read-only IMEM at {addr:#010x}")
         else:
             raise Fault(f"store to unmapped address {addr:#010x}")
 

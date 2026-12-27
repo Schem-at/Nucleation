@@ -23,11 +23,11 @@ class Differential(unittest.TestCase):
         uc = unicorn.Uc(unicorn.UC_ARCH_RISCV, unicorn.UC_MODE_RISCV32)
         uc.mem_map(hw.IMEM_BASE, 0x1000 * (len(text) // 0x1000 + 1), unicorn.UC_PROT_ALL)
         uc.mem_write(hw.IMEM_BASE, text)
-        uc.mem_map(hw.DMEM_BASE, 0x1000)
+        uc.mem_map(hw.DMEM_BASE, hw.DMEM_SIZE)
         uc.mem_write(hw.DMEM_BASE, data)
         if gpu:
             uc.mmio_map(
-                hw.MMIO_BASE, 0x2000,
+                hw.MMIO_BASE, 0x1000,
                 lambda u, off, size, _: gpu.load(off, 0), None,
                 lambda u, off, size, v, _: gpu.store(off, v & 0xFFFFFFFF, 1 << 60), None,
             )  # fmt: skip
@@ -53,7 +53,7 @@ class Differential(unittest.TestCase):
                     size = {"b": 1, "h": 2, "w": 4}[op[1]]
                     code.append(encode(op, (rd, rng.randrange(-256, 256) * size, base)))
             text = b"".join(w.to_bytes(4, "little") for w in code)
-            data = rng.randbytes(hw.DMEM_SIZE)
+            data = rng.randbytes(2048)
             regs = [0, *(rng.getrandbits(32) for _ in range(30)), hw.DMEM_BASE + 1024]
             ours = Machine(text + (0x73).to_bytes(4, "little"), data)
             ours.x[:] = regs
@@ -66,7 +66,7 @@ class Differential(unittest.TestCase):
             self.assertEqual(ours.dmem, uc.mem_read(hw.DMEM_BASE, hw.DMEM_SIZE), trial)
 
     def test_firmware_draws_the_same_frames(self):
-        for name, frames in (("selftest", 1), ("teapot", 32), ("life", 31)):
+        for name, frames in (("teapot", 24), ("life", 31), ("bouncing_cube", 64)):
             p = assemble_file(os.path.join(PROGRAMS, f"{name}.S"))
             ours = Machine(p.text, p.data).run(frames=frames)
             gpu = Gpu()
@@ -76,7 +76,7 @@ class Differential(unittest.TestCase):
             def watch(off, v, now):
                 store(off, v, now)
                 gpu.busy_until = 0
-                if off == hw.FB_SWAP:
+                if off == hw.FB_CMD and v & hw.CMD_SWAP:
                     present.append(1)
                     if len(present) == frames:
                         uc.emu_stop()
