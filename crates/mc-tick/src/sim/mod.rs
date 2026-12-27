@@ -1531,6 +1531,43 @@ impl Simulation {
         }
     }
 
+    /// Whether the dust at `pos` lies as its surroundings do not justify, as a saved world may
+    /// have it, and turns at its next shape update. `false` for anything else.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn dust_is_bent(&self, pos: Pos) -> bool {
+        self.behaviours.vanilla_rules().is_some_and(|rules| {
+            let code = rules.wire_shape_code_of(self.world.get(pos));
+            code < 81 && crate::wire::BentWire::find(&rules, &self.world, pos, code).is_some()
+        })
+    }
+
+    /// Whether neither updates nor time ever do anything to `state`.
+    pub fn is_inert(&self, state: StateId) -> bool {
+        self.behaviours.flags_of(state) & crate::behaviour::FLAG_INERT != 0
+    }
+
+    /// Listen for changes in cells next to logic that another engine runs, in
+    /// place of any earlier such watch.
+    ///
+    /// `class` sorts states by id into kinds that make no difference to that
+    /// logic. Each group of cells comes with a mask, and one of its cells counts
+    /// as changed when its class does and the old or the new one shares a bit with
+    /// the mask. States beyond the end of `class` have every bit. Writes through
+    /// [`world_mut`](Self::world_mut) count too.
+    pub fn watch_cells(&mut self, watched: [(&[Pos], u16); 4], class: Vec<u16>) {
+        self.world.watch_cells(watched, class);
+    }
+
+    /// Whether any cell of [`watch_cells`](Self::watch_cells) has changed since.
+    pub fn watched_cells_changed(&self) -> bool {
+        self.world.watched_cells_changed()
+    }
+
+    /// End the watch. The cells that changed, each listed once.
+    pub fn unwatch_cells(&mut self) -> Vec<Pos> {
+        self.world.unwatch_cells()
+    }
+
     /// Drain dirty 256-cell page indices from [`World`] without dropping an
     /// active live-compiled tick engine.
     pub fn drain_dirty_pages(&mut self, visit: impl FnMut(usize)) -> bool {

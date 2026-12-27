@@ -39,6 +39,51 @@ pub(crate) const POWER_AFFECTS_BIT: u32 = 1 << 22;
 const HOOK_HYBRID: u8 = 1 << 0;
 const HOOK_DIRTY: u8 = 1 << 1;
 const HOOK_ENTITY_WATCH: u8 = 1 << 2;
+const HOOK_CELL_WATCH: u8 = 1 << 3;
+
+/// Cells another engine wants to hear about, and what became of them.
+#[derive(Clone)]
+struct CellWatch {
+    /// The region when the watch began. The world may grow since.
+    bounds: Bounds,
+    /// Four bits a cell: which of `masks` it is watched with.
+    bits: Vec<u64>,
+    masks: [u16; 4],
+    /// By state. States interned later belong to no class.
+    class: Vec<u16>,
+    hits: Vec<Pos>,
+}
+
+impl CellWatch {
+    fn slot(&self, pos: Pos) -> Option<usize> {
+        let (min, max) = (self.bounds.min, self.bounds.max);
+        self.bounds.contains(pos).then(|| {
+            let row = (max.x - min.x + 1) as usize;
+            let layer = row * (max.z - min.z + 1) as usize;
+            let (x, y, z) = (pos.x - min.x, pos.y - min.y, pos.z - min.z);
+            4 * (y as usize * layer + z as usize * row + x as usize)
+        })
+    }
+
+    fn note(&mut self, pos: Pos, previous: StateId, state: StateId) {
+        let Some(slot) = self.slot(pos) else {
+            return;
+        };
+        let (word, shift) = (slot >> 6, slot & 63);
+        let watched = (self.bits[word] >> shift) & 15;
+        if watched == 0 {
+            return;
+        }
+        let class = |s: StateId| self.class.get(s.raw() as usize).copied().unwrap_or(u16::MAX);
+        let (was, is) = (class(previous), class(state));
+        let masks = self.masks.iter().enumerate().filter(|(i, _)| watched & (1 << i) != 0);
+        if was != is && masks.fold(0, |all, (_, mask)| all | mask) & (was | is) != 0 {
+            // Once is enough, and keeps the list short if nobody reads it.
+            self.bits[word] &= !(15 << shift);
+            self.hits.push(pos);
+        }
+    }
+}
 
 /// Generation-stamped L1-resident direct-mapped memo tables for pure read-only
 /// queries (`block_signal` and `piston_is_powered`).
@@ -161,6 +206,7 @@ pub struct World {
     bounds_gen: u32,
     /// Packed fast-check bitmask of active optional write hooks (`HOOK_*`).
     write_hooks: u8,
+    cell_watch: Option<Box<CellWatch>>,
     memo: SignalMemo,
     /// Generation-stamped L1 cache of wire flat indices already proven settled
     /// at the current `state_gen`: `(gen36 << 28) | (world_idx & 0x0FFF_FFFF)`.
@@ -341,6 +387,7 @@ impl World {
             inv_gen: 1,
             bounds_gen: 0,
             write_hooks: 0,
+            cell_watch: None,
             memo: SignalMemo::default(),
             wire_settled: Box::new([0u64; WIRE_SETTLED_SLOTS]),
             piston_noop: Box::new([0u64; PISTON_NOOP_SLOTS]),
@@ -1629,6 +1676,13 @@ impl World {
         self.hybrid_blocked_updates.clear();
     }
 
+    /// What the pass under way has changed so far: blocks and comparator outputs.
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn hybrid_changes(&self) -> (&[(Pos, StateId, StateId)], &[Pos]) {
+        (&self.hybrid_changed_blocks, &self.hybrid_dirty_comps)
+    }
+
     #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn end_hybrid_tracking(
@@ -2233,6 +2287,49 @@ impl World {
         }
         self.mark_dirty_index(index);
         self.touch_entity_watch(index);
+        if self.write_hooks & HOOK_CELL_WATCH != 0 {
+            self.note_watched_cell(pos, previous, state);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_watched_cell(&mut self, pos: Pos, previous: StateId, state: StateId) {
+        if let Some(watch) = &mut self.cell_watch {
+            watch.note(pos, previous, state);
+        }
+    }
+
+    /// See [`crate::Simulation::watch_cells`].
+    pub(crate) fn watch_cells(&mut self, watched: [(&[Pos], u16); 4], class: Vec<u16>) {
+        let cells = self.states.len();
+        let mut watch = CellWatch {
+            bounds: self.bounds,
+            bits: vec![0; (4 * cells).div_ceil(64)],
+            masks: watched.map(|(_, mask)| mask),
+            class,
+            hits: Vec::new(),
+        };
+        for (group, (cells, _)) in watched.into_iter().enumerate() {
+            for &pos in cells {
+                if let Some(slot) = watch.slot(pos) {
+                    watch.bits[slot >> 6] |= 1 << ((slot & 63) + group);
+                }
+            }
+        }
+        self.cell_watch = Some(Box::new(watch));
+        self.write_hooks |= HOOK_CELL_WATCH;
+    }
+
+    /// See [`crate::Simulation::unwatch_cells`].
+    pub(crate) fn unwatch_cells(&mut self) -> Vec<Pos> {
+        self.write_hooks &= !HOOK_CELL_WATCH;
+        self.cell_watch.take().map_or_else(Vec::new, |watch| watch.hits)
+    }
+
+    /// See [`crate::Simulation::watched_cells_changed`].
+    pub(crate) fn watched_cells_changed(&self) -> bool {
+        self.cell_watch.as_ref().is_some_and(|watch| !watch.hits.is_empty())
     }
 
     /// Set the state at `pos`, returning the previous one.

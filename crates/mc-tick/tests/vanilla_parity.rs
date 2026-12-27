@@ -1431,6 +1431,36 @@ fn saved_dust_straightens_when_a_neighbour_changes() {
     }
 }
 
+/// The `dust_saved_as_dot` plot: the first power to reach the dust before the dot turns the
+/// dot into a line for good, however the network is worked out. With a repeater after the
+/// lever the whole network settles inside a tick.
+#[test]
+fn dust_saved_as_a_dot_becomes_a_line() {
+    let repeater = "repeater[delay=1,facing=west,locked=false,powered=false]";
+    for (source, power) in [("dust:ew", 13), (repeater, 14)] {
+        let blocks = format!(
+            "0 1 1 lever\n1 1 1 {source}\n2 1 1 dust:ew\n3 1 1 dust\n\
+             4 1 1 redstone_lamp[lit=false]\n6 0 2 stone\n4 3 1 air"
+        );
+        for (alone, fast) in [(false, false), (true, false), (true, true)] {
+            let mut plot = Plot::settled(&blocks, "", &[], SettleMode::InWorld);
+            plot.sim.discard_recording();
+            plot.sim.set_compiled_tick_suppressed(alone);
+            if fast {
+                #[cfg(feature = "live-wire-plans")]
+                plot.sim.set_fast_wire(true);
+            }
+            let dot = "redstone_wire[east=none,north=none,power=0,south=none,west=none]";
+            plot.is([3, 1, 1], dot).to(2).click([0, 1, 1]).to(6);
+            let line = |power: u8| {
+                format!("redstone_wire[east=side,north=none,power={power},south=none,west=side]")
+            };
+            plot.is([4, 1, 1], "redstone_lamp[lit=true]").is([3, 1, 1], &line(power));
+            plot.to(12).click([0, 1, 1]).to(20).is([3, 1, 1], &line(0));
+        }
+    }
+}
+
 /// The dispenser lights the TNT it throws, and water carries the charge along
 /// from its second tick on: the first move is all hop.
 #[test]

@@ -421,18 +421,27 @@ impl Simulation {
         let has_projectiles = !self.arrows.is_empty()
             || !self.wind_charges.is_empty()
             || !self.breeze_ai.is_empty();
-        match crate::compiled_tick::CompiledTickEngine::try_compile(
-            &self.world,
-            &self.behaviours,
-            &self.comparator_out,
-            &self.inventories,
-            &self.minecarts,
-            &self.ticks,
-            &self.toggles,
-            &self.compiled_dynamic_sources,
-            &self.compiled_dynamic_zone,
-            has_projectiles,
-        ) {
+        let outcome = loop {
+            let outcome = crate::compiled_tick::CompiledTickEngine::try_compile(
+                &self.world,
+                &self.behaviours,
+                &self.comparator_out,
+                &self.inventories,
+                &self.minecarts,
+                &self.ticks,
+                &self.toggles,
+                &self.compiled_dynamic_sources,
+                &self.compiled_dynamic_zone,
+                has_projectiles,
+            );
+            match outcome {
+                crate::compiled_tick::TryCompileOutcome::Racing(gates) => {
+                    self.compiled_dynamic_zone.extend(gates);
+                }
+                outcome => break outcome,
+            }
+        };
+        match outcome {
             crate::compiled_tick::TryCompileOutcome::Compiled(mut eng) => {
                 // Keep any pending Boundary/DynamicEmitter ticks in `self.ticks`;
                 // remove only compiled-node ticks now owned by `eng`.
@@ -448,7 +457,8 @@ impl Simulation {
                 self.compiled_tick_compiles += 1;
                 true
             }
-            crate::compiled_tick::TryCompileOutcome::RetryLater => {
+            crate::compiled_tick::TryCompileOutcome::Racing(_)
+            | crate::compiled_tick::TryCompileOutcome::RetryLater => {
                 self.compiled_tick_cooldown = self.compiled_tick_cooldown.max(8);
                 false
             }
@@ -466,6 +476,7 @@ impl Simulation {
     #[cfg(feature = "live-wire-plans")]
     fn dispatch_boundary_hits(&mut self, hits: Vec<crate::compiled_tick::BoundaryHit>) {
         for hit in hits {
+            let count = self.ticks.number_from(hit.seq);
             if hit.own_shapes {
                 self.updates
                     .push(crate::behaviour::UpdateEntry::own_shapes(hit.pos));
@@ -474,6 +485,7 @@ impl Simulation {
             self.updates
                 .push(crate::behaviour::UpdateEntry::single(hit.pos, hit.from, hit.kind));
             self.propagate();
+            self.ticks.number_on(count);
         }
     }
 
@@ -577,7 +589,8 @@ impl Simulation {
 
         if ok {
             for &(pos, prev, next) in &changed {
-                if !eng.sync_dynamic_emitter(&self.world, &self.comparator_out, pos, true, now)
+                let seen = !self.behaviours.only_locks(prev, next);
+                if !eng.sync_dynamic_emitter(&self.world, &self.comparator_out, pos, seen, now)
                 {
                     eng.notify_external_shape_change(pos, now);
                     // A copper bulb changes its comparator reading in place.
@@ -618,7 +631,7 @@ impl Simulation {
                 .ticks
                 .extract_matching(|p| eng.contains_compiled_node(p));
             for entry in extracted {
-                eng.absorb_compiled_tick(entry.pos, entry.target, entry.priority);
+                eng.absorb_compiled_tick(entry);
             }
             for (pos, from, kind) in blocked.drain(..) {
                 match kind {
@@ -736,6 +749,7 @@ impl Simulation {
             } else {
                 let mut dyn_due_vec = std::mem::take(&mut self.hybrid_due_scratch);
                 self.ticks.collect_due_into(self.tick, &mut dyn_due_vec);
+                eng.expect_lamps(&dyn_due_vec);
                 let total_d = dyn_due_vec.len();
                 let mut ci = 0usize;
                 let mut di = 0usize;
@@ -767,14 +781,24 @@ impl Simulation {
                         self.world.begin_hybrid_tracking();
                         let entry = dyn_due_vec[di];
                         di += 1;
+                        eng.interpreted_turn(entry.pos);
                         self.run_one_dynamic_tick(entry);
+                        // The next one may read a gate through compiled dust.
+                        let unheard = |world: &crate::world::World,
+                                       eng: &crate::compiled_tick::CompiledTickEngine| {
+                            let (blocks, comparators) = world.hybrid_changes();
+                            !blocks.iter().any(|&(pos, ..)| eng.listens_to(pos))
+                                && !comparators.iter().any(|&pos| eng.listens_to(pos))
+                        };
                         while di < total_d
+                            && unheard(&self.world, eng)
                             && (ci >= total_c
                                 || (dyn_due_vec[di].priority, dyn_due_vec[di].sequence)
                                     < eng.due_entry_key(ci))
                         {
                             let next_entry = dyn_due_vec[di];
                             di += 1;
+                            eng.interpreted_turn(next_entry.pos);
                             self.run_one_dynamic_tick(next_entry);
                         }
                         self.in_tick = false;
@@ -792,12 +816,10 @@ impl Simulation {
                     eng.requeue_due_range(ci, total_c);
                     for entry in &dyn_due_vec[di..total_d] {
                         self.ticks.starting(entry.pos);
-                        self.ticks.schedule(
-                            entry.pos,
-                            self.tick,
-                            entry.target.saturating_sub(self.tick),
-                            entry.priority,
-                        );
+                        self.ticks.adopt(crate::schedule::ScheduledTick {
+                            target: entry.target.max(self.tick),
+                            ..*entry
+                        });
                     }
                     dyn_due_vec.clear();
                     self.hybrid_due_scratch = dyn_due_vec;

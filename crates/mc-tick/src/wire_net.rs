@@ -139,6 +139,9 @@ struct WireNet {
     wire_wakeups: Vec<WireWakeup>,
     shape_watchers: Vec<ShapeWatcher>,
     exact_collapsible: bool,
+    /// Some dust in reach was saved with the wrong arms. Only the exact evaluator turns it, and
+    /// the net is built again once it has.
+    bent: bool,
     /// Set to `true` after this net has been evaluated at least once since creation.
     settled: bool,
 }
@@ -561,6 +564,7 @@ impl NetTable {
 
         // Discover active boundary listeners, disconnected wire wakeups, and shape watchers.
         let mut has_shape_watcher = false;
+        let mut bent = false;
         let mut has_non_simple_listener = false;
         let mut shape_watchers = Vec::new();
         let mut wire_wakeups = Vec::new();
@@ -614,9 +618,7 @@ impl NetTable {
         for (ci, cell) in cells.iter().enumerate() {
             let base = cell.world_idx;
             let bit = if small_net { 1u64 << ci } else { 0 };
-            // Until all dust in reach lies as it should, only the exact
-            // evaluator turns it.
-            has_shape_watcher |= crate::wire::turns_dust_vanilla(rules, world, cell.pos);
+            bent = bent || crate::wire::turns_dust_vanilla(rules, world, cell.pos);
             for (fi, &step) in self.faces.iter().enumerate() {
                 let s = states[base.wrapping_add_signed(step)];
                 if s == StateId::AIR {
@@ -760,7 +762,8 @@ impl NetTable {
         // (pistons/hoppers), and either is a single-cell wire (preserving exact
         // `centers × UPDATE_ORDER`) or has at most one active reader.
         // Opt-in `fast_wire` (Alternate-Current mode) collapses multi-reader nets too.
-        let exact_collapsible = !has_shape_watcher
+        let exact_collapsible = !bent
+            && !has_shape_watcher
             && !has_non_simple_listener
             && (n == 1 || real_readers <= 1);
         let net = WireNet {
@@ -773,6 +776,7 @@ impl NetTable {
             wire_wakeups,
             shape_watchers,
             exact_collapsible,
+            bent,
             settled: false,
         };
         let net_id = if let Some(free) = self.free_ids.pop() {
@@ -1038,7 +1042,7 @@ pub(crate) fn try_collapse(
         ctx.world.restore_wire_net_table(net_table);
         return false;
     };
-    if !net.exact_collapsible && !fast_wire {
+    if net.bent || (!net.exact_collapsible && !fast_wire) {
         net_table.fallbacks += 1;
         ctx.world.restore_wire_net_table(net_table);
         return false;
