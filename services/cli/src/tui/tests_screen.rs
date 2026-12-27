@@ -7,8 +7,13 @@
 //! world holds hundreds of plots, so the open report is a case list beside the
 //! selected case's own diff, and search, the status filter and `f` all reach
 //! through files into their cases.
+//!
+//! Nothing here draws a picture unasked: `r` renders the selected case in a
+//! process of its own, and the report says where the file went.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,11 +24,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
-use super::app::{draw_empty, draw_scrolled, fit_tail, spinner, theme, Filter, Transition};
+use super::app::{
+    draw_empty, draw_scrolled, fit_tail, spinner, theme, wrap_lines, Filter, Transition,
+};
 use super::inspector::InspectorState;
 use crate::commands::test::{
     discover, display_path, is_anvil_world, run_file_caught, CaseRun, FileOutcome, Options,
 };
+use mc_test::oracle_world::generate::CATEGORIES;
 
 pub(crate) enum RowState {
     Pending,
@@ -35,7 +43,32 @@ pub(crate) enum RowState {
 pub(crate) enum UiEvent {
     Discovered(Vec<(PathBuf, PathBuf)>),
     Started(PathBuf),
+    /// The category of each plot in an oracle world, by the name its case has.
+    Grouped(PathBuf, HashMap<String, String>),
     Done(PathBuf, FileOutcome),
+}
+
+/// What a render came to: the file made for each case it covered, or why not.
+pub(crate) type Rendered = Result<Vec<(String, PathBuf)>, String>;
+
+/// The one render that may be under way.
+struct RenderJob {
+    path: PathBuf,
+    /// The case it was asked for.
+    case: String,
+    started: Instant,
+    receiver: mpsc::Receiver<Rendered>,
+    child: Option<Child>,
+}
+
+/// A render nobody is waiting for any more must not outlive the screen.
+impl Drop for RenderJob {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Which outcomes are listed. `s` walks through them.
@@ -107,6 +140,11 @@ pub(crate) struct TestsState {
     /// An inspector being prepared for a row or a plot.
     opening: Option<mpsc::Receiver<Result<InspectorState, String>>>,
     ready: Option<InspectorState>,
+    rendering: Option<RenderJob>,
+    /// The last render that came to nothing: its file, its case, and why.
+    render_failed: Option<(PathBuf, String, String)>,
+    /// Plot categories of the oracle worlds seen so far.
+    groups: HashMap<PathBuf, HashMap<String, String>>,
     started: Instant,
     took: Option<Duration>,
     /// Scan root per row, which `--specs` lookups are relative to.
@@ -117,6 +155,8 @@ pub(crate) struct TestsState {
     refocus: Option<PathBuf>,
     list_offset: usize,
     case_offset: usize,
+    /// The case list as last drawn; `None` is a category heading.
+    pub(crate) case_lines: Vec<Option<usize>>,
     /// Last frame's list areas and scroll offsets, for resolving clicks.
     pub(crate) hit_rows: Option<(Rect, usize)>,
     pub(crate) hit_cases: Option<(Rect, usize)>,
@@ -154,6 +194,9 @@ impl TestsState {
             receiver: None,
             opening: None,
             ready: None,
+            rendering: None,
+            render_failed: None,
+            groups: HashMap::new(),
             started: Instant::now(),
             took: None,
             roots: Vec::new(),
@@ -161,6 +204,7 @@ impl TestsState {
             refocus: None,
             list_offset: 0,
             case_offset: 0,
+            case_lines: Vec::new(),
             hit_rows: None,
             hit_cases: None,
             hit_report: None,
@@ -233,6 +277,7 @@ impl TestsState {
         self.discovering = true;
         self.started = Instant::now();
         self.took = None;
+        self.render_failed = None;
         let paths = self.paths.clone();
         let options = self.options();
         let (sender, receiver) = mpsc::channel();
@@ -283,6 +328,13 @@ impl TestsState {
                 Err(why) => self.notice = Some(why),
             }
         }
+        match self.rendering.as_ref().map(|job| job.receiver.try_recv()) {
+            Some(Ok(rendered)) => self.absorb_render(rendered),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.absorb_render(Err("the renderer stopped unexpectedly".into()));
+            }
+            _ => {}
+        }
         let Some(receiver) = &self.receiver else {
             return;
         };
@@ -308,7 +360,17 @@ impl TestsState {
                 }
             }
             UiEvent::Started(path) => self.set_row(&path, RowState::Running),
-            UiEvent::Done(path, outcome) => {
+            UiEvent::Grouped(path, groups) => {
+                self.groups.insert(path, groups);
+            }
+            UiEvent::Done(path, mut outcome) => {
+                if let (FileOutcome::Ran(cases), Some(groups)) =
+                    (&mut outcome, self.groups.get(&path))
+                {
+                    // A world reports its plots by id, which scatters the
+                    // categories. Together, one key can step between them.
+                    cases.sort_by_key(|case| category_rank(groups.get(&case.name)));
+                }
                 self.set_row(&path, RowState::Done(outcome));
                 // A run over exactly one file opens its report by itself —
                 // that detail *is* what a scoped run is for.
@@ -366,9 +428,22 @@ impl TestsState {
                 Show::Passed => case.outcome.is_ok(),
                 Show::Untested => false,
             })
-            .filter(|(_, case)| whole_file || self.filter.matches(&format!("{path} {}", case.name)))
+            .filter(|(index, case)| {
+                let category = self.category(row, *index).unwrap_or_default();
+                whole_file
+                    || self
+                        .filter
+                        .matches(&format!("{path} {category} {}", case.name))
+            })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// The category of an oracle world's plot.
+    fn category(&self, row: usize, case: usize) -> Option<&str> {
+        let groups = self.groups.get(&self.rows.get(row)?.0)?;
+        let name = &self.results(row).get(case)?.name;
+        groups.get(name).map(String::as_str)
     }
 
     fn row_visible(&self, row: usize) -> bool {
@@ -433,19 +508,23 @@ impl TestsState {
         )
     }
 
-    /// Open `row`'s report on its first problem, or its first case.
-    fn open_report(&mut self, row: usize) {
-        if !self.has_report(row) {
-            return;
-        }
+    /// The case a report opens on: the first problem, or the first case.
+    fn first_case(&self, row: usize) -> usize {
         let cases = self.visible_cases(row);
         let results = self.results(row);
-        let case = cases
+        cases
             .iter()
             .copied()
             .find(|i| results[*i].outcome.is_err())
             .or(cases.first().copied())
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    fn open_report(&mut self, row: usize) {
+        if !self.has_report(row) {
+            return;
+        }
+        let case = self.first_case(row);
         self.cursor = row;
         self.expanded = Some(row);
         self.select_case(case);
@@ -522,27 +601,115 @@ impl TestsState {
         out
     }
 
-    /// `f` / `F`: open the next or previous failure, wrapping at the ends.
-    fn jump_to_problem(&mut self, forward: bool) {
-        let problems = self.problems();
+    /// Every listed case in order, with the files that never got that far.
+    fn stops(&self) -> Vec<(usize, Option<usize>)> {
+        let mut out = Vec::new();
+        for row in self.visible_rows() {
+            if matches!(self.rows[row].1, RowState::Done(FileOutcome::Broken(_))) {
+                out.push((row, None));
+            }
+            out.extend(self.visible_cases(row).into_iter().map(|c| (row, Some(c))));
+        }
+        out
+    }
+
+    /// The nearest of `stops` past the selection, and whether reaching it
+    /// meant going round the end.
+    fn nearest_stop(
+        &self,
+        stops: &[(usize, Option<usize>)],
+        forward: bool,
+    ) -> Option<((usize, Option<usize>), bool)> {
         let rank = |row: usize, case: Option<usize>| (row, case.map_or(1, |c| c + 1));
         // With the report closed the cursor sits before everything in its
-        // row, so the row's own first failure is the next one.
+        // row, so the row's own first stop is the next one.
         let here = match self.open_row() {
             Some(row) => rank(row, Some(self.case_cursor)),
             None => (self.cursor, 0),
         };
         let ahead = if forward {
-            problems.iter().find(|(r, c)| rank(*r, *c) > here)
+            stops.iter().find(|(r, c)| rank(*r, *c) > here)
         } else {
-            problems.iter().rev().find(|(r, c)| rank(*r, *c) < here)
+            stops.iter().rev().find(|(r, c)| rank(*r, *c) < here)
         };
-        let wrapped = if forward {
-            problems.first()
+        let end = if forward { stops.first() } else { stops.last() };
+        ahead
+            .map(|stop| (*stop, false))
+            .or(end.map(|stop| (*stop, true)))
+    }
+
+    fn go_to(&mut self, (row, case): (usize, Option<usize>)) {
+        self.cursor = row;
+        self.expanded = Some(row);
+        self.select_case(case.unwrap_or(0));
+    }
+
+    /// `n` / `p`: the next or previous case whatever file it is in.
+    fn jump_to_case(&mut self, forward: bool) {
+        let stops = self.stops();
+        let Some((target, wrapped)) = self.nearest_stop(&stops, forward) else {
+            self.notice = Some("nothing to step through yet".into());
+            return;
+        };
+        let place = stops.iter().position(|s| *s == target).unwrap_or(0) + 1;
+        self.notice = Some(format!(
+            "case {place} of {}{}",
+            stops.len(),
+            if wrapped { ", wrapped" } else { "" }
+        ));
+        self.go_to(target);
+    }
+
+    /// `c` / `C`: the start of the next or previous category, wrapping at the
+    /// ends. In an open oracle world those are its plots' categories;
+    /// anywhere else, the folders the files are in.
+    fn jump_to_category(&mut self, forward: bool) {
+        let world = self
+            .open_row()
+            .filter(|row| self.groups.contains_key(&self.rows[*row].0));
+        // Where each category starts, and which of them holds the selection.
+        let mut starts: Vec<(String, usize)> = Vec::new();
+        let mut here = 0;
+        let (stops, at) = match world {
+            Some(row) => (self.visible_cases(row), self.case_cursor),
+            None => (self.visible_rows(), self.cursor),
+        };
+        for stop in stops {
+            let name = match world {
+                Some(row) => heading(self.category(row, stop)).to_string(),
+                None => folder(&self.rows[stop].0),
+            };
+            if starts.last().is_none_or(|(last, _)| *last != name) {
+                starts.push((name, stop));
+            }
+            if stop <= at {
+                here = starts.len() - 1;
+            }
+        }
+        if starts.len() < 2 {
+            self.notice = Some(if world.is_some() {
+                "only one category listed".into()
+            } else {
+                "only one folder listed".into()
+            });
+            return;
+        }
+        let step = if forward { 1 } else { starts.len() - 1 };
+        let next = (here + step) % starts.len();
+        let (name, stop) = &starts[next];
+        self.notice = Some(format!("{name} · {} of {}", next + 1, starts.len()));
+        let stop = *stop;
+        if world.is_some() {
+            self.select_case(stop);
         } else {
-            problems.last()
-        };
-        let Some(&target) = ahead.or(wrapped) else {
+            self.show_file(stop);
+        }
+    }
+
+    /// `f` / `F`: open the next or previous failure, wrapping at the ends.
+    fn jump_to_problem(&mut self, forward: bool) {
+        let problems = self.problems();
+        let Some((target, wrapped)) = self.nearest_stop(&problems, forward) else {
             self.notice = Some(if self.is_busy() {
                 "no failures so far".into()
             } else if self.filter.is_active() || self.show != Show::All {
@@ -556,16 +723,23 @@ impl TestsState {
         self.notice = Some(format!(
             "problem {place} of {}{}",
             problems.len(),
-            if ahead.is_none() { ", wrapped" } else { "" }
+            if wrapped { ", wrapped" } else { "" }
         ));
-        self.cursor = target.0;
-        self.expanded = Some(target.0);
-        self.select_case(target.1.unwrap_or(0));
+        self.go_to(target);
     }
 
-    /// `[` / `]`: another file, with the report following along.
-    fn step_file(&mut self, forward: bool) {
+    /// Select another file, with an open report following along.
+    fn show_file(&mut self, row: usize) {
         let was_open = self.open_row().is_some();
+        self.cursor = row;
+        if was_open {
+            self.close_report();
+            self.open_report(row);
+        }
+    }
+
+    /// `[` / `]`: the file above or below.
+    fn step_file(&mut self, forward: bool) {
         let visible = self.visible_rows();
         let next = if forward {
             visible.iter().find(|r| **r > self.cursor)
@@ -573,12 +747,147 @@ impl TestsState {
             visible.iter().rev().find(|r| **r < self.cursor)
         };
         if let Some(&row) = next {
-            self.cursor = row;
-            if was_open {
-                self.close_report();
-                self.open_report(row);
+            self.show_file(row);
+        }
+    }
+
+    /// The case a key acts on: the selected one of an open report, or the one
+    /// `enter` would open it on.
+    fn current_case(&self) -> Option<&CaseRun> {
+        let case = match self.open_row() {
+            Some(_) => self.case_cursor,
+            None => self.first_case(self.cursor),
+        };
+        self.results(self.cursor).get(case)
+    }
+
+    /// `r`: render the selected case in 3D, tick by tick, to a file. Never
+    /// automatic: it runs the case again and keeps the GPU busy for a while.
+    fn render(&mut self) {
+        let asked = self.render_target();
+        let (path, case) = match asked {
+            Ok(target) => target,
+            Err(why) => {
+                self.notice = Some(why);
+                return;
+            }
+        };
+        let root = self.roots.get(self.cursor).cloned().unwrap_or_default();
+        let started = render_command(&root, &path, &case, self.specs.as_deref())
+            .and_then(|command| spawn_render(command, case.clone()));
+        match started {
+            Ok((child, receiver)) => self.begin_render(path, case, receiver, Some(child)),
+            Err(why) => self.render_failed = Some((path, case, why)),
+        }
+    }
+
+    /// What `r` would render now, or why it would not.
+    fn render_target(&self) -> Result<(PathBuf, String), String> {
+        if let Some(job) = &self.rendering {
+            return Err(format!("still rendering {}", job.case));
+        }
+        let Some((path, state)) = self.rows.get(self.cursor) else {
+            return Err("nothing to render".into());
+        };
+        match state {
+            RowState::Pending | RowState::Running => return Err("not finished yet".into()),
+            RowState::Done(FileOutcome::Broken(_)) => {
+                return Err("this file never ran, so there is nothing to render".into());
+            }
+            RowState::Done(FileOutcome::Unported) => {
+                return Err("no test in this file; i shows it in 3D".into());
+            }
+            RowState::Done(FileOutcome::Ran(_)) => {}
+        }
+        if self.open_row().is_none() && is_anvil_world(path) {
+            return Err("open the world with enter, then pick a plot".into());
+        }
+        let case = self.current_case().ok_or("nothing to render")?;
+        if never_ran(case) {
+            return Err("this never ran, so there is nothing to render".into());
+        }
+        if let Some(file) = &case.render_path {
+            return Err(format!("already rendered: {}", display_path(file)));
+        }
+        Ok((path.clone(), case.name.clone()))
+    }
+
+    /// Note a render under way, whose result will arrive on `receiver`.
+    pub(crate) fn begin_render(
+        &mut self,
+        path: PathBuf,
+        case: String,
+        receiver: mpsc::Receiver<Rendered>,
+        child: Option<Child>,
+    ) {
+        self.render_failed = None;
+        self.rendering = Some(RenderJob {
+            path,
+            case,
+            started: Instant::now(),
+            receiver,
+            child,
+        });
+    }
+
+    fn absorb_render(&mut self, rendered: Rendered) {
+        let Some(mut job) = self.rendering.take() else {
+            return;
+        };
+        let (path, case) = (std::mem::take(&mut job.path), std::mem::take(&mut job.case));
+        match rendered {
+            Ok(files) => {
+                let row = self.rows.iter_mut().find(|(at, _)| *at == path);
+                // The tests may have been run again meanwhile, and then the
+                // picture still shows the case it is filed under.
+                if let Some((_, RowState::Done(FileOutcome::Ran(cases)))) = row {
+                    for (name, file) in files {
+                        if let Some(case) = cases.iter_mut().find(|case| case.name == name) {
+                            case.render_path = Some(file);
+                        }
+                    }
+                }
+                self.notice = Some(format!("rendered {case}"));
+            }
+            Err(why) => {
+                self.notice = Some(format!("could not render {case}"));
+                self.render_failed = Some((path, case, why));
             }
         }
+    }
+
+    /// The report's line about a case's 3D render: how to get one, how it is
+    /// going, or where it is.
+    fn render_line(&self, row: usize, case: usize) -> Option<Line<'static>> {
+        let path = &self.rows.get(row)?.0;
+        let case = self.results(row).get(case)?;
+        if never_ran(case) {
+            return None;
+        }
+        if let Some(file) = &case.render_path {
+            return Some(Line::from(vec![
+                Span::styled("▣ 3D render  ", theme::accent()),
+                Span::styled(display_path(file), theme::text()),
+            ]));
+        }
+        let is_it = |p: &Path, name: &str| p == path && name == case.name;
+        if let Some(job) = self.rendering.as_ref().filter(|j| is_it(&j.path, &j.case)) {
+            return Some(Line::styled(
+                format!(
+                    "{} rendering in 3D… {}",
+                    spinner(self.step),
+                    duration(job.started.elapsed())
+                ),
+                theme::warn(),
+            ));
+        }
+        if let Some((.., why)) = self.render_failed.as_ref().filter(|f| is_it(&f.0, &f.1)) {
+            return Some(Line::from(vec![
+                Span::styled("! 3D render failed  ", theme::broken()),
+                Span::styled(format!("{why} · r tries again"), theme::muted()),
+            ]));
+        }
+        Some(Line::styled("▢ r renders this in 3D", theme::muted()))
     }
 
     /// `i`: prepare an inspector on a worker, since a big file or a world scan
@@ -588,6 +897,7 @@ impl TestsState {
             return;
         };
         let path = path.clone();
+        let last_run = self.current_case().map(copy_run);
         let plot = if is_anvil_world(&path) {
             let plot = self
                 .open_row()
@@ -610,6 +920,9 @@ impl TestsState {
             };
             let _ = sender.send(opened.map(|mut state| {
                 state.from_tests = true;
+                if let Some(run) = last_run {
+                    state.show_run(run);
+                }
                 state
             }));
         });
@@ -627,8 +940,12 @@ impl TestsState {
             inside.then(|| offset + usize::from(y - area.y - 1))
         };
         if let (Some(at), Some(open)) = (row_at(self.hit_cases), self.open_row()) {
-            if let Some(&case) = self.visible_cases(open).get(at) {
-                self.select_case(case);
+            // A click on a heading picks the first case under it.
+            let case = self.case_lines.iter().skip(at).find_map(|line| *line);
+            if let Some(case) = case.filter(|_| at < self.case_lines.len()) {
+                if self.visible_cases(open).contains(&case) {
+                    self.select_case(case);
+                }
             }
         } else if let Some(row) =
             row_at(self.hit_rows).and_then(|at| self.visible_rows().get(at).copied())
@@ -636,11 +953,7 @@ impl TestsState {
             if self.cursor == row {
                 return self.on_key(KeyCode::Enter);
             }
-            self.cursor = row;
-            if self.open_row().is_some() {
-                self.close_report();
-                self.open_report(row);
-            }
+            self.show_file(row);
         }
         Transition::Stay
     }
@@ -710,8 +1023,13 @@ impl TestsState {
             }
             KeyCode::Char('[') => self.step_file(false),
             KeyCode::Char(']') => self.step_file(true),
+            KeyCode::Char('n') => self.jump_to_case(true),
+            KeyCode::Char('p') => self.jump_to_case(false),
+            KeyCode::Char('c') => self.jump_to_category(true),
+            KeyCode::Char('C') => self.jump_to_category(false),
             KeyCode::Char('i') => self.inspect(),
-            KeyCode::Char('r') => self.start(),
+            KeyCode::Char('r') => self.render(),
+            KeyCode::Char('a') => self.start(),
             KeyCode::Char('R') => self.rerun_selected(),
             _ => {}
         }
@@ -723,6 +1041,8 @@ impl TestsState {
             vec![
                 ("↑↓", "case"),
                 ("f", "next failure"),
+                ("c", "category"),
+                ("r", "render 3D"),
                 ("e", "events"),
                 ("i", "inspect"),
                 ("pgdn", "scroll"),
@@ -734,7 +1054,8 @@ impl TestsState {
                 ("f", "next failure"),
                 ("/", "filter"),
                 ("s", "status"),
-                ("r", "rerun"),
+                ("c", "folder"),
+                ("a", "run again"),
                 ("esc", "back"),
                 ("q", "quit"),
             ]
@@ -766,12 +1087,196 @@ impl TestsState {
 fn run_files(files: Vec<(PathBuf, PathBuf)>, options: &Options, sender: &mpsc::Sender<UiEvent>) {
     for (root, file) in files {
         let _ = sender.send(UiEvent::Started(file.clone()));
+        // Reading the categories means scanning the world a second time. Done
+        // beside the run, that costs no waiting.
+        let grouping = is_anvil_world(&file).then(|| {
+            let world = file.clone();
+            std::thread::spawn(move || categories(&world))
+        });
         let outcome = run_file_caught(&root, &file, options);
+        if let Some(groups) = grouping.and_then(|thread| thread.join().ok()) {
+            let _ = sender.send(UiEvent::Grouped(file.clone(), groups));
+        }
         // A dropped receiver means the UI moved on; stopping is correct.
         if sender.send(UiEvent::Done(file, outcome)).is_err() {
             return;
         }
     }
+}
+
+/// The category of every plot in a world, under both names a case may have:
+/// the plot's own, and the id a refused plot is reported by.
+fn categories(world: &Path) -> HashMap<String, String> {
+    let plots = mc_test::oracle_world::scan::scan(world)
+        .map(|scanned| scanned.plots)
+        .unwrap_or_default();
+    plots
+        .into_iter()
+        .flat_map(|plot| {
+            let spec = plot.spec;
+            [
+                (spec.id, spec.category.clone()),
+                (spec.case.name, spec.category),
+            ]
+        })
+        .collect()
+}
+
+/// Where a category comes in the world's own order; what has none goes last.
+fn category_rank(category: Option<&String>) -> (usize, String) {
+    let name = category.cloned().unwrap_or_default();
+    let known = CATEGORIES.iter().position(|(id, ..)| *id == name);
+    let rank = known.unwrap_or(CATEGORIES.len() + usize::from(name.is_empty()));
+    (rank, name)
+}
+
+/// A category as people read it.
+fn heading(category: Option<&str>) -> &str {
+    let Some(category) = category else {
+        return "Uncategorised";
+    };
+    CATEGORIES
+        .iter()
+        .find(|(id, ..)| *id == category)
+        .map_or(category, |(_, _, heading)| heading)
+}
+
+fn folder(path: &Path) -> String {
+    let folder = path.parent().map(display_path).unwrap_or_default();
+    if folder.is_empty() {
+        ".".into()
+    } else {
+        folder
+    }
+}
+
+fn copy_run(case: &CaseRun) -> CaseRun {
+    CaseRun {
+        name: case.name.clone(),
+        ticks: case.ticks,
+        wall: case.wall,
+        outcome: case.outcome.clone(),
+        render_path: case.render_path.clone(),
+    }
+}
+
+/// Where a file's renders go. Named after the whole path, because two files
+/// called `door.schem` must not overwrite each other's.
+#[cfg(feature = "render")]
+fn render_dir(path: &Path) -> PathBuf {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .hash(&mut hasher);
+    std::env::temp_dir()
+        .join("nucleation-renders")
+        .join(format!("{:016x}", hasher.finish()))
+}
+
+/// The command that renders `case`: this same program's `test --render`. A
+/// process of its own because the mesher prints its warnings to the terminal,
+/// which here is a screen being drawn on; and so that leaving can stop it.
+#[cfg(feature = "render")]
+fn render_command(
+    root: &Path,
+    path: &Path,
+    case: &str,
+    specs: Option<&Path>,
+) -> Result<std::process::Command, String> {
+    let program = std::env::current_exe().map_err(|e| format!("finding this program: {e}"))?;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["test", "--json", "--overlay", "--render"])
+        .arg(render_dir(path))
+        // Only a world looks at the filter, and picks its plots by it. Of a
+        // file with several cases, all are rendered.
+        .args(["--filter", case]);
+    if let Some(specs) = specs {
+        // Named directly, a file counts as lying at the root of its run.
+        let below = path.strip_prefix(root).ok().and_then(Path::parent);
+        command
+            .arg("--specs")
+            .arg(specs.join(below.unwrap_or(Path::new(""))));
+    }
+    if let Some(pack) = crate::commands::pack::discover_pack() {
+        command.arg("--pack").arg(pack);
+    }
+    command.arg("--path").arg(path);
+    Ok(command)
+}
+
+#[cfg(not(feature = "render"))]
+fn render_command(
+    _: &Path,
+    _: &Path,
+    _: &str,
+    _: Option<&Path>,
+) -> Result<std::process::Command, String> {
+    Err("this build of nucleation has no renderer".into())
+}
+
+/// Start `command`, and a thread that reports what it came to about `case`.
+fn spawn_render(
+    mut command: std::process::Command,
+    case: String,
+) -> Result<(Child, mpsc::Receiver<Rendered>), String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("starting the renderer: {e}"))?;
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Both at once: a pipe left unread fills up and stalls the writer.
+        let err = std::thread::spawn(move || read_all(err));
+        let out = read_all(out);
+        let err = err.join().unwrap_or_default();
+        let _ = sender.send(read_render(&case, &out, &err));
+    });
+    Ok((child, receiver))
+}
+
+fn read_all(pipe: Option<impl std::io::Read>) -> String {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// What `test --json --render` said: a file for each case it rendered, or why
+/// there is none for `case`.
+pub(crate) fn read_render(case: &str, out: &str, err: &str) -> Rendered {
+    let report: serde_json::Value = serde_json::from_str(out).unwrap_or_default();
+    let list = |value: &serde_json::Value| value.as_array().cloned().unwrap_or_default();
+    let files: Vec<(String, PathBuf)> = list(&report["files"])
+        .iter()
+        .flat_map(|file| list(&file["cases"]))
+        .filter_map(|case| {
+            let name = case["name"].as_str()?.to_string();
+            Some((name, case["render"].as_str()?.into()))
+        })
+        .collect();
+    if files.iter().any(|(name, _)| name == case) {
+        return Ok(files);
+    }
+    // The mesher's own "Warning:" lines are about blocks it drew plainly.
+    let why = err
+        .lines()
+        .rfind(|line| line.starts_with("render warning"))
+        .or_else(|| err.lines().rfind(|line| !line.starts_with("Warning:")))
+        .filter(|line| !line.trim().is_empty());
+    Err(match why {
+        Some(line) => line
+            .strip_prefix("render warning ")
+            .unwrap_or(line)
+            .to_string(),
+        // What the runner does with a structure it cannot convert.
+        None => "the renderer cannot read this structure".into(),
+    })
 }
 
 /// A status in words as well as colour: red and green alone tell a
@@ -807,8 +1312,8 @@ fn bold(style: Style) -> Style {
 }
 
 /// One case's report as styled lines: a verdict, then each finding, with
-/// `expected … got …` split into a two-line diff.
-pub(crate) fn case_report(case: &CaseRun, show_events: bool) -> Vec<Line<'static>> {
+/// `expected … got …` split into a diff. `width` is the room it will have.
+pub(crate) fn case_report(case: &CaseRun, show_events: bool, width: u16) -> Vec<Line<'static>> {
     let (verdict, style) = match &case.outcome {
         Ok(()) => ("✓ passed", theme::pass()),
         Err(_) if never_ran(case) => ("! could not run", theme::broken()),
@@ -827,7 +1332,7 @@ pub(crate) fn case_report(case: &CaseRun, show_events: bool) -> Vec<Line<'static
     ];
     if let Err(report) = &case.outcome {
         lines.push(Line::default());
-        lines.extend(report_lines(report, &case.name, show_events));
+        lines.extend(report_lines(report, &case.name, show_events, width));
     }
     lines
 }
@@ -860,9 +1365,20 @@ fn short_positions(line: &str) -> String {
         .replace(" }", ")")
 }
 
-pub(crate) fn report_lines(report: &str, case: &str, show_events: bool) -> Vec<Line<'static>> {
+/// The narrowest report that gives each side of a diff a column of its own.
+/// Below it the two sides go one over the other.
+const SIDE_BY_SIDE: u16 = 56;
+
+pub(crate) fn report_lines(
+    report: &str,
+    case: &str,
+    show_events: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_events = false;
+    // Whether the diff above already named the two columns.
+    let mut headed = false;
     for raw in report.lines() {
         let raw = short_positions(raw);
         let unlabelled = finding(&raw, case);
@@ -886,6 +1402,7 @@ pub(crate) fn report_lines(report: &str, case: &str, show_events: bool) -> Vec<L
         }
         if unlabelled.is_some() {
             in_events = false;
+            headed = false;
         }
         if in_events {
             if show_events {
@@ -898,12 +1415,23 @@ pub(crate) fn report_lines(report: &str, case: &str, show_events: bool) -> Vec<L
                 if !place.is_empty() {
                     out.push(Line::styled(place.to_string(), theme::text()));
                 }
-                let mut wanted = vec![Span::styled("  − want ", theme::pass())];
-                wanted.extend(state_spans(want, got, theme::pass()));
-                let mut found = vec![Span::styled("  + got  ", theme::fail())];
-                found.extend(state_spans(got, want, theme::fail()));
-                out.push(Line::from(wanted));
-                out.push(Line::from(found));
+                if width >= SIDE_BY_SIDE {
+                    if !std::mem::replace(&mut headed, true) {
+                        out.push(columns(
+                            vec![Span::styled("− expected", bold(theme::pass()))],
+                            vec![Span::styled("+ got", bold(theme::fail()))],
+                            width,
+                        ));
+                    }
+                    out.extend(side_by_side(want, got, width));
+                } else {
+                    let mut wanted = vec![Span::styled("  − want ", theme::pass())];
+                    wanted.extend(state_spans(want, got, Side::Want));
+                    let mut found = vec![Span::styled("  + got  ", theme::fail())];
+                    found.extend(state_spans(got, want, Side::Got));
+                    out.push(Line::from(wanted));
+                    out.push(Line::from(found));
+                }
             }
             None if unlabelled.is_some() => {
                 out.push(Line::styled(line.to_string(), bold(theme::warn())));
@@ -912,6 +1440,81 @@ pub(crate) fn report_lines(report: &str, case: &str, show_events: bool) -> Vec<L
         }
     }
     out
+}
+
+/// The cells each column of a side-by-side diff has, either side of ` │ `.
+fn column_widths(width: u16) -> (usize, usize) {
+    let room = usize::from(width).saturating_sub(5);
+    (room / 2, room - room / 2)
+}
+
+fn columns(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: u16) -> Line<'static> {
+    let used: usize = left.iter().map(Span::width).sum();
+    let pad = column_widths(width).0.saturating_sub(used);
+    let mut spans = vec![Span::raw("  ")];
+    spans.extend(left);
+    spans.push(Span::styled(
+        format!("{} │ ", " ".repeat(pad)),
+        theme::muted(),
+    ));
+    spans.extend(right);
+    Line::from(spans)
+}
+
+/// Both states across the pane, each wrapped inside its own column.
+fn side_by_side(want: &str, got: &str, width: u16) -> Vec<Line<'static>> {
+    // Every vanilla block has the same namespace; a mod's says something.
+    let short = |state: &str| -> String {
+        state
+            .strip_prefix("minecraft:")
+            .unwrap_or(state)
+            .to_string()
+    };
+    let (want, got) = (short(want), short(got));
+    let (left, right) = column_widths(width);
+    let mut wanted = flow(state_spans(&want, &got, Side::Want), left).into_iter();
+    let mut found = flow(state_spans(&got, &want, Side::Got), right).into_iter();
+    let mut out = Vec::new();
+    loop {
+        match (wanted.next(), found.next()) {
+            (None, None) => return out,
+            (l, r) => out.push(columns(l.unwrap_or_default(), r.unwrap_or_default(), width)),
+        }
+    }
+}
+
+/// Lay spans out in rows of `width` cells, breaking between them so that a
+/// property stays in one piece, and inside one only when it has to.
+fn flow(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+    const INDENT: &str = "  ";
+    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut used = 0;
+    for span in spans {
+        // Punctuation belongs to what it follows; leave it a cell.
+        let tail = usize::from(!matches!(span.content.as_ref(), "," | "]" | "["));
+        if used + span.width() + tail > width && used > INDENT.len() {
+            rows.push(vec![Span::raw(INDENT)]);
+            used = INDENT.len();
+        }
+        if used + span.width() <= width {
+            used += span.width();
+            rows.last_mut().expect("never empty").push(span);
+            continue;
+        }
+        let room = width.saturating_sub(INDENT.len()).max(1) as u16;
+        for (index, piece) in wrap_lines(vec![Line::from(span)], room)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                rows.push(vec![Span::raw(INDENT)]);
+                used = INDENT.len();
+            }
+            used += piece.width();
+            rows.last_mut().expect("never empty").extend(piece.spans);
+        }
+    }
+    rows
 }
 
 /// `…: expected A, got B` → `(…, A, B)`.
@@ -939,9 +1542,22 @@ fn event_line(line: &str) -> Line<'static> {
     }
 }
 
+/// Which side of a diff a state is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Want,
+    Got,
+}
+
 /// A block state with the parts that differ from `other` picked out, so a
 /// lone wrong property in a long descriptor does not have to be hunted for.
-pub(crate) fn state_spans(state: &str, other: &str, style: Style) -> Vec<Span<'static>> {
+/// A check may name only the properties it cares about; what else the block
+/// has is no mismatch.
+pub(crate) fn state_spans(state: &str, other: &str, side: Side) -> Vec<Span<'static>> {
+    let style = match side {
+        Side::Want => theme::pass(),
+        Side::Got => theme::fail(),
+    };
     fn parts(state: &str) -> Option<(&str, Vec<&str>)> {
         let (name, props) = state.strip_suffix(']')?.split_once('[')?;
         Some((name, props.split(',').collect()))
@@ -950,7 +1566,17 @@ pub(crate) fn state_spans(state: &str, other: &str, style: Style) -> Vec<Span<'s
     else {
         return vec![Span::styled(state.to_string(), bold(style))];
     };
-    let mark = |differs: bool| if differs { bold(style) } else { theme::muted() };
+    // Underlined too, for eyes and terminals that cannot tell the colours.
+    let mark = |differs: bool| {
+        if differs {
+            bold(style).add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme::muted()
+        }
+    };
+    let key = |prop: &str| prop.split('=').next().unwrap_or(prop).to_string();
+    let claimed =
+        |prop: &str| side == Side::Want || other_props.iter().any(|p| key(p) == key(prop));
     let mut out = vec![
         Span::styled(name.to_string(), mark(name != other_name)),
         Span::styled("[", theme::muted()),
@@ -961,7 +1587,7 @@ pub(crate) fn state_spans(state: &str, other: &str, style: Style) -> Vec<Span<'s
         }
         out.push(Span::styled(
             (*prop).to_string(),
-            mark(!other_props.contains(prop)),
+            mark(claimed(prop) && !other_props.contains(prop)),
         ));
     }
     out.push(Span::styled("]", theme::muted()));
@@ -1024,6 +1650,11 @@ fn draw_summary(frame: &mut Frame, area: Rect, state: &TestsState) {
     ];
     if let Some(notice) = &state.notice {
         spans.push(Span::styled(format!("  {notice}"), theme::warn()));
+    } else if let Some(job) = &state.rendering {
+        spans.push(Span::styled(
+            format!("  {} rendering {}", spinner(state.step), job.case),
+            theme::warn(),
+        ));
     } else if let Some(took) = state.took.filter(|t| !t.is_zero()) {
         spans.push(Span::styled(
             format!("  finished in {}", duration(took)),
@@ -1192,31 +1823,61 @@ fn draw_report(frame: &mut Frame, area: Rect, state: &mut TestsState, row: usize
             Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(area)
         };
         report_area = rest;
-        let items: Vec<ListItem> = cases
-            .iter()
-            .map(|&index| {
-                let case = &results[index];
-                ListItem::new(Line::from(vec![
-                    case_glyph(case),
-                    Span::styled(case.name.clone(), theme::text()),
-                ]))
-            })
-            .collect();
+        let grouped = state.groups.contains_key(path);
+        let mut lines = Vec::with_capacity(cases.len());
+        let mut items: Vec<ListItem> = Vec::with_capacity(cases.len());
+        let mut above = None;
+        for &index in &cases {
+            let category = state.category(row, index);
+            if grouped && above != Some(category) {
+                above = Some(category);
+                let of = |c: &&usize| state.category(row, **c) == category;
+                items.push(ListItem::new(Line::from(vec![
+                    Span::styled(heading(category).to_string(), bold(theme::accent())),
+                    Span::styled(
+                        format!(" {}", cases.iter().filter(of).count()),
+                        theme::muted(),
+                    ),
+                ])));
+                lines.push(None);
+            }
+            let case = &results[index];
+            let mut spans = vec![
+                case_glyph(case),
+                Span::styled(case.name.clone(), theme::text()),
+            ];
+            if case.render_path.is_some() {
+                spans.insert(1, Span::styled("▣ ", theme::accent()));
+            }
+            items.push(ListItem::new(Line::from(spans)));
+            lines.push(Some(index));
+        }
         let title = if cases.len() == results.len() {
             format!(" {} cases ", results.len())
         } else {
             format!(" {} of {} cases ", cases.len(), results.len())
         };
-        let at = cases.iter().position(|case| *case == state.case_cursor);
+        let at = lines
+            .iter()
+            .position(|line| *line == Some(state.case_cursor));
+        // Selecting the first case of a category should show its heading too.
+        if let Some(at) = at.filter(|at| *at > 0 && lines[at - 1].is_none()) {
+            state.case_offset = state.case_offset.min(at - 1);
+        }
+        state.case_lines = lines;
         let block = theme::focused_panel().title(title);
         state.case_offset = draw_list(frame, list_area, block, items, at, state.case_offset);
         state.hit_cases = Some((list_area, state.case_offset));
     }
     let results = state.results(row);
-    let lines = results
+    let mut lines = results
         .get(state.case_cursor)
-        .map(|case| case_report(case, state.show_events))
+        .map(|case| case_report(case, state.show_events, report_area.width.saturating_sub(2)))
         .unwrap_or_default();
+    if let Some(line) = state.render_line(row, state.case_cursor) {
+        // Under the name and the verdict, above the findings.
+        lines.insert(2.min(lines.len()), line);
+    }
     let block = theme::panel().title(format!(" {name} "));
     draw_scrolled(frame, report_area, block, lines, &mut state.report_scroll);
     state.hit_report = Some(report_area);

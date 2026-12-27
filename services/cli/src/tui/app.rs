@@ -964,12 +964,15 @@ const TESTS_KEYS: Keys = &[
     ("↑↓  j k", "move; with a report open, between its cases"),
     ("enter", "open or close the report"),
     ("f  F", "next / previous failure, across files"),
+    ("n  p", "next / previous case or plot, across files"),
+    ("c  C", "next / previous category of plots, or folder"),
     ("s", "show all · problems · passed · untested"),
     ("e", "fold or unfold the event log"),
     ("[  ]", "previous / next file, keeping the report open"),
     ("pgup pgdn", "scroll the report"),
+    ("r", "render the case in 3D to a GIF; the report says where"),
     ("i", "inspect the file, or the selected oracle plot"),
-    ("r  R", "run everything again / just this file"),
+    ("a  R", "run everything again / just this file"),
     ("esc", "close the report, clear filters, then go back"),
 ];
 const INSPECTOR_KEYS: Keys = &[
