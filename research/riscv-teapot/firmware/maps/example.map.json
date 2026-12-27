@@ -1,0 +1,38 @@
+{
+  "format": "nucleation-flash-map/1",
+  "description": "Example: 256x32 IMEM and 256x32 DMEM as two block arrays. IMEM bits are redstone blocks or stone; DMEM bits are comparator latches with a locked repeater.",
+  "coordinates": "local",
+  "banks": {
+    "imem": {
+      "words": 256,
+      "fill": "0x0000006f",
+      "origin": [1, 1, 1],
+      "word_axes": [{ "count": 16, "step": [2, 0, 0] }, { "count": 16, "step": [0, 0, 2] }],
+      "bit_axes": [{ "count": 32, "step": [0, 2, 0] }],
+      "cell": [{ "offset": [0, 0, 0], "zero": "minecraft:stone", "one": "minecraft:redstone_block" }]
+    },
+    "dmem": {
+      "words": 256,
+      "origin": [36, 1, 1],
+      "word_axes": [{ "count": 16, "step": [3, 0, 0] }, { "count": 16, "step": [0, 0, 2] }],
+      "bit_axes": [
+        { "count": 8, "step": [0, 2, 0] },
+        { "offsets": [[0, 0, 0], [0, 16, 0], [0, 32, 0], [0, 48, 0]] }
+      ],
+      "cell": [
+        {
+          "offset": [0, 0, 0],
+          "zero": "minecraft:comparator[mode=subtract,powered=false]",
+          "one": "minecraft:comparator[mode=subtract,powered=true]",
+          "zero_entity": { "id": "minecraft:comparator", "fields": { "OutputSignal": 0 } },
+          "one_entity": { "id": "minecraft:comparator", "fields": { "OutputSignal": 2 } }
+        },
+        {
+          "offset": [1, 0, 0],
+          "zero": "minecraft:repeater[locked=true,powered=false]",
+          "one": "minecraft:repeater[locked=true,powered=true]"
+        }
+      ]
+    }
+  }
+}
