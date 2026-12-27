@@ -1,5 +1,6 @@
 //! Capture a simulation once, then stream its moving meshes to the existing
 //! animation renderer. Positions in the plan use input schematic coordinates.
+mod gif;
 mod output;
 mod shapes;
 
@@ -170,8 +171,8 @@ fn camera_at(keys: &[CameraKey], t: f64, base: &RenderConfig) -> CameraPose {
     }
 }
 
-// One constant state span, or one engine-owned moving-block span. The same
-// position/state mesh is reused across spans. Pixel frames are never retained.
+// One constant state span, or one engine-owned moving-block span. Pixel frames
+// are never retained.
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct Key {
     pos: Pos,
@@ -210,7 +211,14 @@ struct Span {
     key: Key,
     start: u64,
     end: u64,
+}
+/// The spans of one block state in one cell. Equal blocks share a mesh, which
+/// `offset` moves from the cell it was meshed in to this one: a machine that
+/// travels needs no more meshes than one that stands still.
+struct Placement {
     mesh: usize,
+    offset: [f32; 3],
+    spans: Vec<Span>,
 }
 #[derive(Default)]
 struct RunVisuals {
@@ -276,7 +284,6 @@ impl RunVisuals {
                 key,
                 start: tick,
                 end: tick + 1,
-                mesh: 0,
             });
         }
         Ok(())
@@ -493,6 +500,14 @@ fn align_entity(mesh: &mut MeshOutput, feet: [f64; 3]) {
         }
     }
     fit_mesh_bounds(mesh);
+}
+
+fn cells_between(from: Pos, to: Pos) -> [f32; 3] {
+    [
+        (to.x - from.x) as f32,
+        (to.y - from.y) as f32,
+        (to.z - from.z) as f32,
+    ]
 }
 
 fn include_translation(mesh: &mut MeshOutput, base: ([f32; 3], [f32; 3]), delta: [f32; 3]) {
@@ -731,7 +746,8 @@ pub struct TickMovie {
     offset: [i32; 3],
     meshes: Vec<MeshOutput>,
     has_static: bool,
-    spans: Vec<Vec<Span>>,
+    /// In drawing order, which shows through transparent blocks.
+    placements: Vec<Placement>,
     tracks: Vec<(usize, [f64; 3], EntityTrack)>,
     pub aperture: Option<ApertureMeasurement>,
     terminal: Simulation,
@@ -747,7 +763,6 @@ impl TickMovie {
         let (sim, mut visuals, offset, aperture) = simulate(source, o)?;
         let mesher = pack.mesher(&MeshConfig::default());
         let mut meshes: Vec<MeshOutput> = Vec::new();
-        let mut cache = HashMap::new();
         let mut static_scene = UniversalSchematic::new("constant blocks".into());
         for span in &visuals.spans {
             if span.start == 0 && span.end == o.ticks + 1 && span.key.kind == 0 {
@@ -790,34 +805,57 @@ impl TickMovie {
                 .spans
                 .retain(|s| !(s.start == 0 && s.end == o.ticks + 1 && s.key.kind == 0));
         }
-        // One mesh per distinct block and position, shared by all of its spans.
+        // One placement per distinct block and position, and one mesh for all
+        // equal blocks. Block entities belong to a cell, so those do not share.
+        let source_cell = |p: Pos| crate::block_position::BlockPosition {
+            x: p.x + offset[0],
+            y: p.y + offset[1],
+            z: p.z + offset[2],
+        };
+        let mut placements: Vec<Placement> = Vec::new();
+        let mut placed = HashMap::new();
+        let mut shared = HashMap::new();
         let mut blocks = Vec::new();
-        for span in &mut visuals.spans {
-            let key = (span.key.pos, span.key.state);
-            if let Some(i) = cache.get(&key) {
-                span.mesh = *i;
-                continue;
-            }
-            span.mesh = meshes.len() + blocks.len();
-            if span.mesh + visuals.entities.len() >= 4096 {
-                return Err("More than 4096 meshes. Use a smaller crop or shorter clip.".into());
-            }
-            let state = sim
-                .registry()
-                .descriptor(span.key.state)
-                .ok_or("Missing registry state")?;
-            cache.insert(key, span.mesh);
-            blocks.push((span.key.pos, state));
+        for span in visuals.spans {
+            let Key { pos, state, .. } = span.key;
+            let index = match placed.get(&(pos, state)) {
+                Some(index) => *index,
+                None => {
+                    let own_cell = source.get_block_entity(source_cell(pos)).map(|_| pos);
+                    let (mesh, meshed_at) = match shared.get(&(state, own_cell)) {
+                        Some(mesh) => *mesh,
+                        None => {
+                            let mesh = meshes.len() + blocks.len();
+                            if mesh + visuals.entities.len() >= 4096 {
+                                return Err(
+                                    "More than 4096 meshes. Use a smaller crop or shorter clip."
+                                        .into(),
+                                );
+                            }
+                            let name = sim
+                                .registry()
+                                .descriptor(state)
+                                .ok_or("Missing registry state")?;
+                            blocks.push((pos, name));
+                            shared.insert((state, own_cell), (mesh, pos));
+                            (mesh, pos)
+                        }
+                    };
+                    placed.insert((pos, state), placements.len());
+                    placements.push(Placement {
+                        mesh,
+                        offset: cells_between(meshed_at, pos),
+                        spans: Vec::new(),
+                    });
+                    placements.len() - 1
+                }
+            };
+            placements[index].spans.push(span);
         }
         let mesh_block = |&(p, state): &(Pos, &str)| -> Result<MeshOutput, String> {
             let mut one = UniversalSchematic::new("video block".into());
             one.set_block_from_string(p.x, p.y, p.z, state)?;
-            let original = crate::block_position::BlockPosition {
-                x: p.x + offset[0],
-                y: p.y + offset[1],
-                z: p.z + offset[2],
-            };
-            if let Some(be) = source.get_block_entity(original) {
+            if let Some(be) = source.get_block_entity(source_cell(p)) {
                 let mut be = be.clone();
                 be.position = (p.x, p.y, p.z);
                 one.set_block_entity(
@@ -888,18 +926,14 @@ impl TickMovie {
             .iter()
             .map(|m| (m.bounds.min, m.bounds.max))
             .collect();
-        for span in &visuals.spans {
-            let k = span.key;
-            if k.kind != 0 {
-                include_translation(
-                    &mut meshes[span.mesh],
-                    rest_bounds[span.mesh],
-                    [
-                        (k.from.x - k.pos.x) as f32,
-                        (k.from.y - k.pos.y) as f32,
-                        (k.from.z - k.pos.z) as f32,
-                    ],
-                );
+        for placement in &placements {
+            let rest = rest_bounds[placement.mesh];
+            let mesh = &mut meshes[placement.mesh];
+            include_translation(mesh, rest, placement.offset);
+            for Span { key, .. } in placement.spans.iter().filter(|s| s.key.kind != 0) {
+                let back = cells_between(key.pos, key.from);
+                let start = std::array::from_fn(|i| placement.offset[i] + back[i]);
+                include_translation(mesh, rest, start);
             }
         }
         for (i, first, track) in &entity_meshes {
@@ -920,17 +954,13 @@ impl TickMovie {
                 );
             }
         }
-        let mut spans: Vec<Vec<Span>> = (0..meshes.len()).map(|_| Vec::new()).collect();
-        for span in visuals.spans {
-            spans[span.mesh].push(span);
-        }
         Ok(Self {
             world_origin: world_origin(source, o),
             plan: o.clone(),
             offset,
             meshes,
             has_static,
-            spans,
+            placements,
             tracks: entity_meshes,
             aperture,
             terminal: sim,
@@ -945,6 +975,8 @@ impl TickMovie {
         self.offset
     }
 
+    /// The draws of one frame: only what shows, in drawing order. Poses name
+    /// meshes, and one mesh may be drawn in many places.
     fn frame(
         &self,
         time_ms: f64,
@@ -961,22 +993,21 @@ impl TickMovie {
         } else {
             (t0.floor() as u64 + 1).min(self.plan.ticks)
         };
-        let hidden = Pose {
-            scale: [0.; 3],
-            opacity: 0.,
-            ..Pose::IDENTITY
-        };
-        let mut poses = vec![hidden; self.meshes.len()];
+        let mut poses = Vec::new();
         if self.has_static {
-            poses[0] = Pose::IDENTITY;
+            poses.push((0, Pose::IDENTITY));
         }
-        for (slot, spans) in self.spans.iter().enumerate() {
-            let i = spans.partition_point(|s| s.start <= state_tick);
-            if i != 0 {
-                if let Some(p) = frame_pose(&spans[i - 1], state_tick, t0 + self.plan.warmup as f64)
-                {
-                    poses[slot] = p;
+        for placement in &self.placements {
+            let spans = &placement.spans;
+            let Some(i) = spans.partition_point(|s| s.start <= state_tick).checked_sub(1) else {
+                continue;
+            };
+            let engine_time = t0 + self.plan.warmup as f64;
+            if let Some(mut pose) = frame_pose(&spans[i], state_tick, engine_time) {
+                for (moved, offset) in pose.translate.iter_mut().zip(placement.offset) {
+                    *moved += offset;
                 }
+                poses.push((placement.mesh as u32, pose));
             }
         }
         for (i, base, track) in &self.tracks {
@@ -991,16 +1022,12 @@ impl TickMovie {
                 p.translate = std::array::from_fn(|axis| {
                     (a[axis] + (b[axis] - a[axis]) * f - base[axis]) as f32
                 });
-                poses[*i] = p;
+                poses.push((*i as u32, p));
             }
         }
         Frame {
             time_ms: time_ms as f32,
-            poses: poses
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| (i as u32, p))
-                .collect(),
+            poses,
             camera: Some(camera_at(camera, t0, config)),
             gizmos: Vec::new(),
             anchors: Vec::new(),
@@ -1567,10 +1594,12 @@ mod tests {
             },
         ];
         let frame = |t: f64| movie.frame(0., t, false, &camera, &config);
+        // A mesh that does not show is not in the frame.
         let pose = |t: f64, track: usize| {
-            let slot = movie.tracks[track].0;
-            let (group, pose) = frame(t).poses[slot];
-            assert_eq!(group as usize, slot);
+            let mesh = movie.tracks[track].0 as u32;
+            let mut draws = frame(t).poses.into_iter().filter(|(i, _)| *i == mesh);
+            let pose = draws.next().map(|(_, pose)| pose);
+            assert!(draws.next().is_none());
             pose
         };
         let charge = movie
@@ -1580,23 +1609,122 @@ mod tests {
             .unwrap();
         let stand = 1 - charge;
 
-        assert_eq!(pose(0., stand).opacity, 0.);
+        assert_eq!(pose(0., stand), None);
         for t in [1., 5.5, 12.] {
-            assert_eq!(pose(t, stand), Pose::IDENTITY);
+            assert_eq!(pose(t, stand), Some(Pose::IDENTITY));
         }
 
         let last = movie.tracks[charge].2.last_tick;
         assert!((4..12).contains(&last), "burst after tick {last}");
-        assert_eq!(pose(2.5, charge).opacity, 0.);
-        assert_eq!(pose(3., charge).translate, [0.; 3]);
-        assert_eq!(pose(3.5, charge).translate, [0., -0.25, 0.]);
-        assert_eq!(pose(4., charge).translate, [0., -0.5, 0.]);
-        assert_eq!(pose(last as f64 + 1., charge).opacity, 0.);
-        assert_eq!(pose(12., charge).scale, [0.; 3]);
+        assert_eq!(pose(2.5, charge), None);
+        assert_eq!(pose(3., charge).unwrap().translate, [0.; 3]);
+        assert_eq!(pose(3.5, charge).unwrap().translate, [0., -0.25, 0.]);
+        assert_eq!(pose(4., charge).unwrap().translate, [0., -0.5, 0.]);
+        assert_eq!(pose(last as f64 + 1., charge), None);
+        assert_eq!(pose(12., charge), None);
 
         // Static blocks stay put, and the camera follows its keys.
         assert_eq!(frame(6.).poses[0].1, Pose::IDENTITY);
         assert_eq!(frame(5.).camera.unwrap().yaw, 45.);
         assert_eq!(frame(12.).camera.unwrap().yaw, 90.);
+    }
+
+    /// Blocks that come and go in `cells`, one tick after another.
+    fn place_in_turn(cells: &[[i32; 3]], state: &str) -> TickPlan {
+        let action = |(tick, pos): (usize, &[i32; 3])| Action {
+            tick: tick as u64,
+            pos: *pos,
+            state: Some(state.into()),
+        };
+        TickPlan {
+            ticks: cells.len() as u64 + 1,
+            actions: cells.iter().enumerate().map(action).collect(),
+            ..TickPlan::default()
+        }
+    }
+
+    #[test]
+    fn equal_blocks_share_a_mesh_and_are_drawn_in_their_own_cells() {
+        let stone = "minecraft:stone";
+        let [x, y, z] = ORIGIN;
+        let cells = [[x + 6, y + 5, z + 2], [x + 2, y + 3, z + 7], [x + 4, y + 4, z + 4]];
+        let pack = ResourcePackSource::builtin_procedural();
+        let movie = TickMovie::capture(&arena(), &pack, &place_in_turn(&cells, stone)).unwrap();
+        assert_eq!(movie.placements.len(), 3);
+        assert_eq!(movie.meshes.len(), 2, "the arena and one block");
+
+        let config = RenderConfig::isometric();
+        let frame = movie.frame(0., 4., false, &[], &config);
+        assert_eq!(frame.poses.len(), 4);
+        for ((mesh, pose), cell) in frame.poses[1..].iter().zip(cells) {
+            // Exactly what meshing the block in its own cell gives.
+            let mut one = UniversalSchematic::new("one".into());
+            let local: [i32; 3] = std::array::from_fn(|i| cell[i] - ORIGIN[i]);
+            one.set_block_from_string(local[0], local[1], local[2], stone).unwrap();
+            let expected = one.to_mesh(&pack, &MeshConfig::default()).unwrap();
+            let shared = &movie.meshes[*mesh as usize];
+            let moved: Vec<[f32; 3]> = shared
+                .opaque
+                .positions
+                .iter()
+                .map(|p| std::array::from_fn(|i| p[i] + pose.translate[i]))
+                .collect();
+            assert!(!moved.is_empty());
+            assert_eq!(moved, expected.opaque.positions);
+            // The camera is fitted to every cell the mesh is drawn in.
+            for (i, p) in moved.iter().flat_map(|p| p.iter().enumerate()) {
+                assert!((shared.bounds.min[i]..=shared.bounds.max[i]).contains(p));
+            }
+        }
+        // Only the first block is there after one tick.
+        assert_eq!(movie.frame(0., 0.5, false, &[], &config).poses.len(), 2);
+    }
+
+    /// A block entity belongs to its cell, so its block has a mesh of its own.
+    #[test]
+    fn blocks_with_a_block_entity_do_not_share_a_mesh() {
+        let mut scene = arena();
+        let [x, y, z] = ORIGIN;
+        let named = "minecraft:chest[facing=north,type=single,waterlogged=false]{CustomName:'\"A\"'}";
+        scene.set_block_from_string(x + 3, y + 1, z + 3, named).unwrap();
+        let at = crate::block_position::BlockPosition { x: x + 3, y: y + 1, z: z + 3 };
+        assert!(scene.get_block_entity(at).is_some());
+        let cells = [[x + 3, y + 1, z + 3], [x + 5, y + 1, z + 3], [x + 6, y + 3, z + 3]];
+        let plan = place_in_turn(&cells, "minecraft:stone");
+        let pack = ResourcePackSource::builtin_procedural();
+        let movie = TickMovie::capture(&scene, &pack, &plan).unwrap();
+        // The arena, the chest, stone in the chest's cell, stone elsewhere.
+        assert_eq!(movie.meshes.len(), 4);
+        assert_eq!(movie.placements.len(), 4);
+    }
+
+    /// A machine that travels needs no more meshes than its different blocks.
+    #[test]
+    fn a_flying_machine_does_not_need_a_mesh_per_cell_it_passes() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../research/slimestone-cruiser/flagship_cruiser.schem"
+        );
+        let Ok(bytes) = std::fs::read(path) else {
+            eprintln!("skipped: cannot read {path}");
+            return;
+        };
+        let manager = crate::formats::manager::get_manager();
+        let cruiser = manager.lock().unwrap().read(&bytes).unwrap();
+        let plan = TickPlan {
+            ticks: 540,
+            actions: vec![Action {
+                tick: 2,
+                pos: [5, 8, 5],
+                state: None,
+            }],
+            ..TickPlan::default()
+        };
+        let pack = ResourcePackSource::builtin_procedural();
+        let movie = TickMovie::capture(&cruiser, &pack, &plan).unwrap();
+        let (meshes, cells) = (movie.meshes.len(), movie.placements.len());
+        println!("{meshes} meshes for {cells} blocks in their cells");
+        assert!(cells > 1000, "it flew: {cells}");
+        assert!(meshes < 100, "{meshes} meshes");
     }
 }

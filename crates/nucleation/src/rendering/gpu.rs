@@ -64,25 +64,6 @@ struct DrawUniforms {
 }
 
 impl DrawUniforms {
-    /// The no-op value: identity transform, neutral tint, no emission.
-    fn identity() -> Self {
-        DrawUniforms {
-            model: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            normal_mat: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            ],
-            tint: [1.0, 1.0, 1.0, 1.0],
-            emissive: [0.0; 4],
-        }
-    }
-
     fn from_pose(p: &crate::animation::Pose) -> Self {
         let n = p.normal_matrix();
         let mut tint = p.tint;
@@ -97,6 +78,41 @@ impl DrawUniforms {
             ],
             tint,
             emissive: p.emissive,
+        }
+    }
+}
+
+/// One aligned [`DrawUniforms`] per draw of a frame.
+struct DrawSlots {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    count: u64,
+}
+
+impl DrawSlots {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, stride: u32, count: u64) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("draw_uniforms"),
+            size: u64::from(stride) * count,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("draw_bg"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<DrawUniforms>() as u64),
+                }),
+            }],
+        });
+        Self {
+            buffer,
+            bind_group,
+            count,
         }
     }
 }
@@ -328,19 +344,18 @@ pub struct GpuRenderer {
     hdri_bg: wgpu::BindGroup,
     hdri_enabled: bool,
     dummy_atlas_bg: wgpu::BindGroup,
-    // Per-draw animation state, addressed with a dynamic offset per chunk.
-    draw_buf: wgpu::Buffer,
-    draw_bg: wgpu::BindGroup,
+    // Per-draw animation state, addressed with a dynamic offset per draw.
+    draw_bgl: wgpu::BindGroupLayout,
+    draw_slots: std::cell::RefCell<DrawSlots>,
     draw_stride: u32,
     // Optional world-space reference grid.
     line_pipeline: wgpu::RenderPipeline,
     grid: std::cell::Cell<Option<super::GridConfig>>,
     gizmos: std::cell::RefCell<Vec<crate::animation::GizmoLine>>,
     chunks_gpu: Vec<ChunkGpuData>,
-    /// Which meshes the current poses scale down to a point. They cover no
-    /// pixel, and most meshes of a simulation movie are hidden this way in any
-    /// one frame, so their draws are left out.
-    collapsed: std::cell::RefCell<Vec<bool>>,
+    /// The mesh of each draw, in drawing order. Its uniforms are in the slot of
+    /// the same index.
+    draws: std::cell::RefCell<Vec<u32>>,
     // Headless-only (None in windowed mode)
     render_target: Option<wgpu::Texture>,
     render_target_view: Option<wgpu::TextureView>,
@@ -1078,32 +1093,9 @@ impl GpuRenderer {
             sz.div_ceil(align) * align
         };
         let slots = chunks_gpu.len().max(1) as u64;
-        let identity = DrawUniforms::identity();
-        let mut init = vec![0u8; (draw_stride as u64 * slots) as usize];
-        for i in 0..slots as usize {
-            let off = i * draw_stride as usize;
-            init[off..off + std::mem::size_of::<DrawUniforms>()]
-                .copy_from_slice(bytemuck::bytes_of(&identity));
-        }
-        let draw_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("draw_uniforms"),
-            contents: &init,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("draw_bg"),
-            layout: &draw_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &draw_buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<DrawUniforms>() as u64),
-                }),
-            }],
-        });
+        let draw_slots = DrawSlots::new(&device, &draw_bgl, draw_stride, slots);
 
-        Ok(Self {
+        let renderer = Self {
             device,
             queue,
             color_format,
@@ -1115,14 +1107,14 @@ impl GpuRenderer {
             hdri_bg,
             hdri_enabled,
             dummy_atlas_bg,
-            draw_buf,
-            draw_bg,
+            draw_bgl,
+            draw_slots: std::cell::RefCell::new(draw_slots),
             draw_stride,
             line_pipeline,
             grid: std::cell::Cell::new(None),
             gizmos: std::cell::RefCell::new(Vec::new()),
             chunks_gpu,
-            collapsed: std::cell::RefCell::new(Vec::new()),
+            draws: std::cell::RefCell::new(Vec::new()),
             render_target,
             render_target_view,
             staging_buffer,
@@ -1132,7 +1124,9 @@ impl GpuRenderer {
             padded_bytes_per_row,
             bounds_min,
             bounds_max,
-        })
+        };
+        renderer.clear_poses();
+        Ok(renderer)
     }
 
     /// Encode the full render pass into `encoder`.
@@ -1265,7 +1259,8 @@ impl GpuRenderer {
         }
 
         // 2) Mesh layers
-        let collapsed = self.collapsed.borrow();
+        let draws = self.draws.borrow();
+        let draw_slots = self.draw_slots.borrow();
         let draw_layer = |pass: &mut wgpu::RenderPass,
                           pipeline: &wgpu::RenderPipeline,
                           uniform_bg: &wgpu::BindGroup,
@@ -1273,16 +1268,14 @@ impl GpuRenderer {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, uniform_bg, &[]);
             pass.set_bind_group(2, &self.hdri_bg, &[]);
-            for (i, chunk) in self.chunks_gpu.iter().enumerate() {
+            for (slot, &mesh) in draws.iter().enumerate() {
+                let chunk = &self.chunks_gpu[mesh as usize];
                 let Some(b) = layer(chunk) else {
                     continue;
                 };
-                if collapsed.get(i) == Some(&true) {
-                    continue;
-                }
-                let draw_offset = (i as u32) * self.draw_stride;
+                let draw_offset = (slot as u32) * self.draw_stride;
                 pass.set_bind_group(1, &chunk.texture_bg, &[]);
-                pass.set_bind_group(3, &self.draw_bg, &[draw_offset]);
+                pass.set_bind_group(3, &draw_slots.bind_group, &[draw_offset]);
                 pass.set_vertex_buffer(0, b.positions.slice(..));
                 pass.set_vertex_buffer(1, b.normals.slice(..));
                 pass.set_vertex_buffer(2, b.uvs.slice(..));
@@ -1306,8 +1299,6 @@ impl GpuRenderer {
         draw_layer(&mut pass, &self.transparent_pipeline, &transparent_bg, |c| &c.transparent);
     }
 
-    /// Render a single frame and return RGBA pixels. Headless mode only.
-    #[cfg(not(target_arch = "wasm32"))]
     /// Number of independently posable meshes in this renderer.
     pub fn mesh_count(&self) -> usize {
         self.chunks_gpu.len()
@@ -1324,26 +1315,37 @@ impl GpuRenderer {
     /// touches no geometry, which is what makes rendering an animation from a
     /// single [`GpuRenderer`] worthwhile.
     pub fn set_poses(&self, poses: &[crate::animation::Pose]) {
-        if self.chunks_gpu.is_empty() {
+        self.set_draws((0..self.chunks_gpu.len()).map(|i| {
+            let pose = poses.get(i).copied();
+            (i as u32, pose.unwrap_or(crate::animation::Pose::IDENTITY))
+        }));
+    }
+
+    /// Draw exactly these meshes at these poses, in this order. A mesh may
+    /// appear any number of times, so equal blocks need only one mesh. Meshes
+    /// scaled to a point, or that do not exist, are left out.
+    pub(crate) fn set_draws(&self, list: impl Iterator<Item = (u32, crate::animation::Pose)>) {
+        let stride = self.draw_stride as usize;
+        let mut draws = self.draws.borrow_mut();
+        draws.clear();
+        let mut bytes = Vec::with_capacity(list.size_hint().0 * stride);
+        for (mesh, pose) in list {
+            if pose.scale == [0.0; 3] || mesh as usize >= self.chunks_gpu.len() {
+                continue;
+            }
+            draws.push(mesh);
+            bytes.extend_from_slice(bytemuck::bytes_of(&DrawUniforms::from_pose(&pose)));
+            bytes.resize(draws.len() * stride, 0);
+        }
+        if draws.is_empty() {
             return;
         }
-        self.collapsed.replace(
-            poses
-                .iter()
-                .map(|pose| pose.scale == [0.0; 3])
-                .collect(),
-        );
-        let slot = std::mem::size_of::<DrawUniforms>();
-        let mut bytes = vec![0u8; self.draw_stride as usize * self.chunks_gpu.len()];
-        for i in 0..self.chunks_gpu.len() {
-            let u = poses
-                .get(i)
-                .map(DrawUniforms::from_pose)
-                .unwrap_or_else(DrawUniforms::identity);
-            let off = i * self.draw_stride as usize;
-            bytes[off..off + slot].copy_from_slice(bytemuck::bytes_of(&u));
+        let mut slots = self.draw_slots.borrow_mut();
+        if slots.count < draws.len() as u64 {
+            let count = (draws.len() as u64).next_power_of_two();
+            *slots = DrawSlots::new(&self.device, &self.draw_bgl, self.draw_stride, count);
         }
-        self.queue.write_buffer(&self.draw_buf, 0, &bytes);
+        self.queue.write_buffer(&slots.buffer, 0, &bytes);
     }
 
     /// Reset every mesh to the identity pose.
@@ -1362,6 +1364,7 @@ impl GpuRenderer {
         self.gizmos.replace(gizmos.to_vec());
     }
 
+    /// Render a single frame and return RGBA pixels. Headless mode only.
     pub fn render_frame(&self, camera: &CameraConfig) -> Result<Vec<u8>, RenderError> {
         let render_target = self.render_target.as_ref().ok_or_else(|| {
             RenderError::RenderFailed("render_frame requires headless mode".into())

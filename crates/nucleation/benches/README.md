@@ -88,6 +88,11 @@ scene does not use, and `big_floor_400t` a large floor that never changes;
 neither should cost much. `render/*` draws frames and needs a GPU adapter. Each
 row ends in a hash of the result, which an optimization must not change.
 
+The `cruiser` cases fly the machine in `research/slimestone-cruiser/` 48 blocks
+out (`leg`) and home again (`trip`), and are skipped where that file is missing.
+Every block of it passes through many cells, so they show whether the cost of a
+recording follows the number of different blocks or the distance they travel.
+
 ## Baselines and regression checks
 
 Criterion compares against a named baseline recorded on the same machine:
