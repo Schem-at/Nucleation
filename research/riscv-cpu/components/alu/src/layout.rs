@@ -1,125 +1,97 @@
-//! Two-block vertical buses. Each live Lane records the final occupied Z,
-//! the set of wired bits, and arrival in redstone ticks from the levers.
+//! Coordinates increase east, up and south. Delays here are redstone ticks.
 use crate::{BuiltTile, Point};
-pub(crate) type Track = usize;
-pub(crate) const ALL: u64 = 0xffff_ffff;
-pub(crate) const MSB: u64 = 1 << 31;
-pub(crate) const SOLID: &str = "minecraft:light_blue_concrete";
-pub(crate) const GLASS: &str = "minecraft:glass";
-pub(crate) const DUST: &str =
-    "minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]";
-pub(crate) fn x(i: Track) -> i32 {
-    4 * i as i32
-}
-pub(crate) fn y(b: u32) -> i32 {
-    1 + 2 * b as i32
-}
-// First gap allows a four-block tap before the lane. Subsequent
-// gaps can use all 15 dust cells between repeater stations.
-pub(crate) fn stations(n: i32) -> i32 {
-    1 + (n + 4) / 16
-}
-pub(crate) fn bits(mask: u64) -> impl Iterator<Item = u32> {
-    (0..48).filter(move |b| mask & (1 << b) != 0)
-}
 
-#[derive(Default, Copy, Clone, Debug)]
-pub(crate) struct Lane {
-    pub z: i32,
-    pub t: i32,
-    pub mask: u64,
+pub const SOLID: &str = "minecraft:light_blue_concrete";
+pub const GLASS: &str = "minecraft:glass";
+pub const DUST: &str = "minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]";
+// The sign encodes direction. Magnitude 1 moves on X and 2 moves on Z.
+// A repeater's block-state facing points back toward its input.
+pub const E: i32 = 1;
+pub const W: i32 = -1;
+pub const N: i32 = -2;
+pub const S: i32 = 2;
+pub fn y(b: i32) -> i32 {
+    5 + 2 * b
 }
-pub(crate) struct Board {
-    pub tile: BuiltTile,
-    pub lanes: [Lane; 40],
+pub fn step((x, h, z): Point, d: i32, n: i32) -> Point {
+    (x + (d % 2) * n, h, z + d / 2 * n)
 }
-
-impl Default for Board {
-    fn default() -> Self {
-        Self {
-            tile: BuiltTile::default(),
-            lanes: [Lane::default(); 40],
-        }
+fn facing(d: i32) -> &'static str {
+    match d {
+        E => "east",
+        W => "west",
+        N => "north",
+        S => "south",
+        _ => unreachable!(),
     }
 }
-
+#[derive(Default)]
+pub struct Board(pub BuiltTile);
 impl Board {
-    pub fn side_rep(&mut self, p: Point, dx: i32, delay: i32) {
-        let face = if dx > 0 { "west" } else { "east" };
-        self.device(
-            p,
-            &format!("minecraft:repeater[delay={delay},facing={face},locked=false,powered=false]"),
-            SOLID,
-        );
-    }
-
-    pub fn sub(&mut self, p: Point) {
-        self.device(
-            p,
-            "minecraft:comparator[facing=north,mode=subtract,powered=false]",
-            SOLID,
-        );
-    }
-    pub fn wall(&mut self, p: Point) {
-        self.put(p, "minecraft:redstone_wall_torch[facing=south,lit=true]");
-    }
-
-    pub fn set(&mut self, i: Track, z: i32, t: i32, mask: u64) {
-        self.lanes[i] = Lane { z, t, mask };
-    }
-    pub fn clear(&mut self, i: Track, z: i32) {
-        self.set(i, z, 0, 0);
-    }
-    // Find the earliest launch at which each input can be delayed by
-    // 1..4 redstone ticks per repeater, including its local gate offset.
-    pub fn align(&self, tracks: &[(Track, i32)], gap: i32) -> (i32, i32) {
-        let mut z = tracks.iter().map(|&(i, _)| self.lanes[i].z).max().unwrap() + gap;
-        loop {
-            let t = tracks
-                .iter()
-                .map(|&(i, offset)| {
-                    let l = self.lanes[i];
-                    l.t + offset + stations(z - 1 - l.z)
-                })
-                .max()
-                .unwrap();
-            if tracks.iter().all(|&(i, offset)| {
-                let l = self.lanes[i];
-                t - offset - l.t <= 4 * (z - 1 - l.z)
-            }) {
-                return (z, t);
-            }
-            z += 1;
-        }
-    }
-
+    #[track_caller]
     pub fn put(&mut self, p: Point, s: &str) {
-        assert!(p.0 >= 0 && p.1 >= 0 && p.2 >= 0);
-        if let Some(old) = self.tile.blocks.insert(p, s.into()) {
+        assert!(p.0 >= 0 && p.1 >= 0 && p.2 >= 0, "{p:?}");
+        if let Some(old) = self.0.blocks.insert(p, s.into()) {
             panic!("collision {p:?} {old} vs {s}");
         }
-        let d = &mut self.tile.dims;
+        let d = &mut self.0.dims;
         *d = (d.0.max(p.0 + 1), d.1.max(p.1 + 1), d.2.max(p.2 + 1));
     }
-    pub fn device(&mut self, (x, y, z): Point, s: &str, floor: &str) {
-        self.put((x, y - 1, z), floor);
-        self.put((x, y, z), s);
+    #[track_caller]
+    pub fn device(&mut self, p: Point, s: &str, floor: &str) {
+        self.put((p.0, p.1 - 1, p.2), floor);
+        self.put(p, s);
     }
+    #[track_caller]
     pub fn dust(&mut self, p: Point) {
-        self.device(p, DUST, SOLID);
+        self.device(p, DUST, SOLID)
     }
-    pub fn rep(&mut self, p: Point, delay: i32) {
-        assert!((1..=4).contains(&delay));
+    #[track_caller]
+    pub fn glass(&mut self, p: Point) {
+        self.device(p, DUST, GLASS)
+    }
+    #[track_caller]
+    pub fn rep(&mut self, p: Point, d: i32, t: i32) {
+        assert!((1..=4).contains(&t), "{p:?} {t}");
+        self.put((p.0, p.1 - 1, p.2), SOLID);
+        self.crossing(p, d, t);
+    }
+    // The block below a crossing already carries the perpendicular bus.
+    #[track_caller]
+    pub fn crossing(&mut self, p: Point, d: i32, t: i32) {
+        self.put(
+            p,
+            &format!(
+                "minecraft:repeater[delay={t},facing={},locked=false,powered=false]",
+                facing(-d)
+            ),
+        );
+    }
+    #[track_caller]
+    pub fn sub(&mut self, p: Point, d: i32) {
         self.device(
             p,
-            &format!("minecraft:repeater[delay={delay},facing=north,locked=false,powered=false]"),
+            &format!(
+                "minecraft:comparator[facing={},mode=subtract,powered=false]",
+                facing(-d)
+            ),
             SOLID,
         );
     }
-    pub fn input(&mut self, i: Track, name: &str, mask: u64) {
+    #[track_caller]
+    pub fn wall(&mut self, p: Point, d: i32) {
+        self.put(
+            p,
+            &format!(
+                "minecraft:redstone_wall_torch[facing={},lit=true]",
+                facing(d)
+            ),
+        );
+    }
+    pub fn input(&mut self, x: i32, h: i32, n: i32, name: &str) {
         let mut pins = Vec::new();
-        for b in bits(mask) {
-            let p = (x(i), y(b), 0);
+        for i in 0..n {
+            let p = (x, h + 2 * i, 0);
             self.device(
                 p,
                 "minecraft:lever[face=floor,facing=south,powered=false]",
@@ -127,180 +99,101 @@ impl Board {
             );
             pins.push(p);
         }
-        self.tile.inputs.insert(name.into(), pins);
-        self.lanes[i] = Lane {
-            mask,
-            ..Lane::default()
-        };
+        self.0.inputs.insert(name.into(), pins);
     }
-
-    // Split the delay evenly and shorten the first span for the incoming tap.
-    pub fn drive(&mut self, i: Track, b: u32, end: i32, time: i32) {
-        let l = self.lanes[i];
-        let n = end - l.z;
-        let dt = time - l.t;
-        let count = stations(n).max((dt + 3) / 4);
-        assert!(
-            l.mask & (1 << b) != 0 && count <= n && count <= dt && dt > 0,
-            "track {i} bit {b} from {l:?} to z={end} t={time}"
-        );
-        let mut prev = l.z;
-        for j in 1..=count {
-            let r = l.z + (j * n / count).min(11 + 16 * (j - 1));
-            assert!(r - prev <= 16);
-            for z in prev + 1..r {
-                self.dust((x(i), y(b), z));
-            }
-            self.rep((x(i), y(b), r), j * dt / count - (j - 1) * dt / count);
-            prev = r;
-        }
-    }
-
-    pub fn drop_lane(&mut self, i: Track) {
-        self.lanes[i].mask = 0;
-    }
-
-    pub fn invert(&mut self, i: Track) {
-        let l = self.lanes[i];
-        for b in bits(l.mask) {
-            self.dust((x(i), y(b), l.z + 1));
-            self.put((x(i), y(b), l.z + 2), SOLID);
-            self.wall((x(i), y(b), l.z + 3));
-            self.dust((x(i), y(b), l.z + 4));
-        }
-        self.lanes[i] = Lane {
-            z: l.z + 4,
-            t: l.t + 1,
-            ..l
-        };
-    }
-
-    // OR a selected set of bits into another track. At intermediate
-    // crossings an X repeater stands ON the strongly powered Z block.
-    // Only the end stairs change parity. The glass cap allows the wanted
-    // step while the solid upper support cuts the opposite diagonal.
-    pub fn send(&mut self, src: Track, dst: Track, mask: u64) {
-        assert!(src != dst && mask != 0 && self.lanes[src].mask & mask == mask);
-        let range = src.min(dst)..=src.max(dst);
-        // Empty tracks can be spanned by dust. Keep the final station
-        // four blocks from the merge to leave at least 12 ss there.
-        let distance = src.abs_diff(dst);
-        let mut boosters = Vec::new();
-        let mut last = 0;
-        for k in 1..distance {
-            let i = if src < dst { src + k } else { src - k };
-            if self.lanes[i].mask != 0 || k - last == 3 || k + 1 == distance {
-                boosters.push(4 * k as i32);
-                last = k;
-            }
-        }
-        let hops = boosters.len() as i32;
-        let mut z = range.clone().map(|i| self.lanes[i].z).max().unwrap() + 2;
-        let (ts, td) = loop {
-            let first = |l: Lane| l.t + stations(z - 1 - l.z);
-            let a = self.lanes[src];
-            let d = self.lanes[dst];
-            let t = if d.mask == 0 {
-                first(a)
+    // Route n blocks in t redstone ticks, ending on a repeater. Prefer
+    // concrete between repeaters to save the floor under a dust cell.
+    // The leading cell can also be concrete if powered directly.
+    #[track_caller]
+    pub fn run(&mut self, p: Point, d: i32, n: i32, t: i32) {
+        assert!(t > 0 && t <= 4 * n, "{p:?} n={n}, t={t}");
+        let gaps = (t - 1).min((n - 1) / 2).min(n - (t + 3) / 4);
+        let stations = (gaps + 1).max((t + 3) / 4);
+        let mut k = n - gaps - stations;
+        let driver = self.0.blocks.get(&step(p, d, -1));
+        let strong = driver.is_some_and(|s| {
+            (s.contains("repeater[") || s.contains("comparator["))
+                && s.contains(&format!("facing={}", facing(-d)))
+        });
+        for j in 0..k {
+            if j == 0 && strong {
+                self.put(p, SOLID);
             } else {
-                first(a).max(first(d) - hops)
-            };
-            if t - a.t <= 4 * (z - 1 - a.z) && (d.mask == 0 || t + hops - d.t <= 4 * (z - 1 - d.z))
-            {
-                break (t, t + hops);
+                self.dust(step(p, d, j));
             }
-            z += 1;
-        };
-        for i in range {
-            let l = self.lanes[i];
-            let t = if i == src {
-                ts
-            } else if i == dst {
-                td
-            } else {
-                l.t + stations(z - 1 - l.z)
-            };
-            let out = if i == dst { l.mask | mask } else { l.mask };
-            for b in bits(out) {
-                if l.mask & (1 << b) != 0 {
-                    self.drive(i, b, z - 1, t);
-                }
-                let p = (x(i), y(b), z);
-                if i == dst {
-                    self.dust(p)
-                } else {
-                    self.put(p, SOLID)
+        }
+        for j in 0..stations {
+            self.rep(step(p, d, k), d, (j + 1) * t / stations - j * t / stations);
+            k += 1;
+            if j < gaps {
+                self.put(step(p, d, k), SOLID);
+                k += 1;
+            }
+        }
+    }
+    // A single control bit for the sign extension lane. Only the top
+    // needs a tap, so each 14-step section simply hands off to the next.
+    pub fn lift(&mut self, base: Point, end: i32, path: [(i32, i32); 5]) {
+        let mut p = base;
+        for h in base.1..=end {
+            p.1 = h;
+            let k = h - base.1;
+            let (forward, side) = path[((k - 1).max(0) / 14) as usize];
+            if k % 2 == 1 {
+                self.glass(step(p, side, 1));
+                continue;
+            }
+            self.glass(p);
+            if h == end || (k != 0 && k % 14 == 0) {
+                self.rep(step(p, forward, 1), forward, 1);
+                if h != end {
+                    p = step(p, forward, 2);
+                    self.glass(p);
                 }
             }
-            self.lanes[i] = Lane { z, t, mask: out };
         }
-        // Adjacent tracks have no X repeater. Follow the launch block
-        // with dust, which ignores weak power coming from the receiver.
-        if distance == 1 {
-            for b in bits(self.lanes[src].mask) {
-                self.dust((x(src), y(b), z + 1));
-            }
-            self.lanes[src].z += 1;
-        }
-        self.bridge(src, dst, z, mask, &boosters);
     }
-    pub fn bridge(&mut self, src: Track, dst: Track, z: i32, mask: u64, boosters: &[i32]) {
-        let dx = (x(dst) - x(src)).signum();
-        let facing = if dx > 0 { "west" } else { "east" };
-        let r = format!("minecraft:repeater[delay=1,facing={facing},locked=false,powered=false]");
-        for b in bits(mask) {
-            let n = (x(dst) - x(src)).abs();
-            for k in 1..n {
-                let xx = x(src) + k * dx;
-                if k == 1 || k == n - 1 {
-                    self.device((xx, y(b), z), DUST, GLASS);
-                } else if boosters.contains(&k) {
-                    if !self.tile.blocks.contains_key(&(xx, y(b), z)) {
-                        self.put((xx, y(b), z), SOLID);
+
+    // A tapped broadcast uses five sections in three columns. Each path
+    // pair sets the repeater direction and the side for odd glass steps.
+    // 'loss' reserves part of the first 14-step span for the feed wire.
+    // Skip unused lower taps while retaining the section handoffs.
+    pub fn tower(&mut self, base: Point, end: i32, path: [(i32, i32); 3], lo: i32, loss: i32) {
+        let middle = step(base, path[0].0, 2);
+        let last = step(middle, path[1].0, 2);
+        for h in base.1..=end {
+            let k = h - base.1 + loss;
+            let group = ((k - 1).max(0) / 14) as usize;
+            let start = [0, 1, 2, 1, 2][group];
+            let at = |p: Point| (p.0, h, p.2);
+            let mut p = at([base, middle, last][start]);
+            if k % 2 == 1 {
+                self.glass(step(p, path[start].1, 1));
+                continue;
+            }
+            self.glass(p);
+            // Return from the last column to the middle after section 3.
+            if k == 42 {
+                self.rep(step(p, path[1].0, -1), -path[1].0, 1);
+                self.glass(at(middle));
+            }
+            for (j, &(d, _)) in path.iter().enumerate().skip(start) {
+                let split = k > 0 && k % 14 == 0 && group != 2 && group < 4 && j == start;
+                if h < lo && !split {
+                    break;
+                }
+                // All taps arrive after five ticks including earlier handoffs.
+                let delay = if j == 2 && group <= 2 { 3 } else { 1 };
+                self.rep(step(p, d, 1), d, delay);
+                if j < 2 {
+                    p = step(p, d, 2);
+                    if split {
+                        self.glass(p);
+                    } else {
+                        self.put(p, SOLID);
                     }
-                    self.put((xx, y(b) + 1, z), &r);
-                } else {
-                    self.dust((xx, y(b) + 1, z));
                 }
             }
         }
-    }
-    pub fn copy(&mut self, s: Track, d: Track) {
-        assert_eq!(self.lanes[d].mask, 0, "busy track {d}");
-        self.send(s, d, self.lanes[s].mask);
-    }
-    pub fn or(&mut self, s: Track, d: Track) {
-        self.send(s, d, self.lanes[s].mask);
-    }
-    pub fn finish(mut self, outputs: [(Track, &str); 3]) -> BuiltTile {
-        let mut z = self.lanes.iter().map(|l| l.z).max().unwrap() + 3;
-        let time = loop {
-            let t = outputs
-                .iter()
-                .map(|&(i, _)| {
-                    let l = self.lanes[i];
-                    l.t + stations(z - l.z)
-                })
-                .max()
-                .unwrap();
-            if outputs
-                .iter()
-                .all(|&(i, _)| t - self.lanes[i].t <= 4 * (z - self.lanes[i].z))
-            {
-                break t;
-            }
-            z += 1;
-        };
-        for (i, name) in outputs {
-            let mut pins = Vec::new();
-            for b in bits(self.lanes[i].mask) {
-                self.drive(i, b, z, time);
-                pins.push((x(i), y(b), z));
-            }
-            self.tile.outputs.insert(name.into(), pins);
-        }
-        self.tile.name = "Astra RV32I ALU".into();
-        self.tile.latency_gt = 2 * time as u32;
-        self.tile
     }
 }

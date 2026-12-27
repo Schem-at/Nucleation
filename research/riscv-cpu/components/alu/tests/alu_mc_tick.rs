@@ -15,17 +15,19 @@ fn board() -> &'static BuiltTile {
 #[test]
 fn physical_contract() {
     let tile = board();
-    assert_eq!(tile.dims, (148, 97, 182));
-    assert_eq!(tile.blocks.len(), 145308);
-    assert_eq!(tile.latency_gt, 114);
+    assert_eq!(tile.dims, (71, 70, 76));
+    assert_eq!(tile.blocks.len(), 59_792);
+    assert_eq!(tile.latency_gt, 72);
+    assert_eq!(tile.inputs.len(), 4);
+    assert_eq!(tile.outputs.len(), 3);
     for (map, key, n, x, y0, z) in [
-        (&tile.inputs, "a", 32, 52, 1, 0),
-        (&tile.inputs, "b", 32, 72, 1, 0),
-        (&tile.inputs, "op", 4, 96, 1, 0),
-        (&tile.inputs, "br_op", 3, 0, 59, 0),
-        (&tile.outputs, "y", 32, 92, 1, 181),
-        (&tile.outputs, "br_taken", 1, 8, 63, 181),
-        (&tile.outputs, "zero", 1, 88, 63, 181),
+        (&tile.inputs, "a", 32, 47, 5, 0),
+        (&tile.inputs, "b", 32, 53, 5, 0),
+        (&tile.inputs, "op", 4, 32, 1, 0),
+        (&tile.inputs, "br_op", 3, 0, 63, 0),
+        (&tile.outputs, "y", 32, 45, 5, 75),
+        (&tile.outputs, "br_taken", 1, 3, 69, 75),
+        (&tile.outputs, "zero", 1, 36, 36, 75),
     ] {
         assert_eq!(
             map[key],
@@ -35,6 +37,11 @@ fn physical_contract() {
             let state = &tile.blocks[pin];
             if z == 0 {
                 assert!(state.starts_with("minecraft:lever["));
+                let receiver = &tile.blocks[&(pin.0, pin.1, 1)];
+                assert!(
+                    receiver.starts_with("minecraft:repeater[")
+                        && receiver.contains("facing=north")
+                );
             } else {
                 assert!(state.starts_with("minecraft:repeater[") && state.contains("facing=north"));
             }
@@ -50,6 +57,7 @@ fn physical_contract() {
             | "minecraft:comparator"
             | "minecraft:lever" => below,
             "minecraft:redstone_wall_torch" if s.contains("facing=south") => (x, y, z - 1),
+            "minecraft:redstone_wall_torch" if s.contains("facing=north") => (x, y, z + 1),
             "minecraft:redstone_wall_torch" if s.contains("facing=east") => (x - 1, y, z),
             "minecraft:redstone_wall_torch" if s.contains("facing=west") => (x + 1, y, z),
             _ => panic!("unexpected {s} at {x},{y},{z}"),
@@ -175,7 +183,20 @@ fn vectors() -> Vec<[u32; 4]> {
             }
         }
     }
-    assert_eq!(v.len(), 1308);
+    // Also change the opcode and branch independently between words.
+    for _ in 0..8192 {
+        v.push([next(), next(), next() % 10, branches[next() as usize % 6]]);
+    }
+    // Isolate every source lane at every shift distance, including
+    // discarded bits and the single SRA fill lane.
+    for op in [2, 6, 7] {
+        for i in 0..32 {
+            for k in 0..32 {
+                v.push([1 << i, k, op, branches[(k + i) as usize % 6]]);
+            }
+        }
+    }
+    assert_eq!(v.len(), 12_572);
     v
 }
 fn repeater(sim: &TickEngine, p: Pos) -> u8 {
@@ -228,8 +249,8 @@ fn physical_alu() {
         }
         // The first two full propagations are MAX + 1 and 0 - 1.
         let carry = match idx {
-            1 => Some([Pos::new(60, 1, 47), Pos::new(60, 63, 59)]),
-            2 => Some([Pos::new(40, 1, 42), Pos::new(40, 63, 54)]),
+            1 => Some([Pos::new(4, 5, 17), Pos::new(4, 67, 29)]),
+            2 => Some([Pos::new(20, 5, 17), Pos::new(20, 67, 29)]),
             _ => None,
         };
         let mut rise = [None; 2];
@@ -254,7 +275,7 @@ fn physical_alu() {
             if gt == tile.latency_gt {
                 assert!(
                     sim.is_quiescent() && jit.is_quiescent(),
-                    "pending updates at case {idx}"
+                    "pending updates at case {idx} {v:x?} expected {expected:x} got {actual:x} {native:x}"
                 );
             }
             assert!(actual == expected && native == expected,
@@ -262,7 +283,7 @@ fn physical_alu() {
         }
         if carry.is_some() {
             eprintln!("vector {idx} CCA buffer rising edges {rise:?}");
-            let start = 36;
+            let start = if idx == 1 { 26 } else { 24 };
             assert_eq!(rise, [Some(start), Some(start + 16)]);
         }
 
