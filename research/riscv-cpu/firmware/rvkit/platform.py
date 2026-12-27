@@ -1,8 +1,10 @@
 """The hardware/software contract: address map and graphics MMIO registers.
 
-The registers are those of ../../../riscv-teapot/SPEC.md section 4, the memories are
-8 KiB each. `programs/platform.inc` repeats the values for assembly code;
-`tests/test_asm.py` checks that both agree, and that the registers match SPEC.md.
+The register offsets are those of ../../../riscv-teapot/SPEC.md section 4, the memories
+are 8 KiB each, and what the graphics unit can do is what ../components/gpu does:
+clears are dark and the multiplier takes 16-bit operands. `programs/platform.inc`
+repeats the values for assembly code; `tests/test_asm.py` checks that both agree, and
+that the registers match SPEC.md.
 """
 
 import math
@@ -36,6 +38,12 @@ MUL_Q8 = 0x3C
 CYCLE_LO = 0x40
 FRAME_COUNT = 0x44
 FB_LINE_PACKED = 0x48
+
+# All that the programs use, so all that the hardware needs. The other registers are optional.
+REQUIRED = {
+    "load": {FB_STATUS, TRIG_SIN, TRIG_COS, MUL_Q8},
+    "store": {FB_CMD, FB_COLOR, FB_PLOT_PACKED, FB_LINE_PACKED, TRIG_ANGLE, MUL_A, MUL_B},
+}
 
 # FB_CMD bits, carried out in this order when several are set.
 CMD_CLEAR = 1

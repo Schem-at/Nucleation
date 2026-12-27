@@ -17,18 +17,18 @@
     "lui",
     "lw",
     "slli",
-    "srli",
+    "sub",
     "sw",
     "xor"
   ],
   "imem": {
     "base": "0x00000000",
-    "words": 133,
-    "sha256": "71a0f1d392b5740271c0c7119902da2b752a52c0d9bdfbff6f341c333d5ae1bb"
+    "words": 64,
+    "sha256": "87c29138eaa813dc9c081bd5e79123a81cb1fea024de50556e516d17a9899793"
   },
   "dmem": {
     "base": "0x10000000",
-    "words": 16,
-    "sha256": "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"
+    "words": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   }
 }

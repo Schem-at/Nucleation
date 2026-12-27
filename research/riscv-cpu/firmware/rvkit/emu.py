@@ -2,7 +2,9 @@
 
 Follows the contract of rvkit/platform.py, but is stricter: where the hardware quietly tolerates something
 that can only be a mistake (a store to IMEM, an unmapped or misaligned access,
-an illegal instruction, unused register bits) this raises a `Fault`.
+an illegal instruction, unused register bits) this raises a `Fault`. The same goes
+for what the graphics unit in ../components/gpu cannot do: a clear to lit, a
+coordinate outside the screen, a product beyond 16 bits.
 """
 
 from collections import Counter
@@ -19,6 +21,7 @@ class Fault(Exception):
 
 
 def sx(v, bits):
+    """The low `bits` bits of v as a signed number."""
     v &= (1 << bits) - 1
     return v - (1 << bits) if v >> bits - 1 else v
 
@@ -37,6 +40,7 @@ class Gpu:
     SINE = [hw.sine(a) for a in range(256)]
 
     def __init__(self, line_cycles=0, strobe_cycles=0):
+        self.started = True  # whether the multiplier has seen the latest operands
         self.line_cycles, self.strobe_cycles = line_cycles, strobe_cycles
         self.back = [0] * hw.SCREEN_H
         self.front = [0] * hw.SCREEN_H
@@ -59,10 +63,13 @@ class Gpu:
         if off == hw.TRIG_SINCOS:
             a = r[hw.TRIG_ANGLE]
             return (self.SINE[a + 64 & 255] & 0xFFFF) << 16 | self.SINE[a] & 0xFFFF
-        if off == hw.MUL_LO:
-            return r[hw.MUL_A] * r[hw.MUL_B] & MASK
-        if off == hw.MUL_Q8:
-            return r[hw.MUL_A] * r[hw.MUL_B] >> 8 & MASK
+        if off in (hw.MUL_LO, hw.MUL_Q8):
+            if not self.started:
+                raise Fault("product read after MUL_A was written, but not MUL_B, which starts the multiplier")
+            v = r[hw.MUL_A] * r[hw.MUL_B] >> (8 if off == hw.MUL_Q8 else 0)
+            if v != sx(v, 16):
+                raise Fault(f"{'MUL_Q8' if off == hw.MUL_Q8 else 'MUL_LO'} is {v}, which does not fit in 16 bits")
+            return v & MASK
         if off == hw.CYCLE_LO:
             return instret & MASK
         if off == hw.FRAME_COUNT:
@@ -72,10 +79,15 @@ class Gpu:
     def store(self, off, v, now):
         r = self.regs
         if off in (hw.MUL_A, hw.MUL_B):
-            r[off] = sx(v, 32)
+            if sx(v, 32) != sx(v, 16):
+                raise Fault(f"multiplier operand {sx(v, 32)} does not fit in 16 bits")
+            r[off] = sx(v, 16)
+            self.started = off == hw.MUL_B
+            self.counts["product"] += self.started
             return
         if off == hw.TRIG_ANGLE:
             r[off] = v & 255
+            self.counts["angle"] += 1
             return
         if off not in (*self.PLAIN, hw.FB_CMD, hw.FB_PLOT_PACKED, hw.FB_LINE_PACKED):
             raise Fault(f"store to MMIO offset {off:#x}, which is not writable")
@@ -100,7 +112,9 @@ class Gpu:
         x, y, color = r[hw.FB_X0], r[hw.FB_Y0], r[hw.FB_COLOR]
         busy = 0
         if bits & hw.CMD_CLEAR:
-            self.back = [-color & (1 << hw.SCREEN_W) - 1] * hw.SCREEN_H
+            if color:
+                raise Fault("clear while FB_COLOR is 1, but the hardware clears to dark")
+            self.back = [0] * hw.SCREEN_H
             self.counts["clear"] += 1
             busy += self.strobe_cycles
         if bits & hw.CMD_SWAP:
@@ -108,12 +122,17 @@ class Gpu:
             self.frames.append(self.front)
             self.counts["swap"] += 1
             busy += self.strobe_cycles
+        ends = [x, y] if bits & hw.CMD_PLOT else []
+        if bits & hw.CMD_LINE:
+            ends += [x, y, r[hw.FB_X1], r[hw.FB_Y1]]
+        if any(not 0 <= v < 128 for v in ends):
+            raise Fault(f"drawing at {ends}, but coordinates have 7 bits")
         if bits & hw.CMD_PLOT:
             self.span(x, x, y, color)
             self.counts["plot"] += 1
         if bits & hw.CMD_LINE:
             x1, y1 = r[hw.FB_X1], r[hw.FB_Y1]
-            if y == y1 and abs(x1 - x) < hw.LINE_MAX_STEPS:
+            if y == y1:
                 self.span(min(x, x1), max(x, x1), y, color)
                 length = abs(x1 - x) + 1
             else:
@@ -127,11 +146,9 @@ class Gpu:
         self.busy_until = now + busy
 
     def span(self, x0, x1, y, color):
-        """Set pixels x0..x1 of row y, clipped to the screen."""
-        x0, x1 = max(x0, 0), min(x1, hw.SCREEN_W - 1)
-        if x0 <= x1 and 0 <= y < hw.SCREEN_H:
-            mask = (2 << x1) - (1 << x0)
-            self.back[y] = self.back[y] | mask if color else self.back[y] & ~mask
+        """Set pixels x0..x1 of row y."""
+        mask = (2 << x1) - (1 << x0)
+        self.back[y] = self.back[y] | mask if color else self.back[y] & ~mask
 
 
 class Machine:

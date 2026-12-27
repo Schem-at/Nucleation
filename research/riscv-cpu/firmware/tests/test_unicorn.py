@@ -65,8 +65,6 @@ class Differential(unittest.TestCase):
 
     def test_every_rom_gives_the_same_result(self):
         for name, entry in suite.ROMS.items():
-            if name == "selftest":  # needs the instruction counter, which this setup lacks
-                continue
             p = entry.program()
             ours = Machine(p.text, p.data).run(frames=entry.frames)
             gpu = Gpu()

@@ -1,0 +1,453 @@
+00000000  40000437  lui     s0, MMIO_BASE >> 12
+00000004  00008b37  li      s6, 0x7F00
+00000008  f00b0b13
+0000000c  100009b7  la      s3, frames
+00000010  0a098993
+00000014  00000913  li      s2, 0
+00000018  00442283  lw      t0, FB_STATUS(s0)
+0000001c  0012f293  andi    t0, t0, 1
+00000020  fe029ce3  bnez    t0, .Lgpu_wait1
+00000024  00042c23  sw      zero, FB_COLOR(s0)
+00000028  00100293  li      t0, CMD_CLEAR
+0000002c  00542023  sw      t0, FB_CMD(s0)
+00000030  00442483  lw      s1, FB_STATUS(s0)
+00000034  0014f313  andi    t1, s1, 1
+00000038  fe031ce3  bnez    t1, .Lgpu_ready2
+0000003c  00542c23  sw      t0, FB_COLOR(s0)
+00000040  10000537  la      a0, body
+00000044  00050513
+00000048  01c00593  li      a1, (covered - body) / 4
+0000004c  54c000ef  jal     ra, draw_lines
+00000050  0009a603  lw      a2, 0(s3)
+00000054  00052303  lw      t1, 0(a0)
+00000058  00065863  bgez    a2, .Lhidden5
+0000005c  00442283  lw      t0, FB_STATUS(s0)
+00000060  fe929ee3  bne     t0, s1, .Lgpu_poll6
+00000064  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000068  00161613  slli    a2, a2, 1
+0000006c  00452303  lw      t1, 4(a0)
+00000070  00065863  bgez    a2, .Lhidden8
+00000074  00442283  lw      t0, FB_STATUS(s0)
+00000078  fe929ee3  bne     t0, s1, .Lgpu_poll9
+0000007c  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000080  00161613  slli    a2, a2, 1
+00000084  00852303  lw      t1, 8(a0)
+00000088  00065863  bgez    a2, .Lhidden11
+0000008c  00442283  lw      t0, FB_STATUS(s0)
+00000090  fe929ee3  bne     t0, s1, .Lgpu_poll12
+00000094  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000098  00161613  slli    a2, a2, 1
+0000009c  00c52303  lw      t1, 12(a0)
+000000a0  00065863  bgez    a2, .Lhidden14
+000000a4  00442283  lw      t0, FB_STATUS(s0)
+000000a8  fe929ee3  bne     t0, s1, .Lgpu_poll15
+000000ac  04642423  sw      t1, FB_LINE_PACKED(s0)
+000000b0  00161613  slli    a2, a2, 1
+000000b4  01052303  lw      t1, 16(a0)
+000000b8  00065863  bgez    a2, .Lhidden17
+000000bc  00442283  lw      t0, FB_STATUS(s0)
+000000c0  fe929ee3  bne     t0, s1, .Lgpu_poll18
+000000c4  04642423  sw      t1, FB_LINE_PACKED(s0)
+000000c8  00161613  slli    a2, a2, 1
+000000cc  01452303  lw      t1, 20(a0)
+000000d0  00065863  bgez    a2, .Lhidden20
+000000d4  00442283  lw      t0, FB_STATUS(s0)
+000000d8  fe929ee3  bne     t0, s1, .Lgpu_poll21
+000000dc  04642423  sw      t1, FB_LINE_PACKED(s0)
+000000e0  00161613  slli    a2, a2, 1
+000000e4  01852303  lw      t1, 24(a0)
+000000e8  00065863  bgez    a2, .Lhidden23
+000000ec  00442283  lw      t0, FB_STATUS(s0)
+000000f0  fe929ee3  bne     t0, s1, .Lgpu_poll24
+000000f4  04642423  sw      t1, FB_LINE_PACKED(s0)
+000000f8  00161613  slli    a2, a2, 1
+000000fc  01c52303  lw      t1, 28(a0)
+00000100  00065863  bgez    a2, .Lhidden26
+00000104  00442283  lw      t0, FB_STATUS(s0)
+00000108  fe929ee3  bne     t0, s1, .Lgpu_poll27
+0000010c  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000110  00161613  slli    a2, a2, 1
+00000114  02052303  lw      t1, 32(a0)
+00000118  00065863  bgez    a2, .Lhidden29
+0000011c  00442283  lw      t0, FB_STATUS(s0)
+00000120  fe929ee3  bne     t0, s1, .Lgpu_poll30
+00000124  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000128  00161613  slli    a2, a2, 1
+0000012c  02452303  lw      t1, 36(a0)
+00000130  00065863  bgez    a2, .Lhidden32
+00000134  00442283  lw      t0, FB_STATUS(s0)
+00000138  fe929ee3  bne     t0, s1, .Lgpu_poll33
+0000013c  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000140  00161613  slli    a2, a2, 1
+00000144  02852303  lw      t1, 40(a0)
+00000148  00065863  bgez    a2, .Lhidden35
+0000014c  00442283  lw      t0, FB_STATUS(s0)
+00000150  fe929ee3  bne     t0, s1, .Lgpu_poll36
+00000154  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000158  00161613  slli    a2, a2, 1
+0000015c  02c52303  lw      t1, 44(a0)
+00000160  00065863  bgez    a2, .Lhidden38
+00000164  00442283  lw      t0, FB_STATUS(s0)
+00000168  fe929ee3  bne     t0, s1, .Lgpu_poll39
+0000016c  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000170  00161613  slli    a2, a2, 1
+00000174  0049a603  lw      a2, 4(s3)
+00000178  00600d93  li      s11, RIBS
+0000017c  00090893  mv      a7, s2
+00000180  01c65293  srli    t0, a2, 32 - RIB_LINES
+00000184  12028c63  beqz    t0, 1f                          # nothing of it shows
+00000188  03142023  sw      a7, TRIG_ANGLE(s0)
+0000018c  02842a03  lw      s4, TRIG_COS(s0)
+00000190  02442283  lw      t0, TRIG_SIN(s0)
+00000194  010a1a13  slli    s4, s4, 16
+00000198  00428293  addi    t0, t0, 4
+0000019c  4032d293  srai    t0, t0, 3
+000001a0  005a0a33  add     s4, s4, t0
+000001a4  001a1a93  slli    s5, s4, 1
+000001a8  002a1b93  slli    s7, s4, 2
+000001ac  003a1c13  slli    s8, s4, 3
+000001b0  004a1c93  slli    s9, s4, 4
+000001b4  81003537  li      a0, 0x810028ed
+000001b8  8ed50513
+000001bc  01850533  add     a0, a0, s8
+000001c0  41550533  sub     a0, a0, s5
+000001c4  01955313  srli    t1, a0, 25
+000001c8  016573b3  and     t2, a0, s6
+000001cc  00736333  or      t1, t1, t2
+000001d0  01031693  slli    a3, t1, 16
+000001d4  002c9293  slli    t0, s9, 2
+000001d8  00550533  add     a0, a0, t0
+000001dc  41950533  sub     a0, a0, s9
+000001e0  41450533  sub     a0, a0, s4
+000001e4  49c50513  addi    a0, a0, 1180
+000001e8  01955313  srli    t1, a0, 25
+000001ec  016573b3  and     t2, a0, s6
+000001f0  00736333  or      t1, t1, t2
+000001f4  00d363b3  or      t2, t1, a3
+000001f8  01031693  slli    a3, t1, 16
+000001fc  00065863  bgez    a2, .Lhidden46
+00000200  00442283  lw      t0, FB_STATUS(s0)
+00000204  fe929ee3  bne     t0, s1, .Lgpu_poll47
+00000208  04742423  sw      t2, FB_LINE_PACKED(s0)
+0000020c  00161613  slli    a2, a2, 1
+00000210  01950533  add     a0, a0, s9
+00000214  7ff50513  addi    a0, a0, 2047
+00000218  6bb50513  addi    a0, a0, 1723
+0000021c  01955313  srli    t1, a0, 25
+00000220  016573b3  and     t2, a0, s6
+00000224  00736333  or      t1, t1, t2
+00000228  00d363b3  or      t2, t1, a3
+0000022c  01031693  slli    a3, t1, 16
+00000230  00065863  bgez    a2, .Lhidden50
+00000234  00442283  lw      t0, FB_STATUS(s0)
+00000238  fe929ee3  bne     t0, s1, .Lgpu_poll51
+0000023c  04742423  sw      t2, FB_LINE_PACKED(s0)
+00000240  00161613  slli    a2, a2, 1
+00000244  01850533  add     a0, a0, s8
+00000248  41450533  sub     a0, a0, s4
+0000024c  7ff50513  addi    a0, a0, 2047
+00000250  6af50513  addi    a0, a0, 1711
+00000254  01955313  srli    t1, a0, 25
+00000258  016573b3  and     t2, a0, s6
+0000025c  00736333  or      t1, t1, t2
+00000260  00d363b3  or      t2, t1, a3
+00000264  01031693  slli    a3, t1, 16
+00000268  00065863  bgez    a2, .Lhidden54
+0000026c  00442283  lw      t0, FB_STATUS(s0)
+00000270  fe929ee3  bne     t0, s1, .Lgpu_poll55
+00000274  04742423  sw      t2, FB_LINE_PACKED(s0)
+00000278  00161613  slli    a2, a2, 1
+0000027c  41950533  sub     a0, a0, s9
+00000280  41750533  sub     a0, a0, s7
+00000284  01450533  add     a0, a0, s4
+00000288  7ff50513  addi    a0, a0, 2047
+0000028c  5ce50513  addi    a0, a0, 1486
+00000290  01955313  srli    t1, a0, 25
+00000294  016573b3  and     t2, a0, s6
+00000298  00736333  or      t1, t1, t2
+0000029c  00d363b3  or      t2, t1, a3
+000002a0  01031693  slli    a3, t1, 16
+000002a4  00065863  bgez    a2, .Lhidden58
+000002a8  00442283  lw      t0, FB_STATUS(s0)
+000002ac  fe929ee3  bne     t0, s1, .Lgpu_poll59
+000002b0  04742423  sw      t2, FB_LINE_PACKED(s0)
+000002b4  00161613  slli    a2, a2, 1
+000002b8  0080006f  j       2f
+000002bc  00461613  1:      slli    a2, a2, RIB_LINES
+000002c0  02b88893  2:      addi    a7, a7, RIB_STEP
+000002c4  fffd8d93  addi    s11, s11, -1
+000002c8  ea0d9ce3  bnez    s11, rib
+000002cc  03242023  sw      s2, TRIG_ANGLE(s0)
+000002d0  02842a03  lw      s4, TRIG_COS(s0)
+000002d4  02442283  lw      t0, TRIG_SIN(s0)
+000002d8  010a1a13  slli    s4, s4, 16
+000002dc  00428293  addi    t0, t0, 4
+000002e0  4032d293  srai    t0, t0, 3
+000002e4  005a0a33  add     s4, s4, t0
+000002e8  001a1a93  slli    s5, s4, 1
+000002ec  002a1b93  slli    s7, s4, 2
+000002f0  003a1c13  slli    s8, s4, 3
+000002f4  004a1c93  slli    s9, s4, 4
+000002f8  02442d03  lw      s10, TRIG_SIN(s0)
+000002fc  02842283  lw      t0, TRIG_COS(s0)
+00000300  010d1d13  slli    s10, s10, 16
+00000304  00428293  addi    t0, t0, 4
+00000308  4032d293  srai    t0, t0, 3
+0000030c  41a28d33  sub     s10, t0, s10
+00000310  0089a603  lw      a2, 8(s3)
+00000314  16060463  beqz    a2, 1f
+00000318  81004537  li      a0, 0x81004345
+0000031c  34550513
+00000320  002c9293  slli    t0, s9, 2
+00000324  00550533  add     a0, a0, t0
+00000328  01850533  add     a0, a0, s8
+0000032c  810055b7  li      a1, 0x81004f6f
+00000330  f6f58593
+00000334  002c9293  slli    t0, s9, 2
+00000338  005585b3  add     a1, a1, t0
+0000033c  018585b3  add     a1, a1, s8
+00000340  015585b3  add     a1, a1, s5
+00000344  00000813  li      a6, 0
+00000348  004d1293  slli    t0, s10, 4
+0000034c  00580833  add     a6, a6, t0
+00000350  001d1293  slli    t0, s10, 1
+00000354  40580833  sub     a6, a6, t0
+00000358  380000ef  jal     ra, first_section
+0000035c  0106d313  srli    t1, a3, 16
+00000360  00e36333  or      t1, t1, a4
+00000364  00065863  bgez    a2, .Lhidden63
+00000368  00442283  lw      t0, FB_STATUS(s0)
+0000036c  fe929ee3  bne     t0, s1, .Lgpu_poll64
+00000370  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000374  00161613  slli    a2, a2, 1
+00000378  01075313  srli    t1, a4, 16
+0000037c  00f36333  or      t1, t1, a5
+00000380  00065863  bgez    a2, .Lhidden66
+00000384  00442283  lw      t0, FB_STATUS(s0)
+00000388  fe929ee3  bne     t0, s1, .Lgpu_poll67
+0000038c  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000390  00161613  slli    a2, a2, 1
+00000394  0107d313  srli    t1, a5, 16
+00000398  00d36333  or      t1, t1, a3
+0000039c  00065863  bgez    a2, .Lhidden69
+000003a0  00442283  lw      t0, FB_STATUS(s0)
+000003a4  fe929ee3  bne     t0, s1, .Lgpu_poll70
+000003a8  04642423  sw      t1, FB_LINE_PACKED(s0)
+000003ac  00161613  slli    a2, a2, 1
+000003b0  01950533  add     a0, a0, s9
+000003b4  01550533  add     a0, a0, s5
+000003b8  af350513  addi    a0, a0, -1293
+000003bc  00050593  mv      a1, a0
+000003c0  018585b3  add     a1, a1, s8
+000003c4  7b358593  addi    a1, a1, 1971
+000003c8  002d1293  slli    t0, s10, 2
+000003cc  40580833  sub     a6, a6, t0
+000003d0  01a80833  add     a6, a6, s10
+000003d4  280000ef  jal     ra, section
+000003d8  01850533  add     a0, a0, s8
+000003dc  41550533  sub     a0, a0, s5
+000003e0  81d50513  addi    a0, a0, -2019
+000003e4  018585b3  add     a1, a1, s8
+000003e8  014585b3  add     a1, a1, s4
+000003ec  80058593  addi    a1, a1, -2048
+000003f0  b4d58593  addi    a1, a1, -1203
+000003f4  002d1293  slli    t0, s10, 2
+000003f8  40580833  sub     a6, a6, t0
+000003fc  258000ef  jal     ra, section
+00000400  01850533  add     a0, a0, s8
+00000404  01550533  add     a0, a0, s5
+00000408  90450513  addi    a0, a0, -1788
+0000040c  019585b3  add     a1, a1, s9
+00000410  015585b3  add     a1, a1, s5
+00000414  80058593  addi    a1, a1, -2048
+00000418  e2158593  addi    a1, a1, -479
+0000041c  001d1293  slli    t0, s10, 1
+00000420  40580833  sub     a6, a6, t0
+00000424  230000ef  jal     ra, section
+00000428  0106d313  srli    t1, a3, 16
+0000042c  00e36333  or      t1, t1, a4
+00000430  00065863  bgez    a2, .Lhidden72
+00000434  00442283  lw      t0, FB_STATUS(s0)
+00000438  fe929ee3  bne     t0, s1, .Lgpu_poll73
+0000043c  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000440  00161613  slli    a2, a2, 1
+00000444  01075313  srli    t1, a4, 16
+00000448  00f36333  or      t1, t1, a5
+0000044c  00065863  bgez    a2, .Lhidden75
+00000450  00442283  lw      t0, FB_STATUS(s0)
+00000454  fe929ee3  bne     t0, s1, .Lgpu_poll76
+00000458  04642423  sw      t1, FB_LINE_PACKED(s0)
+0000045c  00161613  slli    a2, a2, 1
+00000460  0107d313  srli    t1, a5, 16
+00000464  00d36333  or      t1, t1, a3
+00000468  00065863  bgez    a2, .Lhidden78
+0000046c  00442283  lw      t0, FB_STATUS(s0)
+00000470  fe929ee3  bne     t0, s1, .Lgpu_poll79
+00000474  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000478  00161613  slli    a2, a2, 1
+0000047c  00c9a603  1:      lw      a2, 12(s3)
+00000480  0ff67d93  andi    s11, a2, 0xFF
+00000484  00865293  srli    t0, a2, 8
+00000488  0c028c63  beqz    t0, 1f
+0000048c  81003537  li      a0, 0x8100359a
+00000490  59a50513
+00000494  002c9293  slli    t0, s9, 2
+00000498  40550533  sub     a0, a0, t0
+0000049c  01450533  add     a0, a0, s4
+000004a0  810035b7  li      a1, 0x8100321c
+000004a4  21c58593
+000004a8  002c9293  slli    t0, s9, 2
+000004ac  405585b3  sub     a1, a1, t0
+000004b0  017585b3  add     a1, a1, s7
+000004b4  00000813  li      a6, 0
+000004b8  003d1293  slli    t0, s10, 3
+000004bc  00580833  add     a6, a6, t0
+000004c0  001d1293  slli    t0, s10, 1
+000004c4  40580833  sub     a6, a6, t0
+000004c8  210000ef  jal     ra, first_section
+000004cc  001c9293  slli    t0, s9, 1
+000004d0  40550533  sub     a0, a0, t0
+000004d4  01850533  add     a0, a0, s8
+000004d8  41550533  sub     a0, a0, s5
+000004dc  05d50513  addi    a0, a0, 93
+000004e0  00050593  mv      a1, a0
+000004e4  418585b3  sub     a1, a1, s8
+000004e8  015585b3  add     a1, a1, s5
+000004ec  cbe58593  addi    a1, a1, -834
+000004f0  164000ef  jal     ra, section
+000004f4  41950533  sub     a0, a0, s9
+000004f8  01550533  add     a0, a0, s5
+000004fc  23d50513  addi    a0, a0, 573
+00000500  419585b3  sub     a1, a1, s9
+00000504  414585b3  sub     a1, a1, s4
+00000508  3cc58593  addi    a1, a1, 972
+0000050c  148000ef  jal     ra, section
+00000510  59250513  addi    a0, a0, 1426
+00000514  7ff58593  addi    a1, a1, 2047
+00000518  0d358593  addi    a1, a1, 211
+0000051c  138000ef  jal     ra, section
+00000520  01850533  add     a0, a0, s8
+00000524  01450533  add     a0, a0, s4
+00000528  76650513  addi    a0, a0, 1894
+0000052c  00050593  mv      a1, a0
+00000530  417585b3  sub     a1, a1, s7
+00000534  414585b3  sub     a1, a1, s4
+00000538  31f58593  addi    a1, a1, 799
+0000053c  118000ef  jal     ra, section
+00000540  01950533  add     a0, a0, s9
+00000544  01550533  add     a0, a0, s5
+00000548  69350513  addi    a0, a0, 1683
+0000054c  00050593  mv      a1, a0
+00000550  017585b3  add     a1, a1, s7
+00000554  414585b3  sub     a1, a1, s4
+00000558  47f58593  addi    a1, a1, 1151
+0000055c  0f8000ef  jal     ra, section
+00000560  01098513  addi    a0, s3, 16
+00000564  000d8593  mv      a1, s11
+00000568  00058463  beqz    a1, 1f
+0000056c  02c000ef  jal     ra, draw_lines
+00000570  00050993  1:      mv      s3, a0
+00000574  00442283  lw      t0, FB_STATUS(s0)
+00000578  0012f293  andi    t0, t0, 1
+0000057c  fe029ce3  bnez    t0, .Lgpu_wait82
+00000580  00200293  li      t0, CMD_SWAP
+00000584  00542023  sw      t0, FB_CMD(s0)
+00000588  01090913  addi    s2, s2, STEP
+0000058c  0ff97913  andi    s2, s2, 255
+00000590  a80914e3  bnez    s2, frame
+00000594  a79ff06f  j       turn
+00000598  40b002b3  neg     t0, a1                          # enter the unrolled loop so that
+0000059c  0072f293  andi    t0, t0, 7                       # it ends with the last line
+000005a0  00229313  slli    t1, t0, 2
+000005a4  40650533  sub     a0, a0, t1
+000005a8  00429293  slli    t0, t0, 4
+000005ac  00000337  la      t1, 1f
+000005b0  5c430313
+000005b4  006282b3  add     t0, t0, t1
+000005b8  00758593  addi    a1, a1, 7
+000005bc  0035d593  srli    a1, a1, 3
+000005c0  00028067  jr      t0
+000005c4  00052303  lw      t1, 0(a0)
+000005c8  00442283  lw      t0, FB_STATUS(s0)
+000005cc  fe929ee3  bne     t0, s1, .Lgpu_poll84
+000005d0  04642423  sw      t1, FB_LINE_PACKED(s0)
+000005d4  00452303  lw      t1, 4(a0)
+000005d8  00442283  lw      t0, FB_STATUS(s0)
+000005dc  fe929ee3  bne     t0, s1, .Lgpu_poll86
+000005e0  04642423  sw      t1, FB_LINE_PACKED(s0)
+000005e4  00852303  lw      t1, 8(a0)
+000005e8  00442283  lw      t0, FB_STATUS(s0)
+000005ec  fe929ee3  bne     t0, s1, .Lgpu_poll88
+000005f0  04642423  sw      t1, FB_LINE_PACKED(s0)
+000005f4  00c52303  lw      t1, 12(a0)
+000005f8  00442283  lw      t0, FB_STATUS(s0)
+000005fc  fe929ee3  bne     t0, s1, .Lgpu_poll90
+00000600  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000604  01052303  lw      t1, 16(a0)
+00000608  00442283  lw      t0, FB_STATUS(s0)
+0000060c  fe929ee3  bne     t0, s1, .Lgpu_poll92
+00000610  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000614  01452303  lw      t1, 20(a0)
+00000618  00442283  lw      t0, FB_STATUS(s0)
+0000061c  fe929ee3  bne     t0, s1, .Lgpu_poll94
+00000620  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000624  01852303  lw      t1, 24(a0)
+00000628  00442283  lw      t0, FB_STATUS(s0)
+0000062c  fe929ee3  bne     t0, s1, .Lgpu_poll96
+00000630  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000634  01c52303  lw      t1, 28(a0)
+00000638  00442283  lw      t0, FB_STATUS(s0)
+0000063c  fe929ee3  bne     t0, s1, .Lgpu_poll98
+00000640  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000644  02050513  addi    a0, a0, 32
+00000648  fff58593  addi    a1, a1, -1
+0000064c  f6059ce3  bnez    a1, 1b
+00000650  00008067  ret
+00000654  41050e33  sub     t3, a0, a6
+00000658  019e5313  srli    t1, t3, 25
+0000065c  016e73b3  and     t2, t3, s6
+00000660  00736333  or      t1, t1, t2
+00000664  00d363b3  or      t2, t1, a3
+00000668  01031693  slli    a3, t1, 16
+0000066c  00065863  bgez    a2, .Lhidden101
+00000670  00442283  lw      t0, FB_STATUS(s0)
+00000674  fe929ee3  bne     t0, s1, .Lgpu_poll102
+00000678  04742423  sw      t2, FB_LINE_PACKED(s0)
+0000067c  00161613  slli    a2, a2, 1
+00000680  0195d313  srli    t1, a1, 25
+00000684  0165f3b3  and     t2, a1, s6
+00000688  00736333  or      t1, t1, t2
+0000068c  00e363b3  or      t2, t1, a4
+00000690  01031713  slli    a4, t1, 16
+00000694  00065863  bgez    a2, .Lhidden105
+00000698  00442283  lw      t0, FB_STATUS(s0)
+0000069c  fe929ee3  bne     t0, s1, .Lgpu_poll106
+000006a0  04742423  sw      t2, FB_LINE_PACKED(s0)
+000006a4  00161613  slli    a2, a2, 1
+000006a8  01050e33  add     t3, a0, a6
+000006ac  019e5313  srli    t1, t3, 25
+000006b0  016e73b3  and     t2, t3, s6
+000006b4  00736333  or      t1, t1, t2
+000006b8  00f363b3  or      t2, t1, a5
+000006bc  01031793  slli    a5, t1, 16
+000006c0  00065863  bgez    a2, .Lhidden109
+000006c4  00442283  lw      t0, FB_STATUS(s0)
+000006c8  fe929ee3  bne     t0, s1, .Lgpu_poll110
+000006cc  04742423  sw      t2, FB_LINE_PACKED(s0)
+000006d0  00161613  slli    a2, a2, 1
+000006d4  00008067  ret
+000006d8  41050e33  sub     t3, a0, a6
+000006dc  019e5313  srli    t1, t3, 25
+000006e0  016e73b3  and     t2, t3, s6
+000006e4  00736333  or      t1, t1, t2
+000006e8  01031693  slli    a3, t1, 16
+000006ec  0195d313  srli    t1, a1, 25
+000006f0  0165f3b3  and     t2, a1, s6
+000006f4  00736333  or      t1, t1, t2
+000006f8  01031713  slli    a4, t1, 16
+000006fc  01050e33  add     t3, a0, a6
+00000700  019e5313  srli    t1, t3, 25
+00000704  016e73b3  and     t2, t3, s6
+00000708  00736333  or      t1, t1, t2
+0000070c  01031793  slli    a5, t1, 16
+00000710  00008067  ret

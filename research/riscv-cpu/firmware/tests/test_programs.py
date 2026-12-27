@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import gen_life_seed  # noqa: E402
 import gen_teapot as g  # noqa: E402
 import gen_teapot_fast as fast  # noqa: E402
+import gen_teapot_live as live  # noqa: E402
 
 PROGRAMS = os.path.join(ROOT, "programs")
 
@@ -36,7 +37,7 @@ class Teapot(unittest.TestCase):
         cls.frames = machine("teapot").run(frames=25).gpu.frames
 
     def test_generated_tables_are_current(self):
-        for tool in ("gen_teapot.py", "gen_teapot_fast.py", "gen_life_seed.py"):
+        for tool in ("gen_teapot.py", "gen_teapot_fast.py", "gen_teapot_live.py", "gen_life_seed.py"):
             subprocess.run([sys.executable, os.path.join(ROOT, "tools", tool), "--check"], check=True)
 
     def test_full_turn_is_24_distinct_frames_and_loops(self):
@@ -92,11 +93,11 @@ class TeapotFast(unittest.TestCase):
         cls.machine = machine("teapot_fast").run(frames=33)
         cls.frames = cls.machine.gpu.frames
 
-    def test_under_2500_instructions_per_frame(self):
+    def test_under_2800_instructions_per_frame(self):
         m, before = machine("teapot_fast"), 0
         for k in range(1, 34):
             m.run(frames=k)
-            self.assertLess(m.instret - before, 2500, k)
+            self.assertLess(m.instret - before, 2800, k)
             before = m.instret
 
     def test_full_turn_is_32_distinct_frames_and_loops(self):
@@ -124,6 +125,13 @@ class TeapotFastPicture(unittest.TestCase):
 
     def judge(self, numbers):
         frames = machine("teapot_fast").run(frames=max(numbers) + 1).gpu.frames
+        for k, wrong, missing, checked in self.strays(frames, numbers):
+            self.assertEqual(wrong, set(), k)
+            self.assertEqual(missing, [], k)
+            self.assertGreater(checked, 400, k)
+
+    def strays(self, frames, numbers):
+        """(number, pixels that should be dark, places where a line is missing, places checked for one)"""
         body = fast.body_depth()
         for k in numbers:
             theta, depth = math.tau * k / 32, body.copy()
@@ -155,17 +163,37 @@ class TeapotFastPicture(unittest.TestCase):
                     around = [depth.rows[fine[1] + j][fine[0] + i] for i in range(-6, 7, 2) for j in range(-6, 7, 2)]
                     if p[2] > max(around) - fast.MARGIN:  # not next to anything that could hide it
                         required.append(near)
-            # The outline is where the background begins.
+            # The outline is where the background begins, or, for the body, a tube behind it.
             for y in range(2, 126):
                 for x in range(2, 126):
                     if depth.covered(x, y) and not all(depth.covered(x + i, y + j) for i, j in ((-2, 0), (2, 0), (0, -2), (0, 2))):
-                        allowed.add((x, y))
                         allowed.update((x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1))
+                    at = y * depth.FINE, x * depth.FINE
+                    if body.covered(x, y) and depth.rows[at[0]][at[1]] == body.rows[at[0]][at[1]]:  # not under a tube
+                        if not all(body.covered(x + i, y + j) for i, j in ((-1, 0), (1, 0), (0, -1), (0, 1))):
+                            allowed.update((x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1))
             lit = {(x, y) for y in range(128) for x in range(128) if frames[k][y] >> x & 1}
-            wrong, missing = lit - allowed, [n for n in required if lit.isdisjoint(n)]
-            self.assertLessEqual(len(wrong), 2, (k, sorted(wrong)))  # of about 1,000
-            self.assertEqual(missing, [], k)
-            self.assertGreater(len(required), 400, k)
+            yield k, lit - allowed, [n for n in required if lit.isdisjoint(n)], len(required)
+
+    def test_the_reference_notices_hidden_and_missing_lines(self):
+        """Without the erasing, or without spout and handle, the picture is rejected."""
+        scene = fast.Scene()
+        for k in (3, 8, 13, 15):  # much is hidden, and not only next to other lines
+            f = scene.frames[k]
+            theta = k * 256 // fast.STEPS
+            tubes = {n: fast.tube_points(scene.tubes[n], theta) for n in scene.tubes}
+            body = scene.outline + fast.rib_lines(theta, scene.ribs, scene.ranges)
+            near = fast.tube_lines(tubes[f["near"]], f[f["near"]])
+            far = fast.tube_lines(tubes[f["far"]], f[f["far"]])
+            glass = scene.frame(k)  # everything behind the near tube shows through
+            for x, y in fast.line_pixels(body + far + near):
+                glass[y] |= 1 << x
+            _, wrong, missing, _ = next(self.strays({k: glass}, [k]))
+            self.assertGreater(len(wrong), 5, k)
+            rows = [0] * 128
+            for x, y in fast.line_pixels(body):
+                rows[y] |= 1 << x
+            self.assertTrue(next(self.strays({k: rows}, [k]))[2], k)
 
     def test_frames_0_to_7(self):
         self.judge(range(8))
@@ -178,6 +206,98 @@ class TeapotFastPicture(unittest.TestCase):
 
     def test_frames_24_to_31(self):
         self.judge(range(24, 32))
+
+
+class TeapotLive(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = live.Scene()
+        cls.program = suite.ROMS["teapot_live"].program()
+        # Any access beyond 512 words of either memory is a fault here.
+        cls.machine = Machine(cls.program.text, cls.program.data, imem_size=2048, dmem_size=2048)
+        cls.costs = []
+        for k in range(1, 18):
+            before = cls.machine.instret, cls.machine.gpu.counts.copy()
+            cls.machine.run(frames=k)
+            counts = cls.machine.gpu.counts - before[1]
+            cls.costs.append((cls.machine.instret - before[0], counts["line"], counts["line pixels"]))
+        cls.frames = cls.machine.gpu.frames
+
+    def test_budget(self):
+        self.assertLess(max(len(self.program.text), len(self.program.data)), 512 * 4)
+        for k, (instructions, lines, pixels) in enumerate(self.costs):
+            self.assertLess(instructions, 1000, k)
+            self.assertLess(pixels, 1000, k)
+            self.assertIn(lines, range(55, 91), k)
+
+    def test_same_frames_with_full_memories_and_any_graphics_speed(self):
+        self.assertEqual(machine("teapot_live").run(frames=17).gpu.frames, self.frames)
+        slow = machine("teapot_live", gpu=Gpu(line_cycles=9, strobe_cycles=500)).run(frames=17)
+        self.assertEqual(slow.gpu.frames, self.frames)
+
+    def test_full_turn_is_16_distinct_frames_and_loops(self):
+        self.assertEqual(len({tuple(f) for f in self.frames[:16]}), 16)
+        self.assertEqual(self.frames[16], self.frames[0])
+
+    def test_never_multiplies_erases_or_writes_dmem(self):
+        self.assertEqual(self.machine.dmem, self.program.data + bytes(2048 - len(self.program.data)))
+        m, used, colors = Machine(self.program.text, self.program.data), set(), []
+        store = m.gpu.store
+
+        def watch(off, v, now):
+            used.add(off)
+            if off == hw.FB_LINE_PACKED:
+                colors.append(m.gpu.regs[hw.FB_COLOR])
+            store(off, v, now)
+
+        m.gpu.store = watch
+        m.run(frames=16)
+        self.assertEqual(used, {hw.FB_CMD, hw.FB_COLOR, hw.FB_LINE_PACKED, hw.TRIG_ANGLE})
+        self.assertEqual(set(colors), {1})
+
+    def test_draws_what_the_generator_planned(self):
+        for k in range(16):
+            self.assertEqual(self.frames[k], self.scene.frame(k), k)
+
+    def test_matches_the_shape(self):
+        """Every pixel lies on the exact outline, a ring, a rib or a tube, and none on a part that is well hidden."""
+        body = fast.body_depth()
+        for k, frame in enumerate(self.frames[:16]):
+            theta, depth = math.tau * k / 16, body.copy()
+            curves = []
+            for curve, t in live.RINGS:
+                r, h = g.bezier(g.PROFILE[curve], t)
+                curves.append([(r * math.cos(a), r * math.sin(a), h) for a in (math.tau * i / 256 for i in range(257))])
+            for j in range(live.RIBS):
+                a = math.tau * j * live.RIB_STEP / 256
+                rib = [live.curve(at) for at in live.RIB]
+                rib = [(r * math.cos(a), r * math.sin(a), h) for r, h in rib]
+                curves += [fast.along(p, q) for p, q in zip(rib, rib[1:])]
+            tubes = {}
+            for name, sections in live.tubes().items():
+                rings = [[fast.project(p, theta) for p in ring] for ring in sections]
+                depth.quads(rings)
+                depth.triangle(*rings[-1])
+                tubes[name] = [fast.along(p, q) for a, b in zip(sections, sections[1:]) for p, q in zip(a, b)]
+                tubes[name] += [fast.along(ring[j], ring[j - 1]) for ring in (sections[0], sections[-1]) for j in range(3)]
+                curves += tubes[name]
+            allowed = set()
+            for p in (fast.project(p, theta) for curve in curves for p in curve):
+                x, y = round(p[0]), round(p[1])
+                if depth.shows((p[0], p[1], p[2] + live.SUNK)):
+                    allowed.update((x + i, y + j) for i in range(-2, 3) for j in range(-2, 3))
+            for y in range(2, 126):
+                for x in range(2, 126):
+                    if body.covered(x, y) and not all(body.covered(x + i, y + j) for i, j in ((-2, 0), (2, 0), (0, -2), (0, 2))):
+                        allowed.update((x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1))
+            lit = {(x, y) for y in range(128) for x in range(128) if frame[y] >> x & 1}
+            self.assertLessEqual(len(lit - allowed), 4, (k, sorted(lit - allowed)))  # of about 700
+            # Spout and handle can be recognized: what shows of their edges is mostly drawn.
+            for name, edges in tubes.items():
+                shown = [fast.project(p, theta) for edge in edges for p in edge]
+                shown = [(round(p[0]), round(p[1])) for p in shown if depth.shows((p[0], p[1], p[2] - 0.1))]
+                drawn = [any((x + i, y + j) in lit for i in range(-2, 3) for j in range(-2, 3)) for x, y in shown]
+                self.assertGreaterEqual(sum(drawn), 0.9 * len(drawn), (k, name))
 
 
 class BouncingCube(unittest.TestCase):
@@ -292,6 +412,17 @@ class Life(unittest.TestCase):
 
 
 class Hardware(unittest.TestCase):
+    def test_programs_use_only_the_registers_the_hardware_has_to_have(self):
+        """Products and coordinates are checked by the emulator itself, which faults where the hardware would differ."""
+        seen = {"load": set(), "store": set()}
+        for name, entry in suite.ROMS.items():
+            m = machine(name)
+            for kind, used in seen.items():
+                real = getattr(m.gpu, kind)
+                setattr(m.gpu, kind, lambda off, *rest, real=real, used=used: used.add(off) or real(off, *rest))
+            m.run(frames=min(entry.frames or 1, 2) if entry.frames else None)
+        self.assertEqual(seen, hw.REQUIRED)
+
     def test_demos_need_only_word_memory_access_and_fit(self):
         for name in suite.DEMOS:
             m = machine(name)

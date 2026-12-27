@@ -19,21 +19,10 @@
 grid:
         .include "life_seed.inc"
 grid_end: .space 8                              # copy of row 0 while a generation is computed
-# Which bit is set in a word with one set bit: bit_number[word * BITS >> 27], times two,
-# as the x of a cell in both ends of a line.
-        .equ    BITS, 0x077CB531
-        .macro  CELL a, b, c, d
-        .word   \a * 0x20002, \b * 0x20002, \c * 0x20002, \d * 0x20002
-        .endm
-bit_number:
-        CELL    0, 1, 28, 2
-        CELL    29, 14, 24, 3
-        CELL    30, 22, 20, 15
-        CELL    25, 17, 4, 8
-        CELL    31, 27, 13, 23
-        CELL    21, 19, 16, 7
-        CELL    26, 12, 18, 6
-        CELL    11, 5, 10, 9
+# The lowest set bit of a nibble, times two, as the x of a cell in both ends of a line.
+        .equ    COLUMN, 0x20002
+lowest: .word   0, 0, COLUMN, 0, 2 * COLUMN, 0, COLUMN, 0
+        .word   3 * COLUMN, 0, COLUMN, 0, 2 * COLUMN, 0, COLUMN, 0
 
         .text
 start:
@@ -47,29 +36,45 @@ generation:
 
 # ---------------------------------------------------------------------------
 # draw_grid: draw every live cell as two lines of two pixels.
+#
+# Finding the set bits takes shifts and a table of 16 words. The usual trick, a
+# multiplication by a de Bruijn number, needs a 32-bit product, and one product
+# keeps the hardware multiplier busy longer than drawing the cell does.
 draw_grid:
         la      a0, grid
         la      a1, grid_end
-        la      a2, bit_number
-        li      a3, BITS
-        sw      a3, MUL_B(s0)
+        la      a2, lowest
         li      a4, 0x01000100                  # one pixel down, both ends
         lui     a5, 0x10                        # from (0, 0) to (1, 0)
         li      a6, 0x02000200                  # the next row of cells
+        li      a7, 16 * COLUMN
+        srli    t6, a7, 1                       # 8 columns
+        srli    a3, a7, 2                       # 4 columns
 
 # Draw the cells of the word at \offset(a0), whose first cell is \column.
+# t1 = the cells that are left, shifted right; t5 = the line for its bit 0.
         .macro  DRAW_WORD offset, column
         lw      t1, \offset(a0)
         beqz    t1, .Lempty\@
-        li      t5, \column * 0x20002
+        li      t5, \column * COLUMN
         add     t5, t5, a5
 .Lcell\@:
-        neg     t2, t1                          # the lowest set bit
-        and     t2, t2, t1
-        xor     t1, t1, t2
-        sw      t2, MUL_A(s0)
-        lw      t2, MUL_LO(s0)
-        srli    t2, t2, 27
+        slli    t2, t1, 16
+        bnez    t2, .Lhalf\@
+        srli    t1, t1, 16
+        add     t5, t5, a7
+.Lhalf\@:
+        andi    t2, t1, 0xFF
+        bnez    t2, .Lbyte\@
+        srli    t1, t1, 8
+        add     t5, t5, t6
+.Lbyte\@:
+        andi    t2, t1, 0xF
+        bnez    t2, .Lnibble\@
+        srli    t1, t1, 4
+        add     t5, t5, a3
+        andi    t2, t1, 0xF
+.Lnibble\@:
         slli    t2, t2, 2
         add     t2, t2, a2
         lw      t2, 0(t2)
@@ -77,6 +82,8 @@ draw_grid:
         add     t3, t2, a4
         GPU_POLL s0, s1, t0
         sw      t2, FB_LINE_PACKED(s0)
+        addi    t2, t1, -1                      # remove the lowest set bit
+        and     t1, t1, t2
         GPU_POLL s0, s1, t0
         sw      t3, FB_LINE_PACKED(s0)
         bnez    t1, .Lcell\@

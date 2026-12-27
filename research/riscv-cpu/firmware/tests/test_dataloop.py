@@ -74,6 +74,32 @@ class Ladder(unittest.TestCase):
             self.assertEqual([word(dirty, a) for a in stored], [word(clean, a) for a in stored], name)
             self.assertEqual(dirty.gpu.frames, clean.gpu.frames, name)
 
+    def test_fits_a_cpu_with_64_words(self):
+        """All but dl04 run on 64 words of IMEM and 64 of DMEM, and none has data to load."""
+        for name in suite.LADDER:
+            p = suite.ROMS[name].program()
+            words = 128 if name == "dl04_gpu_lines" else 64
+            self.assertEqual(p.data, b"", name)
+            self.assertLessEqual(len(p.text), 4 * words, name)
+            small = Machine(p.text, imem_size=4 * words, dmem_size=4 * 64).run(1000)  # faults beyond that
+            full = machine(name).run()
+            self.assertEqual((small.x, small.gpu.frames), (full.x, full.gpu.frames), name)
+            self.assertEqual(small.dmem, full.dmem[: 4 * 64], name)
+
+    def test_needs_no_graphics_unit_to_finish(self):
+        """If nothing answers at the MMIO addresses, and loads there return 0, registers and DMEM still come out right."""
+
+        class Absent(Gpu):
+            def load(self, *_):
+                return 0
+
+            def store(self, *_):
+                pass
+
+        for name in set(suite.LADDER) - {"dl04_gpu_lines"}:
+            bare, full = machine(name, gpu=Absent()).run(1000), machine(name).run()
+            self.assertEqual((bare.x, bare.dmem, bare.halted), (full.x, full.dmem, "ebreak"), name)
+
     def test_any_graphics_speed_gives_the_same_trace(self):
         for name in suite.LADDER:
             fast = machine(name, Recorder, limit=5000).run()
@@ -113,8 +139,9 @@ class Dl02(unittest.TestCase):
         for f in fib:
             check = check * 33 & M ^ f
         self.assertEqual([word(m, 16 + 4 * n) for n in range(12)], fib)
-        self.assertEqual((word(m, 0), word(m, 4)), (check, 0xFFFF))
-        dots = {(8 * k + 4, 8) for k in range(16)} | {(16 + f, 16 + 8 * n) for n, f in enumerate(fib)}
+        # Not taken: beq, bne, blt, bge, bltu, bgeu for 5 and -5, then -5 and -5, then -5 and 5.
+        self.assertEqual((word(m, 0), word(m, 4), m.x[9]), (check, 0b101001_011010_100110, word(m, 4)))
+        dots = {(16 + f, 16 + 7 * n) for n, f in enumerate(fib)}
         self.assertEqual(lit(m.gpu.front), dots)
 
 
@@ -122,7 +149,7 @@ class Dl03(unittest.TestCase):
     def test_results(self):
         m = machine("dl03_mem_bytes").run()
         self.assertEqual([word(m, a) for a in (0, 8, 16, 0x1C)], [0x80FF7F01, 0x007F8001, 0x80FF0000, 1])
-        for a in (4, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x1FFC):
+        for a in (4, 0x20, 0x40, 0x80, 0xFC):
             self.assertEqual(word(m, a), hw.DMEM_BASE + a)
 
     def test_notices_every_broken_address_line(self):
@@ -139,7 +166,13 @@ class Dl03(unittest.TestCase):
                     def store(self, a, *rest):
                         super().store(self.bent(a), *rest)
 
-                self.assertEqual(machine("dl03_mem_bytes", Broken).run().x[17], 0, (bit, stuck))
+                if bit < 8:  # the first 64 words
+                    self.assertEqual(machine("dl03_mem_bytes", Broken).run().x[17], 0, (bit, stuck))
+                try:
+                    failed = word(machine("selftest", Broken).run(5000), 0)
+                except Fault:
+                    failed = True  # a crash shows no check mark either
+                self.assertTrue(failed, (bit, stuck))
 
 
 class Dl04(unittest.TestCase):

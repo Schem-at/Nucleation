@@ -1,7 +1,7 @@
 00000000  10002137  li      sp, STACK_TOP
 00000004  40000437  li      s0, MMIO_BASE
 00000008  10001ab7  la      s5, rows
-0000000c  d08a8a93
+0000000c  e08a8a93
 00000010  100008b7  la      a7, reciprocal
 00000014  00488893
 00000018  000a8293  mv      t0, s5                          # DMEM holds zeros here
@@ -38,15 +38,15 @@
 00000094  048000ef  call    transform
 00000098  08000193  li      gp, 0x80
 0000009c  08000213  li      tp, FAR
-000000a0  0c4000ef  call    draw_tubes
+000000a0  0c0000ef  call    draw_tubes
 000000a4  00000193  li      gp, 0
 000000a8  00000213  li      tp, 0
 000000ac  10001537  la      a0, body
-000000b0  94450513
+000000b0  a4450513
 000000b4  00000593  li      a1, 0
-000000b8  0e4000ef  call    draw_mesh
+000000b8  0e0000ef  call    draw_mesh
 000000bc  08000193  li      gp, 0x80
-000000c0  0a4000ef  call    draw_tubes
+000000c0  0a0000ef  call    draw_tubes
 000000c4  00442283  lw      t0, FB_STATUS(s0)
 000000c8  0012f293  andi    t0, t0, 1
 000000cc  fe029ce3  bnez    t0, .Lgpu_wait6
@@ -54,65 +54,65 @@
 000000d4  00542023  sw      t0, FB_CMD(s0)
 000000d8  f59ff06f  j       frame
 000000dc  10000637  la      a2, vertices
-000000e0  10460613
+000000e0  20460613
 000000e4  100016b7  la      a3, vertices_end
-000000e8  94468693
+000000e8  a4468693
 000000ec  10001737  la      a4, points
-000000f0  11070713
-000000f4  000207b7  li      a5, 64 << 11 | 1 << 10          # screen center, and rounding
-000000f8  40078793
+000000f0  21070713
+000000f4  000047b7  li      a5, 64 << 8 | 1 << 7            # screen center, and rounding
+000000f8  08078793
 000000fc  00008837  li      a6, 0x7F00
 00000100  f0080813
 00000104  00062283  1:      lw      t0, 0(a2)
 00000108  00928333  add     t1, t0, s1
 0000010c  02642023  sw      t1, TRIG_ANGLE(s0)              # only bits 7:0 count
-00000110  0082d293  srli    t0, t0, 8                       # radius, 3 fraction bits
-00000114  02542823  sw      t0, MUL_A(s0)
-00000118  02842303  lw      t1, TRIG_COS(s0)
+00000110  0102d293  srli    t0, t0, 16                      # radius, 8 fraction bits
+00000114  02842303  lw      t1, TRIG_COS(s0)
+00000118  02542823  sw      t0, MUL_A(s0)
 0000011c  02642a23  sw      t1, MUL_B(s0)
-00000120  03842503  lw      a0, MUL_LO(s0)                  # dx, 11 fraction bits
+00000120  03c42503  lw      a0, MUL_Q8(s0)
 00000124  02442303  lw      t1, TRIG_SIN(s0)
 00000128  02642a23  sw      t1, MUL_B(s0)
-0000012c  03842583  lw      a1, MUL_LO(s0)                  # dz, 11 fraction bits
-00000130  00462283  lw      t0, 4(a2)                       # Y(h) and rounding, 11 fraction bits
+0000012c  03c42583  lw      a1, MUL_Q8(s0)                  # dz, 8 fraction bits
+00000130  00462283  lw      t0, 4(a2)                       # Y(h) and rounding, 8 fraction bits
 00000134  00f50533  add     a0, a0, a5
-00000138  40b55513  srai    a0, a0, 11
+00000138  40855513  srai    a0, a0, 8
 0000013c  4025d593  srai    a1, a1, 2
 00000140  00b282b3  add     t0, t0, a1
-00000144  0032d293  srli    t0, t0, 11 - 8
-00000148  0102f2b3  and     t0, t0, a6
-0000014c  00a2e2b3  or      t0, t0, a0
-00000150  00572023  sw      t0, 0(a4)
-00000154  00860613  addi    a2, a2, 8
-00000158  00470713  addi    a4, a4, 4
-0000015c  fad614e3  bne     a2, a3, 1b
-00000160  00008067  ret
-00000164  ffc10113  addi    sp, sp, -4
-00000168  00112023  sw      ra, 0(sp)
-0000016c  10001537  la      a0, spout
-00000170  bb050513
-00000174  0804f593  andi    a1, s1, 0x80
-00000178  024000ef  call    draw_mesh
-0000017c  10001537  la      a0, handle
-00000180  c6050513
-00000184  0804f593  andi    a1, s1, 0x80
-00000188  0805c593  xori    a1, a1, 0x80
-0000018c  010000ef  call    draw_mesh
-00000190  00012083  lw      ra, 0(sp)
-00000194  00410113  addi    sp, sp, 4
-00000198  00008067  ret
-0000019c  ffc10113  addi    sp, sp, -4
-000001a0  00112023  sw      ra, 0(sp)
-000001a4  00052c03  lw      s8, 0(a0)
-000001a8  00452d03  lw      s10, 4(a0)
-000001ac  00850993  addi    s3, a0, 8
-000001b0  002c1d93  slli    s11, s8, 2
-000001b4  004d8d93  addi    s11, s11, 4
-000001b8  00058e63  beqz    a1, segment
-000001bc  fffd0293  addi    t0, s10, -1
+00000144  0102f2b3  and     t0, t0, a6
+00000148  00a2e2b3  or      t0, t0, a0
+0000014c  00572023  sw      t0, 0(a4)
+00000150  00860613  addi    a2, a2, 8
+00000154  00470713  addi    a4, a4, 4
+00000158  fad616e3  bne     a2, a3, 1b
+0000015c  00008067  ret
+00000160  ffc10113  addi    sp, sp, -4
+00000164  00112023  sw      ra, 0(sp)
+00000168  10001537  la      a0, spout
+0000016c  cb050513
+00000170  0804f593  andi    a1, s1, 0x80
+00000174  024000ef  call    draw_mesh
+00000178  10001537  la      a0, handle
+0000017c  d6050513
+00000180  0804f593  andi    a1, s1, 0x80
+00000184  0805c593  xori    a1, a1, 0x80
+00000188  010000ef  call    draw_mesh
+0000018c  00012083  lw      ra, 0(sp)
+00000190  00410113  addi    sp, sp, 4
+00000194  00008067  ret
+00000198  ffc10113  addi    sp, sp, -4
+0000019c  00112023  sw      ra, 0(sp)
+000001a0  00052c03  lw      s8, 0(a0)
+000001a4  00452d03  lw      s10, 4(a0)
+000001a8  00850993  addi    s3, a0, 8
+000001ac  002c1d93  slli    s11, s8, 2
+000001b0  004d8d93  addi    s11, s11, 4
+000001b4  02058063  beqz    a1, segment
+000001b8  fffd0293  addi    t0, s10, -1
+000001bc  00829293  slli    t0, t0, 8
 000001c0  02542823  sw      t0, MUL_A(s0)
 000001c4  03b42a23  sw      s11, MUL_B(s0)
-000001c8  03842283  lw      t0, MUL_LO(s0)
+000001c8  03c42283  lw      t0, MUL_Q8(s0)
 000001cc  005989b3  add     s3, s3, t0
 000001d0  41b00db3  neg     s11, s11
 000001d4  00000b13  li      s6, 0
@@ -139,7 +139,7 @@
 00000228  010c9a13  slli    s4, s9, 16
 0000022c  010a5a13  srli    s4, s4, 16
 00000230  100012b7  la      t0, points
-00000234  11028293
+00000234  21028293
 00000238  005a0a33  add     s4, s4, t0
 0000023c  010cdc93  srli    s9, s9, 16
 00000240  fffc0293  addi    t0, s8, -1                      # bit j: face j - 1 is visible
@@ -154,8 +154,8 @@
 00000264  00676cb3  or      s9, a4, t1                      # is always drawn
 00000268  08000b93  li      s7, 128
 0000026c  024000ef  call    trace_edges
-00000270  144000ef  call    blank_area
-00000274  1b8000ef  call    draw_edges
+00000270  158000ef  call    blank_area
+00000274  1cc000ef  call    draw_edges
 00000278  01b989b3  add     s3, s3, s11
 0000027c  fffd0d13  addi    s10, s10, -1
 00000280  f40d1ae3  bnez    s10, segment
@@ -201,106 +201,111 @@
 00000320  015282b3  add     t0, t0, s5
 00000324  07f57513  andi    a0, a0, 127
 00000328  07f5f593  andi    a1, a1, 127
-0000032c  04030e63  beqz    t1, 6f
+0000032c  06030863  beqz    t1, 6f
 00000330  40a585b3  sub     a1, a1, a0
-00000334  00231393  slli    t2, t1, 2
-00000338  011383b3  add     t2, t2, a7
-0000033c  0003a383  lw      t2, 0(t2)
-00000340  02742823  sw      t2, MUL_A(s0)
-00000344  02b42a23  sw      a1, MUL_B(s0)
-00000348  03842383  lw      t2, MUL_LO(s0)                  # step in x, 16 fraction bits
-0000034c  01051513  slli    a0, a0, 16
-00000350  01f50533  add     a0, a0, t6
-00000354  00331313  slli    t1, t1, 3
-00000358  00530333  add     t1, t1, t0                      # last row
-0000035c  01055e13  3:      srli    t3, a0, 16
-00000360  0002af03  lw      t5, 0(t0)
-00000364  01ee5463  bge     t3, t5, 4f
-00000368  01c2a023  sw      t3, 0(t0)
-0000036c  0042af03  4:      lw      t5, 4(t0)
-00000370  01cf5463  bge     t5, t3, 5f
-00000374  01c2a223  sw      t3, 4(t0)
-00000378  00750533  5:      add     a0, a0, t2
-0000037c  00828293  addi    t0, t0, 8
-00000380  fc535ee3  bge     t1, t0, 3b
-00000384  000e8067  jr      t4
-00000388  00a5d863  6:      bge     a1, a0, 7f                      # level: only the ends matter
-0000038c  00050393  mv      t2, a0
-00000390  00058513  mv      a0, a1
-00000394  00038593  mv      a1, t2
-00000398  0002af03  7:      lw      t5, 0(t0)
-0000039c  01e55463  bge     a0, t5, 8f
-000003a0  00a2a023  sw      a0, 0(t0)
-000003a4  0042af03  8:      lw      t5, 4(t0)
-000003a8  00bf5463  bge     t5, a1, 9f
-000003ac  00b2a223  sw      a1, 4(t0)
-000003b0  000e8067  9:      jr      t4
-000003b4  00442283  lw      t0, FB_STATUS(s0)
-000003b8  ff229ee3  bne     t0, s2, .Lgpu_poll7
-000003bc  00042c23  sw      zero, FB_COLOR(s0)
-000003c0  003b9313  slli    t1, s7, 3
-000003c4  01530333  add     t1, t1, s5
-000003c8  018b9393  slli    t2, s7, 24
-000003cc  008b9293  slli    t0, s7, 8
-000003d0  0053e3b3  or      t2, t2, t0                      # y of both ends
-000003d4  01000fb7  li      t6, 0x01000100
-000003d8  100f8f93
-000003dc  08000f13  li      t5, 128
-000003e0  00432e03  lw      t3, 4(t1)
-000003e4  00032e83  1:      lw      t4, 0(t1)
-000003e8  01e32023  sw      t5, 0(t1)
-000003ec  00032223  sw      zero, 4(t1)
-000003f0  010e1e13  slli    t3, t3, 16
-000003f4  01de6e33  or      t3, t3, t4
-000003f8  007e6e33  or      t3, t3, t2
-000003fc  00442283  lw      t0, FB_STATUS(s0)
-00000400  ff229ee3  bne     t0, s2, .Lgpu_poll8
-00000404  05c42423  sw      t3, FB_LINE_PACKED(s0)
-00000408  01f383b3  add     t2, t2, t6
-0000040c  00830313  addi    t1, t1, 8
-00000410  00432e03  lw      t3, 4(t1)
-00000414  fc0e18e3  bnez    t3, 1b                          # an empty row ends the area
-00000418  00442283  lw      t0, FB_STATUS(s0)
-0000041c  ff229ee3  bne     t0, s2, .Lgpu_poll9
-00000420  00100293  li      t0, 1
-00000424  00542c23  sw      t0, FB_COLOR(s0)
-00000428  00008067  ret
-0000042c  000a0793  mv      a5, s4
-00000430  002c1813  slli    a6, s8, 2
-00000434  00480813  addi    a6, a6, 4
-00000438  01480833  add     a6, a6, s4
-0000043c  001b7293  1:      andi    t0, s6, 1
-00000440  04028263  beqz    t0, 2f
-00000444  0007a503  lw      a0, 0(a5)
-00000448  0047a583  lw      a1, 4(a5)
-0000044c  00b50c63  beq     a0, a1, .Ldot10
-00000450  01059593  slli    a1, a1, 16
-00000454  00b56533  or      a0, a0, a1
-00000458  00442283  lw      t0, FB_STATUS(s0)
-0000045c  ff229ee3  bne     t0, s2, .Lgpu_poll11
-00000460  04a42423  sw      a0, FB_LINE_PACKED(s0)
-00000464  00082503  lw      a0, 0(a6)
-00000468  00482583  lw      a1, 4(a6)
-0000046c  00b50c63  beq     a0, a1, .Ldot12
-00000470  01059593  slli    a1, a1, 16
-00000474  00b56533  or      a0, a0, a1
-00000478  00442283  lw      t0, FB_STATUS(s0)
-0000047c  ff229ee3  bne     t0, s2, .Lgpu_poll13
-00000480  04a42423  sw      a0, FB_LINE_PACKED(s0)
-00000484  001cf293  2:      andi    t0, s9, 1
-00000488  02028263  beqz    t0, 3f
-0000048c  0007a503  lw      a0, 0(a5)
-00000490  00082583  lw      a1, 0(a6)
-00000494  00b50c63  beq     a0, a1, .Ldot14
-00000498  01059593  slli    a1, a1, 16
-0000049c  00b56533  or      a0, a0, a1
-000004a0  00442283  lw      t0, FB_STATUS(s0)
-000004a4  ff229ee3  bne     t0, s2, .Lgpu_poll15
-000004a8  04a42423  sw      a0, FB_LINE_PACKED(s0)
-000004ac  00478793  3:      addi    a5, a5, 4
-000004b0  00480813  addi    a6, a6, 4
-000004b4  001b5b13  srli    s6, s6, 1
-000004b8  001cdc93  srli    s9, s9, 1
-000004bc  019b62b3  or      t0, s6, s9
-000004c0  f6029ee3  bnez    t0, 1b
-000004c4  00008067  ret
+00000334  00331313  slli    t1, t1, 3
+00000338  01130f33  add     t5, t1, a7
+0000033c  000f2e03  lw      t3, 0(t5)                       # the reciprocal's upper and lower half,
+00000340  004f2383  lw      t2, 4(t5)                       # 8 bits each, to keep the products small
+00000344  00859593  slli    a1, a1, 8
+00000348  02b42823  sw      a1, MUL_A(s0)
+0000034c  03c42a23  sw      t3, MUL_B(s0)
+00000350  03c42e03  lw      t3, MUL_Q8(s0)
+00000354  02742a23  sw      t2, MUL_B(s0)
+00000358  03c42383  lw      t2, MUL_Q8(s0)
+0000035c  008e1e13  slli    t3, t3, 8
+00000360  01c383b3  add     t2, t2, t3                      # step in x, 16 fraction bits
+00000364  01051513  slli    a0, a0, 16
+00000368  01f50533  add     a0, a0, t6
+0000036c  00530333  add     t1, t1, t0                      # last row
+00000370  01055e13  3:      srli    t3, a0, 16
+00000374  0002af03  lw      t5, 0(t0)
+00000378  01ee5463  bge     t3, t5, 4f
+0000037c  01c2a023  sw      t3, 0(t0)
+00000380  0042af03  4:      lw      t5, 4(t0)
+00000384  01cf5463  bge     t5, t3, 5f
+00000388  01c2a223  sw      t3, 4(t0)
+0000038c  00750533  5:      add     a0, a0, t2
+00000390  00828293  addi    t0, t0, 8
+00000394  fc535ee3  bge     t1, t0, 3b
+00000398  000e8067  jr      t4
+0000039c  00a5d863  6:      bge     a1, a0, 7f                      # level: only the ends matter
+000003a0  00050393  mv      t2, a0
+000003a4  00058513  mv      a0, a1
+000003a8  00038593  mv      a1, t2
+000003ac  0002af03  7:      lw      t5, 0(t0)
+000003b0  01e55463  bge     a0, t5, 8f
+000003b4  00a2a023  sw      a0, 0(t0)
+000003b8  0042af03  8:      lw      t5, 4(t0)
+000003bc  00bf5463  bge     t5, a1, 9f
+000003c0  00b2a223  sw      a1, 4(t0)
+000003c4  000e8067  9:      jr      t4
+000003c8  00442283  lw      t0, FB_STATUS(s0)
+000003cc  ff229ee3  bne     t0, s2, .Lgpu_poll10
+000003d0  00042c23  sw      zero, FB_COLOR(s0)
+000003d4  003b9313  slli    t1, s7, 3
+000003d8  01530333  add     t1, t1, s5
+000003dc  018b9393  slli    t2, s7, 24
+000003e0  008b9293  slli    t0, s7, 8
+000003e4  0053e3b3  or      t2, t2, t0                      # y of both ends
+000003e8  01000fb7  li      t6, 0x01000100
+000003ec  100f8f93
+000003f0  08000f13  li      t5, 128
+000003f4  00432e03  lw      t3, 4(t1)
+000003f8  00032e83  1:      lw      t4, 0(t1)
+000003fc  01e32023  sw      t5, 0(t1)
+00000400  00032223  sw      zero, 4(t1)
+00000404  010e1e13  slli    t3, t3, 16
+00000408  01de6e33  or      t3, t3, t4
+0000040c  007e6e33  or      t3, t3, t2
+00000410  00442283  lw      t0, FB_STATUS(s0)
+00000414  ff229ee3  bne     t0, s2, .Lgpu_poll11
+00000418  05c42423  sw      t3, FB_LINE_PACKED(s0)
+0000041c  01f383b3  add     t2, t2, t6
+00000420  00830313  addi    t1, t1, 8
+00000424  00432e03  lw      t3, 4(t1)
+00000428  fc0e18e3  bnez    t3, 1b                          # an empty row ends the area
+0000042c  00442283  lw      t0, FB_STATUS(s0)
+00000430  ff229ee3  bne     t0, s2, .Lgpu_poll12
+00000434  00100293  li      t0, 1
+00000438  00542c23  sw      t0, FB_COLOR(s0)
+0000043c  00008067  ret
+00000440  000a0793  mv      a5, s4
+00000444  002c1813  slli    a6, s8, 2
+00000448  00480813  addi    a6, a6, 4
+0000044c  01480833  add     a6, a6, s4
+00000450  001b7293  1:      andi    t0, s6, 1
+00000454  04028263  beqz    t0, 2f
+00000458  0007a503  lw      a0, 0(a5)
+0000045c  0047a583  lw      a1, 4(a5)
+00000460  00b50c63  beq     a0, a1, .Ldot13
+00000464  01059593  slli    a1, a1, 16
+00000468  00b56533  or      a0, a0, a1
+0000046c  00442283  lw      t0, FB_STATUS(s0)
+00000470  ff229ee3  bne     t0, s2, .Lgpu_poll14
+00000474  04a42423  sw      a0, FB_LINE_PACKED(s0)
+00000478  00082503  lw      a0, 0(a6)
+0000047c  00482583  lw      a1, 4(a6)
+00000480  00b50c63  beq     a0, a1, .Ldot15
+00000484  01059593  slli    a1, a1, 16
+00000488  00b56533  or      a0, a0, a1
+0000048c  00442283  lw      t0, FB_STATUS(s0)
+00000490  ff229ee3  bne     t0, s2, .Lgpu_poll16
+00000494  04a42423  sw      a0, FB_LINE_PACKED(s0)
+00000498  001cf293  2:      andi    t0, s9, 1
+0000049c  02028263  beqz    t0, 3f
+000004a0  0007a503  lw      a0, 0(a5)
+000004a4  00082583  lw      a1, 0(a6)
+000004a8  00b50c63  beq     a0, a1, .Ldot17
+000004ac  01059593  slli    a1, a1, 16
+000004b0  00b56533  or      a0, a0, a1
+000004b4  00442283  lw      t0, FB_STATUS(s0)
+000004b8  ff229ee3  bne     t0, s2, .Lgpu_poll18
+000004bc  04a42423  sw      a0, FB_LINE_PACKED(s0)
+000004c0  00478793  3:      addi    a5, a5, 4
+000004c4  00480813  addi    a6, a6, 4
+000004c8  001b5b13  srli    s6, s6, 1
+000004cc  001cdc93  srli    s9, s9, 1
+000004d0  019b62b3  or      t0, s6, s9
+000004d4  f6029ee3  bnez    t0, 1b
+000004d8  00008067  ret

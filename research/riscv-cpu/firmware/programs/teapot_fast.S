@@ -11,19 +11,17 @@
 #   3. draw the outline and rings of the body, then its ribs
 #   4. blank the area of the near one of spout and handle, and draw it
 #
-# One multiplication gives both coordinates. A point at x along a direction and y
-# across it has the screen position c + x * U + y * V, where
+# A point at x along a direction and y across it has the screen position
 #
-#     U = cos << 16 | sin / 4      V = -sin << 16 | cos / 4      c = the axis there
+#     64 + x * cos - y * sin          row of the axis + x * sin / 4 + y * cos / 4
 #
-# and the upper half is the screen x with 9 fraction bits, the lower the screen y
-# with 8. A carry between the halves is a part of the sum like any other, because
-# the lower half of the result is a row and never negative.
+# All lengths and positions have 8 fraction bits, and so do sine and cosine, which
+# is what the 16-bit multiplier takes and returns.
 #
-#     s0  MMIO base              s4  U
-#     s1  FB_STATUS when idle    s5  V
-#     s2  theta, 0..255          s6  0x7F00, the bits of a row
-#     s3  next word of `frames`
+#     s0  MMIO base              s4, s5  cos, sin / 4 of theta
+#     s1  FB_STATUS when idle    s6      0x7F00, the bits of a row
+#     s2  theta, 0..255          s7      column of the axis, and rounding
+#     s3  next word of `frames`  s8, s9  -sin, cos / 4 of theta
 #
 # No stack, and nothing is ever written to DMEM.
 
@@ -31,7 +29,7 @@
 
         .equ    STEP,      256 / 32
         .equ    RIB_STEP,  32                   # 8 ribs
-        .equ    RIB_LINE,  13 * 4               # bytes of code per line of a rib
+        .equ    RIB_LINE,  17 * 4               # bytes of code per line of a rib
 
         .data
         .include "teapot_fast_data.inc"
@@ -43,28 +41,24 @@
         sw      t0, FB_COLOR(s0)
         .endm
 
-# \u = U for the angle in \angle.
-        .macro  FACTOR u, angle, tmp
-        sw      \angle, TRIG_ANGLE(s0)
-        lw      \u, TRIG_COS(s0)
-        lw      \tmp, TRIG_SIN(s0)
-        slli    \u, \u, 16
-        addi    \tmp, \tmp, 4
-        srai    \tmp, \tmp, 3
-        add     \u, \u, \tmp
+# \out = \in / 4, rounded.
+        .macro  QUARTER out, in
+        addi    \out, \in, 2
+        srai    \out, \out, 2
         .endm
 
-# \out = x | y << 8 of screen position \pos, which is lost.
-        .macro  PIXEL out, pos
-        srli    \out, \pos, 25
-        and     \pos, \pos, s6
-        or      \out, \out, \pos
+# \out = x | y << 8 of a screen position. \x and \y are lost.
+        .macro  PIXEL out, x, y
+        srli    \x, \x, 8
+        and     \y, \y, s6
+        or      \out, \x, \y
         .endm
 
         .text
 start:
         lui     s0, MMIO_BASE >> 12
         li      s6, 0x7F00
+        li      s7, 64 << 8 | 1 << 7
 turn:
         la      s3, frames
         li      s2, 0
@@ -76,13 +70,12 @@ frame:
         GPU_READY s0, s1, t1
         sw      t0, FB_COLOR(s0)
 
-        FACTOR  s4, s2, t0
-        lw      s5, TRIG_SIN(s0)
-        lw      t0, TRIG_COS(s0)
-        slli    s5, s5, 16
-        addi    t0, t0, 4
-        srai    t0, t0, 3
-        sub     s5, t0, s5
+        sw      s2, TRIG_ANGLE(s0)
+        lw      s4, TRIG_COS(s0)
+        lw      s8, TRIG_SIN(s0)
+        QUARTER s9, s4
+        QUARTER s5, s8
+        neg     s8, s8
 
         jal     ra, draw_tube
         lw      a0, 0(s3)
@@ -152,18 +145,22 @@ draw_ribs:
         add     a3, a3, t0
         addi    a4, a3, 512
 
-# \to = the corner at \offset(a0)
-        .macro  RIB_CORNER to, offset
-        lw      t1, \offset(a0)
-        lw      t2, \offset + 4(a0)
-        sw      t1, MUL_B(s0)
-        lw      t1, MUL_LO(s0)
-        add     t1, t1, t2
-        PIXEL   \to, t1
+# \to = the corner at \offset(\base)
+        .macro  RIB_CORNER to, offset, base
+        lw      t1, \offset(\base)
+        lw      t2, \offset + 4(\base)
+        sw      t1, MUL_A(s0)
+        sw      a5, MUL_B(s0)
+        lw      t1, MUL_Q8(s0)
+        sw      a6, MUL_B(s0)
+        lw      \to, MUL_Q8(s0)
+        add     t1, t1, s7
+        add     t2, t2, \to
+        PIXEL   \to, t1, t2
         .endm
 
         .macro  RIB_LINE_TO from, to, offset    # RIB_LINE bytes
-        RIB_CORNER \to, \offset
+        RIB_CORNER \to, \offset, a0
         slli    t1, \to, 16
         or      t1, t1, \from
         GPU_POLL s0, s1, t0
@@ -173,14 +170,11 @@ draw_ribs:
 1:      lw      a1, 0(a3)                       # first corner
         lw      a0, 4(a3)                       # last corner
         lw      t3, 8(a3)                       # where to enter the code below
-        FACTOR  t1, a2, t0
-        sw      t1, MUL_A(s0)
-        lw      t1, 0(a1)
-        lw      t2, 4(a1)
-        sw      t1, MUL_B(s0)
-        lw      t1, MUL_LO(s0)
-        add     t1, t1, t2
-        PIXEL   t4, t1
+        sw      a2, TRIG_ANGLE(s0)
+        lw      a5, TRIG_COS(s0)
+        lw      a6, TRIG_SIN(s0)
+        QUARTER a6, a6
+        RIB_CORNER t4, 0, a1
         mv      t5, t4                          # the first line starts from either
         jr      t3
         RIB_LINE_TO t4, t5, -56
@@ -213,27 +207,32 @@ rib_end:
         slli    a2, a2, 1
         .endm
 
-# Two corners on either side of the plane of the tube; s7 = y * V.
+# Two corners on either side of the plane of the tube, which are s10, s11 away from it.
         .macro  PAIR left, right, left_hi, right_hi, offset
         lw      t0, \offset(a0)
         lw      t1, \offset + 4(a0)
-        sw      t0, MUL_B(s0)
-        lw      t0, MUL_LO(s0)
-        add     t0, t0, t1
-        sub     t1, t0, s7
+        sw      t0, MUL_A(s0)
+        sw      s4, MUL_B(s0)
+        lw      t0, MUL_Q8(s0)
+        sw      s5, MUL_B(s0)
+        lw      \right, MUL_Q8(s0)
         add     t0, t0, s7
-        PIXEL   \left, t1
-        PIXEL   \right, t0
+        add     t1, t1, \right
+        sub     \left, t0, s10
+        sub     \left_hi, t1, s11
+        add     t0, t0, s10
+        add     t1, t1, s11
+        PIXEL   \left, \left, \left_hi
+        PIXEL   \right, t0, t1
         slli    \left_hi, \left, 16
         slli    \right_hi, \right, 16
         .endm
 
         .macro  SECTION p0, p1, p2, p3, q0, q1, q2, q3, offset
         lw      t0, \offset(a0)
-        sw      s5, MUL_A(s0)
-        sw      t0, MUL_B(s0)
-        lw      s7, MUL_LO(s0)
-        sw      s4, MUL_A(s0)
+        MULQ    s10, t0, s8
+        sw      s9, MUL_B(s0)
+        lw      s11, MUL_Q8(s0)
         PAIR    \q0, \q1, t5, t6, \offset + 4
         PAIR    \q3, \q2, tp, gp, \offset + 12
         EDGE    \p0, t5                         # from the section before

@@ -44,8 +44,8 @@
   ],
   "imem": {
     "base": "0x00000000",
-    "words": 683,
-    "sha256": "dd7e512d1cc184dee8b205cfd68bfbf205dc70e190dcd4eee90834d3960cff91"
+    "words": 716,
+    "sha256": "076fc735596c173afa452ade2cfe4c8ff653dd3bb7882cee94c2cf240b476a07"
   },
   "dmem": {
     "base": "0x10000000",

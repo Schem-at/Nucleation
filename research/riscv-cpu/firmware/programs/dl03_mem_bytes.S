@@ -7,7 +7,9 @@
 #   2. SB and SH replace each part of a word and must leave the rest of it alone.
 #   3. Address lines: the first word, the last word and the word at each power of
 #      two receive their own address. They are read back only after all of them
-#      are written, so two addresses that select the same word show up.
+#      are written, so two addresses that select the same word show up. Only the
+#      first 64 words of DMEM are used, so that this runs on a CPU built with no
+#      more than that; selftest.S tries the other address lines.
 #
 #   DMEM +0x000  80FF7F01       +0x008  after SB x4       +0x010  after SH x2
 #        +0x01C  1 if part 3 found every address at its own word, also in a7
@@ -16,6 +18,7 @@
 
         .equ    MIXED, 0x80FF7F01               # bytes of both signs, halves of both signs
         .equ    LINES_OK, 0x1C
+        .equ    LAST, (64 - 1) * 4              # the last word
 
         .text
 start:
@@ -58,9 +61,9 @@ start:
         sh      zero, -4(s1)
         lw      x27, 16(s0)                     # 80ff0000
 
-# 3. Address lines. t4 walks over 4, 8, ... 0x1000, then the last word.
+# 3. Address lines. t4 walks over 4, 8, ... 0x80.
 #    The words at +0, +8 and +0x10 are borrowed and put back afterwards.
-        li      t6, DMEM_SIZE - 4
+        li      t6, LAST
         sw      s0, 0(s0)
         add     t5, s0, t6
         sw      t5, 0(t5)

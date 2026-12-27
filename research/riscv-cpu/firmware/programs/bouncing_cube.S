@@ -1,10 +1,11 @@
 # A solid wireframe cube that bounces between two walls, tumbling as it goes.
 #
-# Nothing but the frame counter carries over from one frame to the next: the
-# whole scene is a function of FRAME_COUNT mod 64, so the animation loops
-# exactly. Shows what teapot.S does not use: true perspective with a reciprocal
-# found by Newton's method on the hardware multiplier, FRAME_COUNT, and the
-# unpacked drawing registers.
+# Nothing but the frame number carries over from one frame to the next: the whole
+# scene is a function of s1, so the animation loops exactly. Shows what teapot.S
+# does not use: true perspective, with a reciprocal found by Newton's method on
+# the hardware multiplier. The multiplier takes 16-bit operands and returns bits
+# 23 to 8 of the product, so every value below notes its fraction bits as Qn: the
+# product of Qm and Qn is Q(m + n - 8).
 #
 #     s0      MMIO base                   s2,s3,s4  x, y, z of the cube's x axis
 #     s1      frame, 0..63                   s5,s6     y, z of its y axis
@@ -29,32 +30,22 @@ edges:  .word   0 | 1 << 8 | YN | ZN, 2 | 3 << 8 | YP | ZN, 4 | 5 << 8 | YN | ZP
         .word   0 | 4 << 8 | XN | YN, 1 | 5 << 8 | XP | YN, 2 | 6 << 8 | XN | YP, 3 | 7 << 8 | XP | YP
 edges_end:
         .equ    corners, .                      # screen x, y of the 8 corners
+        .equ    PACKED, 8 * 8                   # from there to x | y << 8 of each
 
-# \out = \a * \b, all with 8 fraction bits.
-        .macro  MULQ out, a, b
-        sw      \a, MUL_A(s0)
-        sw      \b, MUL_B(s0)
-        lw      \out, MUL_Q8(s0)
-        .endm
-
-# \out = \pos + round(\v * 16 * \recip): 8 + 16 fraction bits, 16 pixels per unit.
-        .macro  PROJECT out, v, recip, pos, tmp
-        slli    \v, \v, 4
-        sw      \v, MUL_A(s0)
-        sw      \recip, MUL_B(s0)
-        lw      \out, MUL_LO(s0)
-        lui     \tmp, 0x800
-        add     \out, \out, \tmp
-        srai    \out, \out, 24
+# \out = \pos + round(\v * 16 * \recip), 16 pixels per unit. \v is Q8 in units, so
+# Q4 in pixels, and \recip is Q12.
+        .macro  PROJECT out, v, recip, pos
+        MULQ    \out, \v, \recip                # Q8
+        addi    \out, \out, 128
+        srai    \out, \out, 8
         add     \out, \out, \pos
         .endm
 
         .text
 start:
         li      s0, MMIO_BASE
+        li      s1, 0
 frame:
-        lw      s1, FRAME_COUNT(s0)
-        andi    s1, s1, 63
         FRAME_BEGIN s0, t0
 
         # Across and back in 64 frames; the spin about y reverses at the walls.
@@ -74,34 +65,26 @@ frame:
         andi    t3, s1, 15
         li      t4, 16
         sub     t4, t4, t3
-        sw      t3, MUL_A(s0)
-        sw      t4, MUL_B(s0)
-        lw      t3, MUL_LO(s0)
+        slli    t3, t3, 8
+        MULQ    t3, t3, t4
         srli    t4, t3, 3
         sub     a7, t3, t4
         li      s11, FLOOR - 21                 # it lands flat, 16 * 4 / 3 pixels below its center
         sub     s11, s11, a7
 
         # Floor, and a shadow that shrinks as the cube rises.
-        li      t0, FLOOR
-        sw      zero, FB_X0(s0)
-        sw      t0, FB_Y0(s0)
-        li      t3, 127
-        sw      t3, FB_X1(s0)
-        sw      t0, FB_Y1(s0)
-        li      t3, CMD_LINE
-        sw      t3, FB_CMD(s0)
+        li      t0, FLOOR << 8 | 127 << 16 | FLOOR << 24
+        sw      t0, FB_LINE_PACKED(s0)
         srli    a7, a7, 2
         addi    a7, a7, -26                     # minus half the width
         add     t4, s10, a7
         sub     t5, s10, a7
-        GPU_WAIT s0, t6
-        sw      t4, FB_X0(s0)
-        sw      t5, FB_X1(s0)
-        addi    t0, t0, 3
-        sw      t0, FB_Y0(s0)
-        sw      t0, FB_Y1(s0)
-        sw      t3, FB_CMD(s0)
+        slli    t5, t5, 16
+        or      t4, t4, t5
+        li      t0, (FLOOR + 3) * 0x01000100
+        or      t4, t4, t0
+        GPU_WAIT s0, t0
+        sw      t4, FB_LINE_PACKED(s0)
 
         # The cube's axes: turned about y, then about x.
         sw      t1, TRIG_ANGLE(s0)
@@ -147,26 +130,34 @@ corner:
         add     a2, a2, s9
 5:
         # The eye is 4 units from the center, so the scale is 1 / d for
-        # d = 1 - z / 4. Two steps of r = r * (2 - d * r) from r = 2 - d leave
-        # an error below 0.2 %. All with 16 fraction bits.
-        lui     t0, 0x10
-        slli    t1, a2, 6
-        sub     t0, t0, t1                      # d
-        lui     t2, 0x20                        # 2
-        sub     t1, t2, t0                      # r
+        # d = 1 - z / 4. Two steps of r = r + r * (1 - d * r) from r = 2 - d leave
+        # an error below 0.2 %.
+        li      t0, 1 << 10
+        sub     t0, t0, a2                      # d, Q10
+        lui     t2, 1
+        slli    t1, a2, 2
+        add     t1, t1, t2                      # r, Q12
+        lui     t2, 4                           # 1, Q14
         li      t4, 2
-6:      MULQ    t3, t0, t1
-        srai    t3, t3, 8
+6:      MULQ    t3, t0, t1                      # Q14
         sub     t3, t2, t3
-        MULQ    t1, t1, t3
-        srai    t1, t1, 8
+        srai    t3, t3, 2                       # Q12
+        MULQ    t3, t1, t3                      # Q16
+        srai    t3, t3, 4
+        add     t1, t1, t3
         addi    t4, t4, -1
         bnez    t4, 6b
 
-        PROJECT t3, a0, t1, s10, t0
-        PROJECT t4, a1, t1, s11, t0
+        PROJECT t3, a0, t1, s10
+        PROJECT t4, a1, t1, s11
         sw      t3, 0(a6)
         sw      t4, 4(a6)
+        slli    t4, t4, 8
+        or      t3, t3, t4
+        la      t0, corners + PACKED
+        slli    t4, a7, 2
+        add     t0, t0, t4
+        sw      t3, 0(t0)
         addi    a6, a6, 8
         addi    a7, a7, 1
         li      t0, 8
@@ -199,12 +190,10 @@ face:
         lw      t2, 4(t3)
         sub     t1, t1, a0
         sub     t2, t2, a1
-        sw      t4, MUL_A(s0)
-        sw      t2, MUL_B(s0)
-        lw      t3, MUL_LO(s0)
-        sw      t5, MUL_A(s0)
-        sw      t1, MUL_B(s0)
-        lw      t4, MUL_LO(s0)
+        slli    t4, t4, 8                       # Q8 times Q0: the exact product
+        MULQ    t3, t4, t2
+        slli    t5, t5, 8
+        MULQ    t4, t5, t1
         bge     t3, t4, 1f
         or      a7, a7, a4
 1:      slli    a4, a4, 1
@@ -212,6 +201,7 @@ face:
         bne     a4, t0, face
 
         # An edge is drawn if either face beside it is visible.
+        addi    a5, a5, PACKED
         la      a6, edges
         la      a4, edges_end
 edge:
@@ -221,25 +211,20 @@ edge:
         and     t1, t1, a7
         beqz    t1, 1f
         andi    t1, t0, 7
-        slli    t1, t1, 3
+        slli    t1, t1, 2
         add     t1, t1, a5
-        srli    t2, t0, 5
-        andi    t2, t2, 7 << 3
+        srli    t2, t0, 6
+        andi    t2, t2, 7 << 2
         add     t2, t2, a5
+        lw      t1, 0(t1)
+        lw      t2, 0(t2)
+        slli    t2, t2, 16
+        or      t1, t1, t2
         GPU_WAIT s0, t0
-        lw      t0, 0(t1)
-        sw      t0, FB_X0(s0)
-        lw      t0, 4(t1)
-        sw      t0, FB_Y0(s0)
-        lw      t0, 0(t2)
-        sw      t0, FB_X1(s0)
-        lw      t0, 4(t2)
-        sw      t0, FB_Y1(s0)
-        li      t0, CMD_LINE
-        sw      t0, FB_CMD(s0)
+        sw      t1, FB_LINE_PACKED(s0)
 1:      bne     a6, a4, edge
 
         FRAME_END s0, t0
-        # FRAME_COUNT is read next, so the swap has to be over.
-        GPU_WAIT s0, t0
+        addi    s1, s1, 1
+        andi    s1, s1, 63
         j       frame

@@ -52,15 +52,22 @@ class Recorder(Machine):
         self.count = 0  # instructions, without repeated polls
         self.access = None
         self.at_swap = []  # (count, registers) right after each swap
+        self.dmem_top = 0  # bytes of DMEM up to the highest one accessed
 
     def load(self, addr, size, signed=False):
         v = super().load(addr, size, signed)
+        self.reach(addr + size)
         self.access = addr, None
         return v
 
     def store(self, addr, size, v):
         super().store(addr, size, v)
+        self.reach(addr + size)
         self.access = addr, v & (1 << 8 * size) - 1
+
+    def reach(self, end):
+        if hw.DMEM_BASE < end <= hw.DMEM_BASE + hw.DMEM_SIZE:
+            self.dmem_top = max(self.dmem_top, end - hw.DMEM_BASE)
 
     def step(self):
         pc, shown = self.pc, len(self.gpu.frames)
@@ -119,6 +126,7 @@ def record(name, program, frames=None, limit=1 << 62):
         "pc": f"{m.pc:08x}",
         "registers": hex32(m.x),
         "dmem_after_sha256": hashlib.sha256(m.dmem).hexdigest(),
+        "dmem_words_used": m.dmem_top + 3 >> 2,
         "dmem_changed": changed,
         "mmio": {n: f"{m.gpu.regs[getattr(hw, n)] & 0xFFFFFFFF:08x}" for n in (
             "FB_X0", "FB_Y0", "FB_X1", "FB_Y1", "FB_COLOR", "TRIG_ANGLE", "MUL_A", "MUL_B")},

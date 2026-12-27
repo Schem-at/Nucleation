@@ -149,26 +149,34 @@ class Graphics(unittest.TestCase):
                       "sw t1, FB_Y0(s0)\nli t1, CMD_PLOT\nsw t1, FB_CMD(s0)")  # fmt: skip
         self.assertEqual(self.pixels(g.front), {(5, 9), (127, 127)})
 
-    def test_colour_0_erases_and_is_what_a_clear_fills_with(self):
+    def test_colour_0_erases(self):
         g = self.draw("li t1, 5 | 9 << 16 | 0 << 8\nsw t1, FB_LINE_PACKED(s0)\nli t1, 7\nsw t1, FB_PLOT_PACKED(s0)")
         self.assertEqual(self.pixels(g.front), {(5, 0), (6, 0), (8, 0), (9, 0)})
-        m = run('.include "platform.inc"\nli s0, MMIO_BASE\nli t0, CMD_CLEAR | CMD_SWAP\nsw t0, FB_CMD(s0)\necall')
-        self.assertEqual(m.gpu.front, [2**128 - 1] * 128)  # FB_COLOR is 1 after reset
+
+    def test_clear(self):
+        gpu = Gpu()
+        gpu.store(hw.FB_LINE_PACKED, 0x7F7F0000, 0)
+        with self.assertRaises(Fault):  # FB_COLOR is 1 after reset, and the hardware cannot fill with it
+            gpu.store(hw.FB_CMD, hw.CMD_CLEAR, 0)
+        gpu.store(hw.FB_COLOR, 0, 0)
+        gpu.store(hw.FB_CMD, hw.CMD_CLEAR, 0)
+        self.assertEqual(gpu.back, [0] * 128)
 
     def test_swap_copies(self):
         g = self.draw("li t1, 1 << 16\nsw t1, FB_PLOT_PACKED(s0)\nli t1, CMD_SWAP\nsw t1, FB_CMD(s0)")
         self.assertEqual(self.pixels(g.frames[1]), {(0, 0)})  # still there after the first swap
 
-    def test_lines_are_clipped_and_cut_off(self):
+    def test_coordinates_have_7_bits(self):
         def line(*ends):
             gpu = Gpu()
             for off, v in zip((hw.FB_X0, hw.FB_Y0, hw.FB_X1, hw.FB_Y1, hw.FB_CMD), (*ends, hw.CMD_LINE)):
                 gpu.store(off, v & M, 0)
             return self.pixels(gpu.back)
 
-        self.assertEqual(line(-10, -10, 200, 200), {(i, i) for i in range(128)})
-        self.assertEqual(line(-5, 3, 2, 3), {(0, 3), (1, 3), (2, 3)})
-        self.assertEqual(line(-510, 3, 9, 3), {(0, 3), (1, 3)})  # 512 steps from -510 end at 1
+        self.assertEqual(line(0, 127, 127, 0), {(i, 127 - i) for i in range(128)})
+        for ends in ((-1, 0, 5, 5), (0, 128, 5, 5), (0, 0, 128, 5), (0, 0, 5, -1)):
+            with self.assertRaises(Fault):
+                line(*ends)
 
     def test_status_and_counters(self):
         self.assertEqual(self.registers(read=hw.FB_STATUS), 0x01808000)
@@ -183,10 +191,27 @@ class Graphics(unittest.TestCase):
             self.assertEqual(self.registers(turn, read=hw.TRIG_SIN), s & M)
             self.assertEqual(self.registers(turn, read=hw.TRIG_COS), c & M)
             self.assertEqual(self.registers(turn, read=hw.TRIG_SINCOS), (c & 0xFFFF) << 16 | s & 0xFFFF)
-        for a, b in pairs("mul"):
+        rng = random.Random(3)
+        edges = [-0x8000, -0x7FFF, -256, -1, 0, 1, 255, 256, 0x7FFF]
+        tried = [(a, b) for a in edges for b in edges]
+        tried += [(rng.randrange(-0x8000, 0x8000), rng.randrange(-300, 300)) for _ in range(200)]
+        for a, b in tried:
             write = (hw.MUL_A, a), (hw.MUL_B, b)
-            self.assertEqual(self.registers(*write, read=hw.MUL_LO), a * b & M)
-            self.assertEqual(self.registers(*write, read=hw.MUL_Q8), sx(a, 32) * sx(b, 32) // 256 & M)
+            for reg, want in ((hw.MUL_LO, a * b), (hw.MUL_Q8, a * b // 256)):
+                if -0x8000 <= want < 0x8000:
+                    self.assertEqual(self.registers(*write, read=reg), want & M)
+                else:
+                    with self.assertRaises(Fault):
+                        self.registers(*write, read=reg)
+
+    def test_multiplier_takes_16_bits_and_starts_with_its_second_operand(self):
+        for reg in (hw.MUL_A, hw.MUL_B):
+            for v in (0x8000, 0xFFFF, -0x8001, 1 << 16):
+                with self.assertRaises(Fault, msg=v):
+                    self.registers((reg, v), read=hw.FB_STATUS)
+        with self.assertRaises(Fault):
+            self.registers((hw.MUL_B, 3), (hw.MUL_A, 256), read=hw.MUL_Q8)
+        self.assertEqual(self.registers((hw.MUL_A, 256), (hw.MUL_B, 3), (hw.MUL_B, 5), read=hw.MUL_Q8), 5)
 
     def test_line_shape(self):
         rng = random.Random(4)
@@ -201,6 +226,27 @@ class Graphics(unittest.TestCase):
                 self.assertEqual(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 1)
             for x, y in pts:  # distance along the minor axis is at most half a pixel
                 self.assertLessEqual(2 * abs((x - x0) * dy - (y - y0) * dx), n)
+
+    def test_the_line_unit_of_the_hardware_draws_the_same_pixels(self):
+        """components/gpu steps with an unsigned remainder instead of SPEC.md's signed error. Every line there is."""
+
+        def hardware(dx, dy):
+            major, minor, x, y = max(dx, dy), min(dx, dy), 0, 0
+            rest = major // 2
+            yield x, y
+            for _ in range(major):
+                rest += minor
+                diagonal = rest >= major
+                rest -= major * diagonal
+                x += dx >= dy or diagonal
+                y += dx < dy or diagonal
+                yield x, y
+
+        for dx in range(128):
+            for dy in range(128):
+                points = list(hardware(dx, dy))
+                for sx_, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    self.assertEqual(hw.line_points(0, 0, sx_ * dx, sy * dy), [(sx_ * x, sy * y) for x, y in points])
 
     def test_line_command(self):
         g = self.draw("li t1, 3 | 4 << 8 | 10 << 16 | 120 << 24\nsw t1, FB_LINE_PACKED(s0)")

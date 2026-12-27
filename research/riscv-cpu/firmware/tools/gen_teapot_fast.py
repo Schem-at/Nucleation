@@ -46,25 +46,28 @@ MASK = 0xFFFFFFFF
 # --- The arithmetic of teapot_fast.S --------------------------------------------------------
 
 
-def factors(angle):
-    """(U, V): what a distance along and across the direction `angle` is multiplied by."""
+def times(length, direction):
+    """What the multiplier makes of a length and a direction: its screen x and y, all with 8 fraction bits."""
+    return tuple(length * d >> 8 for d in direction)
+
+
+def directions(angle):
+    """Screen x and y of a unit along and across the direction `angle`."""
     s, c = hw.sine(angle), hw.sine(angle + 64)
-    return (c << 16) + (s + 4 >> 3) & MASK, (-s << 16) + (c + 4 >> 3) & MASK
+    return (c, s + 2 >> 2), (-s, c + 2 >> 2)
 
 
-def half_pixels(v):
-    return round(v * g.SCALE * 2)
+def subpixels(v):
+    return round(v * g.SCALE * 256)
 
 
 def center(h):
-    """Screen position of a point on the axis: x with 9 fraction bits above y with 8, and rounding."""
-    y = g.CENTER_Y - h * g.COS_TILT * g.SCALE
-    return (g.CENTER_X << 9) + 256 << 16 | round(y * 256) + 128
+    """Screen row of a point on the axis with 8 fraction bits, and rounding."""
+    return round((g.CENTER_Y - h * g.COS_TILT * g.SCALE) * 256) + 128
 
 
-def pixel(w):
-    w &= MASK
-    return w >> 25, w >> 8 & 127
+def pixel(x, y):
+    return (g.CENTER_X << 8) + 128 + x >> 8, y >> 8
 
 
 # --- Shapes ------------------------------------------------------------------------------------
@@ -155,10 +158,10 @@ def polyline(points, tolerance=0.5):
     return [(a, b) for a, b in zip(corners, corners[1:]) if a != b]
 
 
-def outline(depth):
-    """Lines of the body that do not change as it turns."""
+def outline(depth, rings=RINGS, tolerance=0.5, side=0.75):
+    """Lines of the body that do not change as it turns: its rings, then its sides."""
     lines = []
-    for curve, t in RINGS:
+    for curve, t in rings:
         r, h = g.bezier(g.PROFILE[curve], t)
         n = 128
         ring = [project((r * math.sin(math.tau * k / n), -r * math.cos(math.tau * k / n), h)) for k in range(n)]
@@ -177,12 +180,12 @@ def outline(depth):
                         arcs.append(arc)
                     arc = []
         for arc in arcs:
-            lines += polyline([p[:2] for p in arc])
+            lines += polyline([p[:2] for p in arc], tolerance)
     # The outline: down the left side from the top of the knob, and its mirror image.
     sides = [[x for x in range(128) if depth.covered(x, y)] for y in range(128)]
     bottom = round(project((0, 0, 0.15))[1])
     edge = [(row[0] - 0.5, y) for y, row in enumerate(sides) if row and y <= bottom]
-    left = polyline([(g.CENTER_X, edge[0][1]), *edge], 0.75)
+    left = polyline([(g.CENTER_X, edge[0][1]), *edge], side)
     lines += left + [tuple((2 * g.CENTER_X - x, y) for x, y in line) for line in left]
     return lines
 
@@ -195,7 +198,7 @@ def spans(depth):
 
 
 def rib_points():
-    return [(half_pixels(r), center(h)) for r, h in (g.bezier(g.PROFILE[c], t) for c, t in RIB)]
+    return [(subpixels(r), center(h)) for r, h in (g.bezier(g.PROFILE[c], t) for c, t in RIB)]
 
 
 def rib_ranges(depth):
@@ -227,12 +230,16 @@ def tubes():
 
 def tube_points(sections, theta):
     """The pixels of every corner, computed like teapot_fast.S does."""
-    u, v = factors(theta)
+    along, across = directions(theta)
     out = []
     for ring in sections:
-        side = half_pixels(abs(ring[0][1])) * v
-        ring = [half_pixels(x) * u + center(h) + (side if y > 0 else -side) for x, y, h in ring]
-        out.append([pixel(w) for w in ring])
+        dx, dy = times(subpixels(abs(ring[0][1])), across)
+        points = []
+        for x, y, h in ring:
+            px, py = times(subpixels(x), along)
+            side = 1 if y > 0 else -1
+            points.append(pixel(px + side * dx, center(h) + py + side * dy))
+        out.append(points)
     return out
 
 
@@ -280,9 +287,9 @@ def rib_lines(theta, corners, ranges):
     out = []
     for j in range(RIBS):
         a = theta + j * 256 // RIBS & 255
-        u, _ = factors(a)
+        along, _ = directions(a)
         first, count = ranges[a * STEPS // 256]
-        pts = [pixel(r * u + c) for r, c in corners[first : first + count + 1]]
+        pts = [pixel(x, c + y) for (x, y), c in ((times(r, along), c) for r, c in corners[first : first + count + 1])]
         out += zip(pts, pts[1:])
     return out
 
@@ -382,8 +389,8 @@ def generate():
         "inside:",
         *words(line((a, y), (b, y)) for y, (a, b) in enumerate(scene.spans, scene.first_row)),
         "",
-        "# Corners of a rib: radius in half pixels; position of the axis at that height,",
-        "# x[31:25].fraction[24:16] | y[14:8].fraction[7:0]",
+        "# Corners of a rib: radius; row of the axis at that height, and rounding. Both have",
+        "# 8 fraction bits.",
         "rib:",
         *words(v for corner in scene.ribs for v in corner),
         "",
@@ -393,13 +400,13 @@ def generate():
         *(f"        .word   rib + {8 * first}, rib + {8 * (first + count)}, rib_end - {count} * RIB_LINE, 0"
           for first, count in scene.ranges + scene.ranges[: STEPS - STEPS // RIBS]),
         "",
-        "# Sections of the tubes: half the width; distance from the axis in half pixels",
-        "# and position of the axis, for one pair of corners and for the other.",
+        "# Sections of the tubes: half the width; distance from the axis and row of the",
+        "# axis, for one pair of corners and for the other.",
     ]  # fmt: skip
     for name, sections in scene.tubes.items():
         lines += [f"{name}:"]
         for (x0, y0, h0), _, (x1, _, h1), _ in sections:
-            lines += words([half_pixels(abs(y0)), half_pixels(x0), center(h0), half_pixels(x1), center(h1)])
+            lines += words([subpixels(abs(y0)), subpixels(x0), center(h0), subpixels(x1), center(h1)])
     lines += [
         "",
         "# For each step of the turn:",

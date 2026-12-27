@@ -18,6 +18,9 @@ from rvkit import golden, image, rom, suite
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLAN = os.path.join(HERE, "..", "DATALOOP_TEST_PLAN.md")
+# What an instruction and a step of the graphics unit take in the current hardware, in game ticks:
+# ../ARCHITECTURE.md, section 7, and two phases of 6,000 from ../components/gpu/DESIGN.md.
+INSTRUCTION_GT, STEP_GT = 2834, 12000
 ABI = "zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6".split()
 
 
@@ -59,17 +62,32 @@ def tables(out):
     info = {name: json.loads(out[f"golden/{name}.json"]) for name in suite.ROMS}
     result = {}
     lines = [
-        "| ROM | IMEM words | DMEM words | Stops at | Instructions | Lines | Line pixels | PC | Lit pixels | Screen FNV-1a 64 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| ROM | IMEM words | DMEM words loaded | DMEM words used | Stops at | Instructions | Lines | Line pixels | PC | Lit pixels | Screen FNV-1a 64 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, g in info.items():
         r = json.loads(out[f"roms/{name}.json"])
         lit = g["frames"][-1]["lit"] if g["frames"] else 0
         lines.append(
-            f"| `{name}` | {r['imem']['words']} | {r['dmem']['words']} | {g['stop']} | {g['instructions']:,} "
+            f"| `{name}` | {r['imem']['words']} | {r['dmem']['words']} | {g['dmem_words_used']} | {g['stop']} | {g['instructions']:,} "
             f"| {g['graphics'].get('line', 0):,} | {g['graphics'].get('line pixels', 0):,} | `{g['pc']}` | {lit} | `{g['screen']['fnv1a64']}` |"
         )
     result["summary"] = lines
+    lines = [
+        "| ROM | Instructions | Lines | Line pixels | Products | Graphics steps | Game ticks, CPU | Game ticks, graphics |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for name in suite.DEMOS:
+        g, n = info[name]["graphics"], len(info[name]["frames"])
+        count = {k: g.get(k, 0) / n for k in ("line", "line pixels", "product", "angle", "clear")}
+        # A line, a product and a clear each take one more step to finish.
+        steps = count["line pixels"] + count["line"] + 25 * count["product"] + count["angle"] + 2 * count["clear"]
+        instructions = info[name]["instructions"] / n
+        lines.append(
+            f"| `{name}` | {instructions:,.0f} | {count['line']:.0f} | {count['line pixels']:,.0f} | {count['product']:,.0f} "
+            f"| {steps:,.0f} | {instructions * INSTRUCTION_GT / 1e6:.1f} million | {steps * STEP_GT / 1e6:.1f} million |"
+        )
+    result["cost"] = lines
     for name in [*suite.LADDER, "selftest"]:
         g = info[name]
         lines = [f"Halts after **{g['instructions']}** instructions at PC `{g['pc']}`. Registers:", "", *registers_table(g), ""]
