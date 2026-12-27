@@ -120,7 +120,7 @@ module gpu_mmio_coproc (
     input  wire        rst,
     input  wire        cs,
     input  wire        we,
-    input  wire [12:0] addr,
+    input  wire [7:0]  addr,
     input  wire [31:0] wdata,
     input  wire [31:0] cycle_lo,
     output reg  [31:0] rdata,
@@ -173,13 +173,12 @@ module gpu_mmio_coproc (
     wire signed [31:0] cos_val  = sin_q8(trig_angle + 8'd64);
 
     always @(*) begin
-        if (addr >= 13'h1000 && addr < 13'h1400)
-            rdata = sin_q8(addr[9:2]);
-        else if (addr >= 13'h1400 && addr < 13'h1800)
-            rdata = sin_q8(addr[9:2] + 8'd64);
-        else case (addr[7:0])
-            8'h10: rdata = {31'd0, busy}; // GPU_STATUS (firmware native)
-            8'h14: rdata = {8'h01, 8'd128, 8'd128, 6'd0, front_buf_idx, busy}; // FB_INFO
+        case (addr)
+            8'h04: rdata = {8'h01, 8'd128, 8'd128, 6'd0, front_buf_idx, busy};
+            8'h08: rdata = fb_x0;
+            8'h0C: rdata = fb_y0;
+            8'h10: rdata = fb_x1;
+            8'h14: rdata = fb_y1;
             8'h18: rdata = {31'd0, fb_color};
             8'h20: rdata = {24'd0, trig_angle};
             8'h24: rdata = sin_val;
@@ -230,26 +229,51 @@ module gpu_mmio_coproc (
                 end
             end
             if (cs && we) begin
-                case (addr[7:0])
-                    8'h00: begin // FB_CLEAR (firmware native)
-                        for (k = 0; k < 16384; k = k + 1) back_buf[k] <= 1'b0;
+                case (addr)
+                    8'h00: begin // FB_CMD strobe (bit0=clear, bit1=swap, bit2=plot, bit3=line)
+                        if (wdata[0]) begin // CMD_CLEAR
+                            for (k = 0; k < 16384; k = k + 1) back_buf[k] <= fb_color;
+                        end
+                        if (wdata[1]) begin // CMD_SWAP
+                            for (k = 0; k < 16384; k = k + 1) front_buf[k] <= back_buf[k];
+                            front_buf_idx <= ~front_buf_idx;
+                            frame_count <= frame_count + 32'd1;
+                        end
+                        if (wdata[2]) begin // CMD_PLOT
+                            if (fb_x0 >= 0 && fb_x0 < 128 && fb_y0 >= 0 && fb_y0 < 128)
+                                back_buf[(fb_y0[6:0] << 7) | fb_x0[6:0]] <= fb_color;
+                        end
+                        if (wdata[3]) begin // CMD_LINE
+                            cur_x <= fb_x0; cur_y <= fb_y0;
+                            end_x <= fb_x1; end_y <= fb_y1;
+                            dx_abs <= (fb_x1 >= fb_x0) ? (fb_x1 - fb_x0) : (fb_x0 - fb_x1);
+                            dy_neg <= (fb_y1 >= fb_y0) ? -(fb_y1 - fb_y0) : -(fb_y0 - fb_y1);
+                            sx <= (fb_x0 < fb_x1) ? 32'sd1 : -32'sd1;
+                            sy <= (fb_y0 < fb_y1) ? 32'sd1 : -32'sd1;
+                            berr <= ((fb_x1 >= fb_x0) ? (fb_x1 - fb_x0) : (fb_x0 - fb_x1))
+                                  + ((fb_y1 >= fb_y0) ? -(fb_y1 - fb_y0) : -(fb_y0 - fb_y1));
+                            line_active <= 1'b1;
+                        end
                     end
-                    8'h04: begin // FB_SWAP (firmware native)
-                        for (k = 0; k < 16384; k = k + 1) front_buf[k] <= back_buf[k];
-                        front_buf_idx <= ~front_buf_idx;
-                        frame_count <= frame_count + 32'd1;
-                    end
-                    8'h08: begin // PLOT (firmware native: x[6:0] | y[14:8])
+                    8'h08: fb_x0 <= wdata;
+                    8'h0C: fb_y0 <= wdata;
+                    8'h10: fb_x1 <= wdata;
+                    8'h14: fb_y1 <= wdata;
+                    8'h18: fb_color <= wdata[0];
+                    8'h1C: begin // FB_PLOT_PACKED
                         fb_x0 <= {25'd0, wdata[6:0]};
                         fb_y0 <= {25'd0, wdata[14:8]};
-                        back_buf[{wdata[14:8], wdata[6:0]}] <= 1'b1;
+                        fb_color <= wdata[16];
+                        back_buf[{wdata[14:8], wdata[6:0]}] <= wdata[16];
                     end
-                    8'h0C: begin // DRAW_LINE (firmware native: x0|y0|x1|y1)
+                    8'h20: trig_angle <= wdata[7:0];
+                    8'h30: mul_a <= wdata;
+                    8'h34: mul_b <= wdata;
+                    8'h48: begin // FB_LINE_PACKED
                         fb_x0 <= {25'd0, wdata[6:0]};
                         fb_y0 <= {25'd0, wdata[14:8]};
                         fb_x1 <= {25'd0, wdata[22:16]};
                         fb_y1 <= {25'd0, wdata[30:24]};
-                        fb_color <= 1'b1;
                         cur_x <= {25'd0, wdata[6:0]};
                         cur_y <= {25'd0, wdata[14:8]};
                         end_x <= {25'd0, wdata[22:16]};
@@ -268,27 +292,6 @@ module gpu_mmio_coproc (
                               + ((wdata[30:24] >= wdata[14:8])
                                 ? -{25'd0, wdata[30:24] - wdata[14:8]}
                                 : -{25'd0, wdata[14:8] - wdata[30:24]});
-                        line_active <= 1'b1;
-                    end
-                    8'h18: fb_color <= wdata[0];
-                    8'h1C: begin // FB_PLOT_COLOR
-                        fb_x0 <= {25'd0, wdata[6:0]};
-                        fb_y0 <= {25'd0, wdata[14:8]};
-                        fb_color <= wdata[16];
-                        back_buf[{wdata[14:8], wdata[6:0]}] <= wdata[16];
-                    end
-                    8'h20: trig_angle <= wdata[7:0];
-                    8'h30: mul_a <= wdata;
-                    8'h34: mul_b <= wdata;
-                    8'h48: begin // FB_LINE_COLOR
-                        fb_x0 <= {25'd0, wdata[6:0]};
-                        fb_y0 <= {25'd0, wdata[14:8]};
-                        fb_x1 <= {25'd0, wdata[22:16]};
-                        fb_y1 <= {25'd0, wdata[30:24]};
-                        cur_x <= {25'd0, wdata[6:0]};
-                        cur_y <= {25'd0, wdata[14:8]};
-                        end_x <= {25'd0, wdata[22:16]};
-                        end_y <= {25'd0, wdata[30:24]};
                         line_active <= 1'b1;
                     end
                     default: ;

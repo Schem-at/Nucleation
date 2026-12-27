@@ -1,37 +1,39 @@
-//! Cycle-accurate RV32I-G "Teapot-1" Golden RTL Model (v1.1 — Firmware-Integrated).
+//! Cycle-accurate RV32I-G "Teapot-1" Golden RTL Model (v1.2 — Unified Canonical Contract).
 //!
 //! Implements the complete RV32I base integer ISA (all 37 instructions),
-//! 32 × 32-bit GPRs (`x0..x31`), 4 KiB IMEM (`0x0000_0000..0x0000_0FFF`, 1,024 words),
-//! 4 KiB DMEM (`0x0001_0000..0x0001_0FFF`, 1,024 words; also aliased at `0x1000_0000`),
-//! and the unified Graphics & Fixed-Point Math MMIO coprocessor (`0x4000_0000..0x4000_17FF`)
-//! matching `SPEC.md` v1.1 and `firmware/rvkit/platform.py` bit-for-bit.
+//! 32 × 32-bit GPRs (`x0..x31`), 16 KiB architectural IMEM (`0x0000_0000..0x0000_3FFF`),
+//! 16 KiB architectural DMEM (`0x1000_0000..0x1000_3FFF`), and the canonical Graphics &
+//! Fixed-Point Math MMIO coprocessor (`0x4000_0000..0x4000_004F`) matching `SPEC.md` v1.2
+//! and `firmware/rvkit/platform.py` bit-for-bit.
 
 use std::f64::consts::PI;
 
-pub const IMEM_WORDS: usize = 1024;
-pub const DMEM_WORDS: usize = 1024;
+/// Architectural IMEM / DMEM capacity (16 KiB = 4,096 × 32-bit words, matching `SPEC.md §3`
+/// and `firmware/rvkit/platform.py`).
+pub const IMEM_WORDS: usize = 4096;
+pub const DMEM_WORDS: usize = 4096;
+/// Dense physical copper-bulb IMEM / DMEM capacity instantiated in the `128 × 128 × 47`
+/// schematic (`4 KiB` = 1,024 × 32-bit words each — holds all 4 firmware ROMs with headroom).
+pub const SCHEM_IMEM_WORDS: usize = 1024;
+pub const SCHEM_DMEM_WORDS: usize = 1024;
+
 pub const IMEM_BASE: u32 = 0x0000_0000;
-pub const DMEM_BASE: u32 = 0x0001_0000;
-pub const DMEM_ALIAS_BASE: u32 = 0x1000_0000;
+pub const DMEM_BASE: u32 = 0x1000_0000;
 pub const MMIO_BASE: u32 = 0x4000_0000;
 
 pub const FB_WIDTH: usize = 128;
 pub const FB_HEIGHT: usize = 128;
 pub const FB_PIXELS: usize = FB_WIDTH * FB_HEIGHT;
 
-// Primary firmware-native Graphics MMIO offsets from MMIO_BASE (0x4000_0000)
-pub const REG_FB_CLEAR: u32 = 0x00;
-pub const REG_FB_SWAP: u32 = 0x04;
-pub const REG_PLOT: u32 = 0x08;
-pub const REG_DRAW_LINE: u32 = 0x0C;
-pub const REG_GPU_STATUS: u32 = 0x10;
-pub const REG_SIN_LUT_BASE: u32 = 0x1000;
-pub const REG_COS_LUT_BASE: u32 = 0x1400;
-
-// Extended status, color-aware drawing, & math coprocessor offsets
-pub const REG_FB_INFO: u32 = 0x14;
+// Canonical Graphics & Math MMIO register offsets from MMIO_BASE (0x4000_0000)
+pub const REG_FB_CMD: u32 = 0x00;
+pub const REG_FB_STATUS: u32 = 0x04;
+pub const REG_FB_X0: u32 = 0x08;
+pub const REG_FB_Y0: u32 = 0x0C;
+pub const REG_FB_X1: u32 = 0x10;
+pub const REG_FB_Y1: u32 = 0x14;
 pub const REG_FB_COLOR: u32 = 0x18;
-pub const REG_FB_PLOT_COLOR: u32 = 0x1C;
+pub const REG_FB_PLOT_PACKED: u32 = 0x1C;
 pub const REG_TRIG_ANGLE: u32 = 0x20;
 pub const REG_TRIG_SIN: u32 = 0x24;
 pub const REG_TRIG_COS: u32 = 0x28;
@@ -42,7 +44,12 @@ pub const REG_MUL_LO: u32 = 0x38;
 pub const REG_MUL_Q8: u32 = 0x3C;
 pub const REG_CYCLE_LO: u32 = 0x40;
 pub const REG_FRAME_COUNT: u32 = 0x44;
-pub const REG_FB_LINE_COLOR: u32 = 0x48;
+pub const REG_FB_LINE_PACKED: u32 = 0x48;
+
+pub const CMD_CLEAR: u32 = 1 << 0;
+pub const CMD_SWAP: u32 = 1 << 1;
+pub const CMD_PLOT: u32 = 1 << 2;
+pub const CMD_DRAW_LINE: u32 = 1 << 3;
 
 /// Decode a little-endian `.bin` ROM image into 32-bit RV32 words.
 pub fn load_words_le(bytes: &[u8]) -> Vec<u32> {
@@ -215,8 +222,6 @@ impl TeapotCpu {
         let size_bytes = (DMEM_WORDS as u32) * 4;
         if (DMEM_BASE..DMEM_BASE + size_bytes).contains(&addr) {
             Some(((addr - DMEM_BASE) >> 2) as usize)
-        } else if (DMEM_ALIAS_BASE..DMEM_ALIAS_BASE + size_bytes).contains(&addr) {
-            Some(((addr - DMEM_ALIAS_BASE) >> 2) as usize)
         } else {
             None
         }
@@ -228,7 +233,7 @@ impl TeapotCpu {
             self.imem[w]
         } else if let Some(w) = Self::dmem_word_index(addr) {
             self.dmem[w]
-        } else if (MMIO_BASE..MMIO_BASE + 0x2000).contains(&addr) {
+        } else if (MMIO_BASE..MMIO_BASE + 0x100).contains(&addr) {
             self.read_mmio(addr - MMIO_BASE)
         } else {
             0
@@ -282,28 +287,23 @@ impl TeapotCpu {
                 self.write_byte(addr.wrapping_add(2), ((val >> 16) & 0xFF) as u8);
                 self.write_byte(addr.wrapping_add(3), ((val >> 24) & 0xFF) as u8);
             }
-        } else if (MMIO_BASE..MMIO_BASE + 0x2000).contains(&addr) {
+        } else if (MMIO_BASE..MMIO_BASE + 0x100).contains(&addr) {
             self.write_mmio(addr - MMIO_BASE, val);
         }
     }
 
     fn read_mmio(&self, offset: u32) -> u32 {
-        if (REG_SIN_LUT_BASE..REG_SIN_LUT_BASE + 0x400).contains(&offset) {
-            let idx = ((offset - REG_SIN_LUT_BASE) >> 2) as usize;
-            return i32::from(self.sin_lut[idx]) as u32;
-        }
-        if (REG_COS_LUT_BASE..REG_COS_LUT_BASE + 0x400).contains(&offset) {
-            let idx = (((offset - REG_COS_LUT_BASE) >> 2) as usize + 64) & 0xFF;
-            return i32::from(self.sin_lut[idx]) as u32;
-        }
         match offset {
-            REG_GPU_STATUS => 0, // single-cycle / stalling GPU is immediately ready
-            REG_FB_INFO => {
+            REG_FB_STATUS => {
                 (0x01u32 << 24)
                     | ((FB_HEIGHT as u32) << 16)
                     | ((FB_WIDTH as u32) << 8)
                     | (u32::from(self.front_buf_idx & 1) << 1)
             }
+            REG_FB_X0 => self.fb_x0 as u32,
+            REG_FB_Y0 => self.fb_y0 as u32,
+            REG_FB_X1 => self.fb_x1 as u32,
+            REG_FB_Y1 => self.fb_y1 as u32,
             REG_FB_COLOR => u32::from(self.fb_color & 1),
             REG_TRIG_ANGLE => u32::from(self.trig_angle),
             REG_TRIG_SIN => i32::from(self.sin_lut[self.trig_angle as usize]) as u32,
@@ -321,7 +321,7 @@ impl TeapotCpu {
             REG_MUL_Q8 => {
                 (((i64::from(self.mul_a)) * (i64::from(self.mul_b))) >> 8) as i32 as u32
             }
-            REG_CYCLE_LO => self.cycle_count as u32,
+            REG_CYCLE_LO => self.instr_retired as u32,
             REG_FRAME_COUNT => self.frame_count,
             _ => 0,
         }
@@ -329,31 +329,30 @@ impl TeapotCpu {
 
     fn write_mmio(&mut self, offset: u32, val: u32) {
         match offset {
-            REG_FB_CLEAR => {
-                self.back_buf.fill(false);
+            REG_FB_CMD => {
+                if (val & CMD_CLEAR) != 0 {
+                    self.back_buf.fill((self.fb_color & 1) != 0);
+                }
+                if (val & CMD_SWAP) != 0 {
+                    self.front_buf.copy_from_slice(&self.back_buf);
+                    self.front_buf_idx ^= 1;
+                    self.frame_count = self.frame_count.wrapping_add(1);
+                }
+                if (val & CMD_PLOT) != 0 {
+                    self.plot_back(self.fb_x0, self.fb_y0, (self.fb_color & 1) != 0);
+                    self.gpu_pixel_cycles += 1;
+                }
+                if (val & CMD_DRAW_LINE) != 0 {
+                    let c = (self.fb_color & 1) != 0;
+                    self.exec_draw_line_with_color(c);
+                }
             }
-            REG_FB_SWAP => {
-                self.front_buf.copy_from_slice(&self.back_buf);
-                self.front_buf_idx ^= 1;
-                self.frame_count = self.frame_count.wrapping_add(1);
-            }
-            REG_PLOT => {
-                let x = (val & 0x7F) as i32;
-                let y = ((val >> 8) & 0x7F) as i32;
-                self.fb_x0 = x;
-                self.fb_y0 = y;
-                self.plot_back(x, y, true);
-                self.gpu_pixel_cycles += 1;
-            }
-            REG_DRAW_LINE => {
-                self.fb_x0 = (val & 0x7F) as i32;
-                self.fb_y0 = ((val >> 8) & 0x7F) as i32;
-                self.fb_x1 = ((val >> 16) & 0x7F) as i32;
-                self.fb_y1 = ((val >> 24) & 0x7F) as i32;
-                self.exec_draw_line_with_color(true);
-            }
+            REG_FB_X0 => self.fb_x0 = val as i32,
+            REG_FB_Y0 => self.fb_y0 = val as i32,
+            REG_FB_X1 => self.fb_x1 = val as i32,
+            REG_FB_Y1 => self.fb_y1 = val as i32,
             REG_FB_COLOR => self.fb_color = (val & 1) as u8,
-            REG_FB_PLOT_COLOR => {
+            REG_FB_PLOT_PACKED => {
                 let x = (val & 0x7F) as i32;
                 let y = ((val >> 8) & 0x7F) as i32;
                 let c = ((val >> 16) & 1) as u8;
@@ -366,7 +365,7 @@ impl TeapotCpu {
             REG_TRIG_ANGLE => self.trig_angle = (val & 0xFF) as u8,
             REG_MUL_A => self.mul_a = val as i32,
             REG_MUL_B => self.mul_b = val as i32,
-            REG_FB_LINE_COLOR => {
+            REG_FB_LINE_PACKED => {
                 self.fb_x0 = (val & 0x7F) as i32;
                 self.fb_y0 = ((val >> 8) & 0x7F) as i32;
                 self.fb_x1 = ((val >> 16) & 0x7F) as i32;

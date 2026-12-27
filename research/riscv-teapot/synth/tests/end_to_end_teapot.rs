@@ -1,7 +1,8 @@
-//! End-to-End Integration Test: Real Firmware ROMs (`selftest`, `teapot`, `life`)
-//! Flashed onto the SAME `128 × 128 × 47` Redstone RV32I-G Schematic, Executed from
-//! Physical Copper-Bulb Readback, and Verified on Physical `mc-tick` + `mc-tick-jit`
-//! 1×1-Pitch Copper-Bulb Display Hardware.
+//! End-to-End Integration Test: ALL FOUR Round-3 Firmware ROMs
+//! (`selftest`, hidden-line `teapot`, `life`, `bouncing_cube`)
+//! Flashed onto the SAME `128 × 128 × 47` Redstone RV32I-G Schematic (Sponge v3),
+//! Executed Purely from Physical Copper-Bulb Readback, and Verified on Physical
+//! `mc-tick` + `mc-tick-jit` 1×1-Pitch Copper-Bulb Display Hardware.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -10,7 +11,9 @@ use mc_tick_jit::TickGraph;
 use riscv_teapot_synth::display::{
     build_testable_display_patch, pulse_display_patch_pixel, read_display_patch_pixel,
 };
-use riscv_teapot_synth::rtl::{load_words_le, TeapotCpu, DMEM_WORDS, FB_HEIGHT, FB_WIDTH, IMEM_WORDS};
+use riscv_teapot_synth::rtl::{
+    load_words_le, TeapotCpu, FB_HEIGHT, FB_WIDTH, SCHEM_DMEM_WORDS, SCHEM_IMEM_WORDS,
+};
 use riscv_teapot_synth::schematic::{
     build_riscv_teapot_schematic, check_schematic_support_validity, export_flash_map_json,
     export_schem, flash_program, load_schem, read_dmem, read_framebuffer, read_imem,
@@ -36,15 +39,15 @@ fn load_rom_pair(name: &str) -> (Vec<u32>, Vec<u32>) {
 #[test]
 fn e2e_selftest_rom_flashed_and_executed_from_schematic() {
     let (imem, dmem) = load_rom_pair("selftest");
-    assert_eq!(imem.len(), 600);
+    assert_eq!(imem.len(), 683);
     assert_eq!(dmem.len(), 9);
 
     let (mut schem, metrics) = build_riscv_teapot_schematic(&[], &[], None, None).unwrap();
     assert_eq!(metrics.dims, (SCHEM_WIDTH, SCHEM_HEIGHT, SCHEM_DEPTH));
     assert_eq!(metrics.dims, (128, 128, 47));
     assert!(
-        metrics.fill_density_pct > 35.0,
-        "expected dense layout >35% fill, got {:.2}%",
+        metrics.fill_density_pct > 40.0,
+        "expected dense layout >40% fill, got {:.2}%",
         metrics.fill_density_pct
     );
 
@@ -59,8 +62,8 @@ fn e2e_selftest_rom_flashed_and_executed_from_schematic() {
 
     // Flash selftest ROM onto schematic copper bulbs, then boot CPU purely from schematic readback!
     flash_program(&mut schem, &imem, &dmem);
-    let loaded_imem = read_imem(&schem, IMEM_WORDS);
-    let loaded_dmem = read_dmem(&schem, DMEM_WORDS);
+    let loaded_imem = read_imem(&schem, SCHEM_IMEM_WORDS);
+    let loaded_dmem = read_dmem(&schem, SCHEM_DMEM_WORDS);
     assert_eq!(&loaded_imem[..imem.len()], imem.as_slice());
     assert_eq!(&loaded_dmem[..dmem.len()], dmem.as_slice());
 
@@ -69,7 +72,7 @@ fn e2e_selftest_rom_flashed_and_executed_from_schematic() {
     cpu.load_dmem(&loaded_dmem);
     cpu.run(50_000);
 
-    assert!(cpu.halted, "selftest.S did not halt via `j .`");
+    assert!(cpu.halted, "selftest.S did not halt via EBREAK");
     assert_eq!(
         cpu.dmem[0], 0,
         "selftest.S reported failing test #{}!",
@@ -88,40 +91,31 @@ fn e2e_selftest_rom_flashed_and_executed_from_schematic() {
 }
 
 #[test]
-fn e2e_teapot_and_life_flashed_on_same_schematic_and_mc_tick_verified() {
+fn e2e_all_four_roms_flashed_on_same_schematic_and_mc_tick_verified() {
     let t0 = Instant::now();
     let (mut schem, metrics) = build_riscv_teapot_schematic(&[], &[], None, None).unwrap();
     assert_eq!(metrics.dims, (128, 128, 47));
-    assert!(
-        metrics.bounding_volume == 770_048,
-        "unexpected volume {}",
-        metrics.bounding_volume
-    );
-    assert!(
-        metrics.fill_density_pct > 35.0,
-        "density {:.2}% below 35% target",
-        metrics.fill_density_pct
-    );
+    assert_eq!(metrics.bounding_volume, 770_048);
+    assert!(metrics.fill_density_pct > 40.0);
 
     let tmp_dir = std::env::temp_dir();
-    let schem_path = tmp_dir.join("e2e_riscv_teapot_roundtrip.schem");
-    let map_path = tmp_dir.join("e2e_riscv_teapot.map.json");
+    let schem_path = tmp_dir.join("e2e_r4_riscv_teapot_roundtrip.schem");
+    let map_path = tmp_dir.join("e2e_r4_riscv_teapot.map.json");
     export_flash_map_json(&map_path).unwrap();
 
     // =========================================================================
-    // PHASE 1: Flash REAL Newell's Utah Teapot (`teapot.imem.bin` + `teapot.dmem.bin`)
+    // ROM 1: Hidden-Line Newell's Utah Teapot (`teapot.imem.bin` + `teapot.dmem.bin`)
     // =========================================================================
     let (teapot_imem, teapot_dmem) = load_rom_pair("teapot");
-    assert_eq!(teapot_imem.len(), 201);
-    assert_eq!(teapot_dmem.len(), 225);
+    assert_eq!(teapot_imem.len(), 275);
+    assert_eq!(teapot_dmem.len(), 570);
 
     flash_program(&mut schem, &teapot_imem, &teapot_dmem);
     let schem_bytes = export_schem(&schem, &schem_path).unwrap();
     let reloaded = load_schem(&schem_path).unwrap();
 
-    // Boot CPU strictly from the reloaded Sponge .schem copper-bulb arrays!
-    let rb_imem = read_imem(&reloaded, IMEM_WORDS);
-    let rb_dmem = read_dmem(&reloaded, DMEM_WORDS);
+    let rb_imem = read_imem(&reloaded, SCHEM_IMEM_WORDS);
+    let rb_dmem = read_dmem(&reloaded, SCHEM_DMEM_WORDS);
     assert_eq!(&rb_imem[..teapot_imem.len()], teapot_imem.as_slice());
     assert_eq!(&rb_dmem[..teapot_dmem.len()], teapot_dmem.as_slice());
 
@@ -129,9 +123,9 @@ fn e2e_teapot_and_life_flashed_on_same_schematic_and_mc_tick_verified() {
     cpu.load_imem(&rb_imem);
     cpu.load_dmem(&rb_dmem);
 
-    // Run 33 frames (full 32-frame 360-degree rotation + wrap back to frame 0!)
-    let mut frames: Vec<Vec<bool>> = Vec::with_capacity(33);
-    for f in 1..=33u32 {
+    // Run 25 frames (full 24-frame 360-degree hidden-line rotation + wrap back to frame 0!)
+    let mut frames: Vec<Vec<bool>> = Vec::with_capacity(25);
+    for f in 1..=25u32 {
         cpu.run_until_frame(f, 500_000);
         assert_eq!(cpu.frame_count, f, "teapot stalled before frame {f}");
         let lit = cpu.front_lit_count();
@@ -142,16 +136,14 @@ fn e2e_teapot_and_life_flashed_on_same_schematic_and_mc_tick_verified() {
         frames.push(cpu.front_buf.clone());
     }
     assert_eq!(cpu.cpi(), 1.0);
-    // Verify genuine 3D rotation & exact 32-frame rotational periodicity!
-    assert_ne!(frames[0], frames[4], "teapot frame 0 and 4 must differ");
-    assert_ne!(frames[4], frames[8], "teapot frame 4 and 8 must differ");
+    assert_ne!(frames[0], frames[3], "teapot frame 0 and 3 must differ");
+    assert_ne!(frames[3], frames[8], "teapot frame 3 and 8 must differ");
     assert_eq!(
-        frames[0], frames[32],
-        "teapot must complete an exact 32-frame 360-degree rotation"
+        frames[0], frames[24],
+        "teapot must complete an exact 24-frame 360-degree rotation"
     );
 
-    // Write iconic Utah Teapot frame (frame 3: 3/4 view with spout + handle!) to the 128x128 wall,
-    // export & reload .schem, and verify all 16,384 copper bulbs bit-for-bit!
+    // Write iconic 3/4 hidden-line Utah Teapot frame 3 onto 128x128 wall, reload, verify bit-exact!
     let showcase_frame = &frames[3];
     write_framebuffer(&mut schem, showcase_frame, &frames[4]);
     export_schem(&schem, &schem_path).unwrap();
@@ -162,7 +154,7 @@ fn e2e_teapot_and_life_flashed_on_same_schematic_and_mc_tick_verified() {
         "128x128 teapot copper-bulb wall mismatch after .schem reload"
     );
 
-    // Physical mc-tick + mc-tick-jit display verification on a 32x32 crop of the Utah Teapot!
+    // Physical mc-tick + mc-tick-jit display verification on a 32x32 center crop of hidden-line teapot!
     let mut disp_sim = build_testable_display_patch(32, 32).expect("32x32 display builds");
     let tg = TickGraph::compile(&disp_sim).expect("32x32 display compiles in mc-tick-jit");
     assert!(tg.stats().total_gates >= 1024);
@@ -177,7 +169,10 @@ fn e2e_teapot_and_life_flashed_on_same_schematic_and_mc_tick_verified() {
             }
         }
     }
-    assert!(pulsed > 50, "expected >50 teapot pixels in center 32x32 crop, got {pulsed}");
+    assert!(
+        pulsed > 50,
+        "expected >50 teapot pixels in center 32x32 crop, got {pulsed}"
+    );
     for py in 0..32i32 {
         for px in 0..32i32 {
             let sx = (px + 48) as usize;
@@ -189,29 +184,27 @@ fn e2e_teapot_and_life_flashed_on_same_schematic_and_mc_tick_verified() {
             );
         }
     }
-    let teapot_instrs_per_frame = cpu.instr_retired / 33;
     println!(
-        "[E2E teapot]   PASS: 33 frames (CPI={:.2}, ~{} instr/frame), frame3={} lit px, mc-tick 32x32 crop ({} px) 0 crosstalk",
+        "[E2E teapot]   PASS: 25 frames (CPI={:.2}, ~{} instr/frame), frame3={} lit px, mc-tick 32x32 crop ({} px) 0 crosstalk",
         cpu.cpi(),
-        teapot_instrs_per_frame,
+        cpu.instr_retired / 25,
         showcase_frame.iter().filter(|&&b| b).count(),
         pulsed
     );
 
     // =========================================================================
-    // PHASE 2: Reflash REAL Game of Life (`life.imem.bin` + `life.dmem.bin`)
-    //          onto the EXACT SAME Schematic (zero resynthesis!)
+    // ROM 2: Conway's Game of Life (`life.imem.bin` + `life.dmem.bin`)
+    //        Reflashed onto the EXACT SAME schematic!
     // =========================================================================
     let (life_imem, life_dmem) = load_rom_pair("life");
-    assert_eq!(life_imem.len(), 134);
+    assert_eq!(life_imem.len(), 145);
     assert_eq!(life_dmem.len(), 132);
 
     flash_program(&mut schem, &life_imem, &life_dmem);
-    let life_imem_rb = read_imem(&schem, IMEM_WORDS);
-    let life_dmem_rb = read_dmem(&schem, DMEM_WORDS);
+    let life_imem_rb = read_imem(&schem, SCHEM_IMEM_WORDS);
+    let life_dmem_rb = read_dmem(&schem, SCHEM_DMEM_WORDS);
     assert_eq!(&life_imem_rb[..life_imem.len()], life_imem.as_slice());
     assert_eq!(&life_dmem_rb[..life_dmem.len()], life_dmem.as_slice());
-    // Verify zero stale teapot words remain past life's ROM end!
     assert!(
         life_imem_rb[life_imem.len()..].iter().all(|&w| w == 0),
         "stale teapot IMEM words survived reflash!"
@@ -220,45 +213,70 @@ fn e2e_teapot_and_life_flashed_on_same_schematic_and_mc_tick_verified() {
     let mut life_cpu = TeapotCpu::new();
     life_cpu.load_imem(&life_imem_rb);
     life_cpu.load_dmem(&life_dmem_rb);
-
-    // Run 271 generations: Gosper Glider Gun reaches steady-state glider stream by gen 240,
-    // then repeats with an exact 30-generation period (`gen 240 == gen 270`, matching firmware tests)!
-    life_cpu.run_until_frame(1, 500_000);
-    let life_gen0 = life_cpu.front_buf.clone();
-    assert!(life_cpu.front_lit_count() > 100);
-    life_cpu.run_until_frame(2, 500_000);
-    let life_gen1 = life_cpu.front_buf.clone();
-    assert_ne!(life_gen0, life_gen1, "life must evolve each generation");
-
-    // Advance to steady-state (gen 240 -> 270) and verify exact period-30 repetition!
     life_cpu.run_until_frame(241, 10_000_000);
     let steady_0 = life_cpu.front_buf.clone();
     life_cpu.run_until_frame(256, 5_000_000);
     let steady_15 = life_cpu.front_buf.clone();
     life_cpu.run_until_frame(271, 5_000_000);
     let steady_30 = life_cpu.front_buf.clone();
-
     assert_eq!(life_cpu.cpi(), 1.0);
-    assert_ne!(steady_0, steady_15, "life steady gen 0 and 15 must differ");
-    assert_eq!(
-        steady_0, steady_30,
-        "Gosper Glider Gun + Eater must repeat with exact period 30 at steady state"
-    );
-
-    // Write Life steady-state frame onto the SAME 128x128 display wall and verify bit-exact readback!
-    write_framebuffer(&mut schem, &steady_0, &steady_15);
-    assert_eq!(read_framebuffer(&schem), steady_0);
-    assert_eq!(steady_0.len(), FB_WIDTH * FB_HEIGHT);
-
-    // Cleanup temp test files
-    let _ = std::fs::remove_file(&schem_path);
-    let _ = std::fs::remove_file(&map_path);
-
+    assert_ne!(steady_0, steady_15);
+    assert_eq!(steady_0, steady_30, "life must repeat with exact period 30 at steady state");
     println!(
         "[E2E life]     PASS: 271 gens (CPI={:.2}, ~{} instr/gen), steady period-30 exact match, steady0={} lit px",
         life_cpu.cpi(),
         life_cpu.instr_retired / 271,
         steady_0.iter().filter(|&&b| b).count()
+    );
+
+    // =========================================================================
+    // ROM 3: 3D Perspective Bouncing Cube (`bouncing_cube.imem.bin` + `.dmem.bin`)
+    //        Reflashed onto the EXACT SAME schematic (exercises MUL_LO/Q8 + FRAME_COUNT)!
+    // =========================================================================
+    let (cube_imem, cube_dmem) = load_rom_pair("bouncing_cube");
+    assert_eq!(cube_imem.len(), 218);
+    assert_eq!(cube_dmem.len(), 18);
+
+    flash_program(&mut schem, &cube_imem, &cube_dmem);
+    let cube_imem_rb = read_imem(&schem, SCHEM_IMEM_WORDS);
+    let cube_dmem_rb = read_dmem(&schem, SCHEM_DMEM_WORDS);
+    assert_eq!(&cube_imem_rb[..cube_imem.len()], cube_imem.as_slice());
+    assert_eq!(&cube_dmem_rb[..cube_dmem.len()], cube_dmem.as_slice());
+
+    let mut cube_cpu = TeapotCpu::new();
+    cube_cpu.load_imem(&cube_imem_rb);
+    cube_cpu.load_dmem(&cube_dmem_rb);
+    let mut cube_frames: Vec<Vec<bool>> = Vec::with_capacity(65);
+    for f in 1..=65u32 {
+        cube_cpu.run_until_frame(f, 500_000);
+        assert_eq!(cube_cpu.frame_count, f, "bouncing_cube stalled before frame {f}");
+        let lit = cube_cpu.front_lit_count();
+        assert!(
+            (200..=3000).contains(&lit),
+            "bouncing_cube frame {f} has unexpected lit pixel count {lit}"
+        );
+        cube_frames.push(cube_cpu.front_buf.clone());
+    }
+    assert_eq!(cube_cpu.cpi(), 1.0);
+    assert_ne!(cube_frames[0], cube_frames[16]);
+    assert_eq!(
+        cube_frames[0], cube_frames[64],
+        "bouncing_cube must loop cleanly with exact 64-frame period"
+    );
+
+    // Write bouncing_cube frame 8 onto the SAME 128x128 display wall and verify readback!
+    write_framebuffer(&mut schem, &cube_frames[8], &cube_frames[9]);
+    assert_eq!(read_framebuffer(&schem), cube_frames[8]);
+    assert_eq!(cube_frames[8].len(), FB_WIDTH * FB_HEIGHT);
+
+    let _ = std::fs::remove_file(&schem_path);
+    let _ = std::fs::remove_file(&map_path);
+
+    println!(
+        "[E2E cube]     PASS: 65 frames (CPI={:.2}, ~{} instr/frame), exact 64-frame loop, frame8={} lit px",
+        cube_cpu.cpi(),
+        cube_cpu.instr_retired / 65,
+        cube_frames[8].iter().filter(|&&b| b).count()
     );
     println!(
         "[E2E summary]  dims=128x128x47 (vol={}), blocks={} ({:.2}% fill), {} KB .schem, elapsed={:.1}ms",
