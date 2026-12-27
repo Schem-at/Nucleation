@@ -1,30 +1,39 @@
-//! The inspector: one file's [`FileReport`] across three tabs.
+//! The inspector: one file's [`FileReport`] across four tabs.
+
+use std::path::Path;
+use std::time::Instant;
 
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Row, Table, Tabs};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Row, Table, Tabs};
 use ratatui::Frame;
 
-use super::app::{Screen, Transition};
+use super::app::{draw_empty, draw_scrolled, fit_tail, theme, Filter, Screen, Transition};
 use super::browser::{human_bytes, BrowserState};
+use super::voxel::{self, Camera};
 use crate::model::FileReport;
+
+const TABS: [&str; 4] = ["1 overview", "2 entities", "3 test", "4 view"];
+const OVERVIEW: usize = 0;
+const ENTITIES: usize = 1;
+const TEST: usize = 2;
+const VIEW: usize = 3;
 
 pub(crate) struct InspectorState {
     pub(crate) report: FileReport,
     /// Which case the test tab is showing, for suites with several.
     pub(crate) case_cursor: usize,
-    /// 3D view orbit — yaw/pitch in radians, zoom 1.0 = fit.
-    pub(crate) yaw: f32,
-    pub(crate) pitch: f32,
-    pub(crate) zoom: f32,
-    /// Right-drag pan, as a **world-space** offset of the orbit target.
-    /// Converted from screen cells at drag time against the camera basis of
-    /// that moment — stored in world units so a panned view stays put while
-    /// the camera orbits, instead of swinging with it.
-    pub(crate) pan: [f32; 3],
-    /// The encoded frame for the current (orbit, area) — kept until either
+    pub(crate) camera: Camera,
+    /// Where the keyboard sent the camera; it eases there over a few frames.
+    /// The mouse moves `camera` itself, so a drag never lags the hand.
+    pub(crate) goal: Option<Camera>,
+    /// The turntable (space).
+    pub(crate) spinning: bool,
+    dragging: bool,
+    last_step: Option<Instant>,
+    /// The encoded frame for the current (camera, area) — kept until either
     /// changes so a redraw is a no-op, not a re-render.
     pub(crate) view: Option<(ViewKey, ratatui_image::protocol::StatefulProtocol)>,
     /// The meshed GPU pipeline's state, when this build was compiled with
@@ -35,13 +44,19 @@ pub(crate) struct InspectorState {
     /// a protocol they do not render — the probe cannot see the screen, but
     /// the user can, so the user gets the knob.
     pub(crate) protocol: Option<ratatui_image::picker::ProtocolType>,
-    /// 0 = Overview, 1 = Entities, 2 = Test, 3 = View.
+    /// Index into [`TABS`].
     pub(crate) tab: usize,
     pub(crate) scroll: [u16; 3],
+    /// Narrows the palette, the entity lists and the case list alike.
+    pub(crate) filter: Filter,
+    /// Opened from a test row: Esc returns there, not to the browser.
+    pub(crate) from_tests: bool,
+    /// An overlay is up, so the picture must not be painted under it.
+    pub(crate) covered: bool,
     /// Where the tab bar, the test tab's case list, and the 3D panes landed
     /// last frame — what a mouse click is resolved against.
     pub(crate) hit_tabs: Rect,
-    pub(crate) hit_cases: Option<Rect>,
+    pub(crate) hit_cases: Option<(Rect, usize)>,
     pub(crate) hit_view: Rect,
     /// Set when the image engine or protocol swapped: the next frame needs
     /// a full terminal clear to evict the previous image's ghost.
@@ -51,25 +66,65 @@ pub(crate) struct InspectorState {
 impl InspectorState {
     pub(crate) fn new(report: FileReport) -> Self {
         #[cfg(feature = "render")]
-        let gpu = GpuMesh::start(&report.path);
+        let gpu = {
+            let path = report.path.clone();
+            GpuMesh::start(move || {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let manager = nucleation::formats::manager::get_manager();
+                let manager = manager.lock().map_err(|e| e.to_string())?;
+                manager.read(&bytes).map_err(|e| format!("{e:?}"))
+            })
+        };
         Self {
             report,
             case_cursor: 0,
-            yaw: 0.8,
-            pitch: 0.5,
-            zoom: 1.0,
-            pan: [0.0, 0.0, 0.0],
+            camera: Camera::HOME,
+            goal: None,
+            spinning: false,
+            dragging: false,
+            last_step: None,
             view: None,
             #[cfg(feature = "render")]
             gpu,
             protocol: None,
-            tab: 0,
+            tab: OVERVIEW,
             scroll: [0, 0, 0],
+            filter: Filter::default(),
+            from_tests: false,
+            covered: false,
             hit_tabs: Rect::default(),
             hit_cases: None,
             hit_view: Rect::default(),
             hard_clear: false,
         }
+    }
+
+    /// One plot of an oracle world, by id or by its case's name. The plot is
+    /// a box inside the world's regions rather than a file of its own, so it
+    /// is lifted out through the structure template the runner uses.
+    pub(crate) fn for_plot(world: &Path, name: &str) -> Result<Self, String> {
+        let scanned = mc_test::oracle_world::scan::scan(world)?;
+        let plot = scanned
+            .plots
+            .iter()
+            .find(|plot| plot.spec.id == name || plot.spec.case.name == name)
+            .ok_or_else(|| format!("{name}: no readable plot by that name in the world"))?;
+        let bytes = plot.template_nbt_bytes()?;
+        let schematic = nucleation::formats::structure_nbt::from_structure_nbt(&bytes)
+            .map_err(|e| format!("{name}: {e:?}"))?;
+        let report = crate::model::from_schematic(
+            world.join(&plot.spec.id),
+            bytes.len() as u64,
+            format!("oracle plot · {}", plot.spec.category),
+            &schematic,
+        );
+        Ok(Self {
+            // There is no file at that path for the mesher to read; hand it
+            // the build directly.
+            #[cfg(feature = "render")]
+            gpu: GpuMesh::start(move || Ok(schematic)),
+            ..Self::new(report)
+        })
     }
 
     /// One-shot read of the hard-clear request.
@@ -90,15 +145,63 @@ impl InspectorState {
     #[cfg(not(feature = "render"))]
     pub(crate) fn drain_events(&mut self) {}
 
+    /// Move the camera along; `true` while it is still going.
+    pub(crate) fn animate(&mut self, now: Instant) -> bool {
+        let seconds = self
+            .last_step
+            .map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f32());
+        if !self.has_camera() || self.covered || (self.goal.is_none() && !self.spinning) {
+            self.last_step = None;
+            return false;
+        }
+        self.last_step = Some(now);
+        if let Some(goal) = self.goal {
+            let (camera, arrived) = self.camera.ease(goal, seconds);
+            self.camera = camera;
+            if arrived {
+                self.goal = None;
+            }
+        } else if !self.dragging {
+            self.camera = self.camera.orbited(0.6 * seconds.min(0.25), 0.0);
+        }
+        self.goal.is_some() || self.spinning
+    }
+
+    /// Whether this tab shows the 3D preview.
+    fn has_camera(&self) -> bool {
+        self.report.voxels.is_some() && matches!(self.tab, OVERVIEW | VIEW)
+    }
+
+    /// Steer from wherever the camera is already heading, so held keys add up
+    /// instead of restarting the movement.
+    fn steer(&mut self, change: impl FnOnce(Camera) -> Camera) {
+        self.goal = Some(change(self.goal.unwrap_or(self.camera)));
+    }
+
+    pub(crate) fn esc_has_work(&self) -> bool {
+        self.filter.typing || self.filter.is_active()
+    }
+
     pub(crate) fn on_key(&mut self, key: KeyCode) -> Transition {
+        if self.filter.typing && self.filter.on_key(key) {
+            self.scroll = [0; 3];
+            self.settle_case();
+            return Transition::Stay;
+        }
+        if self.has_camera() && self.camera_key(key) {
+            return Transition::Stay;
+        }
         match key {
+            KeyCode::Esc if self.esc_has_work() => {
+                self.filter.clear();
+                self.scroll = [0; 3];
+            }
             KeyCode::Esc => {
-                let dir = self
-                    .report
-                    .path
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| ".".into());
+                let dir = match self.report.path.parent() {
+                    // A bare file name has a parent, and it is empty.
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                    _ => ".".into(),
+                };
                 let mut browser = BrowserState::new(dir);
                 // Land on the file we were inspecting, not on row zero.
                 if let Some(name) = self.report.path.file_name() {
@@ -106,130 +209,148 @@ impl InspectorState {
                 }
                 return Transition::To(Screen::Browser(browser));
             }
-            KeyCode::Char('1') => self.tab = 0,
-            KeyCode::Char('2') => self.tab = 1,
-            KeyCode::Char('3') => self.tab = 2,
-            KeyCode::Char('4') => self.tab = 3,
-            // On the view tab the arrows orbit; everywhere else they page
-            // between tabs and scroll.
-            KeyCode::Left if self.tab == 3 => self.orbit(-0.2, 0.0),
-            KeyCode::Right if self.tab == 3 => self.orbit(0.2, 0.0),
-            KeyCode::Up if self.tab == 3 => self.orbit(0.0, 0.12),
-            KeyCode::Down if self.tab == 3 => self.orbit(0.0, -0.12),
-            KeyCode::Char('+') | KeyCode::Char('=') if self.tab == 3 => {
-                self.zoom = (self.zoom * 1.2).min(16.0);
-                self.view = None;
-            }
-            KeyCode::Char('-') if self.tab == 3 => {
-                self.zoom = (self.zoom / 1.2).max(0.2);
-                self.view = None;
-            }
-            KeyCode::Char('0') if self.tab == 3 => {
-                (self.yaw, self.pitch, self.zoom) = (0.8, 0.5, 1.0);
-                self.pan = [0.0, 0.0, 0.0];
-                self.view = None;
-            }
-            // Cycle the image protocol: the probe's answer is a claim, the
-            // eye is the test. One keypress reaches half-blocks, which
-            // render everywhere.
-            KeyCode::Char('v') if self.tab == 3 => {
-                let current = self.protocol.unwrap_or_else(|| picker().protocol_type());
-                self.protocol = Some(current.next());
-                self.view = None;
-                self.hard_clear = true;
-            }
+            KeyCode::Char('/') if self.tab != VIEW => self.filter.typing = true,
+            KeyCode::Char(c @ '1'..='4') => self.tab = c as usize - '1' as usize,
             KeyCode::Left => self.tab = self.tab.saturating_sub(1),
-            KeyCode::Right => self.tab = (self.tab + 1).min(3),
-            // On the test tab, n/p walk the suite's cases.
-            KeyCode::Char('n') if self.tab == 2 => {
-                let cases = self.case_count();
-                if cases > 0 {
-                    self.case_cursor = (self.case_cursor + 1) % cases;
-                    self.scroll[2] = 0;
-                }
-            }
-            KeyCode::Char('p') if self.tab == 2 => {
-                let cases = self.case_count();
-                if cases > 0 {
-                    self.case_cursor = (self.case_cursor + cases - 1) % cases;
-                    self.scroll[2] = 0;
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') if self.tab < 3 => {
-                self.scroll[self.tab] = self.scroll[self.tab].saturating_sub(1)
-            }
-            KeyCode::Down | KeyCode::Char('j') if self.tab < 3 => {
-                self.scroll[self.tab] = self.scroll[self.tab].saturating_add(1)
-            }
-            KeyCode::PageUp if self.tab < 3 => {
-                self.scroll[self.tab] = self.scroll[self.tab].saturating_sub(20)
-            }
-            KeyCode::PageDown if self.tab < 3 => {
-                self.scroll[self.tab] = self.scroll[self.tab].saturating_add(20)
-            }
-            KeyCode::Home if self.tab < 3 => self.scroll[self.tab] = 0,
+            KeyCode::Right => self.tab = (self.tab + 1).min(VIEW),
+            KeyCode::Char('n') if self.tab == TEST => self.step_case(true),
+            KeyCode::Char('p') if self.tab == TEST => self.step_case(false),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
+            KeyCode::PageUp => self.scroll_by(-20),
+            KeyCode::PageDown => self.scroll_by(20),
+            KeyCode::Home | KeyCode::Char('g') => self.scroll_by(-60_000),
+            KeyCode::End | KeyCode::Char('G') => self.scroll_by(60_000),
             _ => {}
         }
         Transition::Stay
     }
 
-    fn case_count(&self) -> usize {
-        self.report
-            .embedded_test
-            .as_ref()
-            .map_or(0, |t| t.case_views.len())
+    /// Keys that move the camera. The arrows and letters only do so on the
+    /// view tab; the overview's preview answers to the ones with no other job.
+    fn camera_key(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Char('+' | '=') => self.steer(|c| c.zoomed(1.25)),
+            KeyCode::Char('-' | '_') => self.steer(|c| c.zoomed(1.0 / 1.25)),
+            KeyCode::Char('0') => {
+                self.spinning = false;
+                self.steer(|c| Camera {
+                    zoom: 1.0,
+                    pan: [0.0; 3],
+                    ..c.facing(Camera::HOME.yaw, Camera::HOME.pitch)
+                });
+            }
+            KeyCode::Char(' ') => self.spinning = !self.spinning,
+            // Cycle the image protocol: the probe's answer is a claim, the
+            // eye is the test. One keypress reaches half-blocks, which
+            // render everywhere.
+            KeyCode::Char('v') => {
+                let current = self.protocol.unwrap_or_else(|| picker().protocol_type());
+                self.protocol = Some(current.next());
+                self.view = None;
+                self.hard_clear = true;
+            }
+            _ if self.tab != VIEW => return false,
+            KeyCode::Left | KeyCode::Char('h') => self.steer(|c| c.orbited(-0.2, 0.0)),
+            KeyCode::Right | KeyCode::Char('l') => self.steer(|c| c.orbited(0.2, 0.0)),
+            KeyCode::Up | KeyCode::Char('k') => self.steer(|c| c.orbited(0.0, 0.12)),
+            KeyCode::Down | KeyCode::Char('j') => self.steer(|c| c.orbited(0.0, -0.12)),
+            KeyCode::Char('t') => self.steer(Camera::top_view),
+            KeyCode::Char('f') => self.steer(Camera::front_view),
+            KeyCode::Char('s') => self.steer(Camera::side_view),
+            _ => return false,
+        }
+        true
+    }
+
+    fn scroll_by(&mut self, delta: i32) {
+        // The far end is clamped against the content when it is drawn.
+        if let Some(scroll) = self.scroll.get_mut(self.tab) {
+            *scroll = (i32::from(*scroll) + delta).clamp(0, 60_000) as u16;
+        }
+    }
+
+    /// The test tab's cases, as the filter leaves them.
+    pub(crate) fn visible_cases(&self) -> Vec<usize> {
+        let Some(test) = &self.report.embedded_test else {
+            return Vec::new();
+        };
+        test.case_views
+            .iter()
+            .enumerate()
+            .filter(|(_, case)| self.filter.matches(&case.name))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn step_case(&mut self, forward: bool) {
+        let cases = self.visible_cases();
+        if cases.is_empty() {
+            return;
+        }
+        let here = cases.iter().position(|c| *c == self.case_cursor);
+        let step = if forward { 1 } else { cases.len() - 1 };
+        self.case_cursor = cases[(here.unwrap_or(0) + step) % cases.len()];
+        self.scroll[TEST] = 0;
+    }
+
+    fn settle_case(&mut self) {
+        let cases = self.visible_cases();
+        if !cases.contains(&self.case_cursor) {
+            if let Some(first) = cases.first() {
+                self.case_cursor = *first;
+            }
+        }
     }
 
     /// Whether a mouse position sits on a 3D pane — the gate for drag-orbit
     /// and wheel-zoom.
     pub(crate) fn over_view(&self, x: u16, y: u16) -> bool {
-        let r = self.hit_view;
-        r.width > 0 && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+        self.hit_view.contains((x, y).into())
     }
 
     /// A mouse drag on the view pane: cells travelled → orbit radians.
     /// Grab-the-model sense: dragging right pulls the build rightward.
     pub(crate) fn orbit_drag(&mut self, dx: f32, dy: f32) {
-        self.orbit(-dx * 0.03, -dy * 0.05);
+        self.take_the_wheel();
+        self.camera = self.camera.orbited(-dx * 0.03, -dy * 0.05);
+    }
+
+    /// The hand is on the camera: drop any movement in progress.
+    fn take_the_wheel(&mut self) {
+        self.goal = None;
+        self.dragging = true;
+    }
+
+    /// The button came up, so the next frame can be drawn at full detail.
+    pub(crate) fn end_drag(&mut self) {
+        self.dragging = false;
     }
 
     /// A right-drag pan: cells travelled, converted to a world offset using
     /// the camera basis *now* and frozen — the build follows the cursor, and
     /// a later orbit revolves around wherever it was left.
     pub(crate) fn pan_drag(&mut self, dx_cells: f32, dy_cells: f32) {
+        self.take_the_wheel();
         let cols = f32::from(self.hit_view.width.max(1));
         let rows = f32::from(self.hit_view.height.max(1));
-        let radius = self
-            .report
-            .voxels
-            .as_ref()
-            .map(|grid| {
-                let (dx, dy, dz) = grid.dims;
-                ((dx * dx + dy * dy + dz * dz) as f32).sqrt() / 2.0
-            })
-            .unwrap_or(16.0);
-        let span = 2.2 * radius / self.zoom.max(0.05);
-        let (sy, cy) = self.yaw.sin_cos();
-        let (sp, cp) = self.pitch.sin_cos();
-        let forward = [cy * cp, -sp, sy * cp];
-        let right = [-sy, 0.0, cy];
-        let up = [
-            right[1] * forward[2] - right[2] * forward[1],
-            right[2] * forward[0] - right[0] * forward[2],
-            right[0] * forward[1] - right[1] * forward[0],
-        ];
-        let step_x = -dx_cells / cols * span;
-        let step_y = dy_cells / rows * span;
+        let radius = self.report.voxels.as_ref().map_or(16.0, voxel::radius);
+        // The world height the pane spans at the target: 2·tan(fov/2) of the
+        // camera's distance. A cell is about half as wide as it is tall.
+        let tall = 2.0 * 0.466 * 2.2 * radius / self.camera.zoom.max(0.05);
+        let wide = tall * cols / (rows * 2.0);
+        let [_, right, up] = self.camera.basis();
+        let step_x = -dx_cells / cols * wide;
+        let step_y = dy_cells / rows * tall;
         for axis in 0..3 {
-            self.pan[axis] += right[axis] * step_x + up[axis] * step_y;
+            self.camera.pan[axis] += right[axis] * step_x + up[axis] * step_y;
         }
-        self.view = None;
     }
 
     /// A wheel step over the view pane.
     pub(crate) fn zoom_by(&mut self, factor: f32) {
-        self.zoom = (self.zoom * factor).clamp(0.2, 16.0);
-        self.view = None;
+        self.goal = None;
+        self.camera = self.camera.zoomed(factor);
     }
 
     /// A left click, resolved against last frame's layout: the tab bar
@@ -239,9 +360,8 @@ impl InspectorState {
         if y == tabs.y && x >= tabs.x {
             // The Tabs widget lays titles out as ` title ` around a one-cell
             // divider; walk the same arithmetic.
-            let titles = ["1 overview", "2 entities", "3 test", "4 view"];
             let mut cursor = tabs.x + 1;
-            for (index, title) in titles.iter().enumerate() {
+            for (index, title) in TABS.iter().enumerate() {
                 let end = cursor + title.len() as u16 + 1;
                 if x >= cursor && x < end {
                     self.tab = index;
@@ -251,39 +371,51 @@ impl InspectorState {
             }
             return;
         }
-        if let Some(cases) = self.hit_cases {
-            if self.tab == 2
-                && x >= cases.x
-                && x < cases.x + cases.width
-                && y > cases.y
-                && y < cases.y + cases.height.saturating_sub(1)
-            {
-                let row = (y - cases.y - 1) as usize;
-                if row < self.case_count() {
-                    self.case_cursor = row;
-                    self.scroll[2] = 0;
+        if let Some((area, offset)) = self.hit_cases {
+            let inside = x >= area.x
+                && x < area.x + area.width
+                && y > area.y
+                && y + 1 < area.y + area.height;
+            if self.tab == TEST && inside {
+                let row = offset + usize::from(y - area.y - 1);
+                if let Some(&case) = self.visible_cases().get(row) {
+                    self.case_cursor = case;
+                    self.scroll[TEST] = 0;
                 }
             }
         }
     }
 
-    fn orbit(&mut self, dyaw: f32, dpitch: f32) {
-        self.yaw += dyaw;
-        self.pitch = (self.pitch + dpitch).clamp(-1.45, 1.45);
-        self.view = None;
+    pub(crate) fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.tab == VIEW {
+            return vec![
+                ("arrows", "orbit"),
+                ("+ -", "zoom"),
+                ("t f s", "top front side"),
+                ("0", "reset"),
+                ("space", "spin"),
+                ("v", "protocol"),
+                ("1-4", "tabs"),
+                ("esc", "back"),
+            ];
+        }
+        let mut hints = vec![("1-4", "tabs"), ("↑↓", "scroll"), ("/", "filter")];
+        if self.tab == TEST {
+            hints.push(("n p", "case"));
+        }
+        if self.has_camera() {
+            hints.push(("+ -", "zoom"));
+            hints.push(("space", "spin"));
+        }
+        hints.extend([("tab", "run its tests"), ("esc", "back"), ("q", "quit")]);
+        hints
     }
 }
 
-/// What the cached frame was rendered for: quantised orbit plus the pane
-/// size in cells. Any difference forces a re-render.
+/// What the cached frame was rendered for. Any difference forces a re-render.
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) struct ViewKey {
-    yaw_q: i32,
-    pitch_q: i32,
-    zoom_q: i32,
-    pan_qx: i32,
-    pan_qy: i32,
-    pan_qz: i32,
+    camera: Camera,
     cols: u16,
     rows: u16,
     /// Which engine drew the cached frame — a mesh arriving mid-session
@@ -291,6 +423,8 @@ pub(crate) struct ViewKey {
     gpu: bool,
     /// Which protocol encoded it — `v` re-encodes through the next one.
     proto: u8,
+    /// Drawn at reduced size because the camera was moving.
+    draft: bool,
 }
 
 /// The terminal's image protocol, probed once per process: Kitty, iTerm2 or
@@ -299,12 +433,31 @@ pub(crate) struct ViewKey {
 /// sixel / kitty / iterm2) overrides the probe for terminals that lie.
 static PICKER: std::sync::OnceLock<ratatui_image::picker::Picker> = std::sync::OnceLock::new();
 
+/// A probe that times out leaves its thread reading stdin until a status
+/// report arrives, and until then it swallows the user's keys. That happens
+/// under tmux, where the probe is addressed to the terminal outside and may
+/// never be answered. Asking again without the wrapping gets the report from
+/// tmux itself, which lets the thread finish.
+fn release_probe() {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    if out.write_all(b"\x1b[5n").and_then(|()| out.flush()).is_ok() {
+        // The thread must see the reply before the event loop reads stdin.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Probe now — called by the app before the event loop starts consuming
 /// stdin, because the probe reads the terminal's reply from stdin.
 pub(crate) fn init_picker() {
     PICKER.get_or_init(|| {
+        let asked = std::time::Instant::now();
         let mut picker = ratatui_image::picker::Picker::from_query_stdio()
             .unwrap_or_else(|_| ratatui_image::picker::Picker::from_fontsize((8, 16)));
+        // The library gives up after a second, and reports that as success.
+        if asked.elapsed() >= std::time::Duration::from_secs(1) {
+            release_probe();
+        }
         // Some terminals answer the pixel-size query with nonsense (VS Code
         // reports numbers that put a "font" at several dozen pixels), which
         // both blows the render budget and shrinks the drawn area. Clamp to
@@ -356,20 +509,17 @@ pub(crate) enum GpuMesh {
 
 #[cfg(feature = "render")]
 impl GpuMesh {
-    fn start(path: &std::path::Path) -> Self {
+    /// Mesh whatever `load` produces, on a worker.
+    fn start(
+        load: impl FnOnce() -> Result<nucleation::UniversalSchematic, String> + Send + 'static,
+    ) -> Self {
         let Some(pack) = crate::commands::pack::discover_pack() else {
             return Self::Absent;
         };
-        let path = path.to_path_buf();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = (|| -> Result<nucleation::meshing::MeshOutput, String> {
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let manager = nucleation::formats::manager::get_manager();
-                let schematic = {
-                    let manager = manager.lock().map_err(|e| e.to_string())?;
-                    manager.read(&bytes).map_err(|e| format!("{e:?}"))?
-                };
+                let schematic = load()?;
                 let source =
                     nucleation::meshing::ResourcePackSource::from_file(pack.display().to_string())
                         .map_err(|e| format!("pack: {e:?}"))?;
@@ -416,357 +566,386 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
     .areas(area);
 
     let report = &state.report;
+    let about = format!("  {} · {} ", report.format, human_bytes(report.bytes));
+    let room = usize::from(title_bar.width).saturating_sub(Span::raw(&about).width() + 1);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
-                report.path.display().to_string(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                format!(" {}", fit_tail(&report.path.display().to_string(), room)),
+                theme::accent().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("  {} · {}", report.format, human_bytes(report.bytes)),
-                Style::default().fg(Color::DarkGray),
-            ),
+            Span::styled(about, theme::muted()),
         ])),
         title_bar,
     );
-    let tabs = Tabs::new(vec!["1 overview", "2 entities", "3 test", "4 view"])
+    let tabs = Tabs::new(TABS)
+        .style(theme::muted())
         .select(state.tab)
-        .highlight_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
+        .highlight_style(theme::text().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
     frame.render_widget(tabs, tab_bar);
+    // The tabs own the left of this row; an active filter shows on the right.
+    let filter = Line::from(state.filter.title()).right_aligned();
+    let taken = 50.min(tab_bar.width);
+    frame.render_widget(
+        Paragraph::new(filter),
+        Rect {
+            x: tab_bar.x + taken,
+            width: tab_bar.width - taken,
+            ..tab_bar
+        },
+    );
     state.hit_tabs = tab_bar;
     state.hit_cases = None;
     state.hit_view = Rect::default();
 
     match state.tab {
-        0 => draw_overview(frame, body, state),
-        1 => draw_entities(frame, body, state),
-        2 => draw_test(frame, body, state),
+        OVERVIEW => draw_overview(frame, body, state),
+        ENTITIES => draw_entities(frame, body, state),
+        TEST => draw_test(frame, body, state),
         _ => draw_view(frame, body, state),
     }
 }
 
-fn draw_overview(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
-    let report = &state.report;
-    let [meta_area, right_area] =
-        Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(area);
-    // The build itself belongs on the front page: palette above, a live 3D
-    // preview below (tab 4 is the full-pane version of the same camera).
-    let [palette_area, preview_area] = if state.report.voxels.is_some() {
-        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(right_area)
+/// `3 of 40` under a filter, `40` without one.
+fn count_label(shown: usize, total: usize) -> String {
+    if shown == total {
+        total.to_string()
     } else {
-        Layout::vertical([Constraint::Percentage(100), Constraint::Percentage(0)]).areas(right_area)
+        format!("{shown} of {total}")
+    }
+}
+
+fn draw_overview(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
+    let has_preview = state.report.voxels.is_some();
+    // Side by side when wide; stacked, a column each would be unreadable.
+    let [meta_area, palette_area, preview_area] = if area.width >= 70 {
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+                .areas(area);
+        // The build itself belongs on the front page: palette above, a live
+        // 3D preview below (tab 4 is the full-pane version of the same
+        // camera).
+        let split = if has_preview { 45 } else { 100 };
+        let [palette, preview] =
+            Layout::vertical([Constraint::Percentage(split), Constraint::Min(0)]).areas(right);
+        [left, palette, preview]
+    } else {
+        Layout::vertical([
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
+            Constraint::Length(0),
+        ])
+        .areas(area)
     };
 
-    let label = Style::default().fg(Color::DarkGray);
+    let lines = overview_lines(&state.report);
+    let palette: Vec<&(String, usize)> = state
+        .report
+        .palette
+        .iter()
+        .filter(|(descriptor, _)| state.filter.matches(descriptor))
+        .collect();
+    let room = usize::from(palette_area.height.saturating_sub(2));
+    let limit = palette.len().saturating_sub(room) as u16;
+    // The same keys scroll the facts on a pane too short to show them all;
+    // each stops at its own end.
+    let mut facts_scroll = state.scroll[OVERVIEW];
+    draw_scrolled(
+        frame,
+        meta_area,
+        theme::panel().title(" overview "),
+        lines,
+        &mut facts_scroll,
+    );
+    state.scroll[OVERVIEW] = state.scroll[OVERVIEW].min(limit.max(facts_scroll));
+
+    // Palette with proportional bars: the build's composition at a glance.
+    let max = state.report.palette.first().map_or(1, |(_, n)| (*n).max(1));
+    let title = format!(
+        " palette · {} states ",
+        count_label(palette.len(), state.report.palette.len())
+    );
+    let block = theme::focused_panel().title(title);
+    let inner = block.inner(palette_area);
+    if palette.is_empty() {
+        frame.render_widget(block, palette_area);
+        let why = if state.filter.is_active() {
+            "nothing in the palette matches"
+        } else {
+            "no blocks"
+        };
+        draw_empty(frame, inner, why, &[]);
+    } else {
+        let rows: Vec<Row> = palette
+            .iter()
+            .skip(usize::from(state.scroll[OVERVIEW].min(limit)))
+            .map(|(descriptor, count)| {
+                // Vanilla's namespace says nothing; a mod's does, and stays.
+                let short = descriptor.strip_prefix("minecraft:").unwrap_or(descriptor);
+                let bar = ((count * 8) / max).max(1);
+                Row::new(vec![
+                    Span::styled(format!("{count:>7}"), theme::muted()),
+                    Span::styled("▇".repeat(bar), theme::accent()),
+                    Span::styled(short.to_string(), theme::text()),
+                ])
+            })
+            .collect();
+        let widths = [
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Min(10),
+        ];
+        frame.render_widget(Table::new(rows, widths).block(block), palette_area);
+    }
+
+    if has_preview && preview_area.height > 2 {
+        let block = theme::panel().title(" preview · 4 for the full view ");
+        let inner = block.inner(preview_area);
+        frame.render_widget(block, preview_area);
+        render_view_pane(frame, inner, state);
+    }
+}
+
+/// The facts column: size, contents, and what kinds of machinery it carries.
+fn overview_lines(report: &FileReport) -> Vec<Line<'static>> {
+    let fact = |label: &str, value: Span<'static>| {
+        Line::from(vec![
+            Span::styled(format!("{label:<11}"), theme::muted()),
+            value,
+        ])
+    };
+    let plain = |value: String| Span::styled(value, theme::text());
     let (w, h, l) = report.dimensions;
-    let mut lines: Vec<Line> = vec![
-        Line::from(vec![
-            Span::styled("size      ", label),
-            Span::raw(format!("{w} × {h} × {l}")),
-        ]),
-        Line::from(vec![
-            Span::styled("blocks    ", label),
-            Span::raw(format!(
+    let mut lines = vec![
+        fact("size", plain(format!("{w} × {h} × {l}"))),
+        fact(
+            "blocks",
+            plain(format!(
                 "{} of {} volume",
                 report.total_blocks, report.total_volume
             )),
-        ]),
+        ),
     ];
-    if let Some(name) = &report.name {
-        lines.push(Line::from(vec![
-            Span::styled("name      ", label),
-            Span::raw(name.clone()),
-        ]));
+    if report.total_volume > 0 {
+        lines.push(fact(
+            "density",
+            plain(format!(
+                "{:.1}% of the box",
+                f64::from(report.total_blocks) * 100.0 / f64::from(report.total_volume)
+            )),
+        ));
     }
-    if let Some(author) = &report.author {
-        lines.push(Line::from(vec![
-            Span::styled("author    ", label),
-            Span::raw(author.clone()),
-        ]));
+    let optional = [
+        ("name", report.name.clone()),
+        ("author", report.author.clone()),
+        ("about", report.description.clone()),
+        ("data ver", report.data_version.map(|v| v.to_string())),
+    ];
+    for (label, value) in optional {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            lines.push(fact(label, plain(value)));
+        }
     }
-    if let Some(description) = &report.description {
-        lines.push(Line::from(vec![
-            Span::styled("descr     ", label),
-            Span::raw(description.clone()),
-        ]));
-    }
-    if let Some(dv) = report.data_version {
-        lines.push(Line::from(vec![
-            Span::styled("data ver  ", label),
-            Span::raw(dv.to_string()),
-        ]));
-    }
-    let test_line = match &report.embedded_test {
-        Some(test) if test.parse_error.is_some() => Span::styled(
-            "embedded, unreadable — see tab 3",
-            Style::default().fg(Color::Red),
-        ),
-        Some(test) => Span::styled(
-            format!("{} case(s) — see tab 3", test.cases),
-            Style::default().fg(Color::Green),
-        ),
-        None => Span::styled("none", label),
-    };
-    lines.push(Line::from(vec![
-        Span::styled("test      ", label),
-        test_line,
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("entities  ", label),
-        Span::raw(format!(
-            "{} mobile · {} block entities",
+    lines.push(fact(
+        "test",
+        match &report.embedded_test {
+            Some(test) if test.parse_error.is_some() => {
+                Span::styled("unreadable · tab 3", theme::fail())
+            }
+            Some(test) => Span::styled(format!("{} case(s) · tab 3", test.cases), theme::pass()),
+            None => Span::styled("none", theme::muted()),
+        },
+    ));
+    lines.push(fact(
+        "entities",
+        plain(format!(
+            "{} mobile · {} block",
             report.entities.len(),
             report.block_entities.len()
         )),
-    ]));
-    // Composition at a glance: how full the box is, how varied the build is,
-    // and what kinds of machinery it carries.
-    if report.total_volume > 0 {
-        lines.push(Line::from(vec![
-            Span::styled("density   ", label),
-            Span::raw(format!(
-                "{:.1}% of the bounding box · {} distinct state(s)",
-                report.total_blocks as f64 * 100.0 / report.total_volume as f64,
-                report.palette.len()
-            )),
-        ]));
-    }
-    let kind_counts = |items: &[String]| -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
-        for item in items {
-            let kind = item.split(" @").next().unwrap_or(item).to_string();
-            match counts.iter_mut().find(|(k, _)| *k == kind) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((kind, 1)),
-            }
+    ));
+    for (label, items) in [
+        ("machinery", &report.block_entities),
+        ("mobile", &report.entities),
+    ] {
+        let summary = summarise_kinds(items);
+        if !summary.is_empty() {
+            lines.push(fact(label, plain(summary)));
         }
-        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        counts
-    };
-    let summarise = |counts: &[(String, usize)]| -> String {
-        let mut shown: Vec<String> = counts
-            .iter()
-            .take(4)
-            .map(|(kind, n)| {
-                let short = kind.strip_prefix("minecraft:").unwrap_or(kind);
-                if *n > 1 {
-                    format!("{short}×{n}")
-                } else {
-                    short.to_string()
-                }
-            })
-            .collect();
-        if counts.len() > 4 {
-            shown.push(format!("+{} more", counts.len() - 4));
-        }
-        shown.join(" · ")
-    };
-    let machinery = kind_counts(&report.block_entities);
-    if !machinery.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("machinery ", label),
-            Span::raw(summarise(&machinery)),
-        ]));
-    }
-    let mobs = kind_counts(&report.entities);
-    if !mobs.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("mobile    ", label),
-            Span::raw(summarise(&mobs)),
-        ]));
     }
     if report.regions.len() > 1 {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
+        lines.push(Line::default());
+        lines.push(Line::styled(
             format!("regions ({})", report.regions.len()),
-            label,
-        )));
+            theme::muted(),
+        ));
         for region in &report.regions {
             let (w, h, l) = region.dimensions;
-            lines.push(Line::from(format!(
+            lines.push(Line::raw(format!(
                 "  {}  {w}×{h}×{l}  {} blocks",
                 region.name, region.blocks
             )));
         }
     }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" overview "))
-            .scroll((state.scroll[0], 0)),
-        meta_area,
-    );
-
-    // Palette with proportional bars: the build's composition at a glance.
-    let max = report.palette.first().map(|(_, n)| *n).unwrap_or(1).max(1);
-    let rows: Vec<Row> = report
-        .palette
-        .iter()
-        .skip(state.scroll[0] as usize)
-        .map(|(descriptor, count)| {
-            let bar_len = ((count * 12) / max).max(1);
-            Row::new(vec![
-                Span::styled(format!("{count:>7}"), Style::default().fg(Color::DarkGray)),
-                Span::styled("▇".repeat(bar_len), Style::default().fg(Color::Cyan)),
-                Span::raw(descriptor.clone()),
-            ])
-        })
-        .collect();
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(8),
-            Constraint::Length(13),
-            Constraint::Min(10),
-        ],
-    )
-    .block(Block::default().borders(Borders::ALL).title(format!(
-        " palette ({} states, ↑↓ scrolls) ",
-        report.palette.len()
-    )));
-    frame.render_widget(table, palette_area);
-
-    if state.report.voxels.is_some() {
-        let preview = Block::default()
-            .borders(Borders::ALL)
-            .title(" preview · tab 4 for the full view ");
-        let inner = preview.inner(preview_area);
-        frame.render_widget(preview, preview_area);
-        render_view_pane(frame, inner, state);
-    }
+    lines
 }
 
-fn draw_entities(frame: &mut Frame, area: Rect, state: &InspectorState) {
-    let report = &state.report;
-    let [entities_area, block_entities_area] =
+/// `chest×4 · hopper×2 · +3 more`, from `"minecraft:chest @ (1, 2, 3)"`s.
+fn summarise_kinds(items: &[String]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for item in items {
+        let kind = item.split(" @").next().unwrap_or(item);
+        let kind = kind.strip_prefix("minecraft:").unwrap_or(kind);
+        match counts.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((kind, 1)),
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut shown: Vec<String> = counts
+        .iter()
+        .take(4)
+        .map(|(kind, n)| match n {
+            1 => (*kind).to_string(),
+            n => format!("{kind}×{n}"),
+        })
+        .collect();
+    if counts.len() > 4 {
+        shown.push(format!("+{} more", counts.len() - 4));
+    }
+    shown.join(" · ")
+}
+
+fn draw_entities(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
+    let areas: [Rect; 2] =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
-    let scroll = state.scroll[1];
-
-    let entity_lines: Vec<Line> = report
-        .entities
-        .iter()
-        .map(|e| Line::from(e.clone()))
-        .collect();
-    frame.render_widget(
-        Paragraph::new(entity_lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" entities ({}) ", report.entities.len())),
-            )
-            .scroll((scroll, 0)),
-        entities_area,
-    );
-
-    let be_lines: Vec<Line> = report
-        .block_entities
-        .iter()
-        .map(|e| Line::from(e.clone()))
-        .collect();
-    frame.render_widget(
-        Paragraph::new(be_lines)
-            .block(Block::default().borders(Borders::ALL).title(format!(
-                " block entities ({}) ",
-                report.block_entities.len()
-            )))
-            .scroll((scroll, 0)),
-        block_entities_area,
-    );
+    let lists = [
+        ("entities", &state.report.entities),
+        ("block entities", &state.report.block_entities),
+    ];
+    // One scroll drives both lists; it may run as far as the longer one.
+    let mut furthest = 0;
+    for (slot, (what, items)) in areas.into_iter().zip(lists) {
+        let shown: Vec<Line> = items
+            .iter()
+            .filter(|item| state.filter.matches(item))
+            .map(|item| match item.split_once(" @ ") {
+                Some((kind, place)) => Line::from(vec![
+                    Span::styled(kind.to_string(), theme::text()),
+                    Span::styled(format!("  {place}"), theme::muted()),
+                ]),
+                None => Line::raw(item.clone()),
+            })
+            .collect();
+        let block = theme::panel().title(format!(
+            " {what} · {} ",
+            count_label(shown.len(), items.len())
+        ));
+        if shown.is_empty() {
+            let inner = block.inner(slot);
+            frame.render_widget(block, slot);
+            let headline = if items.is_empty() {
+                format!("no {what}")
+            } else {
+                "nothing matches".to_string()
+            };
+            draw_empty(frame, inner, &headline, &[]);
+            continue;
+        }
+        let mut scroll = state.scroll[ENTITIES];
+        draw_scrolled(frame, slot, block, shown, &mut scroll);
+        furthest = furthest.max(scroll);
+    }
+    state.scroll[ENTITIES] = furthest;
 }
 
 fn draw_test(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
-    let report = &state.report;
-    let Some(test) = &report.embedded_test else {
-        frame.render_widget(
-            Paragraph::new(
-                "no NucleationTest tag in this file\n\nattach one with:\n  nucleation port, or embed a spec at save time",
-            )
-            .block(Block::default().borders(Borders::ALL).title(" embedded test ")),
-            area,
+    let text = |text: &str| -> Vec<Line<'static>> {
+        text.lines()
+            .map(|line| Line::styled(line.to_string(), theme::text()))
+            .collect()
+    };
+    let Some(test) = &state.report.embedded_test else {
+        let block = theme::panel().title(" embedded test ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        draw_empty(
+            frame,
+            inner,
+            "no test in this file",
+            &[
+                "`nucleation port` attaches one,",
+                "or embed a spec when saving",
+            ],
         );
         return;
     };
     if let Some(error) = &test.parse_error {
-        frame.render_widget(
-            Paragraph::new(error.clone())
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" embedded test — UNREADABLE "),
-                )
-                .scroll((state.scroll[2], 0)),
-            area,
-        );
+        let mut lines = vec![Line::styled(
+            "the embedded suite does not parse",
+            theme::fail(),
+        )];
+        lines.push(Line::default());
+        lines.extend(text(error));
+        let block = theme::focused_panel().title(" embedded test · unreadable ");
+        draw_scrolled(frame, area, block, lines, &mut state.scroll[TEST]);
         return;
     }
     let cases = &test.case_views;
     if cases.is_empty() {
-        frame.render_widget(
-            Paragraph::new(test.pretty.clone().unwrap_or_else(|| test.names.join("\n")))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" embedded test "),
-                )
-                .scroll((state.scroll[2], 0)),
-            area,
-        );
+        let body = test.pretty.clone().unwrap_or_else(|| test.names.join("\n"));
+        let block = theme::focused_panel().title(" embedded test ");
+        draw_scrolled(frame, area, block, text(&body), &mut state.scroll[TEST]);
         return;
     }
-    let cursor = state.case_cursor.min(cases.len() - 1);
+    let visible = state.visible_cases();
     let body = if cases.len() > 1 {
         // A suite: case list on the left, the selected case on the right.
         let [list_area, detail_area] =
             Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
                 .areas(area);
-        let items: Vec<ListItem> = cases
+        let items: Vec<ListItem> = visible
             .iter()
-            .map(|case| ListItem::new(case.name.clone()))
+            .map(|case| ListItem::new(cases[*case].name.clone()).style(theme::text()))
             .collect();
+        let title = format!(" {} case(s) ", count_label(visible.len(), cases.len()));
         let list = List::new(items)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" {} case(s) · n/p to switch ", cases.len())),
-            )
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-        let mut list_state = ListState::default().with_selected(Some(cursor));
+            .block(theme::panel().title(title))
+            .highlight_style(theme::selected());
+        let at = visible.iter().position(|case| *case == state.case_cursor);
+        let mut list_state = ListState::default().with_selected(at);
         frame.render_stateful_widget(list, list_area, &mut list_state);
-        state.hit_cases = Some(list_area);
+        state.hit_cases = Some((list_area, list_state.offset()));
         detail_area
     } else {
         area
     };
-    let case = &cases[cursor];
-    frame.render_widget(
-        Paragraph::new(case.text.clone())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" {} ", case.name)),
-            )
-            .scroll((state.scroll[2], 0)),
+    let case = &cases[state.case_cursor.min(cases.len() - 1)];
+    let block = theme::focused_panel().title(format!(" {} ", case.name));
+    draw_scrolled(
+        frame,
         body,
+        block,
+        text(&case.text),
+        &mut state.scroll[TEST],
     );
 }
 
-/// The 3D preview: orbit with the arrows, `+`/`-` zoom, `0` reset. Rendered
-/// through whichever image protocol the terminal speaks; unicode
-/// half-blocks when it speaks none.
+/// The full-pane 3D view. Rendered through whichever image protocol the
+/// terminal speaks; unicode half-blocks when it speaks none.
 fn draw_view(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
     let Some(grid) = &state.report.voxels else {
-        frame.render_widget(
-            Paragraph::new(
-                "no preview grid for this file\n\nthe build is over the preview cell cap \
-                 (or empty); everything else in the inspector still works",
-            )
-            .block(Block::default().borders(Borders::ALL).title(" 3d view ")),
-            area,
+        let block = theme::panel().title(" 3d view ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        draw_empty(
+            frame,
+            inner,
+            "no preview for this file",
+            &[
+                "it is empty, or too large to draw here",
+                "the other tabs still work",
+            ],
         );
         return;
     };
@@ -774,36 +953,47 @@ fn draw_view(frame: &mut Frame, area: Rect, state: &mut InspectorState) {
         #[cfg(feature = "render")]
         {
             match &state.gpu {
-                GpuMesh::Ready(_) => "gpu·meshed".to_string(),
-                GpuMesh::Meshing(_) => "meshing… (raycast meanwhile)".to_string(),
+                GpuMesh::Ready(_) => "textured".to_string(),
+                GpuMesh::Meshing(_) => "flat colours · textures loading…".to_string(),
                 GpuMesh::Failed(why) => {
                     format!(
-                        "raycast (gpu failed: {})",
-                        why.chars().take(40).collect::<String>()
+                        "flat colours · textures failed: {}",
+                        why.chars().take(60).collect::<String>()
                     )
                 }
-                GpuMesh::Absent => "raycast (no pack — set NUCLEATION_PACK)".to_string(),
+                GpuMesh::Absent => "flat colours · set NUCLEATION_PACK for textures".to_string(),
             }
         }
         #[cfg(not(feature = "render"))]
-        "raycast (build with --features render for the gpu path)".to_string()
+        "flat colours".to_string()
     };
-    let block = Block::default().borders(Borders::ALL).title(format!(
-        " 3d view · {}×{}×{} · {engine} · {:?} (v cycles) · ←→↑↓ orbit · +/- zoom · 0 reset ",
-        grid.dims.0,
-        grid.dims.1,
-        grid.dims.2,
-        state.protocol.unwrap_or_else(|| picker().protocol_type())
-    ));
+    let (x, y, z) = grid.dims;
+    let block = theme::focused_panel()
+        .title(format!(" {x} × {y} × {z} · {engine} "))
+        .title_bottom(
+            Line::styled(
+                format!(
+                    " {:.1}× · {:?}{} ",
+                    state.camera.zoom,
+                    state.protocol.unwrap_or_else(|| picker().protocol_type()),
+                    if state.spinning { " · spinning" } else { "" }
+                ),
+                theme::muted(),
+            )
+            .right_aligned(),
+        );
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
     render_view_pane(frame, inner, state);
 }
 
-/// The shared preview body: cache per (orbit, pane), raycast a frame,
+/// The longest side of a frame, for terminals that draw real pixels. Every
+/// frame is encoded and sent down a pipe, so while the camera moves a smaller
+/// one keeps up; the full-size frame lands when it stops.
+const STILL_PIXELS: f32 = 1200.0;
+const MOVING_PIXELS: f32 = 480.0;
+
+/// The shared preview body: cache per (camera, pane), raycast a frame,
 /// display through the probed protocol. The overview's corner preview and
 /// the full view tab both come here, so they can never disagree.
 fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) {
@@ -811,6 +1001,11 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
         return;
     }
     state.hit_view = inner;
+    if state.covered {
+        // Sixel and iTerm images ignore cell order and would paint over the
+        // overlay. Closing it repaints from scratch.
+        return;
+    }
     let gpu_ready = {
         #[cfg(feature = "render")]
         {
@@ -823,17 +1018,19 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
         return;
     }
     let active_protocol = state.protocol.unwrap_or_else(|| picker().protocol_type());
+    let halfblocks = matches!(
+        active_protocol,
+        ratatui_image::picker::ProtocolType::Halfblocks
+    );
+    let moving = state.goal.is_some() || state.spinning || state.dragging;
     let key = ViewKey {
-        yaw_q: (state.yaw * 100.0) as i32,
-        pitch_q: (state.pitch * 100.0) as i32,
-        zoom_q: (state.zoom * 100.0) as i32,
-        pan_qx: (state.pan[0] * 100.0) as i32,
-        pan_qy: (state.pan[1] * 100.0) as i32,
-        pan_qz: (state.pan[2] * 100.0) as i32,
+        camera: state.camera,
         cols: inner.width,
         rows: inner.height,
         gpu: gpu_ready,
         proto: active_protocol as u8,
+        // Half-blocks are already as small as a frame gets.
+        draft: moving && !halfblocks,
     };
     let stale = !matches!(&state.view, Some((have, _)) if *have == key);
     if stale {
@@ -841,17 +1038,18 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
         // upscales, so an image smaller than the pane parks in a corner.
         // Half-blocks resolve 1×2 pixels per cell; pixel protocols get the
         // full cell size, capped so a huge display stays interactive.
-        let halfblocks = matches!(
-            active_protocol,
-            ratatui_image::picker::ProtocolType::Halfblocks
-        );
         let (width, height) = if halfblocks {
             (u32::from(inner.width), u32::from(inner.height) * 2)
         } else {
             let font = picker().font_size();
             let width = u32::from(inner.width) * u32::from(font.0);
             let height = u32::from(inner.height) * u32::from(font.1);
-            let scale = (1200.0 / width.max(height) as f32).min(1.0);
+            let longest = if key.draft {
+                MOVING_PIXELS
+            } else {
+                STILL_PIXELS
+            };
+            let scale = (longest / width.max(height) as f32).min(1.0);
             (
                 ((width as f32 * scale) as u32),
                 ((height as f32 * scale) as u32),
@@ -868,17 +1066,17 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
             let (bmin, bmax) =
                 nucleation::rendering::camera::merged_bounds(std::slice::from_ref(mesh));
             let target = [
-                (bmin[0] + bmax[0]) / 2.0 + state.pan[0],
-                (bmin[1] + bmax[1]) / 2.0 + state.pan[1],
-                (bmin[2] + bmax[2]) / 2.0 + state.pan[2],
+                (bmin[0] + bmax[0]) / 2.0 + state.camera.pan[0],
+                (bmin[1] + bmax[1]) / 2.0 + state.camera.pan[1],
+                (bmin[2] + bmax[2]) / 2.0 + state.camera.pan[2],
             ];
             // The engine's own orbit is degrees-based; ours is radians.
             let config = nucleation::rendering::RenderConfig {
                 width,
                 height,
-                yaw: state.yaw.to_degrees(),
-                pitch: state.pitch.to_degrees(),
-                zoom: state.zoom,
+                yaw: state.camera.yaw.to_degrees(),
+                pitch: state.camera.pitch.to_degrees(),
+                zoom: state.camera.zoom,
                 target: Some(target),
                 background: Some([0.0, 0.0, 0.0, 0.0]),
                 // Silhouette fit, not the rotation sphere: sphere fit kept a
@@ -903,21 +1101,15 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
         }
         if frame_image.is_none() {
             if let Some(grid) = &state.report.voxels {
-                frame_image = Some(image::DynamicImage::ImageRgba8(super::voxel::render(
-                    grid,
-                    state.yaw,
-                    state.pitch,
-                    state.zoom,
-                    state.pan,
-                    width,
-                    height,
-                )));
+                frame_image = Some(voxel::render(grid, state.camera, width, height).into());
             }
         }
         if let Some(frame_image) = frame_image {
+            let mut frame_image = frame_image.into_rgba8();
+            voxel::over_background(&mut frame_image, theme::BG);
             let mut chosen = picker().clone();
             chosen.set_protocol_type(active_protocol);
-            let protocol = chosen.new_resize_protocol(frame_image);
+            let protocol = chosen.new_resize_protocol(frame_image.into());
             state.view = Some((key, protocol));
         }
     }
@@ -936,5 +1128,8 @@ fn render_view_pane(frame: &mut Frame, inner: Rect, state: &mut InspectorState) 
             inner,
             protocol,
         );
+        if halfblocks {
+            theme::fit_colors(frame.buffer_mut(), inner);
+        }
     }
 }

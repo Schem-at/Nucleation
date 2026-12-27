@@ -4,17 +4,28 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Terminal;
 
 use crate::commands::test::{CaseRun, FileOutcome};
 use crate::model::{FileReport, TestSummary};
-use crate::tui::app::{handle_key, Screen};
+use crate::tui::app::{
+    draw as draw_app, fit_tail, handle_key, header_chips, theme, wrap_lines, Filter, Help, Screen,
+    Shell,
+};
+use crate::tui::browser::{BrowserState, Kind};
 use crate::tui::inspector::{draw as draw_inspector, InspectorState};
-use crate::tui::tests_screen::{self, RowState, TestsState};
+use crate::tui::tests_screen::{self, RowState, Show, TestsState, UiEvent};
+use crate::tui::voxel::Camera;
 
 fn rendered<F: FnOnce(&mut ratatui::Frame)>(f: F) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test backend");
+    rendered_at(80, 24, f)
+}
+
+fn rendered_at<F: FnOnce(&mut ratatui::Frame)>(width: u16, height: u16, f: F) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal.draw(|frame| f(frame)).expect("draws");
     let buffer = terminal.backend().buffer().clone();
     let mut text = String::new();
@@ -74,10 +85,7 @@ fn the_inspector_shows_the_overview_and_flips_tabs() {
         draw_inspector(frame, area, &mut state);
     });
     assert!(text.contains("litematic"), "{text}");
-    assert!(
-        text.contains("minecraft:stone"),
-        "the palette head renders: {text}"
-    );
+    assert!(text.contains("▇ stone"), "the palette head renders: {text}");
     assert!(
         text.contains("2 case(s)"),
         "the embedded suite is surfaced: {text}"
@@ -112,8 +120,12 @@ fn the_browser_lists_dirs_first_and_descends_on_enter() {
         vec!["sub", "build.litematic", "notes.txt"],
         "dirs first, then sorted"
     );
-    assert!(state.entries[1].supported, "the schematic is highlighted");
-    assert!(!state.entries[2].supported);
+    assert_eq!(
+        state.entries[1].kind,
+        Kind::Schematic,
+        "the schematic is highlighted"
+    );
+    assert_eq!(state.entries[2].kind, Kind::Other);
 
     assert!(
         matches!(
@@ -158,10 +170,10 @@ fn the_tests_screen_reports_rows_and_expands_failures() {
         let area = frame.area();
         tests_screen::draw(frame, area, &mut state);
     });
-    assert!(text.contains("✓ a.litematic"), "{text}");
-    assert!(text.contains("✗ b.litematic"), "{text}");
+    assert!(text.contains("✓ PASS    a.litematic"), "{text}");
+    assert!(text.contains("✗ FAIL    b.litematic"), "{text}");
     assert!(
-        text.contains("⠋ c.litematic"),
+        text.contains("⠋ running c.litematic"),
         "the running row spins: {text}"
     );
     assert!(text.contains("1 pass"), "{text}");
@@ -174,7 +186,8 @@ fn the_tests_screen_reports_rows_and_expands_failures() {
         let area = frame.area();
         tests_screen::draw(frame, area, &mut state);
     });
-    assert!(text.contains("expected glass, got stone"), "{text}");
+    assert!(text.contains("− want glass"), "{text}");
+    assert!(text.contains("+ got  stone"), "{text}");
 }
 
 /// Tab from an inspector must scope the tests screen to *that file* — never
@@ -324,7 +337,7 @@ fn the_preview_renders_visible_pixels_for_a_real_litematic() {
         occupied > 100,
         "the grid must hold the build, got {occupied} cells"
     );
-    let frame = crate::tui::voxel::render(grid, 0.8, 0.5, 1.0, [0.0, 0.0, 0.0], 320, 240);
+    let frame = crate::tui::voxel::render(grid, Camera::HOME, 320, 240);
     let visible = frame.pixels().filter(|p| p.0[3] != 0).count();
     assert!(
         visible > 500,
@@ -414,22 +427,833 @@ fn the_inspector_mouse_surface_stays_wired() {
 
     // Case list: lay out the test tab, then click its second row.
     let _ = rendered(|frame| draw_inspector(frame, frame.area(), &mut state));
-    let cases = state.hit_cases.expect("two cases show a list");
+    let cases = state.hit_cases.expect("two cases show a list").0;
     state.click(cases.x + 2, cases.y + 2);
     assert_eq!(state.case_cursor, 1, "clicking the second case selects it");
 
     // The 3D pane: zoom and orbit change the camera.
     state.tab = 3;
-    let zoom = state.zoom;
+    let zoom = state.camera.zoom;
     state.zoom_by(1.15);
-    assert!(state.zoom > zoom, "wheel zooms");
-    let yaw = state.yaw;
+    assert!(state.camera.zoom > zoom, "wheel zooms");
+    let yaw = state.camera.yaw;
     state.orbit_drag(3.0, 0.0);
     // Grab-the-model sense: dragging right pulls the build rightward,
     // which the camera answers by orbiting the other way.
     assert!(
-        state.yaw < yaw,
+        state.camera.yaw < yaw,
         "drag orbits, in the grab-the-model direction"
     );
     assert!(!state.over_view(0, 0) || state.hit_view.width > 0);
+}
+
+// ---- shared fixtures ------------------------------------------------------
+
+fn ok(name: &str) -> CaseRun {
+    CaseRun {
+        name: name.into(),
+        ticks: 20,
+        wall: Duration::from_millis(3),
+        outcome: Ok(()),
+        render_path: None,
+    }
+}
+
+fn failed(name: &str, report: &str) -> CaseRun {
+    CaseRun {
+        outcome: Err(report.into()),
+        ..ok(name)
+    }
+}
+
+/// How the combined view of an oracle world reports a plot the engine
+/// refused: an error, after no ticks, in no time.
+fn refused(name: &str, why: &str) -> CaseRun {
+    CaseRun {
+        ticks: 0,
+        wall: Duration::ZERO,
+        ..failed(name, why)
+    }
+}
+
+fn ran(path: &str, cases: Vec<CaseRun>) -> (PathBuf, RowState) {
+    (path.into(), RowState::Done(FileOutcome::Ran(cases)))
+}
+
+/// A corpus with one of everything: a passing schem, a world with two failing
+/// plots and a refused one, an unreadable file, and one with no test.
+fn corpus() -> TestsState {
+    TestsState::for_test(vec![
+        ran("doors/piston.schem", vec![ok("opens"), ok("shuts")]),
+        ran(
+            "worlds/oracle",
+            vec![
+                ok("rail_curve"),
+                failed(
+                    "hopper_chain",
+                    "hopper_chain: tick 3: expected air, got stone",
+                ),
+                ok("tnt_cannon"),
+                failed("sculk_echo", "sculk_echo: tick 9: expected a, got b"),
+                refused("dragon", "no behaviour for dragon_egg"),
+            ],
+        ),
+        (
+            "bad.litematic".into(),
+            RowState::Done(FileOutcome::Broken("truncated gzip".into())),
+        ),
+        ("plain.schem".into(), RowState::Done(FileOutcome::Unported)),
+    ])
+}
+
+fn tests_text(state: &mut TestsState) -> String {
+    rendered_at(100, 30, |frame| {
+        tests_screen::draw(frame, frame.area(), state);
+    })
+}
+
+fn press(state: &mut TestsState, keys: &str) {
+    for key in keys.chars() {
+        state.on_key(KeyCode::Char(key));
+    }
+}
+
+fn key_event(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn click_at(column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn with_voxels() -> InspectorState {
+    let mut report = sample_report();
+    report.voxels = Some(crate::model::VoxelGrid {
+        dims: (2, 2, 2),
+        cells: vec![0x40_80_c0; 8],
+    });
+    let mut state = InspectorState::new(report);
+    state.tab = 3;
+    state
+}
+
+// ---- the tests screen -----------------------------------------------------
+
+#[test]
+fn every_outcome_wears_its_own_badge_and_is_counted_once() {
+    let mut state = corpus();
+    let text = tests_text(&mut state);
+    for want in [
+        "✓ PASS    doors/piston.schem",
+        "✗ FAIL    worlds/oracle",
+        "! BROKEN  bad.litematic",
+        "∅ no test plain.schem",
+        "✓ 4 pass",
+        "✗ 2 fail",
+        // The refused plot never ran: broken, not a failed check.
+        "! 2 broken",
+        "∅ 1 no test",
+        "2/5",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn a_file_whose_only_trouble_is_refusals_reads_as_broken_rather_than_failed() {
+    let mut state = TestsState::for_test(vec![ran(
+        "world",
+        vec![ok("a"), refused("b", "unsupported")],
+    )]);
+    let text = tests_text(&mut state);
+    assert!(text.contains("! BROKEN  world"), "{text}");
+    assert!(text.contains("✗ 0 fail"), "{text}");
+}
+
+#[test]
+fn f_walks_every_problem_across_files_and_wraps() {
+    let mut state = corpus();
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        press(&mut state, "f");
+        seen.push((state.expanded.unwrap(), state.case_cursor));
+    }
+    assert_eq!(seen, [(1, 1), (1, 3), (1, 4), (2, 0), (1, 1)]);
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("problem 1 of 4, wrapped"),
+        "the wrap is announced"
+    );
+
+    press(&mut state, "F");
+    assert_eq!(state.expanded, Some(2), "F goes back, and wraps too");
+    press(&mut state, "F");
+    assert_eq!((state.expanded, state.case_cursor), (Some(1), 4));
+}
+
+#[test]
+fn f_starts_with_the_selected_files_own_failure() {
+    let mut state = corpus();
+    state.on_key(KeyCode::Down);
+    press(&mut state, "f");
+    assert_eq!((state.expanded, state.case_cursor), (Some(1), 1));
+}
+
+#[test]
+fn f_with_nothing_wrong_says_so_and_stays_put() {
+    let mut state = TestsState::for_test(vec![ran("a.schem", vec![ok("fine")])]);
+    press(&mut state, "f");
+    assert_eq!(state.expanded, None);
+    assert_eq!(state.notice.as_deref(), Some("no failures"));
+}
+
+#[test]
+fn the_filter_reaches_plots_inside_a_world() {
+    let mut state = corpus();
+    press(&mut state, "/");
+    assert!(state.filter.typing);
+    press(&mut state, "HOPPER");
+    assert_eq!(state.visible_rows(), [1], "only the world holds a match");
+    assert_eq!(state.visible_cases(1), [1]);
+    assert_eq!(state.cursor, 1, "the cursor follows onto what is listed");
+
+    state.on_key(KeyCode::Enter); // keep the filter
+    state.on_key(KeyCode::Enter); // open the report
+    let text = tests_text(&mut state);
+    assert!(text.contains("1 of 5 cases"), "{text}");
+    assert!(text.contains("hopper_chain"), "{text}");
+    assert!(!text.contains("rail_curve"), "{text}");
+}
+
+#[test]
+fn a_filter_naming_the_file_keeps_all_its_cases_and_words_are_anded() {
+    let mut state = corpus();
+    press(&mut state, "/oracle");
+    assert_eq!(state.visible_cases(1).len(), 5);
+    press(&mut state, " tnt");
+    assert_eq!(state.visible_rows(), [1]);
+    assert_eq!(state.visible_cases(1), [2]);
+}
+
+#[test]
+fn commands_are_text_while_a_filter_is_typed() {
+    let (mut world, mut tests) = (None, None);
+    let mut screen = Screen::Tests(corpus());
+    for key in ['/', 'q', 'f', 's', '?'] {
+        let (next, quit) = handle_key(screen, KeyCode::Char(key), &mut world, &mut tests);
+        assert!(!quit, "{key} quit in the middle of a word");
+        screen = next;
+    }
+    let Screen::Tests(state) = &screen else {
+        panic!("typing never leaves the screen")
+    };
+    assert_eq!(state.filter.text, "qfs?");
+    assert_eq!(state.show, Show::All);
+}
+
+#[test]
+fn s_narrows_by_status_down_to_the_cases() {
+    let mut state = corpus();
+    press(&mut state, "s");
+    assert_eq!(state.show, Show::Problems);
+    assert_eq!(state.visible_rows(), [1, 2]);
+    assert_eq!(state.visible_cases(1), [1, 3, 4]);
+    press(&mut state, "s");
+    assert_eq!(state.visible_rows(), [0, 1], "passed");
+    press(&mut state, "s");
+    assert_eq!(state.visible_rows(), [3], "untested");
+    press(&mut state, "s");
+    assert_eq!(state.visible_rows().len(), 4);
+}
+
+/// Results that land while a filter is on must neither move the selection off
+/// its file nor leave it on one that is no longer listed.
+#[test]
+fn the_selection_survives_results_arriving_under_a_filter() {
+    let files = ["a.schem", "b.schem", "c.schem"];
+    let mut state = TestsState::for_test(Vec::new());
+    state.absorb(UiEvent::Discovered(
+        files.iter().map(|f| ("".into(), f.into())).collect(),
+    ));
+    state.on_key(KeyCode::Down);
+    assert_eq!(state.cursor, 1);
+    state.absorb(UiEvent::Done(
+        "a.schem".into(),
+        FileOutcome::Ran(vec![ok("x")]),
+    ));
+    assert_eq!(state.cursor, 1);
+
+    state.show = Show::Problems;
+    state.absorb(UiEvent::Done(
+        "c.schem".into(),
+        FileOutcome::Ran(vec![failed("y", "y: no")]),
+    ));
+    assert_eq!(state.visible_rows(), [2]);
+    assert_eq!(state.cursor, 2);
+}
+
+#[test]
+fn a_run_over_one_file_opens_its_report_on_the_failure() {
+    let mut state = TestsState::for_test(Vec::new());
+    state.absorb(UiEvent::Discovered(vec![("".into(), "w".into())]));
+    state.absorb(UiEvent::Started("w".into()));
+    assert!(state.is_busy());
+    state.absorb(UiEvent::Done(
+        "w".into(),
+        FileOutcome::Ran(vec![ok("a"), failed("b", "b: tick 1: nope")]),
+    ));
+    assert!(!state.is_busy());
+    assert_eq!((state.expanded, state.case_cursor), (Some(0), 1));
+}
+
+#[test]
+fn arrows_move_between_cases_and_brackets_between_files() {
+    let mut state = corpus();
+    state.on_key(KeyCode::Enter);
+    assert_eq!((state.expanded, state.case_cursor), (Some(0), 0));
+    state.on_key(KeyCode::Down);
+    state.on_key(KeyCode::Down);
+    assert_eq!(state.case_cursor, 1, "stops at the last case");
+    press(&mut state, "]");
+    assert_eq!(
+        (state.expanded, state.case_cursor),
+        (Some(1), 1),
+        "the report follows, onto the first failure"
+    );
+    press(&mut state, "[");
+    assert_eq!(state.expanded, Some(0));
+}
+
+const REPORT: &str = "\
+door opens: tick 4: 2 blocks differ:
+  Pos { x: 1, y: 2, z: 3 }: expected minecraft:lamp[lit=true,facing=up], got minecraft:lamp[lit=false,facing=up]
+  Pos { x: 4, y: 0, z: 0 }: expected air, got minecraft:stone
+door opens: event log, ticks 2..=4 (1 block changes):
+  tick 3: Pos { x: 1, y: 2, z: 3 }: minecraft:air -> minecraft:lamp[lit=false,facing=up]";
+
+fn plain(lines: &[ratatui::text::Line]) -> Vec<String> {
+    lines.iter().map(|line| line.to_string()).collect()
+}
+
+#[test]
+fn a_block_diff_reads_as_want_over_got() {
+    let lines = plain(&tests_screen::report_lines(REPORT, "door opens", false));
+    assert_eq!(
+        lines,
+        [
+            "tick 4: 2 blocks differ:",
+            "(1, 2, 3)",
+            "  − want minecraft:lamp[lit=true,facing=up]",
+            "  + got  minecraft:lamp[lit=false,facing=up]",
+            "(4, 0, 0)",
+            "  − want air",
+            "  + got  minecraft:stone",
+            "",
+            "▸ event log, ticks 2..=4 (1 block changes) — e unfolds",
+        ]
+    );
+}
+
+#[test]
+fn e_unfolds_the_event_log() {
+    let mut state = TestsState::for_test(vec![ran("d.schem", vec![failed("door opens", REPORT)])]);
+    press(&mut state, "f");
+    let folded = tests_text(&mut state);
+    assert!(folded.contains("e unfolds"), "{folded}");
+    assert!(!folded.contains("→"), "{folded}");
+    press(&mut state, "e");
+    let unfolded = tests_text(&mut state);
+    assert!(
+        unfolded.contains("tick 3: (1, 2, 3)  minecraft:air → minecraft:lamp"),
+        "{unfolded}"
+    );
+}
+
+/// A plot's findings are labelled with its id, not its case's name.
+#[test]
+fn a_report_under_another_label_is_still_understood() {
+    let report = REPORT.replace("door opens", "plot_17");
+    let lines = plain(&tests_screen::report_lines(&report, "Door opens", false));
+    assert_eq!(lines[0], "tick 4: 2 blocks differ:");
+    assert!(lines.last().unwrap().contains("e unfolds"), "{lines:?}");
+}
+
+#[test]
+fn only_the_property_that_differs_is_emphasised() {
+    use ratatui::style::Modifier;
+    let spans = tests_screen::state_spans(
+        "lamp[lit=true,facing=up]",
+        "lamp[lit=false,facing=up]",
+        theme::pass(),
+    );
+    let loud: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert_eq!(loud, ["lit=true"]);
+}
+
+#[test]
+fn a_long_report_scrolls_and_never_past_its_end() {
+    let report: String = (0..200)
+        .map(|i| format!("x: tick {i}: finding {i}\n"))
+        .collect();
+    let mut state = TestsState::for_test(vec![ran("d.schem", vec![failed("x", &report)])]);
+    press(&mut state, "f");
+    for _ in 0..40 {
+        state.on_key(KeyCode::PageDown);
+    }
+    let text = tests_text(&mut state);
+    assert!(text.contains("finding 199"), "{text}");
+    // The overshoot is gone: one step up moves at once.
+    let bottom = state.report_scroll;
+    state.on_key(KeyCode::Up);
+    assert_eq!(state.report_scroll, bottom - 1);
+}
+
+#[test]
+fn esc_on_tests_peels_one_layer_at_a_time() {
+    let mut state = corpus();
+    press(&mut state, "/oracle");
+    state.on_key(KeyCode::Enter);
+    state.on_key(KeyCode::Enter);
+    assert!(state.open_row().is_some());
+    state.on_key(KeyCode::Esc);
+    assert!(state.open_row().is_none());
+    assert!(state.filter.is_active(), "the filter outlives the report");
+    assert!(state.esc_has_work());
+    state.on_key(KeyCode::Esc);
+    assert!(!state.filter.is_active());
+    assert!(!state.esc_has_work(), "the next esc means back");
+}
+
+#[test]
+fn an_empty_run_and_an_empty_search_say_what_to_do() {
+    let mut state = TestsState::for_test(Vec::new());
+    let text = tests_text(&mut state);
+    assert!(text.contains("nothing to test here"), "{text}");
+
+    let mut state = corpus();
+    press(&mut state, "/zzz");
+    let text = tests_text(&mut state);
+    assert!(text.contains("nothing matches"), "{text}");
+    assert!(text.contains("0 of 4 files"), "{text}");
+}
+
+#[test]
+fn clicks_on_a_filtered_scrolled_list_land_on_the_row_drawn_there() {
+    let rows = (0..60)
+        .map(|i| ran(&format!("f{i:02}.schem"), vec![ok("a")]))
+        .collect();
+    let mut state = TestsState::for_test(rows);
+    state.on_key(KeyCode::End);
+    let text = tests_text(&mut state);
+    let (area, _) = state.hit_rows.expect("rows were drawn");
+    let y = area.y + 3;
+    let line = text.lines().nth(usize::from(y)).unwrap();
+    state.click(area.x + 5, y);
+    let clicked = state.rows[state.cursor].0.display().to_string();
+    assert!(line.contains(&clicked), "clicked {clicked} on {line:?}");
+}
+
+#[test]
+fn asking_to_inspect_a_whole_world_explains_itself() {
+    let dir = std::env::temp_dir().join(format!("nucleation-world-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("region")).unwrap();
+    std::fs::write(dir.join("level.dat"), b"x").unwrap();
+    let mut state = TestsState::for_test(vec![(
+        dir.clone(),
+        RowState::Done(FileOutcome::Ran(vec![ok("a"), ok("b")])),
+    )]);
+    press(&mut state, "i");
+    assert!(state.notice.as_deref().unwrap().contains("pick a plot"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- the committed oracle world -------------------------------------------
+
+fn oracle_world() -> Option<PathBuf> {
+    let world = PathBuf::from("../../worlds/mc-tick-oracle");
+    world.join("level.dat").is_file().then_some(world)
+}
+
+/// `i` on a plot lifts its box out of the world's regions; the preview must
+/// come along, since that is the reason to press it.
+#[test]
+fn a_plot_of_the_oracle_world_opens_in_the_inspector() {
+    let Some(world) = oracle_world() else { return };
+    let scanned = mc_test::oracle_world::scan::scan(&world).expect("scans");
+    let plot = scanned.plots.first().expect("has plots");
+    let state = InspectorState::for_plot(&world, &plot.spec.id).expect("opens");
+    assert!(state.report.format.starts_with("oracle plot"));
+    assert!(state.report.total_blocks > 0);
+    assert!(state.report.voxels.is_some());
+    assert!(InspectorState::for_plot(&world, "no such plot").is_err());
+}
+
+/// The same through the key, in the background, as a user gets it.
+#[test]
+fn i_on_a_plot_opens_it_and_takes_its_notice_away() {
+    let Some(world) = oracle_world() else { return };
+    let scanned = mc_test::oracle_world::scan::scan(&world).expect("scans");
+    let name = scanned.plots[0].spec.id.clone();
+    let path = world.display().to_string();
+    let mut state = TestsState::for_test(vec![ran(&path, vec![ok("another"), ok(&name)])]);
+    state.on_key(KeyCode::Enter);
+    state.on_key(KeyCode::Down);
+    press(&mut state, "i");
+    assert_eq!(state.notice.as_deref(), Some("opening…"));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let opened = loop {
+        state.drain_events();
+        if let Some(opened) = state.take_ready() {
+            break opened;
+        }
+        assert!(std::time::Instant::now() < deadline, "{:?}", state.notice);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(opened.from_tests, "esc must come back here");
+    assert_eq!(state.notice, None);
+}
+
+// ---- the browser ----------------------------------------------------------
+
+#[test]
+fn a_world_is_listed_as_one_and_enter_runs_it_with_the_way_back_kept() {
+    let dir = std::env::temp_dir().join(format!("nucleation-worlds-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("oracle/region")).unwrap();
+    std::fs::write(dir.join("oracle/level.dat"), b"x").unwrap();
+    std::fs::create_dir_all(dir.join("plain")).unwrap();
+
+    let state = BrowserState::new(dir.clone());
+    assert_eq!(state.entries[0].kind, Kind::World);
+    assert_eq!(state.entries[1].kind, Kind::Dir);
+
+    let (mut world, mut tests) = (None, None);
+    let (screen, _) = handle_key(
+        Screen::Browser(state),
+        KeyCode::Enter,
+        &mut world,
+        &mut tests,
+    );
+    let Screen::Tests(run) = &screen else {
+        panic!("a world opens as a run")
+    };
+    assert!(run.scope_label.contains("oracle"));
+    let (screen, _) = handle_key(screen, KeyCode::Esc, &mut world, &mut tests);
+    let Screen::Browser(back) = screen else {
+        panic!("esc returns to the listing")
+    };
+    assert_eq!(back.dir, dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn going_up_lands_on_the_folder_just_left() {
+    let dir = std::env::temp_dir().join(format!("nucleation-up-{}", std::process::id()));
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let mut state = BrowserState::new(dir.join("b"));
+    state.on_key(KeyCode::Left);
+    assert_eq!(state.entries[state.cursor].path.file_name().unwrap(), "b");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_browser_filter_narrows_while_the_arrows_still_move() {
+    let dir = std::env::temp_dir().join(format!("nucleation-filter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["door one.schem", "door two.schem", "lamp.schem"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let mut state = BrowserState::new(dir.clone());
+    for key in "/door".chars() {
+        state.on_key(KeyCode::Char(key));
+    }
+    assert_eq!(state.visible().len(), 2);
+    state.on_key(KeyCode::Down);
+    assert_eq!(state.cursor, 1);
+    assert!(state.filter.typing, "moving does not end the search");
+    let text = rendered(|frame| crate::tui::browser::draw(frame, frame.area(), &mut state));
+    assert!(text.contains("2 of 3"), "{text}");
+    assert!(text.contains("/door▏"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- the inspector --------------------------------------------------------
+
+#[test]
+fn an_inspector_opened_from_a_test_goes_back_to_it() {
+    let mut inspector = InspectorState::new(sample_report());
+    inspector.from_tests = true;
+    let (mut world, mut tests) = (None, Some(corpus()));
+    let (screen, _) = handle_key(
+        Screen::Inspector(inspector),
+        KeyCode::Esc,
+        &mut world,
+        &mut tests,
+    );
+    let Screen::Tests(state) = screen else {
+        panic!("esc returns to the run it came from")
+    };
+    assert_eq!(state.rows.len(), 4);
+}
+
+/// `door.litematic` has a parent, and it is the empty string.
+#[test]
+fn esc_from_a_bare_file_name_lists_the_working_directory() {
+    let mut state = InspectorState::new(sample_report());
+    let crate::tui::app::Transition::To(Screen::Browser(browser)) = state.on_key(KeyCode::Esc)
+    else {
+        panic!("esc goes to the browser")
+    };
+    assert_eq!(browser.status, None);
+    assert!(!browser.entries.is_empty());
+}
+
+#[test]
+fn the_inspector_filter_narrows_the_palette_and_the_cases() {
+    let mut state = InspectorState::new(sample_report());
+    for key in "/lamp".chars() {
+        state.on_key(KeyCode::Char(key));
+    }
+    let text = rendered(|frame| draw_inspector(frame, frame.area(), &mut state));
+    assert!(text.contains("redstone_lamp[lit=false]"), "{text}");
+    assert!(!text.contains("▇ stone"), "{text}");
+    assert!(text.contains("1 of 2 states"), "{text}");
+
+    state.on_key(KeyCode::Esc);
+    for key in "/shuts".chars() {
+        state.on_key(KeyCode::Char(key));
+    }
+    assert_eq!(state.visible_cases(), [1]);
+    assert_eq!(state.case_cursor, 1, "the selection moves onto the match");
+}
+
+#[test]
+fn scrolling_past_the_end_is_not_a_debt() {
+    let mut state = InspectorState::new(sample_report());
+    for _ in 0..50 {
+        state.on_key(KeyCode::Down);
+    }
+    let text = rendered(|frame| draw_inspector(frame, frame.area(), &mut state));
+    assert!(text.contains("▇ stone"), "{text}");
+    assert_eq!(state.scroll[0], 0, "everything fits, so nothing scrolls");
+}
+
+#[test]
+fn camera_keys_ease_and_held_keys_add_up() {
+    let mut state = with_voxels();
+    state.on_key(KeyCode::Right);
+    state.on_key(KeyCode::Right);
+    assert_eq!(state.camera, Camera::HOME, "nothing jumps");
+    let goal = state.goal.expect("a movement is under way");
+    assert!((goal.yaw - Camera::HOME.yaw - 0.4).abs() < 1e-5);
+
+    let mut now = std::time::Instant::now();
+    let mut frames = 0;
+    while state.animate(now) {
+        now += Duration::from_millis(16);
+        frames += 1;
+        assert!(frames < 200, "the camera never settles");
+    }
+    assert!(frames > 3, "it moved in steps, not one jump");
+    assert_eq!(state.camera, goal);
+}
+
+#[test]
+fn grabbing_the_view_cancels_a_movement_in_progress() {
+    let mut state = with_voxels();
+    state.on_key(KeyCode::Char('+'));
+    assert!(state.goal.is_some());
+    state.orbit_drag(2.0, 0.0);
+    assert!(state.goal.is_none());
+}
+
+#[test]
+fn the_turntable_turns_until_told_not_to() {
+    let mut state = with_voxels();
+    state.on_key(KeyCode::Char(' '));
+    let start = std::time::Instant::now();
+    assert!(state.animate(start));
+    assert!(state.animate(start + Duration::from_millis(100)));
+    assert!(state.camera.yaw > Camera::HOME.yaw);
+    state.on_key(KeyCode::Char(' '));
+    assert!(!state.animate(start + Duration::from_millis(200)));
+}
+
+#[test]
+fn the_preview_draws_through_half_blocks() {
+    let mut state = with_voxels();
+    let text = rendered(|frame| draw_inspector(frame, frame.area(), &mut state));
+    assert!(text.contains('▀'), "{text}");
+    assert!(text.contains("2 × 2 × 2"), "{text}");
+}
+
+// ---- the shell ------------------------------------------------------------
+
+#[test]
+fn help_opens_scrolls_and_keeps_every_key_to_itself() {
+    let mut shell = Shell::new(Screen::Tests(corpus()));
+    assert!(!shell.on_event(key_event(KeyCode::Char('?'))));
+    assert!(shell.help.open);
+    // `f` would open a report and `q` would quit; here neither reaches the
+    // screen, and `q` only closes the overlay.
+    shell.on_event(key_event(KeyCode::Char('f')));
+    assert!(!shell.on_event(key_event(KeyCode::Char('q'))));
+    assert!(!shell.help.open);
+    let Screen::Tests(state) = &shell.screen else {
+        panic!("still on tests")
+    };
+    assert_eq!(state.expanded, None);
+}
+
+#[test]
+fn help_lists_the_keys_of_the_screen_it_covers() {
+    let mut help = Help::default();
+    help.on_key(KeyCode::Char('?'), false);
+    let mut screen = Screen::Tests(corpus());
+    let text = rendered_at(100, 30, |frame| draw_app(frame, &mut screen, &mut help));
+    assert!(text.contains("next / previous failure"), "{text}");
+    assert!(!text.contains("orbit"), "{text}");
+    let mut screen = Screen::Inspector(with_voxels());
+    let text = rendered_at(100, 40, |frame| draw_app(frame, &mut screen, &mut help));
+    assert!(text.contains("orbit"), "{text}");
+    assert!(!text.contains('▀'), "no picture under the overlay: {text}");
+}
+
+#[test]
+fn ctrl_c_quits_even_while_typing_or_reading_help() {
+    let ctrl_c = || Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let mut shell = Shell::new(Screen::Tests(corpus()));
+    shell.on_event(key_event(KeyCode::Char('/')));
+    assert!(shell.on_event(ctrl_c()));
+    let mut shell = Shell::new(Screen::Tests(corpus()));
+    shell.on_event(key_event(KeyCode::Char('?')));
+    assert!(shell.on_event(ctrl_c()));
+}
+
+/// The chips' click zones once sat eight columns left of the chips.
+#[test]
+fn the_header_chips_are_clickable_where_they_are_drawn() {
+    let mut screen = Screen::Tests(corpus());
+    let text = rendered(|frame| draw_app(frame, &mut screen, &mut Help::default()));
+    let header = text.lines().next().unwrap();
+    let (browse, tests) = header_chips();
+    let at = |zone: &std::ops::Range<u16>| &header[usize::from(zone.start)..usize::from(zone.end)];
+    assert_eq!(at(&browse), " browse ");
+    assert_eq!(at(&tests), " tests ");
+
+    let mut shell = Shell::new(screen);
+    shell.on_event(click_at(tests.start, 0));
+    assert!(matches!(shell.screen, Screen::Tests(_)), "already there");
+    shell.on_event(click_at(browse.end - 1, 0));
+    assert!(matches!(shell.screen, Screen::Browser(_)));
+}
+
+#[test]
+fn dropping_an_unreadable_file_says_why() {
+    let dir = std::env::temp_dir().join(format!("nucleation-bad-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("not a schematic.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    let Some(Screen::Browser(state)) =
+        crate::tui::app::open_dropped_path(&file.display().to_string())
+    else {
+        panic!("lands in the file's folder")
+    };
+    assert!(state.status.unwrap().contains("not a schematic.txt"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn no_size_or_screen_panics_and_help_is_always_offered() {
+    for (width, height) in [(1, 1), (12, 3), (40, 10), (60, 16), (80, 24), (200, 60)] {
+        let mut open = corpus();
+        press(&mut open, "f");
+        for mut screen in [
+            Screen::Tests(corpus()),
+            Screen::Tests(open),
+            Screen::Tests(TestsState::for_test(Vec::new())),
+            Screen::Inspector(with_voxels()),
+            Screen::Inspector(InspectorState::new(sample_report())),
+            Screen::Browser(BrowserState::new(".".into())),
+        ] {
+            let mut help = Help::default();
+            let text = rendered_at(width, height, |frame| {
+                draw_app(frame, &mut screen, &mut help)
+            });
+            if width >= 40 && height >= 10 {
+                assert!(text.contains("? help"), "{width}×{height}:\n{text}");
+            }
+            help.on_key(KeyCode::Char('?'), false);
+            rendered_at(width, height, |frame| {
+                draw_app(frame, &mut screen, &mut help)
+            });
+        }
+    }
+}
+
+// ---- shared pieces --------------------------------------------------------
+
+#[test]
+fn filters_edit_match_and_let_go() {
+    let mut filter = Filter {
+        typing: true,
+        ..Filter::default()
+    };
+    assert!(filter.matches("anything"), "no text matches everything");
+    for key in "Lamp LIT".chars() {
+        assert!(filter.on_key(KeyCode::Char(key)));
+    }
+    assert!(filter.matches("redstone lamp, lit"));
+    assert!(!filter.matches("redstone lamp"));
+    assert!(!filter.on_key(KeyCode::Down), "arrows are not edits");
+    filter.on_key(KeyCode::Enter);
+    assert!(filter.is_active() && !filter.typing);
+    filter.text.clear();
+    filter.typing = true;
+    filter.on_key(KeyCode::Backspace);
+    assert!(!filter.typing, "backspace on nothing leaves the prompt");
+}
+
+#[test]
+fn terminals_without_24_bit_colour_get_the_nearest_indexed_one() {
+    let env = |pairs: &'static [(&str, &str)]| {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    };
+    assert!(theme::is_truecolor(env(&[("COLORTERM", "truecolor")])));
+    assert!(theme::is_truecolor(env(&[("TERM", "xterm-kitty")])));
+    assert!(!theme::is_truecolor(env(&[
+        ("TERM", "xterm-256color"),
+        ("TERM_PROGRAM", "Apple_Terminal"),
+    ])));
+    assert_eq!(theme::nearest_indexed((0, 0, 0)), 16);
+    assert_eq!(theme::nearest_indexed((255, 0, 0)), 196);
+    assert_eq!(theme::nearest_indexed((0x0d, 0x11, 0x17)), 233);
+}
+
+#[test]
+fn long_text_is_shortened_from_the_front_and_wrapped_to_the_pane() {
+    use ratatui::text::Line;
+    assert_eq!(fit_tail("a/b/door.schem", 20), "a/b/door.schem");
+    assert_eq!(fit_tail("corpus/doors/door.schem", 11), "…door.schem");
+    assert_eq!(fit_tail("abc", 0), "");
+    let wrapped = wrap_lines(vec![Line::raw("abcdefg"), Line::raw("xy")], 3);
+    assert_eq!(plain(&wrapped), ["abc", "def", "g", "xy"]);
+    let words = wrap_lines(vec![Line::raw("two short words")], 11);
+    assert_eq!(plain(&words), ["two short ", "words"], "words stay whole");
 }
