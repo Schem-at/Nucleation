@@ -83,15 +83,22 @@ The code for each scene is in the [user manual](../../docs/features/tick-simulat
   repeaters with locking, comparators with stored output, observers,
   quasi-connectivity, buttons, levers, plates (including weighted plates and
   their analog levels), detector rails, note blocks, dispensers and droppers
-  with inventories, hoppers.
+  with inventories, hoppers, crafters, copper bulbs, and sculk sensors with
+  their vibration frequencies.
 - **Pistons**: push limits and immovables, sticky retraction and the
   short-pulse block drop, `moving_piston` collision semantics, and vanilla's
   actual `moveCollidedEntities` for how strokes displace entities.
 - **Entities**: items, minecarts (rail physics, cart-cart collision, furnace
   cart rules), and a measured registry of frozen bodies used as machinery —
-  fireballs, blazes, villagers, boats. IEEE-754 velocities (NaN, ±Inf,
+  fireballs, blazes, villagers, boats, armor stands, a `NoAI` Breeze.
+  IEEE-754 velocities (NaN, ±Inf,
   denormals) are preserved exactly, with `Entity.load`'s version-dependent
   rules selected by the build's DataVersion.
+- **Projectiles and explosions**: arrows, wind charges and their deflection off a
+  Breeze; primed TNT with its 80-tick fuse, blast resistance and water
+  absorption. Item drops from blocks destroyed by a blast are not modelled.
+- **Fluids and falling blocks**: water and lava with their reactions, and falling
+  sand, gravel, concrete powder, anvils and scaffolding.
 - **Determinism**: seeded runs reproduce bit-for-bit via a faithful
   `java.util.Random`; unseeded runs use each distribution's mean.
 - **Control**: step, run, run-until-quiescent, right-click, place blocks,
@@ -118,6 +125,26 @@ it (see the [descriptor format](tests/cases/README.md) and the
 ```text
 nucleation test crates/nucleation/tests/scenarios     # from the repository root
 ```
+
+The broadest check is the [oracle world](../../worlds/mc-tick-oracle/README.md),
+a Minecraft save with 330 small builds in 15 categories. Each build's chest holds
+a written book with its inputs and expected results, and the same book drives
+both real Minecraft 26.2 and mc-tick. Every tick is compared.
+
+<p align="center">
+<img src="../../docs/media/oracle-world-map.png" width="860" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">
+<br><sub>The whole oracle world, one row per category. mc-tick matches Minecraft 26.2 on every tick of 327 of the 330 builds; the other three are <a href="../../worlds/mc-tick-oracle/ORACLE_REPORT.md">documented side effects of running them all in one server</a>.</sub>
+</p>
+
+```text
+nucleation test worlds/mc-tick-oracle                 # from the repository root
+nucleation test worlds/mc-tick-oracle --filter breeze --render out/
+```
+
+The first command checks each book's assertions; the
+[oracle tools](../../worlds/mc-tick-oracle/README.md#quickstart) do the
+tick-by-tick comparison. The second also
+[films the matching builds](../../docs/cli-scenes-and-video.md#film-a-test-run).
 
 The flagship conformance target is the world-record 55-block 3x3 piston door —
 a machine made of NaN minecarts, frozen fireballs and a blaze used as an entity
@@ -178,7 +205,7 @@ The committed `scaffolding12111` captures cover observer activation, retraction,
 14 support configurations, vertical propagation, support removal/restoration,
 and enclosed water spread. They compare every tick-end block, not complete
 entity state or intra-tick update order. Newly unsupported scaffolding drops an
-item. An already-distance-7 scaffold that remains unsupported needs falling-block
-entities, which are not implemented; the scheduled path is reported through
-`unknown_report()` instead of being certified as supported. General water shape
+item. A scaffold already saved at distance 7 falls as a falling block when there
+is ground below it. With no ground in the loaded box, the state is reported
+through `unknown_report()` instead. General water shape
 occlusion and moving partial-block support retain the engine's existing limits.

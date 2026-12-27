@@ -2,6 +2,10 @@
 
 ## Simulate redstone
 
+Nucleation has two redstone engines. This page covers the fast one, which compiles
+a circuit and answers what its outputs settle to. Use
+[tick simulation](tick-simulation.md) when timing, update order, pistons or
+entities matter. Both can run the [typed circuits](#overview) described below.
 
 Headless circuit simulation via [MCHPRS](https://github.com/MCHPR/MCHPRS)'s
 redpiler, and it runs in the browser too, since simulation ships in the WASM
@@ -113,6 +117,16 @@ leaves room for embedded unit tests and a benchmark profile. See
 [`benchmarks/schematics`](https://github.com/Schem-at/Nucleation/tree/master/benchmarks/schematics)
 for the vocabulary, a tested corpus, and the `cargo schem-bench` runner, which can
 also write typed Python, TypeScript or JSON Schema clients for a schematic.
+
+The largest circuit there is a 32-bit Kogge-Stone adder. Its two inputs, carry and
+sum are all declared in the file's own books:
+
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/kogge-stone-adder32.png" width="820" alt="A 32-bit Kogge-Stone adder in redstone: a wide, flat lattice of magenta wiring between rows of small logic cells">
+
+```sh
+cargo schem-bench exec benchmarks/schematics/combinational/kogge_stone_adder32.schem \
+    --inputs '{"a": 3000000000, "b": 1234567890, "cin": 0}'
+```
 
 ### 3. Direct Region Import (Advanced)
 

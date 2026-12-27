@@ -38,8 +38,8 @@ fn main() {
 ```
 
 <p align="center">
-<img src="../../docs/media/../../research/redstone-eda/docs/img/kogge_stone_32bit.png" width="860" alt="A 32-bit Kogge-Stone adder in redstone">
-<br><sub>What it scales to: a 32-bit Kogge-Stone adder, 154,152 blocks, from the <a href="../../research/redstone-eda/README.md">EDA toolchain</a>.</sub>
+<img src="../../docs/media/kogge-stone-adder32.png" width="860" alt="A 32-bit Kogge-Stone adder in redstone">
+<br><sub>What it scales to: a <a href="../../benchmarks/schematics/combinational/kogge_stone_adder32.schem">32-bit Kogge-Stone adder</a> from the <a href="../../research/redstone-eda/README.md">EDA toolchain</a>, 154,153 blocks including the chest that holds its tests.</sub>
 </p>
 
 Routing is transactional: if a route fails, the workspace is unchanged. Use `route_all` for several nets that compete for space, and `route_bus` for ports that share a `BusSpec`.

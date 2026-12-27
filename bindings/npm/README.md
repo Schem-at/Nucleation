@@ -59,7 +59,7 @@ embedded scripting are native-only.
 ## Documentation
 
 - [JavaScript API reference](https://github.com/Schem-at/Nucleation/blob/master/docs/javascript/README.md)
-- [Feature guides](https://github.com/Schem-at/Nucleation/tree/master/docs/guides)
+- [Feature guides](https://github.com/Schem-at/Nucleation/tree/master/docs/features)
 
 ## License
 
