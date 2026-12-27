@@ -178,7 +178,7 @@ fn simulate(ws: &Workspace, settle_budget: u64) -> Sim {
 
 /// Toggle-to-target lever driver: levers only respond to `use_block`, and
 /// a player flips them one at a time with a settle after each.
-fn drive(sim: &mut Sim, levers: &[Pos], state: &mut Vec<bool>, bits: u8) {
+fn drive(sim: &mut Sim, levers: &[Pos], state: &mut [bool], bits: u8) {
     for (i, lever) in levers.iter().enumerate() {
         let want = (bits >> i) & 1 == 1;
         if state[i] != want {
