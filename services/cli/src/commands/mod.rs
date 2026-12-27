@@ -3,10 +3,13 @@
 
 #[cfg(any(feature = "mesh", feature = "render"))]
 pub(crate) mod animate;
+pub(crate) mod cli_spec;
+pub(crate) mod completions;
 pub(crate) mod convert;
 pub(crate) mod diff;
 pub(crate) mod flow;
 pub(crate) mod info;
+pub(crate) mod init;
 pub(crate) mod io;
 pub(crate) mod man;
 #[cfg(any(feature = "mesh", feature = "render"))]

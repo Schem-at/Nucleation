@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! nucleation                    open the TUI shell (browser / inspector / tests)
+//! nucleation init <name>        scaffold a self-testing schematic to start from
 //! nucleation test [--path P]... [--filter S] [--specs DIR] [--json] [--trace-window N] [paths...]
 //! nucleation port [--path P]... [--specs DIR] [--max-ticks N] --out DIR
 //! ```
@@ -29,61 +30,87 @@ mod commands;
 mod model;
 mod tui;
 
+use commands::cli_spec;
+
+/// Refuse the command line: say what is wrong with it, suggest the nearest
+/// thing that exists, and exit 2. Commands call this when they cannot make
+/// sense of their arguments.
 pub(crate) fn usage_and_exit() -> ! {
+    let mut args = cli_spec::normalize(std::env::args().skip(1)).into_iter();
+    let Some(typed) = args.next() else {
+        eprint!("{}", cli_spec::overview());
+        std::process::exit(2);
+    };
+    let Some(command) = cli_spec::find(&typed) else {
+        eprintln!(
+            "nucleation: {}\n\nsee `nucleation help` for the list of commands",
+            cli_spec::unknown_command(&typed)
+        );
+        std::process::exit(2);
+    };
+    let args: Vec<String> = args.collect();
+    let name = command.name;
     eprintln!(
-        "usage: nucleation <command>\n\
-         \n\
-         commands:\n\
-         \x20 test     run schematic-embedded and sidecar test suites\n\
-         \x20 port     convert .snbt gametest structures to self-contained .litematic tests\n\
-         \x20 inspect  view a schematic (TUI when on a terminal, text otherwise)\n\
-         \x20 info     one file's overview on stdout: `info <file> [--json]`\n\
-         \x20 convert  re-encode: `convert <in> -o <out> [--to FORMAT] [--format-version V]`\n\
-         \x20 door-stats measure a two-use door cycle (door-stats --help)\n\
-         \x20 evolve   genetic/evolutionary timing optimizer across CPU cores (evolve --help)\n\
-         \x20 fuzz     fuzz seeds, world origins (locationality), and timing on a schematic (fuzz --help)\n\
-         \x20 replay   deterministically replay a saved failing scenario JSON (replay --help)\n\
-         \x20 query    stream entities or block-entities as JSON Lines (query --help)\n\
-         \x20 scene    build/edit: `scene [file] --set X,Y,Z=STATE... -o scene.litematic`\n\
-         \x20 diff     compare two builds: `diff <a> <b> [--preset exact] [--json]`\n\
-         \x20 render   image/video: `render <file> -o out.png|out.mp4 [--pack P] [--ticks N]`; `render --help`\n\
-         \x20 mesh     3D model: `mesh <file> [-o out.glb|out.usdz] [--to glb|usdz] [--pack P]`\n\
-         \x20 animate  mc-tick replay: `animate <file.snbt> --ticks N [actions] [-o out.glb]`\n\
-         \x20 sdf      voxelize SDF formula or graph: `sdf --expr \"sphere(p, 8)\" -o out.schem`\n\
-         \x20 worldgen stream infinite SDF world to Anvil: `worldgen --preset archipelago --chunks -1,-1,1,1 -o world/`\n\
-         \x20 flow     run/inspect Flow graphs (.flow/.json): `flow tower.flow -i height=10 -o tower.schem`\n\
-         \x20 mcp      interactive MCP 2026 server: `mcp [--http 127.0.0.1:8787] [--exposure compact|flat]`\n\
-         \x20 man      the manual (mdoc); `man --install` puts it on the man path\n\
-         \n\
-         `-` is stdin/stdout wherever a file is named, ffmpeg-style: payload\n\
-         bytes own stdout, status goes to stderr. `test -` reads a path list\n\
-         from stdin (one per line, as find prints them).\n\
-         \n\
-         nucleation test [--path P]... [--filter S] [--specs DIR] [--json] [--trace-window N]\n\
-         \x20               [--render DIR | --render-failures DIR] [--render-format gif|mp4|webm|mov|png]\n\
-         \x20               [--pack PACK.zip] [--width W] [--height H] [--yaw D] [--pitch D] [--zoom Z]\n\
-         \x20               [--tight | --sphere-fit] [--camera T:Y,P,Z[,X,Y,Z]]... [--fps N] [--speed F]\n\
-         \x20               [--hold-start-ms MS] [--hold-end-ms MS] [--overlay] [--transparent] [paths...]\n\
-         \n\
-         Runs every test suite found under the given paths (--path and bare\n\
-         arguments are equivalent): schematics (any format the FormatManager\n\
-         detects) carrying a NucleationTest tag, and .snbt structures with a\n\
-         <stem>.test.json sidecar or a --specs match. Structures with no test\n\
-         report as unported. Exit 1 on any failure.\n\
-         \n\
-         nucleation port [--path P]... [--specs DIR] [--format litematic|schem] [--filter S] [--max-ticks N] --out DIR [paths...]\n\
-         \n\
-         Converts .snbt structures or Anvil oracle worlds (containing Insign\n\
-         chest books) into self-contained .litematic or .schem test files under\n\
-         OUT with their test embedded."
+        "nucleation {name}: {}\n\n{}\nsee `nucleation help {name}`",
+        cli_spec::explain(command, &args),
+        command.usage_line()
     );
     std::process::exit(2);
 }
 
+/// Print a help page to stdout and exit 0. A closed pipe (`| head`) is fine.
+fn print_and_exit(text: &str) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().write_all(text.as_bytes());
+    std::process::exit(0);
+}
+
+/// Handle what every command shares before it parses its own arguments:
+/// `--help` anywhere, and a suggestion for an option it is about to refuse.
+fn before_dispatch(args: &mut Vec<String>) {
+    // `help evolve` is `evolve --help`.
+    if args.first().is_some_and(|a| a == "help") && args.len() > 1 {
+        let topic = args.swap_remove(1);
+        if cli_spec::find(&topic).is_none() {
+            eprintln!("nucleation help: {}", cli_spec::unknown_command(&topic));
+            std::process::exit(2);
+        }
+        *args = vec![topic, "--help".to_string()];
+    }
+    let Some(command) = args.first().and_then(|name| cli_spec::find(name)) else {
+        return;
+    };
+    // The MCP server has subcommands with options of their own.
+    if command.name == "mcp" {
+        return;
+    }
+    if cli_spec::wants_help(command, &args[1..]) {
+        if !command.own_help {
+            print_and_exit(&command.help());
+        }
+        args.truncate(1);
+        args.push("--help".to_string());
+    } else if command.own_help {
+        // These report an unknown option themselves; add what they cannot.
+        // Not fatal here, so an option missing from the table still works.
+        if let Some(why) = cli_spec::unknown_option(command, &args[1..]) {
+            eprintln!("nucleation {}: {why}", command.name);
+        }
+    }
+}
+
 fn main() {
     use std::io::IsTerminal as _;
-    let mut args = std::env::args().skip(1);
+    let mut args = cli_spec::normalize(std::env::args().skip(1));
+    before_dispatch(&mut args);
+    let mut args = args.into_iter();
     match args.next().as_deref() {
+        Some("help") | Some("--help") | Some("-h") => print_and_exit(&cli_spec::overview()),
+        Some("--version") | Some("-V") => {
+            print_and_exit(concat!("nucleation ", env!("CARGO_PKG_VERSION"), "\n"))
+        }
+        Some("init") => commands::init::init_main(args),
+        Some("completions") => commands::completions::completions_main(args),
         // `run` stays as a quiet alias for muscle memory from the harness's
         // first life as `nucleation-test run`.
         Some("test") | Some("run") => commands::test::test_main(args),
@@ -92,6 +119,12 @@ fn main() {
         Some("man") => commands::man::man_main(args),
         Some("inspect") => {
             let rest: Vec<String> = args.collect();
+            if cli_spec::find("inspect")
+                .and_then(|c| cli_spec::unknown_option(c, &rest))
+                .is_some()
+            {
+                usage_and_exit();
+            }
             // `-` reads the schematic from stdin — which the TUI needs for
             // keys, so a piped inspect is always the text overview.
             let wants_tui =
