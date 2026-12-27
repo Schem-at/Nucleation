@@ -1,6 +1,6 @@
 //! CLI argument handling for the shared simulation movie renderer.
 use super::scene::{position, value};
-use nucleation::meshing::{MeshConfig, ResourcePackSource};
+use nucleation::meshing::ResourcePackSource;
 use nucleation::rendering::{
     ticks::{Action, CameraKey, Playback, TickMovie, TickPlan},
     RenderConfig,
@@ -406,10 +406,8 @@ fn render(o: Options) -> Result<(), String> {
         ResourcePackSource::builtin_procedural()
     };
     if !o.video {
-        let mesh = source
-            .to_mesh(&pack, &MeshConfig::default())
-            .map_err(|e| format!("Meshing: {e:?}"))?;
-        let bytes = nucleation::rendering::render_meshes_png(&[mesh], &o.config, None)
+        let bytes = source
+            .render_png(&pack, &o.config)
             .map_err(|e| e.to_string())?;
         super::io::write_output(&o.output, &bytes)?;
         super::io::status(
