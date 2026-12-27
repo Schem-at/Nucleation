@@ -1,3 +1,11 @@
+# Unreleased
+
+- **The flagship cruiser flies in the real game.** The 72-block slime and honey [flying machine](research/slimestone-cruiser/README.md) made its whole round trip on a Minecraft 26.2 server: 48 blocks out, dock, turn, and home with its minecart. `mc-tick` [matched it](worlds/mc-tick-oracle/ORACLE_REPORT.md#the-flagship-cruiser-in-the-real-game) on all 1,100 ticks.
+- **A three-floor elevator.** A 15-block slime and honey car answers call buttons on each floor and carries a minecart both ways. [It makes every trip](research/slimestone-cruiser/README.md#the-elevator) in `mc-tick`; it hasn't been run in the game yet.
+- **Closer to Minecraft.** The [oracle world](worlds/mc-tick-oracle/README.md) has grown to 471 plots. The full simulator matches Minecraft 26.2 on every tick of 469 (99.6%), and the compiled engine on all 153 it can run. Dust saved in the wrong shape now straightens as it does in the game, so the tests inside the cruiser and elevator schematics, recorded before that, report dust shape differences until they are regenerated.
+- **Faster films of running machines.** Equal blocks share one mesh, and GIF frames are compressed on every core. A 135-frame GIF of the cruiser renders in 474 ms instead of 3,678 ms, 7.8× faster, with an identical file ([benchmark](crates/nucleation/benches/tick_movie.rs)).
+- **Teapot-1 is smaller and denser.** The RISC-V computer's layout is now 128×128×47, down from 130 deep, with 47.1% of the space filled. Its firmware draws the Utah teapot with hidden lines removed and adds a bouncing cube beside the Game of Life. The full layout can't run programs in redstone yet.
+
 # Nucleation v0.24.0
 
 - **Unified Virtual-Workspace Monorepo (`crates/`, `services/`, `minecraft/`, `deploy/`, `research/`).** Split the root `Cargo.toml` into a clean virtual workspace (`crates/nucleation` + 10 core crates and `services/{cli,mcp,worker}`), unified all Minecraft artifacts under a single `minecraft/` Gradle multi-project (`:common`, `:fabric-server`, `:fabric-client`, `:spigot-plugin`, `gametest`) sharing a Java 21 `:common` library, organized deployment assets under `deploy/{docker,k8s,systemd,install}`, and archived EDA/research benchmarks under `research/`.

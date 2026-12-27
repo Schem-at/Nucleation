@@ -1,0 +1,12 @@
+{
+  "about": "The flagship elevator, seen from the front: up two floors with the minecart aboard, then back down. The two --use actions press the call buttons on the top and bottom floors. Three times real speed.",
+  "schematic": "research/slimestone-cruiser/flagship_elevator.schem",
+  "size": [800, 1000],
+  "ticks": 480,
+  "ticks_per_frame": 3,
+  "hold_ms": [400, 800],
+  "render_args": ["--tight", "--use", "2:5,21,16", "--use", "240:5,7,16"],
+  "camera": ["0:18,14,1.1"],
+  "poster_tick": 132,
+  "gif": {"width": 480, "colors": 96}
+}

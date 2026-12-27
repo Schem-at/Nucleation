@@ -127,13 +127,13 @@ nucleation test crates/nucleation/tests/scenarios     # from the repository root
 ```
 
 The broadest check is the [oracle world](../../worlds/mc-tick-oracle/README.md),
-a Minecraft save with 469 small builds in 15 categories. Each build's chest holds
+a Minecraft save with 471 builds in 15 categories. Each build's chest holds
 a written book with its inputs and expected results, and the same book drives
 both real Minecraft 26.2 and mc-tick. Every tick is compared.
 
 <p align="center">
 <img src="../../docs/media/oracle-world-map.png" width="860" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">
-<br><sub>The whole oracle world, one row per category. mc-tick matches Minecraft 26.2 on every tick of 462 of the 469 builds. The other 7 are <a href="../../worlds/mc-tick-oracle/ORACLE_REPORT.md#open-divergences">listed with their causes</a>.</sub>
+<br><sub>The whole oracle world, one row per category, with the flagship cruiser's plot at the bottom left. mc-tick matches Minecraft 26.2 on every tick of 469 of the 471 builds. The other two differ because of how the test is set up.</sub>
 </p>
 
 ```text
@@ -141,10 +141,18 @@ nucleation test worlds/mc-tick-oracle                 # from the repository root
 nucleation test worlds/mc-tick-oracle --filter breeze --render out/
 ```
 
-The first command checks each book's assertions, and all 469 plots pass. The
+The first command checks each book's assertions, and all 471 plots pass. The
 [oracle tools](../../worlds/mc-tick-oracle/README.md#quickstart) do the stricter
 tick-by-tick comparison. The second also
 [films the matching builds](../../docs/cli-scenes-and-video.md#film-a-test-run).
+
+The largest flying machine in it is the
+[flagship cruiser](../../research/slimestone-cruiser/README.md#the-cruiser), 72 blocks
+of slime and honey. It flew 48 blocks out and back on a real Minecraft 26.2 server,
+and mc-tick matched every block, comparator and cart position on
+[all 1,100 ticks](../../worlds/mc-tick-oracle/ORACLE_REPORT.md#the-flagship-cruiser-in-the-real-game).
+A second build, a [three-floor elevator](../../research/slimestone-cruiser/README.md#the-elevator)
+with a minecart aboard, makes every trip here but hasn't been checked in the game.
 
 The flagship conformance target is the world-record 55-block 3x3 piston door —
 a machine made of NaN minecarts, frozen fireballs and a blaze used as an entity

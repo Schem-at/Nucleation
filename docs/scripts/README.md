@@ -24,6 +24,7 @@ A shot is a JSON file in [`shots/`](shots/), or anywhere else if you pass its pa
 | [`slimestone-engine`](shots/slimestone-engine.json) | Ready. Builds its own schematic, so it also tests the setup |
 | [`teapot-screen`](shots/teapot-screen.json) | Framed for a flat 128×128 lamp wall. Needs `--schematic` |
 | [`slimestone-cruiser`](shots/slimestone-cruiser.json) | Ready. The [flagship cruiser](../../research/slimestone-cruiser/README.md) flying out and back |
+| [`slimestone-elevator`](shots/slimestone-elevator.json) | Ready. The [flagship elevator](../../research/slimestone-cruiser/README.md#the-elevator) going up two floors and down again |
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -68,4 +69,15 @@ between two keyframes.
 
 ```sh
 python3 docs/scripts/render_media.py slimestone-cruiser --draft
+```
+
+**Elevator.** The shot films the front. `docs/media/showcase/elevator-overview.png` is its
+poster beside the same moment from behind:
+
+```sh
+python3 docs/scripts/render_media.py slimestone-elevator --out render_work/media/front
+python3 docs/scripts/render_media.py slimestone-elevator --out render_work/media/back \
+  --set 'camera=["0:215,28,1.1"]' --set gif=false --set mp4=false
+ffmpeg -i render_work/media/front/slimestone-elevator.png \
+  -i render_work/media/back/slimestone-elevator.png -filter_complex hstack elevator-overview.png
 ```

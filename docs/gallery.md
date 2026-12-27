@@ -278,12 +278,13 @@ nucleation test worlds/mc-tick-oracle --filter tnt_fuse_and_obsidian_shield --re
   --pack client.jar
 ```
 
-### 469 tests in one world
+### 471 tests in one world
 
 The [oracle world](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/README.md)
-is a Minecraft save where every build is a test. Each row is a category, and each
+is a Minecraft save where every build is a test. Each row is a category, except the one
+at the bottom left, which is the flagship cruiser's. Each
 build's chest holds a book saying what should happen. `mc-tick` matches Minecraft 26.2
-on every tick of 462 of them.
+on every tick of 469 of them.
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/oracle-world-map.png" width="820" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">
@@ -314,8 +315,12 @@ and ships with its tests inside
 Two lanes, three segments each, 72 blocks. Every segment is exactly the 12 blocks a
 piston can push. Slime doesn't stick to honey, so the two alternate and no segment
 drags its neighbour. It flies 48 blocks at 2 blocks a second, docks, waits two
-seconds, and comes home. All of this is proven in `mc-tick`, not yet in the game
-itself.
+seconds, and comes home with its minecart.
+
+And it flies in the real game. The full-size ship made this round trip on a Minecraft
+26.2 server, and `mc-tick` matched it on all 1,100 ticks: every block, every comparator
+and the cart. [The report](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/ORACLE_REPORT.md#the-flagship-cruiser-in-the-real-game)
+has the timings.
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/cruiser-overview.png" width="820" alt="The slime and honey cruiser in flight between its two docks, above a line of marker buoys">
@@ -330,38 +335,67 @@ test, and [its page](https://github.com/Schem-at/Nucleation/blob/master/research
 nucleation test research/slimestone-cruiser/flagship_cruiser.schem
 ```
 
-To design your own with an agent, the MCP server has eight `nuc.slime.*` tools and a
+To design your own with an agent, the MCP server has nine `nuc.slime.*` tools and a
 [`slimestone` skill](https://github.com/Schem-at/Nucleation/blob/master/services/mcp/skills/slimestone/SKILL.md).
 Its [shuttle recipe](https://github.com/Schem-at/Nucleation/blob/master/services/mcp/skills/slimestone/recipes/shuttle.js)
 flies four lanes, slime and honey in turn, between two rows of docks and back.
 
-### Teapot-1
+### Three-floor elevator
 
-The layout of a RISC-V computer: 663,154 blocks in 128×128×130. The large block at the
-back is 32 KiB of memory, one copper bulb per bit. The wall in front is a 128×128 screen,
-one bulb per pixel, with a second buffer behind it.
+Press the button on any floor and the car comes to it, with a minecart on its deck. The
+car is 15 blocks: a honey half carrying the deck, and a slime half below it. Going up, the
+lower half shoves the upper one, which then pulls the lower half after it. Going down is
+the same with the halves swapped, so one machine travels both ways.
 
 <div align="center">
-<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/teapot-1-computer.png" width="620" alt="Teapot-1 in 3D: a 128 by 128 copper bulb screen showing a diamond, in front of a tall block of bulb memory">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/elevator-overview.png" width="820" alt="The three-floor elevator twice: from the front, with its car passing the middle floor and a minecart on the deck, and from behind, showing the redstone of each floor">
 </div>
 
-The processor isn't wired up in redstone yet. Programs run in a Rust model of the
-[design](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/SPEC.md), and that model drew the picture on the
-screen. What `mc-tick` has tested is the parts: a memory cell, a 16×16 piece of the
-screen, a one-bit ALU slice and the branch logic.
+Six seconds takes you up one floor, ten takes you up two. The
+[schematic](https://github.com/Schem-at/Nucleation/blob/master/research/slimestone-cruiser/flagship_elevator.schem) makes
+every trip between two floors in `mc-tick`; it hasn't been run in the game itself yet.
+[How the stops and calls work](https://github.com/Schem-at/Nucleation/blob/master/research/slimestone-cruiser/README.md#the-elevator).
 
 ```sh
-nucleation render research/riscv-teapot/synth/riscv_teapot_v1.schem -o teapot-1.png \
-  --width 2400 --height 2000 --yaw 38 --pitch 24 --tight
+nucleation test research/slimestone-cruiser/flagship_elevator.schem
 ```
 
-The name comes from its [firmware](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/firmware/README.md), which
-turns the Utah teapot at about 19,000 instructions a frame. These frames come from the
-firmware's own emulator. Its memory map differs from the machine's, so the program needs
-porting before Teapot-1 can run it.
+The tests inside the elevator and the cruiser were recorded before `mc-tick` learned to
+straighten dust that was saved in the wrong shape. Until they are regenerated, both report
+those dust shapes as differences. Every other block is as expected.
+
+### Teapot-1
+
+The layout of a RISC-V computer: 362,935 blocks in 128×128×47, 47.1% of the space filled.
+The tall block at the back is 8 KiB of memory, one copper bulb per bit. The wall in front
+is a 128×128 screen, one bulb per pixel, with a second buffer behind it.
 
 <div align="center">
-<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/utah-teapot-strip.png" width="820" alt="Eight frames of the Utah teapot turning, as a wireframe on a 128 by 128 one-bit screen">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/teapot-1-computer.png" width="620" alt="Teapot-1 in 3D: the Utah teapot in lit copper bulbs on a 128 by 128 screen, with the computer packed close behind it">
+</div>
+
+It can't run a program in redstone yet. The schematic is a floor plan with memory you can
+really flash, and wiring it into a working computer is under way. Until then, programs run
+in a Rust model of the [design](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/SPEC.md). This copy has an
+early teapot program in its memory, and the picture is a frame the model drew. What
+`mc-tick` has tested is the parts: a memory cell, a 32×32 piece of the screen, a one-bit
+ALU slice and the branch logic.
+
+```sh
+nucleation render research/riscv-teapot/synth/riscv_teapot_flashed_teapot.schem -o teapot-1.png \
+  --width 3200 --height 3000 --yaw 33 --pitch 22 --tight
+```
+
+The name comes from its [firmware](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/firmware/README.md). The
+newest teapot program hides the lines behind the pot, at about 43,000 instructions a
+frame. There are two more demos, a
+[Game of Life](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/firmware/programs/life.S) and a
+[bouncing cube](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/firmware/programs/bouncing_cube.S). These frames come from the
+firmware's own emulator. The programs still use the graphics registers of the previous,
+deeper layout, so they need porting before this one can run them.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/utah-teapot-strip.png" width="820" alt="Eight frames of the Utah teapot turning, with the lines behind it hidden, on a 128 by 128 one-bit screen">
 </div>
 
 ---
