@@ -220,6 +220,7 @@ impl SortStrategy {
     /// - "y_desc", "ydesc" -> YDescXZ
     /// - "preserve", "none" -> Preserve
     /// - "reverse" -> Reverse
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().replace('_', "").as_str() {
             "yxz" | "yfirst" | "y" => Some(SortStrategy::YXZ),
