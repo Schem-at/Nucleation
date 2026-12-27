@@ -90,9 +90,43 @@ impl BuiltTile {
         self
     }
 }
-mod engine;
-mod logic;
-pub use engine::*;
 mod fold;
 mod mmio;
 pub use mmio::*;
+mod line;
+mod slice;
+pub use line::*;
+mod product;
+pub use product::*;
+mod table;
+pub use table::*;
+mod read;
+mod regs;
+mod stack;
+fn integrated() -> BuiltTile {
+    let mut a = slice::Board::new();
+    a.registers();
+    let (mut b, mut c) = a.lower();
+    b.raster();
+    b.lift(&mut c, 0);
+    b.sext(39, 32, 40, 40);
+    b.sext(51, 32, 40, 52);
+    b.product(39, 40);
+    b.lift(&mut c, 53);
+    b.lift(&mut c, 54);
+    c.readout();
+    for (i, k) in [
+        (1, "px"),
+        (34, "py"),
+        (36, "color"),
+        (37, "clear"),
+        (38, "plot"),
+    ] {
+        b.output(i, b.m(i), k)
+    }
+    let mut t = BuiltTile::default();
+    for (brd, h) in [(a, 0), (b, 76), (c, 160)] {
+        stack::mount(&mut t, brd, h)
+    }
+    t.finish("combined", 248)
+}

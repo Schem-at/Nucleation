@@ -2,7 +2,7 @@ use super::*;
 const SUB: &str = "minecraft:comparator[facing=north,mode=subtract,powered=false]";
 const SLOW: &str = "minecraft:repeater[delay=4,facing=north,locked=false,powered=false]";
 const BASE: i32 = 8;
-const BANK: i32 = 10;
+const BANK: i32 = 8;
 const FRONT: i32 = -3;
 pub fn bulb(x: i32, y: i32) -> Point {
     (2 * x, BASE + 2 * y - 1, FRONT)
@@ -38,7 +38,7 @@ impl BuiltTile {
     fn pixel(&mut self, i: i32, j: i32) {
         let x = 2 * i;
         let y = BASE + 2 * j;
-        let z = BANK * (i % 3);
+        let z = BANK * (i % 2);
         self.put(
             bulb(i, j),
             "minecraft:waxed_copper_bulb[lit=false,powered=false]",
@@ -71,48 +71,58 @@ impl BuiltTile {
             "minecraft:repeater[delay=1,facing=east,locked=false,powered=true]",
         );
         for dz in 0..=2 {
-            self.wire((x + 2, y, z + dz))
+            self.wire((x + 2, y, z + if z == 0 { dz } else { -dz }))
         }
-        self.rep((x + 2, y, z + 3), "south");
+        if z == 0 {
+            self.rep((x + 2, y, 3), "south")
+        } else {
+            self.rep((x + 2, y, 5), "north")
+        }
         self.wire((x + 3, y, z));
-        self.tap(x + 3, y, z - 1, false);
+        if z == 0 {
+            self.tap(x + 3, y, -1, false)
+        } else if j % 2 == 0 {
+            self.rep((x + 3, y, z + 1), "south")
+        } else {
+            self.inv((x + 3, y, z + 1), "north")
+        }
     }
     fn rows(&mut self, w: i32, h: i32) {
-        for k in 0..3.min(w) {
-            let z = BANK * k;
-            for x in (-38..=-26).step_by(2).chain([-24, -14]) {
-                self.tower(x, 0, z + 2, h);
+        // Alternate banks approach the same row bus from opposite sides.
+        // Only odd X positions on this bus are available for regeneration.
+        let z = 0;
+        for x in (-38..=-26).step_by(2).chain([-24, -14]) {
+            self.tower(x, 0, z + 2, h);
+        }
+        for j in 0..h {
+            let y = BASE + 2 * j;
+            for b in 0..7 {
+                self.tap(-38 + 2 * b, y, z + 3, (j >> b) & 1 == 1);
             }
-            for j in 0..h {
-                let y = BASE + 2 * j;
-                for b in 0..7 {
-                    self.tap(-38 + 2 * b, y, z + 3, (j >> b) & 1 == 1);
-                }
-                self.tap(-24, y, z + 3, true);
-                self.tap(-14, y, z + 3, false);
-                let r = z + 4;
-                for x in -38..=-21 {
-                    if x == -29 {
-                        self.rep((x, y, r), "west")
-                    } else {
-                        self.wire((x, y, r))
-                    }
-                }
-                self.rep((-20, y, r), "west");
-                self.put((-19, y, r), ROCK);
-                self.inv((-18, y, r), "east");
-                for x in -17..=-13 {
+            self.tap(-24, y, z + 3, true);
+            self.tap(-14, y, z + 3, false);
+            let r = z + 4;
+            for x in -38..=-21 {
+                if x == -29 {
+                    self.rep((x, y, r), "west")
+                } else {
                     self.wire((x, y, r))
                 }
-                self.rep((-12, y, r), "west");
-                self.put((-11, y, r), ROCK);
-                self.inv((-10, y, r), "east");
-                for x in -9..=2 * w {
-                    if (x - 2 * k).rem_euclid(12) == 0 {
-                        self.rep((x, y, r), "west")
-                    } else {
-                        self.wire((x, y, r))
-                    }
+            }
+            self.rep((-20, y, r), "west");
+            self.put((-19, y, r), ROCK);
+            self.inv((-18, y, r), "east");
+            for x in -17..=-13 {
+                self.wire((x, y, r))
+            }
+            self.rep((-12, y, r), "west");
+            self.put((-11, y, r), ROCK);
+            self.inv((-10, y, r), "east");
+            for x in -9..=2 * w {
+                if (x - 1).rem_euclid(12) == 0 {
+                    self.rep((x, y, r), "west")
+                } else {
+                    self.wire((x, y, r))
                 }
             }
         }
@@ -120,8 +130,8 @@ impl BuiltTile {
             if b != 8 {
                 self.input(if b == 7 { "plot_strobe" } else { "py" }, (x, 0, -13))
             }
-            for t in -12..=22 {
-                if t % 10 == 2 {
+            for t in -12..=2 {
+                if t == 2 {
                     continue;
                 }
                 if b == 8 && t <= -6 {
@@ -132,7 +142,7 @@ impl BuiltTile {
                     }
                     continue;
                 }
-                if t == -6 || t % 10 == 1 || t % 10 == 3 {
+                if t == -6 || t == 1 {
                     self.rep((x, 0, t), "north")
                 } else {
                     self.wire((x, 0, t))
@@ -140,7 +150,7 @@ impl BuiltTile {
             }
         }
     }
-    fn columns(&mut self, w: i32, h: i32) {
+    fn columns(&mut self, w: i32, h: i32, fill_color: bool) {
         let end = 2 * w + 1;
         // Paired positive and negative horizontal rails, orthogonal OR collectors.
         for b in 0..7 {
@@ -214,7 +224,7 @@ impl BuiltTile {
             self.rep((x, 0, -16), "north");
             self.put((x, 0, -15), ROCK);
             self.inv((x, 0, -14), "south");
-            let end = BANK * (i % 3) - 2;
+            let end = if i % 2 == 1 { 10 } else { -2 };
             for t in -13..end {
                 if t == end - 1 || t % 10 == 4 || t == -5 {
                     self.rep((x, 0, t), "north")
@@ -223,8 +233,8 @@ impl BuiltTile {
                 }
             }
             self.tower(x, 0, end, h);
-            self.tower(x - 3, 4, end + 4, h);
-            self.rep((x - 3, 4, end + 5), "south");
+            self.tower(x - 3, 4, BANK * (i % 2) + 2, h);
+            self.rep((x - 3, 4, BANK * (i % 2) + 3), "south");
         }
         // Open rows only when both the direct and delayed clear agree.
         for x in -18..=-15 {
@@ -242,37 +252,39 @@ impl BuiltTile {
         self.inv((-17, 0, -6), "east");
         self.wire((-16, 0, -6));
         self.rep((-15, 0, -6), "west");
-        // Force the write data low over the wider union of the two pulses.
-        self.rep((-13, 0, -16), "west");
-        for i in 0..=4 {
-            self.wire((-12 + i, i, -16))
-        }
-        for x in -11..=-8 {
-            self.wire((x, 4, -15))
-        }
-        for z in -14..=-9 {
-            self.floor((-11, 4, z), SLOW);
-            if z == -9 {
-                self.rep((-8, 4, z), "north")
-            } else {
-                self.wire((-8, 4, z))
+        if !fill_color {
+            // Force the write data low over the wider union of the two pulses.
+            self.rep((-13, 0, -16), "west");
+            for i in 0..=4 {
+                self.wire((-12 + i, i, -16))
             }
+            for x in -11..=-8 {
+                self.wire((x, 4, -15))
+            }
+            for z in -14..=-9 {
+                self.floor((-11, 4, z), SLOW);
+                if z == -9 {
+                    self.rep((-8, 4, z), "north")
+                } else {
+                    self.wire((-8, 4, z))
+                }
+            }
+            for x in -11..=-8 {
+                self.wire((x, 4, -8))
+            }
+            self.rep((-7, 4, -8), "west");
         }
-        for x in -11..=-8 {
-            self.wire((x, 4, -8))
-        }
-        self.rep((-7, 4, -8), "west");
         self.input("color", (-6, 4, -13));
-        for t in -12..=24 {
-            if t == -8 {
+        for t in -12..=12 {
+            if t == -8 && !fill_color {
                 self.floor((-6, 4, t), SUB)
-            } else if t == -9 || t == -4 || t == 6 || t == 16 {
+            } else if matches!(t, -9 | -8 | -4 | 6) {
                 self.rep((-6, 4, t), "north")
             } else {
                 self.wire((-6, 4, t))
             }
         }
-        for k in 0..3.min(w) {
+        for k in 0..2.min(w) {
             for x in -5..=2 * w {
                 if (x - 2 * k).rem_euclid(12) == 10 {
                     self.rep((x, 4, BANK * k + 4), "west")
@@ -300,6 +312,10 @@ impl BuiltTile {
 }
 
 pub fn build_display(w: i32, h: i32) -> BuiltTile {
+    make_panel(w, h, false)
+}
+
+pub(crate) fn make_panel(w: i32, h: i32, fill_color: bool) -> BuiltTile {
     assert!((1..=128).contains(&w) && (1..=128).contains(&h));
     let mut t = BuiltTile::default();
     for i in (0..w).rev() {
@@ -308,15 +324,15 @@ pub fn build_display(w: i32, h: i32) -> BuiltTile {
         }
     }
     t.rows(w, h);
-    t.columns(w, h);
+    t.columns(w, h, fill_color);
     t.finish("gpu_display", 512)
 }
 
 /// Rising edge to visible toggle for a stable address whose stored bit changes.
 pub fn pixel_latency_gt(x: i32, y: i32) -> u32 {
-    let bank = x % 3;
+    let bank = x % 2;
     let boosts = (-9..=2 * x + 2)
-        .filter(|&i| (i - 2 * bank).rem_euclid(12) == 0)
+        .filter(|&i| (i - 1).rem_euclid(12) == 0)
         .count() as i32;
-    (2 * (17 + 12 * bank + y + boosts)) as u32
+    (2 * (17 + 8 * bank + y + boosts)) as u32
 }
