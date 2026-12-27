@@ -2,20 +2,20 @@
 const panel = {
   id: "orbit",
   title: "Orbital workshop",
-  description: "Shape a planet and its rings. Each rebuild replaces the same scene object.",
+  description: "Shape a planet, its rings and its moon. Rebuilding replaces the last one, and undo brings it back.",
   controls: [
-    { id: "radius", label: "Planet radius", kind: "range", min: 6, max: 22, default: 16 },
-    { id: "rings", label: "Ring count", kind: "range", min: 0, max: 4, default: 3 },
-    { id: "tilt", label: "Tilt in degrees", kind: "range", min: -60, max: 60, default: 25 },
+    { id: "radius", label: "Planet radius (blocks)", kind: "range", min: 6, max: 22, default: 16 },
+    { id: "rings", label: "Rings", kind: "range", min: 0, max: 4, default: 3 },
+    { id: "tilt", label: "Ring tilt (degrees)", kind: "range", min: -60, max: 60, default: 25 },
     { id: "climate", label: "Surface", kind: "select", default: "ember", options: [
       { label: "Ember · terracotta and gold", value: "ember" },
       { label: "Lagoon · prismarine and copper", value: "lagoon" },
     ] },
     { id: "moon", label: "Orbiting moon", kind: "toggle", default: true },
-    { id: "light", label: "Highlight", kind: "color", default: "#ffedb8" },
+    { id: "light", label: "Highlight color", kind: "color", default: "#ffedb8" },
   ],
   presets: [
-    { label: "Solstice", values: { radius: 16, rings: 3, tilt: 25, moon: true, climate: "ember", light: "#ffedb8" } },
+    { label: "Solstice (default)", values: { radius: 16, rings: 3, tilt: 25, moon: true, climate: "ember", light: "#ffedb8" } },
     { label: "Glacier", values: { radius: 12, rings: 2, tilt: -28, moon: false, climate: "lagoon", light: "#c7fafa" } },
     { label: "Dwarf", values: { radius: 8, rings: 1, tilt: 48, moon: true, climate: "ember", light: "#ffb771" } },
   ],
@@ -58,9 +58,13 @@ const panel = {
       draw({shape:"sphere",center:[-x,r,0],radius:3.5,palette:ice?ember:lagoon,
         brush:gradient([-x,r-3,0],[-x,r+3,0],[37,36,53],bright)});
     }
-    return {diameter:r*2+1};
+    // The last ring's centre line, or the planet itself without any.
+    return {diameter:r*2+1, span:(rings ? r+rings*5 : r)*2+1};
   ` }],
-  outputs: [{ id: "diameter", label: "Planet diameter", kind: "value" }],
+  outputs: [
+    { id: "diameter", label: "Planet diameter (blocks)", kind: "value" },
+    { id: "span", label: "Width with rings (blocks)", kind: "value" },
+  ],
 };
 nuc.ui.define(panel);
 return nuc.ui.build({ id: panel.id, action: "generate" });
