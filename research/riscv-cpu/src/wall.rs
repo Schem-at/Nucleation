@@ -44,6 +44,9 @@ enum Want {
     Latch,
     /// The solid block of a crossing.
     Block,
+    /// A solid block and the torch behind it, which inverts the lane.
+    Not,
+    Torch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +113,10 @@ impl Wall {
         self.columns[self.columns.len() - 1].at
     }
 
+    pub fn flow(&self) -> P3 {
+        self.flow
+    }
+
     fn go(mut self, up: i32, want: Want) -> Self {
         let from = self.pos();
         let at = add(add(from, self.flow), scale(UP, up));
@@ -157,11 +164,25 @@ impl Wall {
         self.turn(flow).step(up).ahead(1)
     }
 
-    /// Change level by `dy`, three in eight blocks.
+    /// Change level by `dy`, six in fourteen blocks, which is as far as dust goes.
     pub fn ramp(self, dy: i32) -> Self {
         (0..dy.abs()).fold(self.ahead(2), |w, i| {
-            w.step(dy.signum()).ahead(if i % 3 == 2 { 3 } else { 1 })
+            w.step(dy.signum()).ahead(if i % 6 == 5 { 3 } else { 1 })
         })
+    }
+
+    /// How many blocks long [`Wall::ramp`] is.
+    pub fn ramp_length(dy: i32) -> i32 {
+        let dy = dy.abs();
+        2 + 2 * dy + dy / 6 * 2
+    }
+
+    /// Invert all lanes.
+    pub fn invert(self) -> Self {
+        self.go(0, Want::Repeater(1))
+            .go(0, Want::Not)
+            .go(0, Want::Torch)
+            .ahead(1)
     }
 
     /// `n` blocks a repeater must not take, for a join or a branch.
@@ -276,13 +297,14 @@ impl Wall {
         Ok(())
     }
 
-    fn delay(&self) -> u32 {
+    /// Delay of a part of the wall.
+    fn delay(&self, columns: Range<usize>) -> u32 {
         let of = |c: &Column| match c.want {
             Want::Repeater(d) => 2 * u32::from(d),
-            Want::Gate | Want::Latch => 2,
+            Want::Gate | Want::Latch | Want::Torch => 2,
             _ => 0,
         };
-        self.columns.iter().map(of).sum()
+        self.columns[columns].iter().map(of).sum()
     }
 
     /// The levels it fills at a column, supports included.
@@ -304,7 +326,8 @@ impl Walls {
     }
 
     /// Resolve joins, branches and crossings, place everything and add an input port for each
-    /// tower. Returns the delay of every wall.
+    /// tower. Returns the delay of every wall, of the part before a branch or behind a join as
+    /// `WALL until BRANCH` and `WALL after JOIN`, and of the part from a tower on as `WALL after TOWER`.
     pub fn build(mut self, asm: &mut Assembly) -> Result<HashMap<String, u32>, String> {
         let mut index: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
         for (w, wall) in self.walls.iter().enumerate() {
@@ -329,11 +352,15 @@ impl Walls {
             let first = wall.columns[0];
             let last = wall.columns[wall.columns.len() - 1];
             if first.want == Want::Repeater(1) {
-                touched.push((add(first.at, neg(first.flow)), wall.bits.clone()));
+                let from = add(first.at, neg(first.flow));
+                touched.push((from, wall.bits.clone(), format!("until {}", wall.name)));
             }
-            touched.push((add(last.at, wall.flow), wall.bits.clone()));
+            let to = add(last.at, wall.flow);
+            touched.push((to, wall.bits.clone(), format!("after {}", wall.name)));
         }
-        for (p, bits) in touched {
+        // Wall, column and what meets it there.
+        let mut parts = Vec::new();
+        for (p, bits, what) in touched {
             let lanes = p.1 + 2 * bits.start - 1..p.1 + 2 * bits.end;
             for &(w, i) in index.get(&(p.0, p.2)).into_iter().flatten() {
                 let wall = &mut self.walls[w];
@@ -345,13 +372,32 @@ impl Walls {
                     // The start of a branch, read by nobody else.
                     other => return Err(format!("{} meets {p:?} with {other:?}", wall.name)),
                 }
+                parts.push((w, i, what.clone()));
             }
         }
 
         let mut delays = HashMap::new();
         for wall in &mut self.walls {
             wall.place_repeaters()?;
-            delays.insert(wall.name.clone(), wall.delay());
+            let all = 0..wall.columns.len();
+            delays.insert(wall.name.clone(), wall.delay(all.clone()));
+            for tower in &wall.towers {
+                let at = wall.columns.iter().position(|c| c.at == tower.at);
+                let rest = at.unwrap_or(0)..all.end;
+                delays.insert(
+                    format!("{} after {}", wall.name, tower.name),
+                    wall.delay(rest),
+                );
+            }
+        }
+        for (w, i, what) in parts {
+            let wall = &self.walls[w];
+            let part = if what.starts_with("until") {
+                0..i
+            } else {
+                i..wall.columns.len()
+            };
+            delays.insert(format!("{} {what}", wall.name), wall.delay(part));
         }
         for wall in &self.walls {
             place_wall(asm, wall);
@@ -426,10 +472,11 @@ fn place_wall(asm: &mut Assembly, wall: &Wall) {
                     Want::Repeater(d) => t.repeater(p, c.flow, d, CROSSING),
                     Want::Gate if acts => t.subtractor(p, c.flow, support),
                     Want::Gate | Want::Latch => t.repeater(p, c.flow, 1, support),
-                    Want::Block => {
+                    Want::Block | Want::Not => {
                         debug_assert!(matches!(wall.columns[i - 1].want, Want::Repeater(_)));
                         t.set(p, CROSSING);
                     }
+                    Want::Torch => t.wall_torch(p, c.flow, true),
                 }
             }
         });

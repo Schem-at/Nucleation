@@ -430,7 +430,7 @@ mod tests {
     /// Every block ends up in the same state whether the tile settles in sections or as a whole.
     #[test]
     fn sections_settle_like_the_whole() {
-        let tile = crate::mmio_bridge::mmio_bridge(false).unwrap();
+        let tile = crate::lsu::load_aligner().unwrap();
         let origin = tile.bounds().0;
         let whole = load_by_section(&tile.blocks, origin, i32::MAX).unwrap();
         let parts = load(&tile.blocks, origin).unwrap();

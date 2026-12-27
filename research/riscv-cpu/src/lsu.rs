@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::assembly::Assembly;
-use crate::contract::{add, scale, BuiltTile, EAST, NORTH, P3, SOUTH, UP, WEST};
+use crate::contract::{add, neg, scale, BuiltTile, EAST, NORTH, P3, SOUTH, UP, WEST};
 use crate::logic::{pla, Sum};
 use crate::route::Net;
 use crate::wall::{Wall, Walls, INVERTED_GT};
@@ -30,7 +30,7 @@ pub fn stack(p: P3, bits: Range<i32>) -> Vec<P3> {
 
 /// Copy `bits` of `main` by `dy` levels while `NAME.pass` is high, in place of the lanes `gone`,
 /// which `NAME.kill` turns off.
-pub(crate) fn shift(
+fn shift(
     walls: &mut Walls,
     main: Wall,
     name: &str,
@@ -38,23 +38,54 @@ pub(crate) fn shift(
     dy: i32,
     gone: Range<i32>,
 ) -> Wall {
+    let change = |copy: Wall| copy.ahead(1);
+    detour(walls, main, name, EAST, bits, gone, change, dy)
+}
+
+/// Invert `bits` of `main` while both `NAME.pass` and `NAME.kill` are high. The parts for that stand
+/// on its side `side`.
+pub(crate) fn invert_if(
+    walls: &mut Walls,
+    main: Wall,
+    name: &str,
+    side: P3,
+    bits: Range<i32>,
+) -> Wall {
+    let gone = bits.clone();
+    detour(walls, main, name, side, bits, gone, Wall::invert, 0)
+}
+
+/// Lead a copy of `bits` around a piece of `main`, on its side `side`.
+#[allow(clippy::too_many_arguments)]
+fn detour(
+    walls: &mut Walls,
+    main: Wall,
+    name: &str,
+    side: P3,
+    bits: Range<i32>,
+    gone: Range<i32>,
+    change: fn(Wall) -> Wall,
+    dy: i32,
+) -> Wall {
+    let flow = main.flow();
     let main = main.ahead(2).open(1);
-    let copy = Wall::branch(name, bits, add(main.pos(), EAST), EAST)
+    let copy = Wall::branch(name, bits, add(main.pos(), side), side)
         .ahead(3)
-        .turn(SOUTH)
-        .ahead(6)
-        .pass(&format!("{name}.pass"), EAST)
+        .turn(flow)
+        .ahead(5);
+    let copy = change(copy)
+        .pass(&format!("{name}.pass"), side)
         .ahead(2)
         .ramp(dy)
         .ahead(2)
-        .turn(WEST)
+        .turn(neg(side))
         .ahead(3)
         .finish();
-    let join = copy.pos().2;
+    let (x, _, z) = copy.pos();
     walls.add(copy);
     main.ahead(4)
-        .gate(&format!("{name}.kill"), WEST, gone.collect(), false)
-        .to(join)
+        .gate(&format!("{name}.kill"), neg(side), gone.collect(), false)
+        .to(if flow.0 == 0 { z } else { x })
         .ahead(2)
 }
 

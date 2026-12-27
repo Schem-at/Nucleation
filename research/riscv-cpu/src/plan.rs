@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::clock::{ClockConfig, RELAUNCH_GT};
+use crate::clock::{ClockConfig, RELAUNCH_GT, STALL_SETUP_GT};
 use crate::contract::{check_ports, BuiltTile, BusSpec, P3};
+use crate::gpu_link::gpu;
 use crate::wall::TOWER_GT;
 
 /// What Stage 2 relies on. Pin positions are read from the tile itself, so a component may move
@@ -23,15 +24,15 @@ pub struct Component {
 pub const COMPONENTS: [Component; 8] = [
     Component {
         name: "imem",
-        max_latency_gt: 224,
-        envelope: (701, 109, 575),
+        max_latency_gt: 122,
+        envelope: (196, 88, 184),
         inputs: &[("addr", 11)],
         outputs: &[("rdata", 32)],
     },
     Component {
         name: "dmem",
-        max_latency_gt: 224,
-        envelope: (715, 109, 575),
+        max_latency_gt: 158,
+        envelope: (243, 125, 317),
         inputs: &[
             ("addr", 11),
             ("wdata", 32),
@@ -76,8 +77,8 @@ pub const COMPONENTS: [Component; 8] = [
     },
     Component {
         name: "regfile",
-        max_latency_gt: 90,
-        envelope: (379, 80, 60),
+        max_latency_gt: 40,
+        envelope: (127, 80, 41),
         inputs: &[
             ("rs1_addr", 5),
             ("rs2_addr", 5),
@@ -91,8 +92,8 @@ pub const COMPONENTS: [Component; 8] = [
     },
     Component {
         name: "pc_unit",
-        max_latency_gt: 52,
-        envelope: (36, 66, 29),
+        max_latency_gt: 44,
+        envelope: (36, 66, 28),
         inputs: &[
             ("next_pc", 32),
             ("pc_src", 1),
@@ -104,17 +105,17 @@ pub const COMPONENTS: [Component; 8] = [
     },
     Component {
         name: "alu",
-        max_latency_gt: 256,
-        envelope: (148, 97, 524),
+        max_latency_gt: 114,
+        envelope: (148, 97, 182),
         inputs: &[("a", 32), ("b", 32), ("op", 4), ("br_op", 3)],
         outputs: &[("y", 32), ("br_taken", 1), ("zero", 1)],
     },
     Component {
         name: "gpu",
-        max_latency_gt: 1270,
-        envelope: (676, 272, 3373),
-        inputs: &[("addr", 7), ("wdata", 32), ("we", 1), ("re", 1), ("clk", 1)],
-        outputs: &[("rdata", 32), ("busy", 1)],
+        max_latency_gt: 376,
+        envelope: (348, 267, 253),
+        inputs: &[("addr", 5), ("wdata", 32), ("we", 1), ("re", 1), ("clk", 1)],
+        outputs: &[("rdata", 32), ("drawing", 1), ("multiplying", 1)],
     },
 ];
 
@@ -281,7 +282,9 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
         immediate,
         chosen,
     ]);
-    let result = [operands, d.way(&["alu latency"])].concat();
+    let opcode = longest(vec![d.slowest("d.alu_op"), d.slowest("d.br_op")]);
+    let operation = [decoded.clone(), opcode].concat();
+    let result = [longest(vec![operands, operation]), d.way(&["alu latency"])].concat();
     // A branch turns to PC + immediate at EXEC. The operands are there; only the choice is new. No
     // other instruction does that, and a branch neither loads nor stores.
     let target = [
@@ -294,15 +297,9 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
 
     // From the result to the wall in front of the load aligner.
     let address = |names: &[&str]| [d.way(&["y"]), d.way(names)].concat();
-    let mut sources = vec![
+    let sources = vec![
         address(&["y_to_dmem", "dmem_addr", "dmem latency", "dmem_rdata"]),
         address(&["y_to_imem", "imem_addr", "imem latency", "ir", "imem_rdata"]),
-        [
-            d.way(&["y", "m0"]),
-            longest((0..5).map(|b| d.slowest(&format!("m{b} to "))).collect()),
-            d.way(&["bridge latency", "mmio_rdata"]),
-        ]
-        .concat(),
         [
             d.way(&["y", "a31n"]),
             d.slowest("a31n to "),
@@ -313,33 +310,30 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
         ]
         .concat(),
     ];
-    if delays.contains_key("link latency") {
-        sources.push(
-            [
-                d.way(&["y", "g0"]),
-                longest((0..5).map(|b| d.slowest(&format!("g{b} to "))).collect()),
-                hold("the link shows a result", crate::gpu_link::READ_BACK_GT),
-                d.way(&["link_raw", "bridge latency", "mmio_rdata"]),
-            ]
-            .concat(),
-        );
-    }
     let loaded = [
         longest(sources),
         d.way(&["read", "load latency", "wb"]),
         latch(),
     ]
     .concat();
-    let store = [
+    let enables = [
         d.way(&["y", "a31s"]),
         d.slowest("a31s to "),
         longest(vec![
             [d.way(&["store_en"]), d.slowest("dmem_we to ")].concat(),
             [d.way(&["store latency"]), d.slowest("mask")].concat(),
         ]),
-        hold("memory setup", MEMORY_SETUP),
     ]
     .concat();
+    let store = longest(vec![
+        [result.clone(), enables].concat(),
+        [result.clone(), address(&["y_to_dmem", "dmem_addr"])].concat(),
+        [
+            read("rs2_addr", "rs2"),
+            d.way(&["rs2_to_store", "store latency", "wdata"]),
+        ]
+        .concat(),
+    ]);
 
     let at = |strobe: &str, copy: &str| sum(&d.strobe(strobe, copy));
     let mut all = vec![
@@ -372,8 +366,8 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
             has: clock.exec + clock.mem + at("mem", "mem_latch") + TOWER_GT,
         },
         Budget {
-            path: "FETCH to MEM: write enables at the data memory",
-            needs: [result.clone(), store].concat(),
+            path: "FETCH to MEM: address, data and write enables at the data memory",
+            needs: [store, hold("memory setup", MEMORY_SETUP)].concat(),
             has: clock.exec + clock.mem + at("mem", "mem_dmem"),
         },
         Budget {
@@ -420,30 +414,99 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
                 + d.get("rs1").min(d.get("pc")),
         },
     ];
-    if delays.contains_key("link latency") {
-        all.push(Budget {
-            path: "MEM to launch: stall at the sequencer",
-            needs: [
-                d.strobe("mem", "mem_link"),
-                hold("the link raises stall", crate::gpu_link::STALL_GT),
-                d.slowest("link.stall to "),
+    if delays.contains_key("gpu latency") {
+        let region = [
+            d.way(&["y", "a31n"]),
+            d.slowest("a31n to "),
+            d.way(&["region"]),
+        ]
+        .concat();
+        let index = [d.way(&["y"]), d.slowest("index"), d.way(&["link decodes"])];
+        let index = index.concat();
+        let enable = [region.clone(), d.slowest("mmio_we to ")].concat();
+        let command = longest(vec![
+            [
+                read("rs2_addr", "rs2"),
+                d.way(&["rs2_to_link", "link inverts", "gpu_wdata"]),
             ]
             .concat(),
-            has: clock.wb + clock.tail,
-        });
-        all.push(Budget {
-            path: "FETCH to MEM: address and write enable at the GPU link",
-            needs: [
-                result,
-                d.way(&["y", "a31n"]),
-                d.slowest("a31n to "),
-                d.way(&["region"]),
-                d.slowest("link_we to "),
-                hold("the link decodes", 2 * crate::gpu_link::DECODE_GT),
+            [
+                result.clone(),
+                d.way(&["y"]),
+                d.slowest("index"),
+                d.way(&["link inverts", "gpu_wdata"]),
             ]
             .concat(),
-            has: clock.exec + clock.mem + at("mem", "mem_link"),
-        });
+            [result.clone(), index.clone(), d.slowest("gpu_addr")].concat(),
+            [
+                result.clone(),
+                enable.clone(),
+                d.way(&["link enables"]),
+                d.slowest("gpu_we"),
+            ]
+            .concat(),
+        ]);
+        let reading = longest(vec![
+            [index, d.slowest("gpu_addr"), hold("gpu read", gpu::READ_GT)].concat(),
+            [
+                region,
+                d.slowest("sel_mmio to link"),
+                d.way(&["link decodes"]),
+                d.slowest("gpu_re"),
+                hold("gpu enable", gpu::ENABLE_GT),
+            ]
+            .concat(),
+        ]);
+        let clock_pin = sum(&d.slowest("gpu_clk"));
+        all.extend([
+            Budget {
+                path: "FETCH to MEM: load data of the GPU at the result latch",
+                needs: [
+                    result.clone(),
+                    reading,
+                    d.way(&["gpu_rdata", "flip_back", "read", "load latency", "wb"]),
+                    latch(),
+                ]
+                .concat(),
+                has: clock.exec + clock.mem + at("mem", "mem_latch") + TOWER_GT,
+            },
+            Budget {
+                path: "FETCH to MEM: write enable at the GPU link",
+                needs: [result, enable, d.way(&["link enables"])].concat(),
+                has: clock.exec + clock.mem + at("mem", "mem_link"),
+            },
+            Budget {
+                path: "FETCH to the GPU's clock: address, data and write enable",
+                needs: [command, hold("gpu setup", gpu::PHASE_GT)].concat(),
+                has: clock.exec
+                    + clock.mem
+                    + at("mem", "mem_link")
+                    + d.get("link raises clock")
+                    + clock_pin,
+            },
+            Budget {
+                path: "The GPU's clock to its engine: busy",
+                needs: [
+                    d.slowest("gpu_clk"),
+                    hold("gpu busy", gpu::BUSY_GT),
+                    longest(vec![d.way(&["busy0 down"]), d.way(&["busy1 down"])]),
+                    longest(vec![d.slowest("busy0 to "), d.slowest("busy1 to ")]),
+                ]
+                .concat(),
+                has: d.get("link waits for busy"),
+            },
+            Budget {
+                path: "MEM to launch: stall at the sequencer",
+                needs: [
+                    d.strobe("mem", "mem_link"),
+                    d.way(&["link raises stall"]),
+                    d.slowest("stall0 to "),
+                    hold("stall setup", STALL_SETUP_GT),
+                ]
+                .concat(),
+                has: clock.wb + clock.tail,
+            },
+        ]);
     }
     all
 }

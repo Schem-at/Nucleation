@@ -35,14 +35,22 @@ pub struct ClockConfig {
 }
 
 impl ClockConfig {
-    /// The whole computer with memories of up to 2,048 words, see [`crate::plan::budgets`].
-    pub const MACHINE: Self = Self {
-        fetch: 560,
-        exec: 660,
-        mem: 1040,
-        wb: 250,
-        tail: 190,
+    /// The computer without GPU, with memories of up to 2,048 words, see [`crate::plan::budgets`].
+    pub const CORE: Self = Self {
+        fetch: 270,
+        exec: 500,
+        mem: 620,
+        wb: 130,
+        tail: 70,
         pulse: 8,
+    };
+    /// The same with GPU, whose registers take longer to read than the memories, and whose link has
+    /// to stop the sequencer in time.
+    pub const WITH_GPU: Self = Self {
+        fetch: 240,
+        mem: 980,
+        tail: 100,
+        ..Self::CORE
     };
     /// The shortest cycle the sequencer itself supports.
     pub const FASTEST: Self = Self {
@@ -91,6 +99,9 @@ impl ClockConfig {
 
 /// From the end of the last slot through `PARK` and the launch to the next cycle's first slot.
 pub const RELAUNCH_GT: u32 = 138;
+
+/// How long before the end of the last slot `stall` must be high to hold the next instruction back.
+pub const STALL_SETUP_GT: u32 = 20;
 
 pub const STROBES: [&str; 4] = ["fetch", "exec", "mem", "wb"];
 pub const LEVELS: [&str; 4] = ["rst", "halted", "parked", "data"];

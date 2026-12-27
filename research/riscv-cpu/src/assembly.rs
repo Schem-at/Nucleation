@@ -44,7 +44,7 @@ impl Flip {
         }
     }
 
-    fn block(self, block: &str) -> String {
+    pub(crate) fn block(self, block: &str) -> String {
         let d = Descriptor::parse(block);
         if d.properties.is_empty() {
             return block.to_string();
