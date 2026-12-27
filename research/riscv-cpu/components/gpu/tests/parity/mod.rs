@@ -1,5 +1,4 @@
-//! Electrical probes with individual lever inputs. Neither layout
-//! includes a row decoder, write latch or connection to the MMIO bus.
+//! Isolated signal paths, followed by shared-decoder production probes.
 use super::{BuiltTile, Rig, FULL_SCREEN};
 
 // Isolate the four proposed through paths from the XY selection logic.
@@ -232,24 +231,34 @@ fn analog_full() {
     }
 }
 
-// Superimpose the nearest 4×4 latch bank on an 8×8 front. Check
-// physical occupancy separately from propagation in isolated pipes.
+// Each row pair and four-column group shares a pulse bus. Keep the
+// shadow register, its side lock and the observer tap on distinct cells.
 #[test]
-fn nearest_deck_conflicts() {
-    let t = astra_gpu::build_display(4, 4);
-    for x in 0..4 {
-        for y in 0..4 {
-            let h = 8 + 2 * y;
-            let bank = 8 * (1 - x % 2);
-            let lock = &t.blocks[&(2 * x + 1, h, bank)];
-            assert!(lock.starts_with("minecraft:repeater[") && lock.contains("facing=east"));
-            let tap = &t.blocks[&(2 * x, h - 1, bank + 1)];
-            assert!(tap.starts_with("minecraft:observer[facing=up"));
-            let crossing = &t.blocks[&(2 * x + 1, h, 4)];
-            assert!(
-                crossing.starts_with("minecraft:repeater[")
-                    || crossing.starts_with("minecraft:redstone_wire[")
-            );
+fn memory_banks() {
+    let t = astra_gpu::build_display(8, 8);
+    assert_eq!(t.inputs.len(), 5);
+    assert_eq!(
+        t.blocks
+            .values()
+            .filter(|s| s.starts_with("minecraft:lever["))
+            .count(),
+        17
+    );
+    for z in (0..8).map(|bank| -86 - 8 * bank) {
+        for x in [0, 4] {
+            for y in [1, 3, 5, 7] {
+                for (p, block) in [
+                    ((x + 1, y, z), "repeater[facing=west"),
+                    ((x + 2, y, z), "repeater[facing=north"),
+                    ((x + 2, y, z + 2), "repeater[facing=north"),
+                    ((x + 2, y - 1, z + 2), "observer[facing=up"),
+                ] {
+                    assert!(
+                        t.blocks[&p].starts_with(&format!("minecraft:{block}")),
+                        "{p:?}"
+                    );
+                }
+            }
         }
     }
 }
@@ -270,6 +279,88 @@ fn analog_parallel_pulses() {
             for x in 0..8 {
                 let on = (pass >= x % 2) && pass < 2 + x % 2;
                 assert_eq!(r.read((x, y, 0)), (on, on), "pass {pass} at {x},{y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_decoder_repeated_writes() {
+    let mut r = Rig::new(astra_gpu::build_display(16, 16));
+    let mut frame = [[false; 16]; 16];
+    for value in [true, true, false, true] {
+        r.drive("color", u32::from(value));
+        for y in 0..16 {
+            r.drive("py", y as u32);
+            for x in 0..16 {
+                r.drive("px", x as u32);
+                r.run(200);
+                r.drive("plot_strobe", 1);
+                r.run(200);
+                r.drive("plot_strobe", 0);
+                r.run(200);
+                frame[y][x] = value;
+                for (j, row) in frame.iter().enumerate() {
+                    for (i, &v) in row.iter().enumerate() {
+                        assert_eq!(
+                            r.read((i as i32, j as i32, 0)),
+                            (v, v),
+                            "write {value} to {x},{y}, read {i},{j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Standalone clear overrides high data. Repeating with data low
+    // must not toggle any of the bulbs back on.
+    for color in [1, 0] {
+        r.drive("color", color);
+        r.run(200);
+        r.drive("clear_strobe", 1);
+        r.run(200);
+        r.drive("clear_strobe", 0);
+        r.run(400);
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(
+                    r.read((x, y, 0)),
+                    (false, false),
+                    "clear {color} at {x},{y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_row_pair_and_column_group() {
+    for (width, height) in [(1, 1), (7, 3), (3, 9)] {
+        let t = astra_gpu::build_display(width, height);
+        super::check_face(&t, width, height);
+        let mut r = Rig::new(t);
+        r.drive("color", 1);
+        for (x, y) in [
+            (width, height - 1),
+            (width - 1, height),
+            (width - 1, height - 1),
+        ] {
+            r.drive("px", x as u32);
+            r.drive("py", y as u32);
+            r.run(200);
+            r.drive("plot_strobe", 1);
+            r.run(200);
+            r.drive("plot_strobe", 0);
+            r.run(400);
+            for j in 0..height {
+                for i in 0..width {
+                    let expected = (i, j) == (x, y);
+                    assert_eq!(
+                        r.read(astra_gpu::bulb(i, j)),
+                        (expected, expected),
+                        "write {x},{y}, read {i},{j}"
+                    );
+                }
             }
         }
     }
