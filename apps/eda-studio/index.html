@@ -3,11 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
     <title>Redstone EDA Studio</title>
     <style>
       :root {
         --bg: #14161a; --panel: #1c1f26; --edge: #2c313c; --text: #d7dae0;
-        --dim: #8b93a1; --accent: #4fc3f7; --ok: #7bd88f; --bad: #ff6d6d;
+        --dim: #a1a9b8; --accent: #4fc3f7; --ok: #7bd88f; --bad: #ff6d6d;
         --sel: #ffe082; --warn: #ffb74d;
         /* One colour, one meaning. The legend in the left panel prints these
            same six swatches, so what the canvas says and what the UI says
@@ -21,8 +22,8 @@
       }
       * { box-sizing: border-box; }
       body {
-        margin: 0; height: 100vh; display: grid;
-        grid-template-rows: 42px 1fr; grid-template-columns: 300px 1fr 330px;
+        margin: 0; height: 100vh; height: 100dvh; display: grid; overflow: hidden;
+        grid-template-rows: 42px minmax(0, 1fr); grid-template-columns: 300px 1fr 330px;
         grid-template-areas: "top top top" "left canvas right";
         background: var(--bg); color: var(--text);
         font: 13px/1.45 "SF Mono", ui-monospace, Menlo, monospace;
@@ -30,9 +31,12 @@
       header {
         grid-area: top; display: flex; align-items: center; gap: 10px;
         padding: 0 12px; border-bottom: 1px solid var(--edge); background: var(--panel);
+        /* Never squeezed onto two lines: a narrow window scrolls the toolbar. */
+        overflow-x: auto; scrollbar-width: thin;
       }
+      header > * { flex-shrink: 0; white-space: nowrap; }
       header h1 { font-size: 14px; margin: 0; color: var(--accent); font-weight: 600; }
-      header .spacer { flex: 1; }
+      header .spacer { flex: 1 0 0; }
       aside { overflow-y: auto; background: var(--panel); padding: 10px; }
       #left { grid-area: left; border-right: 1px solid var(--edge); }
       #right { grid-area: right; border-left: 1px solid var(--edge); }
@@ -42,7 +46,7 @@
          bottom keep clear of it (see --hint-h). */
       #hint {
         position: absolute; left: 0; right: 0; bottom: 0; color: var(--text);
-        font-size: 11px; pointer-events: none; padding: 6px 10px; min-height: 28px;
+        font-size: 12px; pointer-events: none; padding: 6px 10px; min-height: 28px;
         background: linear-gradient(transparent, rgba(10,12,16,0.92) 40%);
         z-index: 3;
       }
@@ -50,11 +54,11 @@
       #hint b { color: var(--sel); font-weight: 600; }
       kbd {
         border: 1px solid var(--edge); border-bottom-width: 2px; border-radius: 3px;
-        padding: 0 4px; background: #232833; font-size: 10px; color: var(--text);
+        padding: 0 4px; background: #232833; font-size: 11px; color: var(--text);
       }
       #hover-info {
         position: absolute; left: 10px; top: 10px; color: var(--dim);
-        font-size: 11px; pointer-events: none; background: rgba(16,19,26,0.8);
+        font-size: 12px; pointer-events: none; background: rgba(16,19,26,0.8);
         padding: 2px 6px; border-radius: 3px; z-index: 2;
       }
       /* ---- floating IO / instance labels ---------------------------------
@@ -80,7 +84,7 @@
       /* Clickable port chips in the outliner. */
       .ports { display: flex; flex-wrap: wrap; gap: 3px; margin: 4px 0 2px; }
       .port-chip {
-        font-size: 10px; padding: 1px 5px; border-radius: 3px; cursor: pointer;
+        font-size: 11px; padding: 1px 5px; border-radius: 3px; cursor: pointer;
         background: #1d222b; border: 1px solid var(--edge); color: var(--text);
       }
       .port-chip.drives { color: var(--c-driver); border-color: #2f6b41; }
@@ -95,7 +99,7 @@
       .port-row { display: inline-flex; align-items: stretch; }
       .port-row .port-chip { border-top-right-radius: 0; border-bottom-right-radius: 0; }
       .mode-toggle {
-        font-size: 9px; padding: 1px 4px; cursor: pointer; letter-spacing: .02em;
+        font-size: 11px; padding: 1px 4px; cursor: pointer; letter-spacing: .02em;
         border: 1px solid var(--edge); border-left: none;
         border-top-right-radius: 3px; border-bottom-right-radius: 3px;
         background: #171a21; color: var(--c-blocked);
@@ -112,39 +116,39 @@
         content: "connect mode — bodies not clickable";
         position: absolute; top: 32px; left: 10px;
         background: #23323dee; color: var(--accent); border: 1px solid #2b5b70;
-        border-radius: 4px; padding: 2px 8px; font-size: 10px; pointer-events: none;
+        border-radius: 4px; padding: 2px 8px; font-size: 11px; pointer-events: none;
         letter-spacing: .03em; z-index: 3;
       }
       .item.is-selected { border-color: var(--sel); background: #23242099; }
       .item.is-active { border-color: var(--accent); }
       .item[data-place], .item[data-inst], .item[data-focus] { cursor: pointer; }
-      .item .meta.io { display: block; color: #7f8794; }
+      .item .meta.io { display: block; color: var(--dim); }
       .item .meta.reason { display: block; color: var(--bad); white-space: normal; }
       .item .meta.fix { display: block; color: var(--warn); white-space: normal; }
       .item .meta.where { color: var(--dim); }
       .item details { margin-top: 3px; }
-      .item details summary { color: var(--dim); font-size: 10px; cursor: pointer; }
+      .item details summary { color: var(--dim); font-size: 11px; cursor: pointer; }
       .item details .raw {
-        color: #9aa0aa; font-size: 10px; white-space: pre-wrap; margin-top: 3px;
+        color: #9aa0aa; font-size: 11px; white-space: pre-wrap; margin-top: 3px;
         max-height: 130px; overflow-y: auto;
       }
       /* ---- group headers in the outliner --------------------------------- */
       .group { margin: 6px 0 2px; display: flex; align-items: baseline; gap: 6px; }
-      .group .gname { color: var(--text); font-size: 11px; }
-      .group .gcount { color: var(--dim); font-size: 10px; }
+      .group .gname { color: var(--text); font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+      .group .gcount { color: var(--dim); font-size: 11px; }
       .group + .item { margin-top: 2px; }
       /* ---- the colour legend (documented semantics) ---------------------- */
-      #legend { color: var(--dim); font-size: 10px; line-height: 1.7; }
+      #legend { color: var(--dim); font-size: 11px; line-height: 1.7; }
       #legend .k { color: var(--text); }
       .sem { display: grid; grid-template-columns: 12px 1fr; gap: 3px 6px; align-items: center; }
       .sem .dot { width: 10px; height: 10px; border-radius: 2px; }
       section { margin-bottom: 14px; }
       section > h2 {
-        font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+        font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
         color: var(--dim); margin: 0 0 6px; border-bottom: 1px solid var(--edge);
         padding-bottom: 3px; display: flex; justify-content: space-between;
       }
-      section > h2 .count { color: #6c7381; letter-spacing: 0; text-transform: none; }
+      section > h2 .count { color: var(--dim); letter-spacing: 0; text-transform: none; }
       button {
         background: #262b35; color: var(--text); border: 1px solid var(--edge);
         border-radius: 4px; padding: 3px 9px; font: inherit; cursor: pointer;
@@ -168,13 +172,13 @@
         margin: 4px 0; background: #191d24;
       }
       .item .name { font-weight: 600; }
-      .item .meta { color: var(--dim); font-size: 11px; }
+      .item .meta { color: var(--dim); font-size: 12px; }
       .state-routed { color: var(--ok); }
       .state-failed { color: var(--bad); }
       .state-intended { color: var(--dim); }
       .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
       #log {
-        font-size: 11px; color: var(--dim); white-space: pre-wrap;
+        font-size: 12px; color: var(--dim); white-space: pre-wrap;
         max-height: 180px; overflow-y: auto; background: #10131a;
         border: 1px solid var(--edge); border-radius: 4px; padding: 6px;
       }
@@ -197,7 +201,7 @@
       @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } }
       .toast-item.is-err { border-color: var(--bad); color: #ffdcdc; background: #2e1f22; }
       .toast-item .msg { flex: 1; }
-      .toast-item .msg .fix { display: block; color: var(--warn); font-size: 11px; margin-top: 2px; }
+      .toast-item .msg .fix { display: block; color: var(--warn); font-size: 12px; margin-top: 2px; }
       .toast-item .x {
         border: none; background: none; color: var(--dim); cursor: pointer;
         padding: 0 2px; font-size: 13px; line-height: 1;
@@ -205,9 +209,9 @@
       .toast-item .x:hover { color: var(--text); }
       .toast-item .go {
         border: 1px solid var(--edge); background: #1d222b; color: var(--accent);
-        font: inherit; font-size: 10px; border-radius: 3px; padding: 1px 5px; cursor: pointer;
+        font: inherit; font-size: 11px; border-radius: 3px; padding: 1px 5px; cursor: pointer;
       }
-      .badge { font-size: 10px; border: 1px solid var(--edge); border-radius: 3px; padding: 0 4px; color: var(--dim); }
+      .badge { font-size: 11px; border: 1px solid var(--edge); border-radius: 3px; padding: 0 4px; color: var(--dim); }
       /* A stale engine makes every measurement below it a lie about a router
          that is no longer on disk. It gets the loudest thing in the header. */
       .badge.is-stale { color: #0b0d11; background: var(--err, #e5534b); border-color: var(--err, #e5534b); font-weight: 700; }
@@ -222,7 +226,7 @@
       }
       #coach.is-open { display: block; }
       #coach h3 { margin: 0 0 4px; font-size: 12px; color: var(--accent); }
-      #coach p { margin: 0 0 8px; font-size: 11.5px; color: var(--text); line-height: 1.5; }
+      #coach p { margin: 0 0 8px; font-size: 12px; color: var(--text); line-height: 1.5; }
       #coach .dots { display: flex; gap: 4px; flex: 1; align-items: center; }
       #coach .dots i { width: 6px; height: 6px; border-radius: 50%; background: #39404d; }
       #coach .dots i.on { background: var(--accent); }
@@ -239,7 +243,7 @@
       }
       #empty-state h3 { margin: 0 0 8px; font-size: 13px; color: var(--accent); }
       #empty-state ol { margin: 0 0 10px; padding-left: 20px; color: var(--text); font-size: 12px; line-height: 1.7; }
-      #empty-state .meta { color: var(--dim); font-size: 11px; }
+      #empty-state .meta { color: var(--dim); font-size: 12px; }
       /* ---- destructive confirm ------------------------------------------ */
       #confirm {
         position: absolute; inset: 0; display: none; z-index: 9;
@@ -251,7 +255,7 @@
         padding: 14px 16px; max-width: 440px;
       }
       #confirm h3 { margin: 0 0 6px; font-size: 12.5px; color: #ffbcbc; }
-      #confirm p { margin: 0 0 10px; font-size: 11.5px; color: var(--text); line-height: 1.5; }
+      #confirm p { margin: 0 0 10px; font-size: 12px; color: var(--text); line-height: 1.5; }
       /* ---- shortcuts overlay (press ?) ---------------------------------- */
       #shortcuts {
         position: absolute; inset: 0; display: none; z-index: 8;
@@ -263,12 +267,12 @@
         padding: 14px 18px; max-width: 620px; max-height: 86%; overflow-y: auto;
       }
       #shortcuts h3 { margin: 0 0 8px; font-size: 13px; color: var(--accent); }
-      #shortcuts table { border-collapse: collapse; font-size: 11.5px; }
+      #shortcuts table { border-collapse: collapse; font-size: 12px; }
       #shortcuts td { padding: 2px 10px 2px 0; vertical-align: top; }
       #shortcuts td.k { text-align: right; white-space: nowrap; }
       #shortcuts .cols { display: flex; gap: 26px; flex-wrap: wrap; }
       #shortcuts h4 {
-        margin: 8px 0 4px; font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
+        margin: 8px 0 4px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
         color: var(--dim);
       }
       /* ---- right-click context menu ------------------------------------- */
@@ -276,7 +280,7 @@
         position: fixed; z-index: 20; display: none; min-width: 216px;
         background: #1b2028f2; border: 1px solid var(--edge); border-radius: 6px;
         padding: 4px; box-shadow: 0 12px 32px rgba(0,0,0,.55);
-        backdrop-filter: blur(3px); font-size: 11.5px;
+        backdrop-filter: blur(3px); font-size: 12px;
       }
       #ctx-menu.is-open { display: block; }
       #ctx-menu .ctx-head {
@@ -290,7 +294,7 @@
         padding: 5px 8px; border-radius: 4px; cursor: pointer; outline: none;
       }
       #ctx-menu .ctx-item > span { flex: 1; white-space: nowrap; }
-      #ctx-menu .ctx-item > em { color: var(--dim); font-style: normal; font-size: 10.5px; }
+      #ctx-menu .ctx-item > em { color: var(--dim); font-style: normal; font-size: 11.5px; }
       #ctx-menu .ctx-item > b { color: var(--dim); }
       #ctx-menu .ctx-item:hover, #ctx-menu .ctx-item:focus { background: #2b3341; }
       #ctx-menu .ctx-item.danger { color: #ff8a80; }
@@ -309,20 +313,99 @@
       .gates { display: flex; flex-direction: column; gap: 3px; margin: 4px 0 2px; }
       .gate-row { display: flex; gap: 4px; align-items: center; }
       .gate-chip {
-        flex: 1; text-align: left; font-size: 10.5px; padding: 2px 6px;
+        flex: 1; text-align: left; font-size: 11.5px; padding: 2px 6px;
         color: #ffcc80; border-color: #ffb74d55;
       }
-      #bus-style { font-size: 10.5px; }
-      select.bus-style-one { font-size: 10px; padding: 1px 2px; }
+      #bus-style { font-size: 11.5px; }
+      select.bus-style-one { font-size: 11px; padding: 1px 2px; }
+      /* ---- shared states -------------------------------------------------- */
+      :is(button, summary, select, input, textarea, [tabindex]):focus-visible {
+        outline: 2px solid var(--accent); outline-offset: 2px;
+      }
+      aside .meta { color: var(--dim); font-size: 12px; }
+      aside input[type="file"] + .meta { margin: 4px 0 6px; }
+      button { white-space: nowrap; }
+      .item { overflow-wrap: anywhere; }
+      .item .row { flex-wrap: wrap; }
+      input[type="file"] { width: 100%; font-size: 12px; color: var(--dim); }
+      input[type="file"]::file-selector-button {
+        background: #262b35; color: var(--text); border: 1px solid var(--edge);
+        border-radius: 4px; padding: 4px 9px; margin-right: 8px; font: inherit; cursor: pointer;
+      }
+      select {
+        background: #10131a; color: var(--text); border: 1px solid var(--edge);
+        border-radius: 4px; padding: 2px 4px; font: inherit;
+      }
+      button:disabled:hover { border-color: var(--edge); }
+      /* ---- starting up, or unable to ------------------------------------- */
+      #boot {
+        position: absolute; inset: 0; z-index: 10; display: flex; padding: 16px;
+        align-items: center; justify-content: center; background: #14161a;
+      }
+      #boot[hidden] { display: none; }
+      #boot .card { max-width: 520px; text-align: center; }
+      #boot h2 { margin: 14px 0 6px; font-size: 15px; font-weight: 600; }
+      #boot p { margin: 0 0 12px; color: var(--dim); font-size: 12.5px; }
+      #boot .ring {
+        width: 26px; height: 26px; margin: 0 auto; border-radius: 50%;
+        border: 2px solid var(--edge); border-top-color: var(--accent);
+        animation: boot-spin 900ms linear infinite;
+      }
+      @keyframes boot-spin { to { transform: rotate(360deg); } }
+      #boot pre {
+        margin: 0 0 12px; padding: 8px 10px; text-align: left; font: inherit; font-size: 12px;
+        white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto;
+        background: #10131a; border: 1px solid var(--edge); border-radius: 4px; color: #ffbcbc;
+      }
+      #boot.is-failed .ring, #boot:not(.is-failed) :is(pre, button) { display: none; }
+      #boot.is-failed .card { padding: 18px 20px; background: var(--panel); border: 1px solid var(--bad); border-radius: 8px; }
+      #boot.is-failed h2 { margin-top: 0; }
+      [inert] { opacity: 0.45; }
+      /* ---- files dragged over the window --------------------------------- */
+      #drop-veil {
+        position: fixed; inset: 10px; z-index: 30; display: none; pointer-events: none;
+        place-content: center; text-align: center; gap: 6px; border-radius: 10px;
+        border: 2px dashed var(--accent); background: rgba(13,17,23,0.86); font-size: 13px;
+      }
+      #drop-veil.is-open { display: grid; }
+      #drop-veil b { font-size: 17px; }
+      #drop-veil span { color: var(--dim); }
+      /* ---- narrow windows: the side panels become drawers ------------------ */
+      .drawer-toggle { display: none; }
+      @media (max-width: 1180px) {
+        body { grid-template-columns: 250px minmax(0, 1fr) 270px; }
+      }
+      @media (max-width: 820px) {
+        body {
+          grid-template-columns: minmax(0, 1fr); grid-template-areas: "top" "canvas";
+        }
+        .drawer-toggle { display: inline-block; }
+        .drawer-toggle[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+        aside {
+          position: fixed; top: 42px; bottom: 0; z-index: 15; width: min(320px, 86vw);
+          visibility: hidden; transition: transform 160ms ease-out, visibility 160ms;
+        }
+        #left { left: 0; } #left:not(.is-open) { transform: translateX(-100%); }
+        #right { right: 0; } #right:not(.is-open) { transform: translateX(100%); }
+        aside.is-open { visibility: visible; box-shadow: 0 0 40px rgba(0,0,0,0.6); }
+        #toast { max-width: 94%; width: max-content; }
+        #coach { left: 12px; right: 12px; width: auto; }
+        #shortcuts .card { max-width: 94%; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+      }
     </style>
   </head>
   <body>
     <header>
+      <button id="btn-left" class="drawer-toggle" aria-controls="left" aria-expanded="false">Library</button>
+      <button id="btn-right" class="drawer-toggle" aria-controls="right" aria-expanded="false">Ports &amp; buses</button>
       <h1>Redstone EDA Studio</h1>
-      <span id="status" class="badge">loading engine…</span>
+      <span id="status" class="badge" role="status">loading engine…</span>
       <span class="spacer"></span>
-      <button id="btn-undo" class="icon" title="Undo (Ctrl/⌘Z)" disabled>↶</button>
-      <button id="btn-redo" class="icon" title="Redo (⇧Ctrl/⌘Z)" disabled>↷</button>
+      <button id="btn-undo" class="icon" aria-label="Undo" title="Undo (Ctrl/⌘Z)" disabled>↶</button>
+      <button id="btn-redo" class="icon" aria-label="Redo" title="Redo (⇧Ctrl/⌘Z)" disabled>↷</button>
       <label class="row" style="margin:0"><input type="checkbox" id="show-io" checked />show IO</label>
       <label class="row" style="margin:0"><input type="checkbox" id="textured" />textured</label>
       <label class="row" style="margin:0" title="Dragging is always immediate. Fast routes may refresh after a short pause; slow routes reroute once when you drop."><input type="checkbox" id="live-reroute" checked />adaptive reroute</label>
@@ -333,7 +416,7 @@
           <option value="outline">outline</option>
         </select>
       </label>
-      <button id="btn-help" title="Keyboard + colour legend (?)">?</button>
+      <button id="btn-help" aria-label="Keyboard and colour legend" title="Keyboard + colour legend (?)">?</button>
       <button id="btn-demo-chain" class="primary" title="ADD007 → BINTOBCD001 → NUMDISPLAY001">Chain demo</button>
       <button id="btn-demo">Adder demo</button>
       <button id="btn-demo-crossing">Crossing demo</button>
@@ -341,10 +424,13 @@
       <button id="btn-bake" class="primary">Bake</button>
     </header>
 
-    <aside id="left">
+    <div id="drop-veil"><b>Drop to load</b><span>Schematics become library cells. A ZIP becomes the resource pack.</span></div>
+
+    <aside id="left" aria-label="Library and instances">
       <section>
         <h2>Library <span class="count" id="cell-count"></span></h2>
-        <input type="file" id="cell-file" multiple accept=".schem,.litematic,.nbt,.mcstructure,.snapshot" />
+        <input type="file" id="cell-file" aria-label="Add cells from schematic files" multiple accept=".schem,.litematic,.nbt,.mcstructure,.snapshot" />
+        <div class="meta">or drop schematics anywhere in the window</div>
         <div id="cell-list"></div>
       </section>
       <section>
@@ -353,17 +439,17 @@
       </section>
       <section>
         <h2>Verilog &rarr; cell</h2>
-        <textarea id="verilog" rows="6" spellcheck="false"></textarea>
+        <textarea id="verilog" rows="6" aria-label="Verilog source" spellcheck="false"></textarea>
         <div class="row">
-          <input type="text" id="verilog-name" placeholder="cell name" value="my_cell" />
+          <input type="text" id="verilog-name" aria-label="Cell name" placeholder="cell name" value="my_cell" />
           <button id="btn-compile">Compile</button>
         </div>
-        <div class="meta" id="verilog-status"></div>
+        <div class="meta" id="verilog-status" role="status"></div>
       </section>
       <section>
         <h2>Textured view</h2>
-        <input type="file" id="pack-file" accept=".zip" />
-        <div class="meta" id="pack-status">load a resource-pack ZIP to see real blocks</div>
+        <input type="file" id="pack-file" aria-label="Resource pack ZIP" accept=".zip" />
+        <div class="meta" id="pack-status">load or drop a resource-pack ZIP to see real blocks</div>
       </section>
       <section>
         <h2>Legend</h2>
@@ -398,7 +484,16 @@
     </aside>
 
     <div id="canvas-wrap">
-      <div id="toast"></div>
+      <div id="boot">
+        <div class="card">
+          <div class="ring"></div>
+          <h2 id="boot-title" role="status">Starting the redstone engine…</h2>
+          <p id="boot-body">The router and simulator run in this page. The first load is the slowest.</p>
+          <pre id="boot-detail"></pre>
+          <button id="boot-retry" class="primary">Try again</button>
+        </div>
+      </div>
+      <div id="toast" role="log" aria-label="Notifications"></div>
       <div id="hover-info"></div>
       <div id="empty-state">
         <div class="card">
@@ -428,7 +523,7 @@
         </div>
       </div>
       <div id="confirm">
-        <div class="card">
+        <div class="card" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
           <h3 id="confirm-title"></h3>
           <p id="confirm-body"></p>
           <div class="row" style="justify-content:flex-end">
@@ -442,8 +537,8 @@
       <div id="ctx-menu"></div>
 
       <div id="shortcuts">
-        <div class="card">
-          <h3>Keyboard &amp; colour legend</h3>
+        <div class="card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+          <h3 id="shortcuts-title">Keyboard &amp; colour legend</h3>
           <div class="cols">
             <div>
               <h4>Selection &amp; editing</h4>
@@ -514,7 +609,7 @@
       <div id="hint"></div>
     </div>
 
-    <aside id="right">
+    <aside id="right" aria-label="Ports, buses and export">
       <section>
         <h2>Design ports <span class="count" id="port-count"></span></h2>
         <div id="port-list"></div>

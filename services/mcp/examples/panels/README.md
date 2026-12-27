@@ -1,8 +1,8 @@
 # Workspace controls
 
-In the Studio Playground choose **Bus UI** or **Orbit UI**, keep **New schematic** checked and press **Run**. The buttons load [bus.js](bus.js) and [orbit.js](orbit.js) into the editor. Open **Controls** in the top bar. The first example builds eight lever and lamp pairs. The second fits a gradient sphere and splines with slabs and stairs. Both scripts also work through MCP `exec`.
+In the Studio Playground choose **Bus UI** or **Orbit UI**, keep **New schematic** checked and press **Run**. The buttons load [bus.js](bus.js) and [orbit.js](orbit.js) into the editor. Open **Controls** in the top bar. The first example builds eight lever and lamp pairs, and **Reset levers** switches them all off again. The second fits a gradient sphere and splines with slabs and stairs. Both scripts also work through MCP `exec`.
 
-The [Revolve workshop](revolve.js) runs through MCP `exec` or in a new Playground schematic. Pick a bell, stage adapter or capsule. Change the dimensions, tilt the axis and compare the block counts with and without smooth fitting. The result is capped at both ends. The workshop uses a simplified profile for each example.
+The [Revolve workshop](revolve.js) runs through MCP `exec` or in a new Playground schematic. Pick an engine bell, stage adapter or command module. Change the dimensions, tilt the axis and compare the block counts with and without smooth fitting. The result is capped at both ends. The workshop uses a simplified profile for each example.
 
 ## Author a panel
 
