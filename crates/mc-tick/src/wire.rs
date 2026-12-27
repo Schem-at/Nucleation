@@ -230,7 +230,7 @@ pub fn connection_state(
     )
 }
 
-#[inline]
+#[inline(always)]
 fn connecting_side_vanilla(
     rules: &crate::vanilla::VanillaRules,
     world: &World,
@@ -298,16 +298,16 @@ fn spread(current: [WireSide; 4], mut sides: [WireSide; 4]) -> [WireSide; 4] {
 
 /// `RedStoneWireBlock.updateShape`, called from the side or from above. `facing`
 /// says what a face of the wire connects to now.
-#[inline]
+#[inline(always)]
 fn updated_shape(
     current: [WireSide; 4],
     from: Dir,
     facing: impl Fn(Dir) -> WireSide,
 ) -> [WireSide; 4] {
-    if let Some(index) = side_index(from) {
-        let is_cross = current.iter().all(|s| s.connected());
+    let is_cross = current.iter().all(|s| s.connected());
+    if let Some(index) = side_index(from).filter(|_| !is_cross) {
         let side = facing(from);
-        if side.connected() == current[index].connected() && !is_cross {
+        if side.connected() == current[index].connected() {
             let mut sides = current;
             sides[index] = side;
             return sides;
@@ -318,6 +318,7 @@ fn updated_shape(
 
 /// [`WireWorld::turns_dust`] for vanilla dust: asks each wire that
 /// `updateNeighbourShapes` and `updateIndirectNeighbourShapes` would reach.
+#[inline(never)]
 pub(crate) fn turns_dust_vanilla(
     rules: &crate::vanilla::VanillaRules,
     world: &World,
@@ -1211,9 +1212,7 @@ fn try_compress_falling_edge(
                 }
             }
 
-            let known = ctx.world.memo_wire_plan_get(rules_ptr, u_idx);
-            if !matches!(known, Some((_, _, false))) && turns_dust_vanilla(rules, ctx.world, u_pos)
-            {
+            if turns_dust_vanilla(rules, ctx.world, u_pos) {
                 failed = true;
                 break 'bfs;
             }
@@ -1465,7 +1464,7 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
                 let cur_state = ctx.world.raw_states()[base];
                 if let Some(new_state) = rules.wire_with_power_state(cur_state, final_target) {
                     let power_crossed = (self.power_level == 0) != (final_target == 0);
-                    if has_watcher && turns_dust_vanilla(rules, ctx.world, pos) {
+                    if turns_dust_vanilla(rules, ctx.world, pos) {
                         ctx.set_shape_only(pos, new_state);
                     } else {
                         ctx.set_wire_power_only_at(

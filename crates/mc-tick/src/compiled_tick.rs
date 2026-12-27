@@ -22,7 +22,7 @@ use crate::components::{
     TORCH_DELAY,
 };
 use crate::pos::{Dir, Pos, PosBuildHasher, ALL_DIRS, UPDATE_ORDER};
-use crate::schedule::{TickPriority, TickQueue};
+use crate::schedule::{ScheduledTick, TickPriority, TickQueue};
 use crate::state::StateId;
 use crate::vanilla::{
     VanillaRules, INFO_COMPARATOR, INFO_CONDUCTOR, INFO_FULL_CUBE, INFO_POWERED,
@@ -73,7 +73,12 @@ pub(crate) struct BoundaryHit {
     pub from: Dir,
     pub kind: crate::behaviour::UpdateKind,
     pub own_shapes: bool,
+    /// Where what this queues goes in line: ahead of whatever the engine queued since.
+    pub seq: u64,
 }
+
+/// Places in line held for what one [`BoundaryHit`] queues.
+const HIT_ROOM: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug)]
 struct OutEdge {
@@ -245,6 +250,102 @@ pub(crate) enum TryCompileOutcome {
     /// Structurally ineligible (custom behaviours, unregistered blocks, too
     /// few logic nodes, piston-dominated door); avoid retrying until edits.
     Ineligible,
+    /// Only the interpreter can tell which of these gates goes first: compile
+    /// again with them in the dynamic zone.
+    Racing(Vec<Pos>),
+}
+
+/// Gates that one event queues for the same tick at the same priority, where one of the two
+/// feeds the other. Which goes first then shows, and it hangs on the order in which the dust
+/// between them settles, cell by cell, which this engine does not follow.
+fn racing_gates<'a>(
+    nodes: &[Node],
+    raw_nodes: &[(Pos, usize, CompiledCellKind)],
+    in_edges: &[InEdge],
+    out_lists: &[Vec<OutEdge>],
+    dust_watch: &dyn Fn(u32) -> (&'a [u32], &'a [InEdge]),
+) -> Vec<Pos> {
+    use crate::components::{COMPARATOR_DELAY, TORCH_DELAY};
+    use crate::observer::OBSERVER_PULSE_TICKS;
+    use TickPriority::{ExtremelyHigh, High, Normal, VeryHigh};
+    let turns = |nid: u32| -> (u64, &'static [TickPriority]) {
+        // Not known for what the interpreter runs.
+        let prioritize = match nodes[nid as usize].kind {
+            NodeKind::Repeater { prioritize, .. } | NodeKind::Comparator { prioritize, .. } => {
+                Some(prioritize)
+            }
+            _ => None,
+        };
+        match raw_nodes.get(nid as usize).map(|n| n.2) {
+            Some(CompiledCellKind::Repeater { delay, .. }) => {
+                let priorities: &[_] = match prioritize {
+                    Some(true) => &[ExtremelyHigh],
+                    Some(false) => &[High, VeryHigh],
+                    None => &[ExtremelyHigh, High, VeryHigh],
+                };
+                (u64::from(delay), priorities)
+            }
+            Some(CompiledCellKind::Comparator { .. }) => {
+                let priorities: &[_] = match prioritize {
+                    Some(true) => &[High],
+                    Some(false) => &[Normal],
+                    None => &[High, Normal],
+                };
+                (COMPARATOR_DELAY, priorities)
+            }
+            Some(CompiledCellKind::Torch { .. }) => (TORCH_DELAY, &[Normal]),
+            Some(CompiledCellKind::Observer { .. }) => (OBSERVER_PULSE_TICKS, &[Normal]),
+            _ => (0, &[]),
+        }
+    };
+    let inputs = |nid: u32| {
+        let node = &nodes[nid as usize];
+        let main = node.main_start as usize..node.main_start as usize + node.main_len as usize;
+        let side = node.side_start as usize..node.side_start as usize + node.side_len as usize;
+        in_edges[main].iter().chain(&in_edges[side]).map(|e| e.src)
+    };
+    // What an observer sees change is not among its inputs.
+    let mut seen: HashMap<u32, Vec<u32>, PosBuildHasher> = HashMap::with_hasher(PosBuildHasher);
+    for (src, list) in out_lists.iter().enumerate() {
+        for edge in list {
+            if edge.kind == OutKind::ShapeWatch {
+                seen.entry(edge.dst).or_default().push(src as u32);
+            } else if edge.kind == OutKind::WatchDustObserver {
+                let (observers, drivers) = dust_watch(edge.dst);
+                for &observer in observers {
+                    seen.entry(observer).or_default().extend(drivers.iter().map(|e| e.src));
+                }
+            }
+        }
+    }
+    let wakes = |src: u32, nid: u32| {
+        inputs(nid).any(|e| e == src) || seen.get(&nid).is_some_and(|s| s.contains(&src))
+    };
+    let mut racing = Vec::new();
+    for second in 0..raw_nodes.len() as u32 {
+        let (delay, priorities) = turns(second);
+        if priorities.is_empty() {
+            continue;
+        }
+        for first in inputs(second) {
+            let (first_delay, first_priorities) = turns(first);
+            if first == second
+                || first_delay != delay
+                || !first_priorities.iter().any(|p| priorities.contains(p))
+            {
+                continue;
+            }
+            let shared = inputs(first)
+                .chain(seen.get(&first).into_iter().flatten().copied())
+                .any(|src| wakes(src, second));
+            if shared {
+                racing.extend([nodes[first as usize].pos, nodes[second as usize].pos]);
+            }
+        }
+    }
+    racing.sort_unstable();
+    racing.dedup();
+    racing
 }
 
 /// Event-driven compiled tick machine attached to a `Simulation`.
@@ -314,8 +415,12 @@ pub(crate) struct CompiledTickEngine {
     is_metastable: Vec<bool>,
     any_metastable: bool,
     lamp_dust: Vec<LampDust>,
+    /// Lamps the interpreter runs.
+    seam_lamps: HashSet<Pos, PosBuildHasher>,
 
     bent_dust: Vec<BentDust>,
+    /// Bent dust the interpreter runs. A [`BentLink`] numbers it on from `bent_dust`.
+    bent_seams: Vec<u32>,
     bent_links: Vec<BentLink>,
     bent_by_pos: HashMap<Pos, u32, PosBuildHasher>,
 }
@@ -960,6 +1065,9 @@ impl CompiledTickEngine {
                 is_d_core[hidx] = 1;
             }
         }
+
+        // From here on `raw_nodes` gains the dust that stays with the interpreter.
+        let num_logic = raw_nodes.len();
 
         // Pass 2: partition dust cells into connected DustNets and compute
         // exact shortest attenuation distances from every driver node.
@@ -2259,9 +2367,13 @@ impl CompiledTickEngine {
 
         // Pass 3b': the updates that reach a lamp without changing what it reads.
         let mut lamp_dust: Vec<LampDust> = Vec::new();
+        let mut seam_lamps: HashSet<Pos, PosBuildHasher> = HashSet::with_hasher(PosBuildHasher);
         for (nid_usize, node) in nodes[..num_nodes].iter().enumerate() {
-            if !matches!(node.kind, NodeKind::Lamp { .. }) {
+            if !matches!(raw_nodes[nid_usize].2, CompiledCellKind::Lamp { .. }) {
                 continue;
+            }
+            if is_d_seam[nid_usize] {
+                seam_lamps.insert(node.pos);
             }
             let (lamp, pos) = (nid_usize as u32, node.pos);
             let mut cells = Vec::new();
@@ -2287,7 +2399,9 @@ impl CompiledTickEngine {
                 if qnid == NO_NODE {
                     continue;
                 }
-                if updates_reach(raw_nodes[qnid as usize].2, q, pos) {
+                // Between two of its own, the interpreter passes them on.
+                let own = is_d_seam[qnid as usize] && is_d_seam[nid_usize];
+                if !own && updates_reach(raw_nodes[qnid as usize].2, q, pos) {
                     out_lists[qnid as usize].push(OutEdge {
                         dst: lamp,
                         kind: OutKind::LampWake,
@@ -2410,8 +2524,21 @@ impl CompiledTickEngine {
                 });
             }
         }
-        for (bent, bd) in bent_dust.iter_mut().enumerate() {
-            let widx = dust_cells[bd.didx as usize].world_idx;
+        // Bent dust that the interpreter runs still hears of the gates compiled here.
+        let mut bent_seams: Vec<u32> = Vec::new();
+        for (nid, &(pos, widx, _)) in raw_nodes.iter().enumerate().skip(num_logic) {
+            let code = rules.wire_shape_code_of(states[widx]);
+            if BentWire::find(&rules, world, pos, code).is_some() {
+                bent_seams.push(nid as u32);
+            }
+        }
+        let compiled_bent = bent_dust.len();
+        for bent in 0..compiled_bent + bent_seams.len() {
+            let didx_of_bent = bent_dust.get(bent).map(|bd| bd.didx);
+            let widx = match didx_of_bent {
+                Some(didx) => dust_cells[didx as usize].world_idx,
+                None => raw_nodes[bent_seams[bent - compiled_bent] as usize].1,
+            };
             let mut link = |src_idx: usize, from: Dir, toward: Option<Dir>| {
                 let didx = cell_to_dust_idx[src_idx];
                 let arm = toward.map(|dir| (didx, crate::wire::side_index(dir).unwrap_or(0)));
@@ -2422,7 +2549,13 @@ impl CompiledTickEngine {
                 };
                 if didx == NO_NODE {
                     let nid = cell_to_node[src_idx];
-                    if arm.is_some() || nid == NO_NODE {
+                    if arm.is_some()
+                        || nid == NO_NODE
+                        || matches!(
+                            nodes[nid as usize].kind,
+                            NodeKind::Boundary | NodeKind::DynamicEmitter { .. }
+                        ) && didx_of_bent.is_none()
+                    {
                         return;
                     }
                     out_lists[nid as usize].push(edge);
@@ -2450,8 +2583,10 @@ impl CompiledTickEngine {
                     }
                 }
             }
-            if dust_cells[bd.didx as usize].frozen_id == NO_NODE {
-                bd.watch = watch_dust(bd.didx, &mut dust_obs_watches, &mut out_lists);
+            if let Some(bd) = bent_dust.get_mut(bent) {
+                if dust_cells[bd.didx as usize].frozen_id == NO_NODE {
+                    bd.watch = watch_dust(bd.didx, &mut dust_obs_watches, &mut out_lists);
+                }
             }
         }
 
@@ -2478,6 +2613,17 @@ impl CompiledTickEngine {
                     *ext_id = eid;
                 }
             }
+        }
+
+        let mut racing = racing_gates(&nodes, &raw_nodes, &in_edges, &out_lists, &|watch| {
+            let dc = &dust_cells[dust_obs_watches[watch as usize].didx as usize];
+            let start = dc.drv_start as usize;
+            let drivers = &dust_cell_drivers[start..start + dc.drv_len as usize];
+            (dust_obs_watches[watch as usize].observers.as_slice(), drivers)
+        });
+        racing.retain(|pos| !dynamic_zone_cells.contains(pos));
+        if !racing.is_empty() {
+            return TryCompileOutcome::Racing(racing);
         }
 
         // Flatten out_edges and node_nets into contiguous CSR arrays.
@@ -2654,7 +2800,9 @@ impl CompiledTickEngine {
             is_metastable,
             any_metastable,
             lamp_dust,
+            seam_lamps,
             bent_dust,
+            bent_seams,
             bent_links,
             bent_by_pos,
         });
@@ -2679,7 +2827,12 @@ impl CompiledTickEngine {
                 engine.nodes[nid as usize].kind,
                 NodeKind::Boundary | NodeKind::DynamicEmitter { .. }
             ) {
-                engine.schedule_at(nid, entry.target, entry.priority);
+                engine.adopt(CompiledTick {
+                    node: nid,
+                    target: entry.target,
+                    priority: entry.priority,
+                    seq: entry.sequence,
+                });
             }
         }
 
@@ -2736,6 +2889,16 @@ impl CompiledTickEngine {
         self.pos_to_node
             .get(&pos)
             .is_some_and(|&nid| matches!(self.nodes[nid as usize].kind, NodeKind::DynamicEmitter { .. }))
+    }
+
+    /// Whether anything compiled listens to the interpreted gate at `pos`.
+    #[inline]
+    pub(crate) fn listens_to(&self, pos: Pos) -> bool {
+        self.pos_to_node.get(&pos).is_some_and(|&nid| {
+            let node = &self.nodes[nid as usize];
+            matches!(node.kind, NodeKind::DynamicEmitter { .. })
+                && node.out_len + u32::from(node.shape_len) > 0
+        })
     }
 
     /// Synchronize a `DynamicEmitter` seam gate after it mutated in vanilla `mc-tick`,
@@ -2838,13 +3001,8 @@ impl CompiledTickEngine {
 
     /// Absorb a scheduled tick for a compiled node from `Simulation::ticks`.
     #[inline]
-    pub(crate) fn absorb_compiled_tick(
-        &mut self,
-        pos: Pos,
-        target: u64,
-        priority: TickPriority,
-    ) -> bool {
-        let Some(&nid) = self.pos_to_node.get(&pos) else {
+    pub(crate) fn absorb_compiled_tick(&mut self, entry: ScheduledTick) -> bool {
+        let Some(&nid) = self.pos_to_node.get(&entry.pos) else {
             return false;
         };
         if matches!(
@@ -2855,7 +3013,12 @@ impl CompiledTickEngine {
         ) {
             return false;
         }
-        self.schedule_at(nid, target, priority);
+        self.adopt(CompiledTick {
+            node: nid,
+            target: entry.target,
+            priority: entry.priority,
+            seq: entry.sequence,
+        });
         true
     }
 
@@ -3025,19 +3188,26 @@ impl CompiledTickEngine {
 
     #[inline]
     fn schedule_at(&mut self, nid: u32, target: u64, priority: TickPriority) {
-        let i = nid as usize;
+        self.adopt(CompiledTick {
+            node: nid,
+            target,
+            priority,
+            seq: self.next_seq,
+        });
+    }
+
+    /// Queue a tick with the place in line it already has. Those the interpreter
+    /// keeps are numbered in the same sequence.
+    #[inline]
+    fn adopt(&mut self, entry: CompiledTick) {
+        let CompiledTick { node, target, seq, .. } = entry;
+        let i = node as usize;
         if self.pending[i] != 0 {
             return;
         }
         self.pending[i] = 1;
         self.pending_count += 1;
-        let entry = CompiledTick {
-            node: nid,
-            target,
-            priority,
-            seq: self.next_seq,
-        };
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.max(seq + 1);
         let slot = (target & RING_MASK_BITS) as usize;
         let bit = 1u64 << slot;
         if self.ring_mask & bit == 0 {
@@ -3059,6 +3229,13 @@ impl CompiledTickEngine {
             delay
         };
         self.schedule_at(nid, now.saturating_add(d), priority);
+    }
+
+    #[inline]
+    fn hold_places(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += HIT_ROOM;
+        seq
     }
 
     #[inline]
@@ -3155,24 +3332,18 @@ impl CompiledTickEngine {
             let di = dst as usize;
             match edge.kind {
                 OutKind::Boundary => {
-                    if self.boundary_hit_mark[di] & 1 == 0 {
-                        self.boundary_hit_mark[di] |= 1;
-                        self.boundary_hits.push(BoundaryHit {
-                            pos: self.nodes[di].pos,
-                            from: Dir::Down,
-                            kind: crate::behaviour::UpdateKind::Neighbor,
-                            own_shapes: false,
-                        });
-                    }
+                    self.hit_boundary(dst);
                 }
                 OutKind::BoundaryLock => {
                     if self.boundary_hit_mark[di] & 2 == 0 {
                         self.boundary_hit_mark[di] |= 2;
+                        let seq = self.hold_places();
                         self.boundary_hits.push(BoundaryHit {
                             pos: self.nodes[di].pos,
                             from: Dir::Down,
                             kind: crate::behaviour::UpdateKind::Neighbor,
                             own_shapes: true,
+                            seq,
                         });
                     }
                 }
@@ -3203,13 +3374,13 @@ impl CompiledTickEngine {
                 }
                 OutKind::LampWake => {
                     if self.running[di] != 0 {
-                        self.on_neighbor_changed(dst, now, boundary);
+                        self.update_lamp(dst, now, boundary);
                     }
                 }
                 OutKind::LampDustWake => {
                     let lamp = self.lamp_dust[di].lamp;
                     if self.running[lamp as usize] != 0 && self.note_lamp_dust(di) {
-                        self.on_neighbor_changed(lamp, now, boundary);
+                        self.update_lamp(lamp, now, boundary);
                     }
                 }
                 OutKind::ShapeWatch | OutKind::BentDust => {
@@ -3229,11 +3400,13 @@ impl CompiledTickEngine {
         {
             if self.boundary_hit_mark[oi] & 4 == 0 {
                 self.boundary_hit_mark[oi] |= 4;
+                let seq = self.hold_places();
                 self.boundary_hits.push(BoundaryHit {
                     pos: self.nodes[oi].pos,
                     from: facing,
                     kind: crate::behaviour::UpdateKind::Shape,
                     own_shapes: false,
+                    seq,
                 });
             }
             return;
@@ -3283,6 +3456,18 @@ impl CompiledTickEngine {
     /// the dust beside it and the observers facing it get one in turn.
     fn straighten(&mut self, bent: u32, from: Dir, now: u64, boundary: bool) {
         let bi = bent as usize;
+        if let Some(seam) = bi.checked_sub(self.bent_dust.len()) {
+            let pos = self.nodes[self.bent_seams[seam] as usize].pos;
+            let seq = self.hold_places();
+            self.boundary_hits.push(BoundaryHit {
+                pos,
+                from,
+                kind: crate::behaviour::UpdateKind::Shape,
+                own_shapes: false,
+                seq,
+            });
+            return;
+        }
         let mut wire = self.bent_dust[bi].wire;
         let Some(code) = wire.update(from) else {
             return;
@@ -3343,17 +3528,25 @@ impl CompiledTickEngine {
         for ei in start..end {
             let edge = self.out_edges[ei];
             if edge.kind == OutKind::Boundary {
-                let di = edge.dst as usize;
-                if self.boundary_hit_mark[di] & 1 == 0 {
-                    self.boundary_hit_mark[di] |= 1;
-                    self.boundary_hits.push(BoundaryHit {
-                        pos: self.nodes[di].pos,
-                        from: Dir::Down,
-                        kind: crate::behaviour::UpdateKind::Neighbor,
-                        own_shapes: false,
-                    });
-                }
+                self.hit_boundary(edge.dst);
             }
+        }
+    }
+
+    /// Tell the interpreter that something it runs has had an update.
+    #[inline]
+    fn hit_boundary(&mut self, nid: u32) {
+        let i = nid as usize;
+        if self.boundary_hit_mark[i] & 1 == 0 {
+            self.boundary_hit_mark[i] |= 1;
+            let seq = self.hold_places();
+            self.boundary_hits.push(BoundaryHit {
+                pos: self.nodes[i].pos,
+                from: Dir::Down,
+                kind: crate::behaviour::UpdateKind::Neighbor,
+                own_shapes: false,
+                seq,
+            });
         }
     }
 
@@ -3377,6 +3570,41 @@ impl CompiledTickEngine {
         }
         self.lamp_dust[index].cells = cells;
         changed
+    }
+
+    fn update_lamp(&mut self, lamp: u32, now: u64, boundary: bool) {
+        if matches!(self.nodes[lamp as usize].kind, NodeKind::DynamicEmitter { .. }) {
+            self.hit_boundary(lamp);
+        } else {
+            self.on_neighbor_changed(lamp, now, boundary);
+        }
+    }
+
+    /// The interpreter's lamps among what it runs this tick: until their turn they hear every
+    /// update, as [`LampDust`] explains.
+    pub(crate) fn expect_lamps(&mut self, due: &[ScheduledTick]) {
+        if self.seam_lamps.is_empty() {
+            return;
+        }
+        for entry in due {
+            if self.seam_lamps.contains(&entry.pos) {
+                self.running[self.pos_to_node[&entry.pos] as usize] = 1;
+            }
+        }
+        for index in 0..self.lamp_dust.len() {
+            let lamp = self.lamp_dust[index].lamp as usize;
+            if self.running[lamp] != 0 && self.seam_lamps.contains(&self.nodes[lamp].pos) {
+                self.note_lamp_dust(index);
+            }
+        }
+    }
+
+    /// The interpreter is about to run what is due at `pos`.
+    #[inline]
+    pub(crate) fn interpreted_turn(&mut self, pos: Pos) {
+        if self.seam_lamps.contains(&pos) {
+            self.running[self.pos_to_node[&pos] as usize] = 0;
+        }
     }
 
     /// An update the interpreter sent to a compiled block.
@@ -4430,7 +4658,7 @@ impl CompiledTickEngine {
         for di in start..end {
             let entry = self.due_buf[di];
             self.running[entry.node as usize] = 0;
-            self.schedule_at(entry.node, entry.target, entry.priority);
+            self.adopt(entry);
         }
     }
 
@@ -4730,9 +4958,12 @@ impl CompiledTickEngine {
         self.pending_count = 0;
         all.sort_unstable_by_key(|e| (e.target, e.priority, e.seq));
         for entry in all {
-            let pos = self.nodes[entry.node as usize].pos;
-            let delay = entry.target.saturating_sub(now);
-            ticks.schedule(pos, now, delay, entry.priority);
+            ticks.adopt(ScheduledTick {
+                pos: self.nodes[entry.node as usize].pos,
+                target: entry.target.max(now),
+                priority: entry.priority,
+                sequence: entry.seq,
+            });
         }
     }
 
@@ -4753,9 +4984,12 @@ impl CompiledTickEngine {
         }
         all.sort_unstable_by_key(|e| (e.target, e.priority, e.seq));
         for entry in all {
-            let pos = self.nodes[entry.node as usize].pos;
-            let delay = entry.target.saturating_sub(now);
-            ticks.schedule(pos, now, delay, entry.priority);
+            ticks.adopt(ScheduledTick {
+                pos: self.nodes[entry.node as usize].pos,
+                target: entry.target.max(now),
+                priority: entry.priority,
+                sequence: entry.seq,
+            });
         }
     }
 }

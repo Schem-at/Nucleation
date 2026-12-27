@@ -2,7 +2,8 @@
 //! `mc-tick` after every single tick.
 //!
 //! `PARITY_FUZZ_SEEDS=5000 cargo test --release -p mc-tick-jit --test parity_fuzz`
-//! searches further than the default run; `PARITY_FUZZ_FIRST` picks the first seed.
+//! searches further than the default run; `PARITY_FUZZ_FIRST` picks the first seed, and
+//! `PARITY_FUZZ_RAW=1` reports what diverged without shrinking it.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -392,13 +393,17 @@ fn sweep(default: u64, mix: Mix, check: impl Fn(&Board) -> Result<bool, String> 
     failures.sort_by_key(|f| f.0);
     let compared = compared.into_inner();
     eprintln!("{compared} boards compared, {} diverged", failures.len());
+    let shrunk = if std::env::var_os("PARITY_FUZZ_RAW").is_some() { 0 } else { 3 };
     let report: Vec<String> = failures
         .into_iter()
         .take(12)
         .enumerate()
-        .map(|(i, (seed, e, b))| match i {
-            0..=2 => format!("seed {seed}: {e}\n{}", describe(&shrink(b, &check), &check)),
-            _ => format!("seed {seed}: {e}"),
+        .map(|(i, (seed, e, b))| {
+            if i < shrunk {
+                format!("seed {seed}: {e}\n{}", describe(&shrink(b, &check), &check))
+            } else {
+                format!("seed {seed}: {e}")
+            }
         })
         .collect();
     assert!(report.is_empty(), "{}", report.join("\n"));
@@ -1196,4 +1201,108 @@ fn a_reader_runs_before_the_next_edge_of_a_folded_line() {
             }
         }
     }
+}
+
+fn dust(at: &[(i32, i32)]) -> Vec<(i32, i32, &'static str)> {
+    at.iter().map(|&(x, z)| (x, z, WIRE)).collect()
+}
+
+/// Gates that race: queued for the same tick at the same priority, with one feeding the other,
+/// so the order the dust woke them in decides. Each is a fuzz seed cut down to what matters.
+#[test]
+fn gates_woken_together_run_in_the_order_the_dust_woke_them() {
+    let comparator = |facing: &str, mode: &str| {
+        format!("comparator[facing={facing},mode={mode},powered=false]")
+    };
+    let (east, south) = (comparator("east", "subtract"), comparator("south", "compare"));
+    let (north, compare) = (comparator("north", "subtract"), comparator("east", "compare"));
+    let seed_537 = [
+        dust(&[(6, 4), (3, 5), (5, 5), (6, 5), (2, 6), (3, 6), (4, 6)]),
+        vec![(7, 4, LEVER), (4, 5, &east), (1, 6, &compare)],
+    ];
+    let seed_1810 = [
+        dust(&[(1, 5), (1, 6), (2, 6)]),
+        vec![(1, 4, &south), (2, 4, LEVER), (2, 5, &north)],
+    ];
+    let seed_388 = [
+        dust(&[(5, 6), (5, 7), (6, 7), (5, 8), (8, 8)]),
+        vec![
+            (5, 4, "piston[extended=false,facing=east]"),
+            (5, 5, &south),
+            (6, 8, &east),
+            (7, 8, &east),
+            (9, 8, LEVER),
+        ],
+    ];
+    for (seed, rows, x, z) in [
+        (537, seed_537.concat(), 7, 4),
+        (1810, seed_1810.concat(), 2, 4),
+        (388, seed_388.concat(), 9, 8),
+    ] {
+        for press in 20..28 {
+            let b = fixed(&rows, [(press, x, z), (press + 61, x, z)]);
+            assert_eq!(sim_run(&b), Ok(true), "seed {seed}, pressed at {press}");
+        }
+    }
+}
+
+/// A press wakes a comparator and an observer for the same tick, and the observer feeds the
+/// comparator's side.
+#[test]
+fn a_press_wakes_a_comparator_before_an_observer() {
+    let rows = [
+        dust(&[(7, 3), (8, 3), (7, 4)]),
+        vec![
+            (8, 2, "piston[extended=false,facing=north]"),
+            (8, 4, "observer[facing=south,powered=false]"),
+            (7, 5, "comparator[facing=east,mode=subtract,powered=false]"),
+            (8, 5, LEVER),
+        ],
+    ];
+    for press in 20..28 {
+        let b = fixed(&rows.concat(), [(press, 8, 5), (press + 61, 8, 5)]);
+        assert_eq!(sim_run(&b), Ok(true), "pressed at {press}");
+    }
+}
+
+/// A repeater told to turn on the tick another one locks it.
+#[test]
+fn a_repeater_locks_on_the_tick_it_is_due() {
+    let rows = [
+        dust(&[(2, 5), (3, 5), (1, 6), (2, 6), (3, 7)]),
+        vec![
+            (0, 4, "repeater[delay=4,facing=south,locked=false,powered=false]"),
+            (0, 5, "repeater[delay=2,facing=south,locked=false,powered=false]"),
+            (1, 5, "repeater[delay=2,facing=east,locked=false,powered=false]"),
+            (0, 6, "stone"),
+            (3, 6, "repeater[delay=4,facing=south,locked=false,powered=false]"),
+            (3, 8, "observer[facing=south,powered=false]"),
+            (3, 9, LEVER),
+        ],
+    ];
+    for press in 20..28 {
+        let b = fixed(&rows.concat(), [(press, 3, 9), (press + 61, 3, 9)]);
+        assert_eq!(sim_run(&b), Ok(true), "pressed at {press}");
+    }
+}
+
+/// Seed 1543: a lamp beside a comparator and a lever, pressed at odd moments.
+#[test]
+fn a_lamp_goes_out_between_two_presses() {
+    let rows = [
+        dust(&[(4, 2), (4, 3), (4, 4), (4, 5), (5, 5), (5, 6), (6, 8)]),
+        vec![
+            (6, 0, "sticky_piston[extended=false,facing=west]"),
+            (4, 1, "stone"),
+            (6, 5, LEVER),
+            (6, 6, "redstone_lamp[lit=false]"),
+            (6, 7, "comparator[facing=south,mode=compare,powered=false]"),
+            (7, 7, "repeater[delay=3,facing=south,locked=false,powered=false]"),
+            (7, 8, LEVER),
+        ],
+    ];
+    let left = [3, 13, 15, 23, 24, 26, 34, 36, 66, 69].map(|t| (t, 6, 5));
+    let right = [0, 17, 31, 32, 38, 50, 55, 60].map(|t| (t, 7, 8));
+    let b = fixed(&rows.concat(), left.into_iter().chain(right));
+    assert_eq!(sim_run(&b), Ok(true));
 }

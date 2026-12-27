@@ -4035,6 +4035,16 @@ impl BehaviourTable {
         self.installed_rules.clone()
     }
 
+    /// Whether a repeater locking or unlocking is all that happened: that write is silent.
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn only_locks(&self, from: StateId, to: StateId) -> bool {
+        matches!(
+            self.entries.get(from.raw() as usize),
+            Some(Some(RegisteredBehaviour::VanillaRepeater(r))) if r.locked_twin == Some(to)
+        )
+    }
+
     #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn classify_for_compiled(&self, state: StateId) -> CompiledCellKind {

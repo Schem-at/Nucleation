@@ -286,6 +286,139 @@ struct SolidityGuard {
     expected_solid: bool,
 }
 
+/// Cells no compiled part looks at, near enough to static logic that a block arriving there or
+/// leaving would change what it does. The partition goes by where things stand at the start, and
+/// a flying machine, falling sand or an explosion gets anywhere.
+struct ArrivalWatch {
+    cells: [(Vec<Pos>, u16); 4],
+    class: Vec<u16>,
+}
+
+impl ArrivalWatch {
+    /// Class bits. The rest numbers the block.
+    const EMITS: u16 = 1 << 15;
+    const RECEIVES: u16 = 1 << 14;
+    /// Takes power from the cell above as well.
+    const QUASI: u16 = 1 << 13;
+
+    fn new(
+        sim: &Simulation,
+        static_positions: &FxHashSet<Pos>,
+        wide_halo: &FxHashSet<Pos>,
+        luts: &DynEmitLuts,
+    ) -> Self {
+        let mut near: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        // One step further: from where power comes, behind a block that conducts it, and from
+        // below, where a piston is reached.
+        let mut far = near.clone();
+        let mut behind = near.clone();
+        let mut below = near.clone();
+        let faces = Self::faces(sim);
+        for &p in static_positions {
+            let state = sim.world().get(p).raw() as usize;
+            for &d in ALL_DIRS.iter().filter(|&&d| faces[state] & (1 << d as u8) != 0) {
+                let side = p.offset(d);
+                near.insert(side);
+                below.insert(side.offset(Dir::Down));
+                let onward = ALL_DIRS.iter().map(|&d| side.offset(d));
+                if faces[state] & Self::POWERED_FROM_AFAR != 0 {
+                    far.extend(onward.clone());
+                }
+                if luts.is_solid[sim.world().get(side).raw() as usize] {
+                    below.extend(onward.clone().map(|q| q.offset(Dir::Down)));
+                    behind.extend(onward);
+                }
+            }
+            // A comparator reads through a block.
+            if let Some(out) = luts.comp_out_dir.get(state).copied().flatten() {
+                near.insert(p.offset(out.opposite()).offset(out.opposite()));
+            }
+        }
+        let groups = [
+            (near, !0),
+            (far, Self::EMITS),
+            (behind, Self::EMITS | Self::RECEIVES),
+            (below, Self::QUASI),
+        ];
+        Self {
+            cells: groups.map(|(mut cells, mask)| {
+                // The ports and solidity guards of the wide halo see to that.
+                cells.retain(|p| !static_positions.contains(p) && !wide_halo.contains(p));
+                (cells.into_iter().collect(), mask)
+            }),
+            class: Self::classes(sim, luts),
+        }
+    }
+
+    const POWERED_FROM_AFAR: u8 = 1 << 7;
+
+    /// By state, the faces at which a block makes a difference to a gate, a bit each, and
+    /// whether power reaches it through one.
+    fn faces(sim: &Simulation) -> Vec<u8> {
+        let registry = sim.registry();
+        let faces_of = |raw: usize| {
+            let desc = registry.descriptor(StateId(raw as u16)).unwrap_or("");
+            match desc.split('[').next().unwrap_or("") {
+                // What it looks at and what it powers.
+                "minecraft:observer" => Descriptor::parse(desc)
+                    .facing()
+                    .map_or(!0, |facing| 1 << facing as u8 | 1 << facing.opposite() as u8),
+                "minecraft:repeater" | "minecraft:comparator" => !(1 << Dir::Up as u8),
+                _ => !0,
+            }
+        };
+        (0..registry.len()).map(faces_of).collect()
+    }
+
+    /// 0 for what is as good as air, 1 for a plain solid block, and one class for each block
+    /// that is more than that. A block that only changes its own properties is watched elsewhere.
+    fn classes(sim: &Simulation, luts: &DynEmitLuts) -> Vec<u16> {
+        let registry = sim.registry();
+        let mut blocks: FxHashMap<&str, u16> = FxHashMap::with_hasher(FxBuildHasher);
+        let class_of = |raw: usize| {
+            if raw == 0 {
+                return 0;
+            }
+            let Some(desc) = registry.descriptor(StateId(raw as u16)) else {
+                return u16::MAX;
+            };
+            let name = desc.split('[').next().unwrap_or(desc);
+            let name = name.strip_prefix("minecraft:").unwrap_or(name);
+            let on = luts.on_variant[raw].raw() as usize;
+            let emits = luts.is_wire[raw]
+                || luts.comp_out_dir[raw].is_some()
+                || [&luts.direct_emit, &luts.strong_emit, &luts.control_emit]
+                    .iter()
+                    .any(|table| table.iter().any(|by_state| by_state[on] > 0));
+            let solid = luts.is_solid[raw];
+            let quasi = matches!(name, "piston" | "sticky_piston" | "dispenser" | "dropper");
+            let passive = ["moving_piston", "piston_head", "honey_block", "slime_block"];
+            let receives = !passive.contains(&name) && !sim.is_inert(StateId(raw as u16));
+            if !emits && !receives {
+                let plain = ["slime_block", "obsidian"].contains(&name)
+                    || ["stone", "_concrete", "_terracotta", "_planks", "_wool"]
+                        .iter()
+                        .any(|end| name.ends_with(end));
+                if solid && plain {
+                    return 1;
+                }
+                if !solid && passive.contains(&name) {
+                    return 0;
+                }
+            }
+            let next = blocks.len() as u16 + 2;
+            let mut class = *blocks.entry(name).or_insert(next);
+            for (holds, bit) in
+                [(emits, Self::EMITS), (receives, Self::RECEIVES), (quasi, Self::QUASI)]
+            {
+                class |= if holds { bit } else { 0 };
+            }
+            class
+        };
+        (0..luts.is_solid.len().min(registry.len())).map(class_of).collect()
+    }
+}
+
 /// Precomputed static wire cell for fast bit-exact `sync_to_sim` wire power refresh.
 struct StaticWireCell {
     pos: Pos,
@@ -321,6 +454,8 @@ pub struct HybridTickGraph {
     seam_guards: Vec<SeamGuard>,
     /// Cells in `wide_halo` bordering static logic watched for solidity changes.
     solidity_guards: Vec<SolidityGuard>,
+    /// Handed to `sim` when the engine first runs.
+    arrivals: Option<ArrivalWatch>,
     /// Static wires + shape -> `[StateId; 16]` power table for bit-exact `sync_to_sim`.
     static_wires: Vec<StaticWireCell>,
     wire_power_shapes: Vec<[StateId; 16]>,
@@ -622,6 +757,9 @@ impl HybridTickGraph {
         dyn_seeds.extend(sim.water_reach());
         dyn_seeds.extend(sim.rail_switches());
 
+        // Blocks that may turn up anywhere: whatever a piston can carry, and what falls or explodes.
+        let things_travel = !wide_seeds.is_empty();
+
         // Mark cells occupied by live entities as wide dynamic seeds.
         let mut mark_entity_pos = |x: f64, y: f64, z: f64| {
             let p = Pos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
@@ -714,6 +852,12 @@ impl HybridTickGraph {
             }
         }
 
+        // Static dust keeps its arms. Dust that is yet to turn stays in `sim`, and the seam
+        // passes it the shape updates of the gates beside it.
+        let bent_dust: FxHashSet<Pos> =
+            wire_positions.iter().copied().filter(|&p| sim.dust_is_bent(p)).collect();
+        dyn_cells.extend(&bent_dust);
+
         // 3. Flood-fill any redstone wire network that touches `dyn_cells` OR weakly
         //    powers a dynamic seed/gate (directly or through a solid conductor) into
         //    `dyn_cells` so no wire network is split across the seam.
@@ -778,6 +922,28 @@ impl HybridTickGraph {
             }
             changed
         };
+
+        // An observer that looks at thin air, or powers nothing, is waiting for something to
+        // land there, or is of no use at all.
+        if things_travel {
+            let gates: FxHashSet<Pos> = static_gate_candidates.iter().map(|g| g.0).collect();
+            let powered = |p: Pos| {
+                gates.contains(&p)
+                    || wire_positions.contains(&p)
+                    || dyn_seeds.contains(&p)
+                    || wide_seeds.contains(&p)
+            };
+            for &(opos, facing) in &observer_candidates {
+                let (watched, out) = (opos.offset(facing), opos.offset(facing.opposite()));
+                if sim.world().get(watched) == StateId::AIR {
+                    dyn_cells.insert(watched);
+                }
+                let beyond = ALL_DIRS.iter().map(|&d| out.offset(d)).filter(|&p| p != opos);
+                if !powered(out) && !beyond.into_iter().any(powered) {
+                    dyn_cells.insert(opos);
+                }
+            }
+        }
 
         // 3a. Pull any static `Observer` watching a dynamic cell/container/wire, or any
         //     0-tick immediate static block (`CopperBulb`, `NoteBlock`, `Trapdoor`,
@@ -1184,8 +1350,7 @@ impl HybridTickGraph {
                 || graph.is_external_node(node_id)
                 || matches!(
                     kind,
-                    TickNodeKind::Lamp
-                        | TickNodeKind::CopperBulb
+                    TickNodeKind::CopperBulb
                         | TickNodeKind::NoteBlock
                         | TickNodeKind::Trapdoor
                         | TickNodeKind::WireProbe
@@ -1201,6 +1366,7 @@ impl HybridTickGraph {
                 &dyn_cells,
                 &wide_halo,
                 &static_positions,
+                &bent_dust,
                 &luts,
             );
             if targets.is_empty() {
@@ -1347,6 +1513,8 @@ impl HybridTickGraph {
             }
         }
 
+        let arrivals = Some(ArrivalWatch::new(sim, &static_positions, &wide_halo, &luts));
+
         // 9. Precompute static wire graph, connected wire nets, and driver->net CSR maps
         //    for O(dirty) bit-exact `sync_to_sim` (leaves untouched stale schematic wires intact!).
         let wire_sync = build_static_wire_sync_table(
@@ -1431,6 +1599,7 @@ impl HybridTickGraph {
             node_out_indices,
             seam_guards,
             solidity_guards,
+            arrivals,
             static_wires: wire_sync.cells,
             wire_power_shapes: wire_sync.shapes,
             wire_net_offsets: wire_sync.net_offsets,
@@ -1483,6 +1652,7 @@ impl HybridTickGraph {
 
     /// Route a player right-click (`use_block`) to whichever domain owns `pos`.
     pub fn use_block(&mut self, sim: &mut Simulation, pos: Pos) -> bool {
+        self.watch_arrivals(sim);
         if self.static_owned.contains(&pos) {
             let nid_opt = self.jit.node_at(pos);
             if self.jit.use_block(pos).is_ok() {
@@ -1510,6 +1680,7 @@ impl HybridTickGraph {
         stop_on_quiescent: bool,
     ) -> HybridStepOutcome {
         sim.set_compiled_tick_suppressed(true);
+        self.watch_arrivals(sim);
         let mut ran = 0u64;
         while ran < ticks {
             let jit_idle = self.jit.is_quiescent();
@@ -1559,15 +1730,16 @@ impl HybridTickGraph {
             self.drop_static_ticks(sim);
 
             // Guardrail: verify no moving piston intruded into a static-owned border cell.
-            let gen_now = sim.world().state_gen();
-            if gen_now != self.last_state_gen {
+            let mut intruded = sim.watched_cells_changed();
+            if sim.world().state_gen() != self.last_state_gen {
                 self.refresh_flat_indices_if_grown(sim);
-                if self.check_static_intrusion(sim) {
-                    self.finish_static_tick(sim);
-                    self.hand_over(sim);
-                    sim.set_compiled_tick_suppressed(false);
-                    return HybridStepOutcome::Bailed(ran + 1);
-                }
+                intruded |= self.check_static_intrusion(sim);
+            }
+            if intruded {
+                self.finish_static_tick(sim);
+                self.hand_over(sim);
+                sim.set_compiled_tick_suppressed(false);
+                return HybridStepOutcome::Bailed(ran + 1);
             }
 
             self.finish_static_tick(sim);
@@ -1605,6 +1777,12 @@ impl HybridTickGraph {
         }
     }
 
+    fn watch_arrivals(&mut self, sim: &mut Simulation) {
+        if let Some(ArrivalWatch { cells, class }) = self.arrivals.take() {
+            sim.watch_cells(std::array::from_fn(|i| (&cells[i].0[..], cells[i].1)), class);
+        }
+    }
+
     /// Give everything the static side owns back to `sim`: block states, the block ticks still in
     /// flight and the torches' burnout history. Drop the engine afterwards and keep stepping `sim`;
     /// [`HybridStepOutcome::Bailed`] has already done this.
@@ -1617,6 +1795,7 @@ impl HybridTickGraph {
                 intruders.push((guard.pos, now));
             }
         }
+        let arrived = sim.unwatch_cells();
         self.sync_to_sim(sim);
         for &(pos, state) in &intruders {
             if sim.world().get(pos) != state {
@@ -1631,6 +1810,24 @@ impl HybridTickGraph {
         }
         for (age, pos) in self.jit.torch_history() {
             sim.record_torch_toggle(pos, age);
+        }
+        // The static gates have not heard of what arrived beside them.
+        for pos in arrived.into_iter().chain(intruders.iter().map(|i| i.0)) {
+            let mut targets = Vec::new();
+            for from in ALL_DIRS {
+                let beside = pos.offset(from.opposite());
+                if self.static_owned.contains(&beside) && !gone(beside) {
+                    targets.push((beside, from));
+                }
+                for onward in ALL_DIRS {
+                    let beyond = beside.offset(onward.opposite());
+                    if self.static_owned.contains(&beyond) && !gone(beyond) {
+                        targets.push((beyond, onward));
+                    }
+                }
+            }
+            let state = sim.world().get(pos);
+            sim.set_block_and_notify_targets(pos, state, &targets);
         }
     }
 
@@ -2014,6 +2211,7 @@ fn collect_static_out_targets(
     dyn_cells: &FxHashSet<Pos>,
     wide_halo: &FxHashSet<Pos>,
     static_positions: &FxHashSet<Pos>,
+    bent_dust: &FxHashSet<Pos>,
     luts: &DynEmitLuts,
 ) -> Vec<(Pos, Dir)> {
     let mut targets: Vec<(Pos, Dir)> = Vec::new();
@@ -2114,6 +2312,13 @@ fn collect_static_out_targets(
                     }
                 }
             }
+        }
+    }
+    // Any change of a block turns the dust beside it, powered by it or not.
+    for d in ALL_DIRS {
+        let nb = pos.offset(d);
+        if bent_dust.contains(&nb) && !targets.iter().any(|&(p, _)| p == nb) {
+            targets.push((nb, d.opposite()));
         }
     }
     targets

@@ -910,7 +910,8 @@ impl VanillaRules {
     }
 
     /// Compute whether any of the 6 orthogonal neighbors of interior `base`
-    /// watches wire power shape updates, or any dust would turn at one.
+    /// watches wire power shape updates. Whoever writes the power also has to ask
+    /// [`crate::wire::turns_dust_vanilla`], which costs too much to ask before.
     #[inline]
     fn compute_wire_shape_watcher(
         &self,
@@ -924,9 +925,6 @@ impl VanillaRules {
         let Some(table) = behaviours else {
             return true;
         };
-        if crate::wire::turns_dust_vanilla(self, world, pos) {
-            return true;
-        }
         if !table.has_custom
             && (world.orth_listener_bits_interior(table.chunk_meta_version(), pos)
                 & crate::behaviour::CHUNK_HAS_WIRE_SHAPE_WATCHER)

@@ -552,6 +552,31 @@ impl TickQueue {
         }
     }
 
+    /// Number what is queued next from `sequence`, which may lie behind what is
+    /// queued already. Returns where the count stood.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn number_from(&mut self, sequence: u64) -> u64 {
+        std::mem::replace(&mut self.next_sequence, sequence)
+    }
+
+    /// Go back to the count [`number_from`](Self::number_from) left.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn number_on(&mut self, sequence: u64) {
+        self.next_sequence = self.next_sequence.max(sequence);
+        self.ring_needs_sort = self.ring_mask;
+    }
+
+    /// Take in a tick that was queued elsewhere, keeping its place in line.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn adopt(&mut self, entry: ScheduledTick) {
+        let next = self.next_sequence;
+        self.next_sequence = entry.sequence;
+        self.schedule(entry.pos, entry.target, 0, entry.priority);
+        self.next_sequence = next.max(self.next_sequence);
+        // It may be older than what is there, which a list in order never is.
+        self.ring_needs_sort |= 1u64 << (entry.target & RING_MASK_BITS);
+    }
+
     /// Whether `pos` holds an uncollected tick — `LevelChunkTicks`' own
     /// deduplication, which [`Self::schedule`] applies for the caller.
     #[inline]
