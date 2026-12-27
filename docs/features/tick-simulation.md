@@ -43,6 +43,13 @@ and the implementation disagree, the capture is the reference. Version-gated
 entity loading, displacement laws, and measured hitboxes are documented in the
 [mechanics notes](tick-simulation-mechanics.md).
 
+The widest check is the [oracle world](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/README.md):
+330 small builds in one Minecraft save, run by both Minecraft 26.2 and mc-tick
+and compared on every tick. 327 match exactly. The other three are
+[side effects of running every build in one server](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/ORACLE_REPORT.md).
+
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/oracle-world-map.png" width="820" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">
+
 ## Loading a simulation from Rust
 
 Use the Git release for the `mc-tick` feature. The crates.io package omits
@@ -500,8 +507,8 @@ origin argument exists). The same run's totals, per cell:
 
 ## Small scenes
 
-Three more scenes, each a handful of lines, each exercising a different part
-of the engine.
+Three scenes, each a handful of lines, each exercising a different part of the
+engine, then two from the oracle world.
 
 ### Water
 
@@ -591,6 +598,32 @@ Unseeded, the ejection uses the distribution's mean, so this scene lands the
 item in the same spot every run; seed the RNG and it draws vanilla's actual
 spread instead.
 
+### Projectiles
+
+A Breeze deflects arrows and wind charges. This arrow bounces off one, flies back
+past where it was fired, and drops short of the target block, so the lamp stays
+off. Minecraft 26.2 does the same.
+
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/breeze-deflect-arrow.gif" width="640" alt="An arrow flies at a Breeze in a glass pen, bounces back the way it came, and sticks in the wall below a target block">
+
+The Breeze must carry `NoAI:1b` and be at rest. A Breeze that would have to think
+refuses to load.
+
+### TNT
+
+Lit TNT becomes an entity with an 80-tick fuse. The blast destroys the glass beside
+it and leaves the obsidian, stone and lamp alone.
+
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/tnt-obsidian-shield.gif" width="640" alt="TNT beside a glass block disappears when lit; at tick 83 the blast removes the glass and leaves the obsidian, stone and lamp in place">
+
+This is a cutaway. In the oracle world the bay is sealed, so its roof and front wall
+were replaced here with invisible, blast-proof barrier blocks. The renderer doesn't
+draw lit TNT yet, so the block vanishes at tick 4 while its fuse burns.
+
+Both are plots in the oracle world, and also ship as
+[standalone schematics](https://github.com/Schem-at/Nucleation/tree/master/worlds/mc-tick-oracle/showcase).
+[Film a test run](../cli-scenes-and-video.md#film-a-test-run) shows how to render them.
+
 ## Checkpoints
 
 ```python
@@ -660,6 +693,9 @@ block-change trace and an entity-position log, both of which
 `examples/scenario_inspect.rs` dumps from an engine run (`--dump-trace`,
 `--dump-entities`).
 
+To film a test instead, `nucleation test --render out/` replays its own actions and
+writes a GIF or video. See [Film a test run](../cli-scenes-and-video.md#film-a-test-run).
+
 ## Self-testing builds
 
 A `.litematic` can carry its own scenario: press this, expect that: in an
@@ -685,9 +721,11 @@ Stated plainly, because the alternative is discovering them as a wrong answer:
 
 - **Mobs and players**: no AI, no pathing, no player physics. Mobs exist as
   measured frozen hitboxes, matching how record machines use them. A mob carrying velocity refuses to load.
-- **Item stack sizes**: everything stacks to 64, so comparator container reads
-  are exact only for 64-stackable items.
-- **Boats and armor stands** are measured obstacles, not vehicles.
+- **Item stack sizes** come from a built-in list of items that stack to 16 or 1.
+  Everything else counts as 64, including items with a custom stack size.
+- **Boats and armor stands** can float, fall and be pushed. Nobody can steer a boat.
+- **Explosions** don't drop items from the blocks they destroy. Without a seed,
+  each blast ray uses its average strength.
 - **A rider's velocity** reads as zero where vanilla reports a constant
   −0.0784.
 - **Unimplemented things refuse to load** and name themselves: blocks, entity

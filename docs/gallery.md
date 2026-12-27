@@ -1,6 +1,7 @@
 # The Nucleation Gallery
 
-Ten builds that show what composes. The static recipes live in
+Ten builds that show what composes, then four [machines that run](#working-machines).
+The static recipes live in
 [`tools/readme-media/generate.py`](https://github.com/Schem-at/Nucleation/blob/master/tools/readme-media/generate.py); the
 animated trefoil has its own public-Python generator. Everything is rendered by
 Nucleation itself and small enough to read in a sitting. Back to the
@@ -240,8 +241,73 @@ for y in range(h):
                 s.set_block(x, h - 1 - y, d, pal.closest_block(*hsv(x / w)))
 ```
 
+## Working machines
+
+The builds above are sculpture. These run. The two films come from
+`nucleation test --render`, which replays a schematic's own test in the
+[tick engine](features/tick-simulation.md). They use Minecraft's own textures,
+through `--pack` and a client JAR.
+
+### Breeze against arrow
+
+The arrow bounces off a Breeze, flies back past where it was fired, and drops short
+of the target. Minecraft 26.2 misses by the same amount.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/breeze-deflect-arrow.gif" width="640" alt="An arrow flies at a Breeze in a glass pen, bounces back the way it came, and sticks in the wall below a target block">
+</div>
+
+```sh
+nucleation test worlds/mc-tick-oracle --filter breeze_deflect_arrow_aim --render out/ \
+  --yaw 15 --pitch 27 --speed 0.5
+```
+
+### TNT against obsidian
+
+A lever lights the TNT at tick 4. At tick 83 the blast destroys the glass beside it,
+and the obsidian protects the stone and lamp. The bay's roof and front wall are
+barrier blocks here so you can see in; the original below is sealed. The renderer
+doesn't draw lit TNT yet, so the block vanishes while its fuse burns.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/tnt-obsidian-shield.gif" width="640" alt="TNT beside a glass block disappears when lit; at tick 83 the blast removes the glass and leaves the obsidian, stone and lamp in place">
+</div>
+
+```sh
+nucleation test worlds/mc-tick-oracle --filter tnt_fuse_and_obsidian_shield --render out/ \
+  --pack client.jar
+```
+
+### 330 tests in one world
+
+The [oracle world](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/README.md)
+is a Minecraft save where every build is a test. Each row is a category, and each
+build's chest holds a book saying what should happen.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/oracle-world-map.png" width="820" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">
+</div>
+
+Take any of them home as a schematic:
+
+```sh
+nucleation port --format schem --out tests/ worlds/mc-tick-oracle
+```
+
+### 32-bit adder
+
+A Kogge-Stone adder works out all its carries in parallel. This one is 154,153
+blocks, placed and routed by the
+[redstone EDA toolchain](https://github.com/Schem-at/Nucleation/blob/master/research/redstone-eda/README.md),
+and ships with its tests inside
+[the schematic](https://github.com/Schem-at/Nucleation/blob/master/benchmarks/schematics/combinational/kogge_stone_adder32.schem).
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/kogge-stone-adder32.png" width="820" alt="A 32-bit Kogge-Stone adder in redstone: a wide, flat lattice of magenta wiring between rows of small logic cells">
+</div>
+
 ---
 
-That's ten. Every one is a few dozen lines that lean on the same handful of
+Every one of the first ten is a few dozen lines that lean on the same handful of
 primitives: shapes, an SDF string, a brush, a palette, a voxelizer. Pick one,
 change a number, and it's yours. Back to the [documentation home](index.md).

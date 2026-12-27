@@ -2,7 +2,8 @@
 
 `nucleation scene` creates or edits a schematic. `nucleation render` renders a
 still image or runs the shared tick engine and streams a video to external
-FFmpeg. No custom executable, browser or intermediate PNG sequence is needed.
+FFmpeg. `nucleation test --render` [films the tests it runs](#film-a-test-run).
+No custom executable, browser or intermediate PNG sequence is needed.
 The default CLI build includes rendering:
 
 ```sh
@@ -302,6 +303,80 @@ Use `.mp4` for opaque H.264, `.webm --transparent` for VP9 with alpha, or
 `.mov --transparent` for ProRes 4444. H.264 requires even dimensions. Video needs
 an output filename; still PNGs retain stdout piping. Unknown or incompatible
 options are errors rather than silently ignored settings.
+
+## Film a test run
+
+`nucleation test` can render the tests it runs. Rendering is off by default and
+doesn't change a verdict or the exit status. A render that fails prints a
+warning on stderr.
+
+```sh
+# Every test in a folder, as GIFs
+nucleation test worlds/mc-tick-oracle/showcase --render out/ \
+  --yaw 34 --pitch 28 --zoom 1.1
+
+# One plot of an Anvil oracle world, with a moving camera
+nucleation test worlds/mc-tick-oracle --filter breeze_deflect_arrow_aim \
+  --render out/ --render-format mp4 \
+  --camera 0:30,25,1.0 --camera 35:60,32,1.25
+
+# Only the tests that fail, for example as a CI artifact
+nucleation test worlds/mc-tick-oracle --render-failures failures/ --overlay
+```
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/breeze-deflect-arrow.gif" width="640" alt="An arrow flies at a Breeze in a glass pen, bounces back the way it came, and sticks in the wall below a target block">
+</div>
+
+Pass `--pack` with a resource pack or a Minecraft client JAR when you can. The
+built-in textures don't cover every block. TNT, cactus, sculk sensors and
+activator rails are left out of the picture without a pack, with a warning.
+
+This works on every input `nucleation test` accepts: schematics with an embedded
+test, `.snbt` files with a `.test.json` beside them, and
+[oracle worlds](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/README.md),
+where each plot is its own test. The film replays the test's own actions, seed
+and settle mode, and runs as long as the test does.
+
+Files are named after the plot or schematic, such as
+`out/breeze_deflect_arrow_aim.mp4`. A schematic with several tests adds the test
+name: `door__opens.gif`. With `--json`, each rendered case has a `render` field
+holding its path.
+
+| Option | Meaning |
+|---|---|
+| `--render DIR` | Render every test that runs |
+| `--render-failures DIR` | Render only the tests that fail |
+| `--render-format gif\|mp4\|webm\|mov\|png` | Output format; default `gif`. MP4, WebM and MOV need FFmpeg |
+| `--pack PACK.zip` | Resource pack; defaults to `NUCLEATION_PACK`, then to procedural textures |
+| `--width N`, `--height N` | Output size; default 960×720 |
+| `--yaw D`, `--pitch D`, `--zoom Z` | Camera; default is isometric (45, 35.26, 1) |
+| `--tight`, `--sphere-fit` | Fit the current angle (default), or keep a constant distance while the camera turns |
+| `--camera T:YAW,PITCH,ZOOM[,PAN_X,PAN_Y,PAN_Z]` | Repeat for camera keyframes. Keys after the test's last tick are ignored |
+| `--fps N`, `--speed N`, `--tick-ms N` | Playback; defaults are 20 fps, 1 and 50 ms |
+| `--hold-start-ms N`, `--hold-end-ms N` | Still time before and after; defaults are 250 and 750 |
+| `--poster-tick T` | Tick to show in a PNG; default is the last tick |
+| `--overlay` | Tick counter and progress bar |
+| `--transparent` | Clear background, for PNG, GIF, WebM and MOV |
+| `--ffmpeg PATH` | FFmpeg executable, if it isn't on `PATH` |
+
+In a world, `--filter` matches a plot's id or title. For files, it matches the path.
+
+## Turn an oracle world into schematics
+
+`nucleation port` copies each plot of an Anvil oracle world into its own
+schematic, with the test embedded. The files run anywhere `nucleation test` does.
+
+```sh
+nucleation port --format schem --out tests/ worlds/mc-tick-oracle
+nucleation port --format schem --filter explosions --out tnt/ worlds/mc-tick-oracle
+nucleation test tnt/ --render films/
+```
+
+Files go to `OUT/<category>/<id>.schem`. The format is `schem` or `litematic`,
+which is the default. Here `--filter` matches the id, title or category. The
+world needs `level.dat` and `region/` at its top level. `port` also converts
+`.snbt` gametest structures; `--specs DIR` and `--max-ticks N` apply only to those.
 
 ## Implementation and limits
 

@@ -14,6 +14,11 @@
 | 264,794-block digit classifier, per image | 221.8 ms | 1.25 µs in batches of 32 |
 | 32-bit Kogge-Stone adder, live simulation | 75.1 ms | 52.8 ms with local wiring plans |
 
+<p align="center">
+<img src="../../docs/media/kogge-stone-adder32.png" width="860" alt="A 32-bit Kogge-Stone adder in redstone">
+<br><sub>The <a href="../../benchmarks/schematics/combinational/kogge_stone_adder32.schem">32-bit Kogge-Stone adder</a> from the second row.</sub>
+</p>
+
 The first row skips intermediate ticks, and the second keeps them all. [Measurements](#measurements) and the [live benchmark](benchmarks/live.md) have the method and limits.
 
 ```mermaid
@@ -83,6 +88,18 @@ python3 crates/mc-tick-jit/examples/stdio_mnist.py target/release/nucleation-mcp
 ```
 
 The Python demo launches a private in-memory stdio server. It checks predictions for ten repeated examples, verifies that the first input remains unchanged, checks malformed requests, and tests handle invalidation. It does not connect to a running Studio server.
+
+## Parity with Minecraft
+
+The [oracle world](../../worlds/mc-tick-oracle/README.md) runs 330 small builds in
+both Minecraft 26.2 and this repository's engines, and compares every tick. The
+`jit` engine takes 47 of them and matches on all 47. Dust strength isn't compared,
+because the compiled graph never writes it back. The other builds need entities,
+actions other than a right-click, or parts the compiler rejects.
+
+```sh
+cargo run --release -p mc-test --features jit --bin oracle-world -- run
+```
 
 ## Measurements
 
