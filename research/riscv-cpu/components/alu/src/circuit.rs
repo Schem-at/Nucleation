@@ -1,53 +1,39 @@
 use crate::{layout::*, BuiltTile};
 
 const BR: Track = 0;
-const BR_SEL: Track = 1;
+const BR_INVERT: Track = 1;
 const TAKEN: Track = 2;
-const TEST: Track = 3;
-const EQ: Track = 4;
-const LT: Track = 5;
-const LTU: Track = 6;
-const OP: Track = 7;
-const SEL: Track = 8;
-const RESULT: Track = 9;
-const TMP: Track = 10;
-const SUB: Track = 11;
-const AUX_AND: Track = 12; // reuses the borrow cancel track
-const BIT_OR: Track = B; // reuses operand B after carry preparation
-const XOR: Track = 13;
-const A: Track = 14;
-const B: Track = 15;
-const ADD: Track = 16;
-const WORK: Track = 18;
-const SHAMT: Track = 19;
-const LEFT_ALT: Track = 20;
-const LEFT: Track = 21;
-const CTRL: Track = 22;
-const RIGHT: Track = 23;
-const RIGHT_ALT: Track = 24;
-const FILL: Track = 25;
-const ARITH: Track = 26;
 
+const MISMATCH: Track = 3;
+const LT: Track = 6;
+const LTU: Track = 9;
+const OP: Track = 20;
+
+const RESULT: Track = 23;
+const ZERO: Track = 22;
+const SUB: Track = 10;
+const XOR: Track = 12;
+const A: Track = 13;
+const B: Track = 14;
+const B_PIN: Track = 18;
+const ADD: Track = 15;
+const AUX_AND: Track = 17;
+const BIT_OR: Track = 19;
+const RIGHT: Track = 27;
+const LEFT: Track = 33;
+const SIGN: Track = 26;
+const ARITH: Track = 25;
+const CONTROL: Track = 24;
 impl Board {
     // Compare the packed control pins with a constant. A mismatch
     // inhibits the corresponding product term. br_op ends at bit 31.
-    fn decode(&mut self, branch: bool, code: u32) {
-        let (src, i, lo, n) = if branch {
-            (BR, BR_SEL, 29, 3)
-        } else {
-            (OP, SEL, 0, 4)
-        };
-        let right = !branch && code == 6;
-        if right {
-            self.send(src, i, 14);
-        } else {
-            self.copy(src, i);
-        }
-
+    fn decode(&mut self, i: Track, branch: bool, code: u32) {
+        let (lo, n) = if branch { (29, 3) } else { (0, 4) };
+        let first = if branch || code == 6 { 1 } else { 0 };
         let l = self.lanes[i];
         let a = x(i);
         let z = l.z + 5;
-        for k in u32::from(right)..n {
+        for k in first..n {
             let h = y(lo + k);
             if code & (1 << k) != 0 {
                 self.rep((a, h, z - 4), 1);
@@ -63,7 +49,7 @@ impl Board {
             }
             self.rep((a, h, z - 1), 1);
             self.device((a, h, z), DUST, GLASS);
-            if k > u32::from(right) {
+            if k > first {
                 self.device((a + 1, h - 1, z), DUST, GLASS);
             }
         }
@@ -75,7 +61,16 @@ impl Board {
         if !branch {
             self.shift(i, -3);
             if !matches!(code, 3 | 4) {
-                self.ladder(i, true);
+                let l = self.lanes[i];
+                // Route one bit until just before the collector. Only the
+                // local part of each inhibit line needs a full 32-bit bus.
+                let end = if matches!(code, 2 | 6) { 140 } else { 95 };
+                if l.z < end {
+                    let t = l.t + stations(end - l.z);
+                    self.drive(i, 0, end, t);
+                    self.set(i, end, t, 1);
+                }
+                self.broadcast(i, 0, 32);
             }
         }
     }
@@ -90,136 +85,117 @@ impl Board {
         self.or(s, d);
         self.drop_lane(s);
     }
-    fn select(&mut self, code: u32, data: Track) {
-        let data = if data > TMP {
-            self.combine(data, TMP);
-            TMP
-        } else {
-            data
-        };
-        self.decode(false, code);
-        self.gate(data, SEL);
-        self.drop_lane(SEL);
-        self.combine(data, RESULT);
-    }
-
-    fn barrel(&mut self) {
-        // Sign replication is enabled only for odd right-shift opcodes.
-        self.invert(ARITH);
-        self.ladder(ARITH, true);
-        self.invert(FILL);
-        self.send(ARITH, FILL, MSB);
-        self.invert(FILL);
-        self.drop_lane(ARITH);
-        for k in 0..5 {
-            let d = 1 << k;
-            self.send(SHAMT, CTRL, 1 << k);
-            self.shift(CTRL, -k);
-            self.ladder(CTRL, true);
-            self.copy(LEFT, LEFT_ALT);
-            self.shift(LEFT_ALT, d);
-            self.extend(LEFT_ALT);
-            self.copy(RIGHT, RIGHT_ALT);
-            self.shift(RIGHT_ALT, -d);
-            if k > 0 {
-                self.copy(FILL, ARITH);
-                self.shift(ARITH, -d / 2);
-                self.combine(ARITH, FILL);
-            }
-            self.or(FILL, RIGHT_ALT);
-            self.gate(LEFT, CTRL);
-            self.gate(RIGHT, CTRL);
-            self.invert(CTRL);
-            self.gate(LEFT_ALT, CTRL);
-            self.gate(RIGHT_ALT, CTRL);
-            self.combine(LEFT_ALT, LEFT);
-            self.combine(RIGHT_ALT, RIGHT);
-            self.drop_lane(CTRL);
-        }
-        self.drop_lane(FILL);
-        self.drop_lane(SHAMT);
-    }
-
-    // Two disjoint products. With a,b as inputs these are also
-    // the generate and cancel events for unsigned borrow.
-    fn differences(&mut self, a: Track, b: Track, g: Track, k: Track) {
-        self.copy(a, g);
-        self.invert(b);
-        self.or(b, g);
-        self.invert(g);
-        self.invert(b);
-        self.copy(b, k);
-        self.invert(a);
-        self.or(a, k);
-        self.invert(k);
-        self.invert(a);
-    }
-    fn xor_into(&mut self, d: Track, b: Track, tmp: Track) {
-        self.copy(d, tmp);
-        self.invert(b);
-        self.or(b, tmp);
-        self.invert(tmp);
-        self.invert(b);
-        self.invert(d);
-        self.or(b, d);
-        self.invert(d);
-        self.combine(tmp, d);
-    }
-
     fn arithmetic(&mut self) {
-        self.differences(A, B, SUB, SUB + 1);
-        self.copy(SUB, XOR);
-        self.or(SUB + 1, XOR);
-        self.carry(SUB);
-        self.send(SUB, LTU, MSB);
-        self.send(XOR, LT, MSB);
-        self.xor_into(LT, LTU, EQ);
-        self.copy(XOR, EQ);
-        self.ladder(EQ, false);
-        self.invert(EQ);
-
-        self.copy(A, ADD + 1);
-        self.or(B, ADD + 1);
-        self.invert(ADD + 1); // neither
-        self.invert(A);
-        self.invert(B);
+        // Form all four input products. The disjoint 01 and 10 terms
+        // drive borrow, and 11 and 00 drive addition.
+        self.copy(A, SUB + 1);
+        self.copy(B, SUB);
+        self.copy(B, ADD + 1);
         self.copy(A, ADD);
+        self.invert(SUB + 1);
+        self.or(B, SUB + 1);
+        self.invert(SUB + 1);
+        self.invert(SUB);
+        self.or(A, SUB);
+        self.invert(SUB);
+
+        self.or(A, ADD + 1);
+        self.invert(ADD + 1);
+        self.invert(ADD);
+        self.invert(B);
         self.or(B, ADD);
-        self.invert(ADD); // both
+        self.invert(ADD);
         self.drop_lane(A);
         self.drop_lane(B);
+
+        self.copy(SUB, XOR);
+        self.or(SUB + 1, XOR);
+        self.copy(ADD + 1, BIT_OR);
+        self.invert(BIT_OR);
         self.copy(ADD, AUX_AND);
-        self.copy(ADD + 1, B);
-        self.invert(B);
+        self.carry(SUB);
         self.carry(ADD);
+
+        self.copy(XOR, SUB + 1);
+        self.copy(XOR, ADD - 1);
+        self.copy(SUB + 1, MISMATCH);
+        self.any_bit(MISMATCH);
+        self.send(SUB, LTU, MSB);
+        self.send(SUB + 1, LT + 1, MSB);
+        self.copy(LTU, LT);
+        self.xor_pair(LT, LT);
         for d in [SUB, ADD] {
             self.shift(d, 1);
             self.extend(d);
-            self.xor_into(d, XOR, WORK);
         }
+        self.xor_pair(SUB, SUB);
+        self.xor_pair(ADD - 1, ADD);
     }
 
     fn branches(&mut self) {
-        for (code, condition) in [(0, EQ), (4, LT), (6, LTU)] {
-            for neg in 0..=1 {
-                self.decode(true, code + neg);
-                self.copy(condition, TEST);
-                if neg != 0 {
-                    self.invert(TEST);
-                }
-                self.gate(TEST, BR_SEL);
-                self.drop_lane(BR_SEL);
-                self.combine(TEST, TAKEN);
-            }
+        // Build the complement of the base comparison so all subtract
+        // comparators start at zero. br_op[0] flips the final polarity.
+        self.send(BR, BR_INVERT, 1 << 29);
+        self.shift(BR_INVERT, 2);
+        self.send(BR, 2, MSB);
+        self.gate(MISMATCH, 2);
+        self.drop_lane(2);
+        self.copy(LTU, 5);
+        self.copy(LT, 4);
+        for (code, condition) in [(4, 4), (6, 5)] {
+            self.copy(BR, 2);
+            self.decode(2, true, code);
+            self.or(2, condition);
+            self.invert(condition);
+            self.drop_lane(2);
+            self.combine(condition, MISMATCH);
         }
-        self.drop_lane(EQ);
+        self.combine(MISMATCH, 2);
+        self.xor_pair(BR_INVERT, TAKEN);
+        self.invert(TAKEN);
+    }
+
+    fn selectors(&mut self) {
+        for (src, dst) in [
+            (20, 18),
+            (18, 16),
+            (16, 14),
+            (14, 13),
+            (13, 11),
+            (11, 8),
+            (8, 7),
+        ] {
+            self.copy(src, dst);
+        }
+        self.shift(LT, -31);
+        self.shift(LTU, -31);
+        for (i, code) in [(7, 3), (8, 4), (11, 1), (13, 5), (14, 0), (18, 9), (20, 8)] {
+            self.decode(i, false, code);
+        }
+        self.copy(30, 32);
+        self.copy(30, 28);
+        self.decode(28, false, 6);
+        self.decode(32, false, 2);
+        // Collapse arithmetic and logic early. Only that single word
+        // travels to the later shift and comparison collector.
+        const EARLY: Track = 16;
+        self.reduce(
+            &[(SUB, 11), (XOR, 13), (ADD, 14), (AUX_AND, 18), (BIT_OR, 20)],
+            EARLY,
+            &[53, 69],
+        );
+        self.reduce(
+            &[(LT, 7), (LTU, 8), (EARLY, EARLY), (RIGHT, 28), (LEFT, 32)],
+            RESULT,
+            &[39, 55, 71, 87, 101, 117],
+        );
     }
 
     // The shift leaves the vacated positions unwired. Add grounded
     // (open rear) repeaters before treating them as Boolean inputs.
     fn extend(&mut self, i: Track) {
         let l = self.lanes[i];
-        for b in bits(!l.mask) {
+        for b in bits(ALL ^ l.mask) {
             self.rep((x(i), y(b), l.z), 1);
         }
         self.lanes[i].mask = ALL;
@@ -230,38 +206,40 @@ impl Board {
 pub fn build_alu_32() -> BuiltTile {
     let mut w = Board::default();
     w.input(A, "a", ALL);
-    w.input(B, "b", ALL);
-    w.input(OP, "op", 15);
+    w.input(B_PIN, "b", ALL);
+    w.input(CONTROL, "op", 15);
     w.input(BR, "br_op", 7 << 29);
-    w.send(OP, ARITH, 1);
-    w.send(B, SHAMT, 31);
-    w.copy(A, LEFT);
+    w.send(B_PIN, 29, 31);
+    w.copy(B_PIN, B);
+    w.drop_lane(B_PIN);
+    w.send(CONTROL, ARITH, 1);
+    w.copy(CONTROL, OP);
+    w.drop_lane(CONTROL);
+    w.copy(29, 31);
+    w.copy(OP, 30);
     w.copy(A, RIGHT);
-    w.send(A, FILL, MSB);
-    w.barrel();
+    w.send(RIGHT, SIGN, MSB);
+    w.copy(RIGHT, LEFT);
+
+    w.lift(ARITH, 0, 31);
+    w.invert(SIGN);
+    w.invert(ARITH);
+    w.send(ARITH, SIGN, MSB);
+    w.invert(SIGN);
+    w.drop_lane(ARITH);
+    w.broadcast(SIGN, 31, 17);
+    w.lanes[SIGN].mask &= !MSB;
+    w.barrel(RIGHT, -1, 29);
+    w.barrel(LEFT, 1, 31);
     w.arithmetic();
     w.branches();
-
-    for i in [LT, LTU] {
-        w.shift(i, -31);
-    }
-    for (code, i) in [
-        (1, SUB),
-        (9, AUX_AND),
-        (5, XOR),
-        (8, BIT_OR),
-        (0, ADD),
-        (3, LT),
-        (4, LTU),
-        (6, RIGHT),
-        (2, LEFT),
-    ] {
-        w.select(code, i);
-    }
-
-    w.copy(RESULT, TMP);
-    w.ladder(TMP, false);
-    w.invert(TMP);
-    w.finish([(RESULT, "y"), (TAKEN, "br_taken"), (TMP, "zero")])
+    w.selectors();
+    // Tap the same physical collector dust one tick before the result
+    // buffer. The zero reduction provides its own first repeater.
+    let result = w.lanes[RESULT];
+    w.set(ZERO, result.z - 1, result.t - 1, ALL);
+    w.any_bit(ZERO);
+    w.invert(ZERO);
+    w.finish([(RESULT, "y"), (TAKEN, "br_taken"), (ZERO, "zero")])
         .bake()
 }

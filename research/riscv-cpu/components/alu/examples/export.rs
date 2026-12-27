@@ -10,11 +10,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t.latency_gt
     );
     let mut counts = BTreeMap::new();
-    for (p, s) in &t.blocks {
+    for s in t.blocks.values() {
         *counts.entry(s.split('[').next().unwrap()).or_insert(0usize) += 1;
-        if s.contains("comparator") && (p.1 == 1 || p.1 == 63) {
-            println!("CCA {p:?}");
-        }
     }
     println!("{counts:#?}");
     std::fs::write(

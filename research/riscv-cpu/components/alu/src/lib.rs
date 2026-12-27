@@ -2,7 +2,9 @@
 use nucleation::UniversalSchematic;
 use std::collections::BTreeMap;
 
+mod barrel;
 mod circuit;
+mod gates;
 mod layout;
 mod word;
 pub use circuit::build_alu_32;
