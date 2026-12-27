@@ -194,10 +194,10 @@ impl DerefMut for TileRun {
 /// Blocks that are pasted in some other state send pulses around until they agree. The CPU forgets
 /// them at the first reset, but the GPU has none, and may have been clocked by then. So it gets the
 /// state of a GPU on its own that sees the same inputs, and never saw a clock.
-pub(crate) fn settle(cpu: &mut BuiltCpu) -> Result<(), String> {
+pub(crate) fn settle(cpu: &mut BuiltCpu, flip: Flip) -> Result<(), String> {
     let mut m = Machine::load(cpu)?;
     m.save(cpu);
-    let mut gpu = flipped(parts::gpu_with_levers(), Flip::X);
+    let mut gpu = flipped(parts::gpu_with_levers(), flip);
     let corner = cpu.placed["gpu"].0;
     let mut alone = TileRun::load(&gpu)?;
     for (signal, port) in [

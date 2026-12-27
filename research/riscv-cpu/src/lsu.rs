@@ -17,9 +17,9 @@ use crate::route::Net;
 use crate::wall::{Wall, Walls, INVERTED_GT};
 
 /// Level of bit 0. Control logic lies below the walls.
-pub const LANE_Y: i32 = 16;
-/// Where the control logic starts, east of the walls.
-const LOGIC: P3 = (14, 0, 12);
+pub const LANE_Y: i32 = 12;
+/// Where the control logic starts, under the walls.
+const LOGIC: P3 = (-8, 0, 8);
 
 const YES: bool = true;
 const NO: bool = false;
@@ -38,8 +38,37 @@ fn shift(
     dy: i32,
     gone: Range<i32>,
 ) -> Wall {
-    let change = |copy: Wall| copy.ahead(1);
-    detour(walls, main, name, EAST, bits, gone, change, dy)
+    shift_past(walls, main, name, bits, dy, gone, |main| main)
+}
+
+/// As [`shift`]. What `beside` does to `main` happens while the copy walks around it.
+fn shift_past(
+    walls: &mut Walls,
+    main: Wall,
+    name: &str,
+    bits: Range<i32>,
+    dy: i32,
+    gone: Range<i32>,
+    beside: impl Fn(Wall) -> Wall,
+) -> Wall {
+    let main = main.ahead(2).open(1);
+    let copy = Wall::branch(name, bits, add(main.pos(), EAST), EAST)
+        .ahead(3)
+        .turn(SOUTH)
+        .ahead(6)
+        .pass(&format!("{name}.pass"), EAST)
+        .ahead(2)
+        .ramp(dy)
+        .ahead(2)
+        .turn(WEST)
+        .ahead(3)
+        .finish();
+    let (_, _, z) = copy.pos();
+    walls.add(copy);
+    let main = main
+        .ahead(4)
+        .gate(&format!("{name}.kill"), WEST, gone.collect(), false);
+    beside(main.ahead(4)).to(z).ahead(2)
 }
 
 /// Invert `bits` of `main` while both `NAME.pass` and `NAME.kill` are high. The parts for that stand
@@ -51,40 +80,22 @@ pub(crate) fn invert_if(
     side: P3,
     bits: Range<i32>,
 ) -> Wall {
-    let gone = bits.clone();
-    detour(walls, main, name, side, bits, gone, Wall::invert, 0)
-}
-
-/// Lead a copy of `bits` around a piece of `main`, on its side `side`.
-#[allow(clippy::too_many_arguments)]
-fn detour(
-    walls: &mut Walls,
-    main: Wall,
-    name: &str,
-    side: P3,
-    bits: Range<i32>,
-    gone: Range<i32>,
-    change: fn(Wall) -> Wall,
-    dy: i32,
-) -> Wall {
     let flow = main.flow();
     let main = main.ahead(2).open(1);
-    let copy = Wall::branch(name, bits, add(main.pos(), side), side)
-        .ahead(3)
+    let copy = Wall::branch(name, bits.clone(), add(main.pos(), side), side)
+        .ahead(2)
         .turn(flow)
-        .ahead(5);
-    let copy = change(copy)
+        .ahead(4)
+        .invert()
         .pass(&format!("{name}.pass"), side)
         .ahead(2)
-        .ramp(dy)
-        .ahead(2)
         .turn(neg(side))
-        .ahead(3)
+        .ahead(2)
         .finish();
     let (x, _, z) = copy.pos();
     walls.add(copy);
     main.ahead(4)
-        .gate(&format!("{name}.kill"), neg(side), gone.collect(), false)
+        .gate(&format!("{name}.kill"), neg(side), bits.collect(), false)
         .to(if flow.0 == 0 { z } else { x })
         .ahead(2)
 }
@@ -257,7 +268,14 @@ pub fn load_aligner() -> Result<BuiltTile, String> {
     let start = (0, LANE_Y, 0);
     let main = Wall::branch("data", 0..32, start, SOUTH);
     let main = shift(&mut walls, main, "half", 16..32, -32, 0..16);
-    let main = shift(&mut walls, main, "byte", 8..16, -16, 0..8);
+    // While the byte walks around, the lanes it does not touch are cleared.
+    let clear = |main: Wall| {
+        main.gate("clear_high", WEST, (16..32).collect(), false)
+            .ahead(6)
+            .gate("clear_mid", WEST, (8..16).collect(), false)
+            .ahead(6)
+    };
+    let main = shift_past(&mut walls, main, "byte", 8..16, -16, 0..8, clear);
     // The sign bits leave eastwards, one lane each.
     let mut signs = Vec::new();
     let mut main = main;
@@ -270,11 +288,7 @@ pub fn load_aligner() -> Result<BuiltTile, String> {
         walls.add(tap);
     }
     let main = main
-        .ahead(4)
-        .gate("clear_mid", WEST, (8..16).collect(), false)
-        .ahead(8)
-        .gate("clear_high", WEST, (16..32).collect(), false)
-        .ahead(8)
+        .ahead(2)
         .force("sign_mid", WEST, (8..16).collect())
         .ahead(8)
         .force("sign_high", WEST, (16..32).collect())

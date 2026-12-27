@@ -17,19 +17,23 @@
 //! the row numbers in what is stored to `FB_Y0`, `FB_Y1`, `FB_PLOT_PACKED` and `FB_LINE_PACKED`,
 //! and `flip_back` asks for the same when the first two are read.
 
+use std::ops::Range;
+
 use crate::assembly::Assembly;
-use crate::contract::{add, diode_flow, scale, BuiltTile, EAST, NORTH, P3, SOUTH};
-use crate::logic::{delay_line, sr_latch, Literal, Sum};
-use crate::lsu::{invert_if, stack};
+use crate::contract::{add, diode_flow, scale, BuiltTile, EAST, P3, SOUTH, WEST};
+use crate::logic::{delay_coil, fork, pla, sr_latch, Literal, Sum};
+use crate::lsu::stack;
 use crate::wall::{Wall, Walls, INVERTED_GT};
 use crate::wiring::Wiring;
 
 /// Level of bit 0 of the data.
-pub const L: i32 = 16;
+pub const L: i32 = 2;
 /// From an input of a set/reset latch to its output.
 const SET_GT: u32 = 14;
 /// From the pin of a delay line to its first tap.
 const LINE_GT: u32 = 10;
+/// Cells kept clear in front of the pins.
+const EXIT: i32 = 2;
 
 /// Word index of each register, `(address & 0x7F) >> 2`.
 pub mod index {
@@ -74,7 +78,8 @@ pub mod gpu {
     /// Least length of either phase of the clock, and setup of the inputs before it rises.
     pub const PHASE_GT: u32 = 248;
     /// From the rising clock to a new value of `busy`, at the pin [`crate::parts::gpu`] gives it.
-    pub const BUSY_GT: u32 = 400;
+    /// A plot takes longest; lines and multiplications answer after 388.
+    pub const BUSY_GT: u32 = 420;
     /// From a new address, and from a new `re`, to valid data.
     pub const READ_GT: u32 = 450;
     pub const ENABLE_GT: u32 = 376;
@@ -91,7 +96,7 @@ impl LinkTiming {
     /// For the wires of the machine; `build_cpu` checks it.
     pub const MACHINE: Self = Self {
         high: 212,
-        low: 248,
+        low: 300,
     };
 }
 
@@ -125,11 +130,10 @@ fn any_of(name: &'static str, indices: &[u32]) -> Sum {
     Sum::new(name, &slices)
 }
 
-/// Which lanes hold a row number, by address, and copies for the GPU.
+/// Which lanes hold a row number, by address, and a copy of `re` for the GPU.
 fn decoder() -> (Vec<&'static str>, Vec<Sum>) {
     let single = [FB_Y0, FB_Y1];
     let packed = [FB_PLOT_PACKED, FB_LINE_PACKED];
-    let copy = |name, input| Sum::new(name, &[&[(input, YES)]]);
     let back = |name| {
         let mut sum = any_of(name, &single);
         sum.products.iter_mut().for_each(|p| p.push(("re", YES)));
@@ -144,20 +148,13 @@ fn decoder() -> (Vec<&'static str>, Vec<Sum>) {
         any_of("second.kill", &packed[1..]),
         back("flip_back0"),
         back("flip_back1"),
-        copy("gpu_a0", "a0"),
-        copy("gpu_a1", "a1"),
-        copy("gpu_a2", "a2"),
-        copy("gpu_a3", "a3"),
-        copy("gpu_a4", "a4"),
-        copy("gpu_re", "re"),
+        Sum::new("gpu_re", &[&[("re", YES)]]),
     ];
     ([&A[..], &["re"]].concat(), sums)
 }
 
-/// The state machine. `low` and `high` are the ends of the phases; `done` says that the GPU has
-/// seen the store, and is cleared by the next `FETCH`.
-fn engine() -> (Vec<&'static str>, Vec<Sum>) {
-    let copy = |name, input| Sum::new(name, &[&[(input, YES)]]);
+/// What starts a phase of the high clock. `low` is the end of the other phase.
+fn starter() -> (Vec<&'static str>, Vec<Sum>) {
     let go = [("we", YES), ("mem", YES)];
     let up = |name| {
         let more = |busy| [("low", YES), (busy, YES)];
@@ -165,149 +162,162 @@ fn engine() -> (Vec<&'static str>, Vec<Sum>) {
     };
     let idle = [("low", YES), ("drawing", NO), ("multiplying", NO)];
     (
-        vec![
-            "we",
-            "mem",
-            "fetch",
-            "low",
-            "high",
-            "drawing",
-            "multiplying",
-            "done",
-        ],
+        vec!["we", "mem", "low", "drawing", "multiplying"],
         vec![
             up("high_l.in"),
             up("clk_l.set"),
+            Sum::new("run_l.set", &[&go]),
+            Sum::new("run_l.reset", &[&idle]),
+        ],
+    )
+}
+
+/// What ends it, with `high`. `done` says that the GPU has seen the store, and is cleared by the
+/// next `FETCH`.
+fn ender() -> (Vec<&'static str>, Vec<Sum>) {
+    let copy = |name, input| Sum::new(name, &[&[(input, YES)]]);
+    (
+        vec!["high", "fetch", "we", "done"],
+        vec![
             copy("low_l.in", "high"),
             copy("clk_l.reset", "high"),
             copy("done_l.set", "high"),
             copy("done_l.reset", "fetch"),
-            Sum::new("run_l.set", &[&go]),
-            Sum::new("run_l.reset", &[&idle]),
             Sum::new("gpu_we", &[&[("we", YES), ("done", NO)]]),
         ],
     )
 }
 
-/// Build the link.
+/// The lanes with row numbers, and what inverts them.
+const ROWS: [(&str, Range<i32>); 3] = [("row", 0..7), ("first", 8..15), ("second", 24..31)];
+
+/// Invert each of [`ROWS`] while its `pass` and `kill` are high. The copies walk around the same
+/// piece of the wall, one above the other.
+fn invert_rows(walls: &mut Walls, main: Wall) -> Wall {
+    let main = main.ahead(2).open(1);
+    let mut end = 0;
+    for (name, bits) in ROWS {
+        let copy = Wall::branch(name, bits.clone(), add(main.pos(), EAST), EAST)
+            .ahead(2)
+            .turn(SOUTH)
+            .ahead(4)
+            .invert()
+            .gates(EAST, true, &[(format!("{name}.pass"), bits)])
+            .ahead(2)
+            .turn(WEST)
+            .ahead(2)
+            .finish();
+        end = copy.pos().2;
+        walls.add(copy);
+    }
+    let kill = ROWS.map(|(name, bits)| (format!("{name}.kill"), bits));
+    main.ahead(4).gates(WEST, false, &kill).to(end).ahead(2)
+}
+
+/// Build the link: the data wall in the west, and beside it, on five floors, the logic.
 ///
 /// Inputs from the CPU: `wdata[32]`, `a[5]` (the address bits 6 to 2), `we` (a store to the
-/// registers), `re` (an address there), the strobes `mem` and `fetch`; from the GPU `busy[2]`. Outputs to the GPU
-/// `gpu_wdata[32]`, `gpu_addr[5]`, `gpu_we`, `gpu_re`, `gpu_clk`; to the CPU `stall` and `flip_back[2]`.
+/// registers), `re` (an address there), the strobes `mem` and `fetch`; from the GPU `busy[2]`.
+/// Outputs to the GPU `gpu_wdata[32]`, `gpu_we`, `gpu_re`, `gpu_clk`; to the CPU `stall` and
+/// `flip_back[2]`. The GPU takes its address from where the link does.
 pub fn gpu_link(timing: LinkTiming) -> Result<GpuLink, String> {
     let mut asm = Assembly::new("gpu_link");
     let mut walls = Walls::default();
     let start = (0, L, 0);
     let data = Wall::branch("wdata", 0..32, start, SOUTH);
-    let data = invert_if(&mut walls, data, "row", EAST, 0..7);
-    let data = invert_if(&mut walls, data, "first", EAST, 8..15);
-    let data = invert_if(&mut walls, data, "second", EAST, 24..31).finish();
-    let data_pins = stack(data.pos(), 0..32);
-    let south = data.pos().2;
+    let data = invert_rows(&mut walls, data).finish();
+    let (data_pins, bus_end) = (stack(data.pos(), 0..32), data.pos().2);
     walls.add(data);
     let delays = walls.build(&mut asm)?;
 
     let mut w = Wiring::default();
+    let (starts, start_sums) = starter();
+    let (ends, end_sums) = ender();
     let (flips_in, flips_out) = decoder();
-    w.logic(&mut asm, "flips", &flips_in, &flips_out, (16, 0, 12));
-    let (inputs, sums) = engine();
-    let engine_z = south - 8;
-    w.logic(&mut asm, "engine", &inputs, &sums, (16, 0, engine_z));
-    for (k, name) in ["run_l", "clk_l", "done_l"].into_iter().enumerate() {
-        let corner = (76, 0, engine_z - 14 + 14 * k as i32);
+    w.logic(&mut asm, "ender", &ends, &end_sums, (12, 0, 0));
+    w.logic(&mut asm, "starter", &starts, &start_sums, (10, 8, 0));
+    w.logic(&mut asm, "flips", &flips_in, &flips_out, (8, 34, 0));
+    for (name, corner) in [
+        ("run_l", (14, 17, 4)),
+        ("clk_l", (28, 17, 4)),
+        ("done_l", (16, 1, 18)),
+    ] {
         w.tile(&mut asm, name, &sr_latch(false), corner);
     }
-    let quarter = |gt: u32| {
-        let part = gt / 8 * 2;
-        vec![part, part, part, gt - 3 * part]
-    };
-    for (k, (name, gt)) in [("high_l", timing.high), ("low_l", timing.low)]
-        .into_iter()
-        .enumerate()
-    {
-        let line = delay_line(name, &quarter(gt), NORTH)?;
-        w.tile(
-            &mut asm,
-            name,
-            &line,
-            (18 + 26 * k as i32, 0, engine_z - 14),
-        );
+    w.tile(&mut asm, "we", &fork(), (26, 0, 20));
+    for (name, gt, z) in [("high_l", timing.high, 0), ("low_l", timing.low, 12)] {
+        let line = delay_coil(name, &[gt])?;
+        w.tile(&mut asm, name, &line, (7, 31, z));
     }
     for (from, to) in [
-        ("high_l.taps4", "engine.high"),
-        ("low_l.taps4", "engine.low"),
-        ("done_l.q2", "engine.done"),
+        ("we.out0", "starter.we"),
+        ("we.out1", "ender.we"),
+        ("high_l.taps1", "ender.high"),
+        ("low_l.taps1", "starter.low"),
+        ("done_l.q2", "ender.done"),
     ] {
         w.link(from, to);
     }
-    for sum in sums.iter().filter(|s| s.name.contains("_l.")) {
-        w.link(sum.name, sum.name);
+    for sum in start_sums.iter().chain(&end_sums) {
+        if sum.name.contains("_l.") {
+            w.link(sum.name, sum.name);
+        }
     }
 
-    let one = |name: &str| vec![w.pin(&format!("engine.{name}"))];
+    let pins = |names: &[&str]| -> Vec<P3> { names.iter().map(|n| w.pin(n)).collect() };
+    let outs = |names: &[&str]| -> Vec<P3> { names.iter().map(|n| w.output(n)).collect() };
     let inputs: Vec<(&str, Vec<P3>)> = vec![
         ("a", A.map(|a| w.pin(&format!("flips.{a}"))).to_vec()),
-        ("re", vec![w.pin("flips.re")]),
-        ("we", one("we")),
-        ("mem", one("mem")),
-        ("fetch", one("fetch")),
-        (
-            "busy",
-            ["drawing", "multiplying"]
-                .map(|b| w.pin(&format!("engine.{b}")))
-                .to_vec(),
-        ),
+        ("re", pins(&["flips.re"])),
+        ("we", pins(&["we.in"])),
+        ("mem", pins(&["starter.mem"])),
+        ("fetch", pins(&["ender.fetch"])),
+        ("busy", pins(&["starter.drawing", "starter.multiplying"])),
         ("wdata", stack(start, 0..32)),
     ];
     let outputs: Vec<(&str, Vec<P3>)> = vec![
-        (
-            "gpu_addr",
-            ["gpu_a0", "gpu_a1", "gpu_a2", "gpu_a3", "gpu_a4"]
-                .map(|a| w.output(a))
-                .to_vec(),
-        ),
-        ("gpu_re", vec![w.output("gpu_re")]),
-        ("gpu_we", vec![w.output("gpu_we")]),
-        ("gpu_clk", vec![w.output("clk_l.q")]),
-        ("stall", vec![w.output("run_l.q")]),
-        (
-            "flip_back",
-            ["flip_back0", "flip_back1"].map(|f| w.output(f)).to_vec(),
-        ),
+        ("gpu_re", outs(&["gpu_re"])),
+        ("gpu_we", outs(&["gpu_we"])),
+        ("gpu_clk", outs(&["clk_l.q"])),
+        ("stall", outs(&["run_l.q"])),
+        ("flip_back", outs(&["flip_back0", "flip_back1"])),
         ("gpu_wdata", data_pins),
     ];
     // Room for whoever connects the pins.
     let mut keep = Vec::new();
-    for (_, pins) in &inputs[..6] {
-        let before = |&p: &P3| (1..6).map(move |n| add(p, scale(NORTH, n)));
-        keep.extend(pins.iter().flat_map(before));
+    for (_, pins) in &inputs {
+        for &p in pins {
+            // The dust pins of the arrays are entered southwards.
+            let flow = asm.tile.blocks.get(&p).and_then(|b| diode_flow(b));
+            let flow = flow.unwrap_or(SOUTH);
+            keep.extend((1..=EXIT).map(|n| add(p, scale(flow, -n))));
+        }
     }
     for (_, pins) in &outputs {
         for &p in pins {
             let flow = diode_flow(&asm.tile.blocks[&p]).ok_or("an output without a repeater")?;
-            keep.extend((1..6).map(|n| add(p, scale(flow, n))));
-            // A repeater under the support would be in the way of a wire here.
-            keep.extend((1..6).map(|n| add(add(p, scale(flow, n)), (0, -2, 0))));
+            keep.extend((1..=EXIT).map(|n| add(p, scale(flow, n))));
         }
     }
     let (lo, hi) = asm.tile.bounds();
-    let region = (add(lo, (-8, 1, -8)), (hi.0 + 8, L + 40, hi.2 + 8));
-    let logic = |name: &str, inputs: &[&'static str], sums: &[Sum]| {
-        crate::logic::pla(name, inputs, sums).latency_gt
-    };
-    let (engine_in, engine_out) = engine();
-    let (engine_gt, flips_gt) = (
-        logic("engine", &engine_in, &engine_out),
-        logic("flips", &flips_in, &flips_out),
-    );
+    // The bus comes and goes as a wall. Nothing may cross in front of it.
+    let south = hi.2.max(31);
+    for p in stack(start, 0..32) {
+        keep.extend((-6..0).map(|z| (p.0, p.1, z)));
+        keep.extend((bus_end + 1..=south).map(|z| (p.0, p.1, z)));
+    }
+    let region = ((lo.0, lo.1 + 1, -6), (lo.0 + 43, lo.1 + 67, south));
+    let gt = |inputs: &[&'static str], sums: &[Sum]| pla("", inputs, sums).latency_gt;
+    let (start_gt, end_gt) = (gt(&starts, &start_sums), gt(&ends, &end_sums));
+    let flips_gt = gt(&flips_in, &flips_out);
     let wires = w.connect(&mut asm, &keep, region)?;
     let wire = |name: &str| {
         let found = wires.iter().find(|(n, _)| n.starts_with(name));
         found.map(|w| *w.1).ok_or(format!("no wire {name}"))
     };
     // From the end of one phase to that of the next, and from there to the clock's latch.
-    let high_end = wire("high_l.in to")? + LINE_GT + timing.high + wire("high_l.taps4")?;
-    let low_end = wire("low_l.in to")? + LINE_GT + timing.low + wire("low_l.taps4")?;
+    let high_end = wire("high_l.in to")? + LINE_GT + timing.high + wire("high_l.taps1")?;
+    let low_end = wire("low_l.in to")? + LINE_GT + timing.low + wire("low_l.taps1")?;
     let (set, reset) = (wire("clk_l.set to")?, wire("clk_l.reset to")?);
     let towers = wires
         .iter()
@@ -317,15 +327,16 @@ pub fn gpu_link(timing: LinkTiming) -> Result<GpuLink, String> {
         |ports: Vec<(&str, Vec<P3>)>| ports.into_iter().map(|(n, p)| (n.to_string(), p)).collect();
     asm.tile.inputs = named(inputs);
     asm.tile.outputs = named(outputs);
-    let data_gt = delays["wdata"] + delays["row"] + delays["first"] + delays["second"];
-    let data_gt = data_gt + flips_gt + towers + INVERTED_GT;
+    let around = ROWS.map(|(name, _)| delays[name]).into_iter().max();
+    let data_gt = delays["wdata"] + around.unwrap_or(0) + flips_gt + towers + INVERTED_GT;
+    let enable = fork().latency_gt + (wire("we.out0")? + start_gt).max(wire("we.out1")? + end_gt);
     Ok(GpuLink {
-        high_gt: high_end + engine_gt + reset - set,
-        low_gt: low_end + engine_gt + set - reset,
-        busy_gt: high_end + engine_gt + low_end - set - SET_GT,
-        stall_gt: engine_gt + wire("run_l.set to")? + SET_GT,
-        clock_gt: engine_gt + set + SET_GT,
-        enable_gt: engine_gt,
+        high_gt: high_end + end_gt + reset - set,
+        low_gt: low_end + start_gt + set - reset,
+        busy_gt: high_end + end_gt + low_end - set - SET_GT,
+        stall_gt: start_gt + wire("run_l.set to")? + SET_GT,
+        clock_gt: start_gt + set + SET_GT,
+        enable_gt: enable,
         flip_gt: flips_gt,
         data_gt,
         tile: asm.finish(data_gt)?.0,

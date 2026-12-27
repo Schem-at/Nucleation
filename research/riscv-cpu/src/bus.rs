@@ -277,6 +277,9 @@ impl Path {
     }
 }
 
+/// The highest slab tower, an odd number, that fits between two repeaters with the dust around it.
+const TOWER: i32 = MAX_DUST_RUN - 3;
+
 /// A set of parallel paths, one per bit.
 #[derive(Clone, Debug)]
 pub struct Bus {
@@ -347,17 +350,19 @@ impl Bus {
         })
     }
 
-    /// Raise a flat bus by `height`: slab towers of up to 11 with a level repeater between.
-    pub fn lift(mut self, height: i32) -> Self {
+    /// Raise a flat bus by `height`: slab towers of up to 11, three blocks each. Of the two level
+    /// blocks behind a tower the first can hold the repeater that the next one needs.
+    pub fn lift(self, height: i32) -> Self {
         assert!(!self.stacked, "only a flat bus can change level");
         let mut left = height;
+        let mut bus = if height > 1 { self.ahead(2) } else { self };
         while left > 1 {
-            let h = left.min(11);
+            let h = left.min(TOWER);
             let h = if h % 2 == 0 { h - 1 } else { h };
-            self = self.ahead(2).each(|_, p| p.tower(h)).ahead(2);
+            bus = bus.each(|_, p| p.tower(h)).ahead(2);
             left -= h;
         }
-        self.each(|_, p| p.climb(left))
+        bus.each(|_, p| p.climb(left))
     }
 
     /// Lower a flat bus by `depth`: torch ladders for whole rungs, stairs for the rest.
@@ -458,6 +463,34 @@ impl Bus {
         bus.ahead(1).align()
     }
 
+    /// As [`Bus::unstack`], but up to the level of the highest bit. Slab towers are five times as
+    /// fast as the torch ladders on the way down.
+    pub fn unstack_up(self, mirrored: bool) -> Self {
+        assert!(self.stacked, "already flat");
+        let flow = self.flow();
+        let away = if mirrored {
+            neg(right_of(flow))
+        } else {
+            right_of(flow)
+        };
+        let top = BIT_PITCH * (self.paths.len() as i32 - 1);
+        let mut bus = Self {
+            paths: Vec::new(),
+            stacked: false,
+        };
+        for (b, path) in self.paths.into_iter().enumerate() {
+            let walk = BIT_PITCH * b as i32;
+            let path = path.ahead(1).turn(away).ahead(walk).turn(flow).ahead(1);
+            let one = Bus {
+                paths: vec![path],
+                stacked: false,
+            }
+            .lift(top - walk);
+            bus.paths.extend(one.paths);
+        }
+        bus.ahead(1).align()
+    }
+
     /// Invert one bit.
     pub fn invert(self, bit: usize) -> Self {
         self.each(|b, p| if b == bit { p.invert() } else { p.ahead(2) })
@@ -532,11 +565,9 @@ pub fn twist(width: usize, mirrored_in: bool, mirrored_out: bool) -> Result<Buil
     } else {
         Bus::flat(start, EAST, width)
     };
-    bus.ahead(4)
-        .stack()
-        .ahead(6)
-        .unstack(mirrored_out)
-        .ahead(12)
+    bus.stack()
+        .unstack_up(mirrored_out)
+        .ahead(1)
         .into_tile("bus_twist", None)
 }
 

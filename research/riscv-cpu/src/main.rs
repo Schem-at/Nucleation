@@ -1,14 +1,14 @@
 //! `cargo run -- check` builds, checks and simulates every backplane tile, `export DIR` writes them
 //! as `.schem`. `plan [IMEM DMEM [gpu]]` builds the computer and prints the timing of its paths,
 //! `core HEX FILE` saves it with a program in its memory. `full PROGRAM FILE` does the same with GPU
-//! and with the program's first frame on the wall.
+//! and with the program's first frame on the wall. `floorplan` searches for better places.
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use riscv_cpu::clock::{sequencer, ClockConfig};
 use riscv_cpu::contract::{add, neg, P3};
-use riscv_cpu::cpu::{build_cpu, BuiltCpu, CpuConfig};
+use riscv_cpu::cpu::{build_cpu, plans_with, search, BuiltCpu, CpuConfig, Effort};
 use riscv_cpu::machine::Machine;
 use riscv_cpu::{bus, dataloop, drc, logic, BuiltTile, TileSim};
 
@@ -80,6 +80,25 @@ fn plan(config: CpuConfig) -> Result<(), String> {
     let cpu = build_cpu(config)?;
     let (x, y, z) = cpu.tile.dims;
     println!("{config:?}\n{x} × {y} × {z}, {} blocks", cpu.report.blocks);
+    let density = cpu.density();
+    println!(
+        "bounding volume {:.2} million, {:.2} % filled",
+        density.volume as f64 / 1e6,
+        density.percent()
+    );
+    println!(
+        "\n{:10} {:>16} {:>22} {:>7}",
+        "part", "x × y × z", "from", "filled"
+    );
+    for (name, &(lo, hi)) in &cpu.placed {
+        let d = add(add(hi, neg(lo)), (1, 1, 1));
+        println!(
+            "{name:10} {:>16} {:>22} {:6.1}%",
+            format!("{} × {} × {}", d.0, d.1, d.2),
+            format!("{lo:?}"),
+            cpu.density_in((lo, hi)).percent()
+        );
+    }
     println!("one instruction every {} gt", config.clock.period());
     for b in cpu.budgets() {
         println!(
@@ -94,6 +113,23 @@ fn plan(config: CpuConfig) -> Result<(), String> {
             .for_each(|(what, gt)| println!("  {gt:5}  {what}"));
     }
     Ok(())
+}
+
+/// Search for places, print what came of each plan, and keep the best machine in the table that
+/// `build_cpu` looks into.
+fn floorplan(config: CpuConfig, effort: Effort) -> Result<(), String> {
+    let cpu = search(config, effort, &|line| println!("{line}"))?;
+    let density = cpu.density();
+    println!(
+        "{:?}, {:.2} million, {:.2} % filled",
+        cpu.tile.dims,
+        density.volume as f64 / 1e6,
+        density.percent()
+    );
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/floorplans.txt");
+    let failed = |e| format!("{}: {e}", file.display());
+    let plans = std::fs::read_to_string(&file).map_err(failed)?;
+    std::fs::write(&file, plans_with(&plans, &cpu)?).map_err(failed)
 }
 
 fn rom(path: &Path) -> Result<Vec<u32>, String> {
@@ -195,21 +231,27 @@ fn main() -> ExitCode {
             let words = |s: &str| s.parse().map_err(|e| format!("{s}: {e}"));
             words(imem).and_then(|imem_words| {
                 let dmem_words = words(dmem)?;
-                plan(match args.len() {
-                    4 => CpuConfig::with_gpu(imem_words, dmem_words),
-                    _ => CpuConfig {
-                        imem_words,
-                        dmem_words,
-                        ..CpuConfig::default()
-                    },
-                })
+                plan(CpuConfig::of(imem_words, dmem_words, args.len() == 4))
             })
+        }
+        ["floorplan", imem, dmem, kind, first, seeds, steps, clearance] => {
+            let number = |s: &str| s.parse::<usize>().map_err(|e| format!("{s}: {e}"));
+            (|| {
+                let config = CpuConfig::of(number(imem)?, number(dmem)?, kind == "gpu");
+                let effort = Effort {
+                    first_seed: number(first)? as u64,
+                    seeds: number(seeds)? as u64,
+                    steps: number(steps)?,
+                    clearance: number(clearance)? as i32,
+                };
+                floorplan(config, effort)
+            })()
         }
         ["core", program, file] => core(Path::new(program), Path::new(file)),
         ["full", program, file] => full(program, Path::new(file)),
         ["export", dir] => export(Path::new(dir)),
         _ => Err(
-            "usage: riscv-cpu [check | plan [IMEM DMEM [gpu]] | core HEX FILE | full PROGRAM FILE | export DIR]"
+            "usage: riscv-cpu [check | plan [IMEM DMEM [gpu]] | floorplan IMEM DMEM core|gpu FIRST_SEED SEEDS STEPS CLEARANCE | core HEX FILE | full PROGRAM FILE | export DIR]"
                 .into(),
         ),
     };

@@ -10,38 +10,64 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use mc_tick::Descriptor;
 
 use crate::bus::Bus;
-use crate::contract::{add, audit, diode_flow, neg, scale, BuiltTile, DrcReport, HORIZONTAL, P3};
+use crate::contract::{
+    add, audit, crosstalk, diode_flow, dir_name, neg, scale, BuiltTile, DrcReport, Violation, EAST,
+    HORIZONTAL, NORTH, P3, SOUTH, WEST,
+};
 use crate::hash::{Map, Set};
 use crate::route::{connect_in, Net};
 
-/// Reflections of a tile. Redstone does not care about handedness.
+/// Reflections and turns of a tile. Redstone does not care about handedness.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Flip {
     pub x: bool,
     pub z: bool,
+    /// Exchange x and z before reflecting.
+    pub turn: bool,
 }
 
 impl Flip {
-    pub const NONE: Self = Self { x: false, z: false };
+    pub const NONE: Self = Self::of(0);
     /// Exchange east and west.
-    pub const X: Self = Self { x: true, z: false };
+    pub const X: Self = Self::of(1);
     /// Exchange north and south.
-    pub const Z: Self = Self { x: false, z: true };
+    pub const Z: Self = Self::of(2);
     /// Half a turn.
-    pub const XZ: Self = Self { x: true, z: true };
+    pub const XZ: Self = Self::of(3);
+
+    /// The eight ways to put a tile down, by number.
+    pub const fn of(code: u8) -> Self {
+        Self {
+            x: code & 1 != 0,
+            z: code & 2 != 0,
+            turn: code & 4 != 0,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        u8::from(self.x) | u8::from(self.z) << 1 | u8::from(self.turn) << 2
+    }
 
     pub fn point(self, (x, y, z): P3) -> P3 {
+        let (x, z) = if self.turn { (z, x) } else { (x, z) };
         (if self.x { -x } else { x }, y, if self.z { -z } else { z })
     }
 
+    /// Where the lowest corner of a box ends up lowest again, relative to that new corner.
+    pub fn shift(self, (lo, hi): (P3, P3)) -> P3 {
+        let (a, b) = (self.point(lo), self.point(hi));
+        (-a.0.min(b.0), -a.1.min(b.1), -a.2.min(b.2))
+    }
+
     fn name(self, dir: &str) -> &str {
-        match dir {
-            "east" if self.x => "west",
-            "west" if self.x => "east",
-            "south" if self.z => "north",
-            "north" if self.z => "south",
-            same => same,
-        }
+        let d = match dir {
+            "east" => EAST,
+            "west" => WEST,
+            "south" => SOUTH,
+            "north" => NORTH,
+            _ => return dir,
+        };
+        dir_name(self.point(d))
     }
 
     pub(crate) fn block(self, block: &str) -> String {
@@ -62,11 +88,10 @@ impl Flip {
     }
 }
 
-/// Reflect a tile about the origin and move its lowest corner to (0, 0, 0).
+/// Turn and reflect a tile about the origin and move its lowest corner to (0, 0, 0).
 pub fn flipped(tile: BuiltTile, flip: Flip) -> BuiltTile {
-    let (lo, hi) = tile.bounds();
-    let (a, b) = (flip.point(lo), flip.point(hi));
-    let shift = (-a.0.min(b.0), -a.1.min(b.1), -a.2.min(b.2));
+    let shift = flip.shift(tile.bounds());
+    let dims = tile.dims;
     let to = |p: P3| add(flip.point(p), shift);
     let mut states: HashMap<String, String> = HashMap::new();
     let blocks = tile
@@ -91,6 +116,11 @@ pub fn flipped(tile: BuiltTile, flip: Flip) -> BuiltTile {
         inputs: ports(tile.inputs),
         outputs: ports(tile.outputs),
         always_zero: tile.always_zero.into_iter().map(to).collect(),
+        dims: if flip.turn {
+            (dims.2, dims.1, dims.0)
+        } else {
+            dims
+        },
         ..tile
     }
 }
@@ -278,28 +308,50 @@ impl Assembly {
         Ok((self.tile, report))
     }
 
+    /// The tile as it is, if no part disturbs another. Its open pins are for others to drive, so the
+    /// design rules have to wait until the machine is complete.
+    pub fn wrapped(mut self, latency_gt: u32) -> Result<BuiltTile, String> {
+        self.check_overlaps()?;
+        self.tile.log = None;
+        self.tile = std::mem::take(&mut self.tile).finish(latency_gt);
+        let shorts = crosstalk(&self.tile, &self.owner, &self.contacts);
+        if shorts.is_empty() {
+            Ok(self.tile)
+        } else {
+            Err(self.name_shorts(&shorts))
+        }
+    }
+
+    fn name_shorts(&self, shorts: &[(P3, P3)]) -> String {
+        let show: Vec<String> = shorts
+            .iter()
+            .take(8)
+            .map(|&(p, q)| {
+                let (a, b) = (self.owner_of(p), self.owner_of(q));
+                format!("{a} {p:?} hears {b} {q:?}")
+            })
+            .collect();
+        format!("{} shorts: {}", shorts.len(), show.join("; "))
+    }
+
     /// The design-rule check, and no signal from one part to another outside the contacts.
     pub fn audit(&self) -> Result<DrcReport, String> {
-        let report = audit(&self.tile, &self.owner, &self.contacts).map_err(|shorts| {
-            let show: Vec<String> = shorts
-                .iter()
-                .take(8)
-                .map(|&(p, q)| {
-                    format!(
-                        "{} {p:?} hears {} {q:?}",
-                        self.owner_of(p),
-                        self.owner_of(q)
-                    )
-                })
-                .collect();
-            format!("{} shorts: {}", shorts.len(), show.join("; "))
-        })?;
+        let report = audit(&self.tile, &self.owner, &self.contacts)
+            .map_err(|shorts| self.name_shorts(&shorts))?;
         if !report.is_clean() {
+            let owner = |v: &Violation| match v {
+                Violation::Floating { pos, .. }
+                | Violation::IllegalBlock { pos, .. }
+                | Violation::DeadDust { pos }
+                | Violation::SourceTooFar { pos, .. }
+                | Violation::WireShape { pos, .. } => self.owner_of(*pos).to_string(),
+                Violation::PinShort { a, .. } => a.clone(),
+            };
             let show: Vec<String> = report
                 .violations
                 .iter()
                 .take(8)
-                .map(|v| format!("{v:?}"))
+                .map(|v| format!("{v:?} of {}", owner(v)))
                 .collect();
             return Err(format!(
                 "{} design-rule violations: {}",

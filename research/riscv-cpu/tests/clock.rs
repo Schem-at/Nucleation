@@ -149,6 +149,8 @@ fn strobes_are_exact() {
 fn check_timing(cfg: ClockConfig) {
     let t = sequencer(&cfg).unwrap();
     drc(&t).assert_clean();
+    let (x, y, z) = t.dims;
+    assert!(x <= 42 && y <= 16 && z <= 42, "{x} × {y} × {z}");
     let mut b = Bench::new(&t);
     b.run(50);
     assert!(b.trace.is_empty(), "idle machine moved: {:?}", b.trace);
