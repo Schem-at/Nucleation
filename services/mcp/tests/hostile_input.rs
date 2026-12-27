@@ -112,6 +112,11 @@ async fn simulation_and_panels_survive_broken_arguments() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn flying_machines_survive_broken_arguments() {
+    survives(&["flyer"], |_| true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wiring_survives_broken_arguments() {
     survives(&["board"], |_| true).await;
 }

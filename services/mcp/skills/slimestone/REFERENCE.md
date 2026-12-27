@@ -58,6 +58,45 @@ Attach cargo to a sticky block of either half. It counts toward each stroke that
 
 `optimize_adhesion` tries parts of every sticky island, and every second layer of it, in the other kind. It keeps a swap only if the pistons have less to move and the machine flies as well as before. `held_by_two` lists the blocks that two islands touch. Those can still tie two lanes together, and glazed terracotta frees them.
 
+When single swaps do not get every stroke under 12, it colours the whole build at once instead. `waiting` then lists the pistons that cannot move until the segment ahead has gone. `push_preview` weighs the machine as it stands, so it calls a stroke that has to wait blocked. That is not a fault.
+
+## Docks
+
+`solve_docks({direction, distance})` works out both ends of a shuttle for any machine that flies both ways. Give it the machine alone, with `min` and `max` if there is more in the workspace. It returns:
+
+- `blocks`: the obsidian of both docks, for `schematic.set_blocks`. Place it before you fly.
+- `out` and `round_trip`: arguments for `test_flight` and `render_flight`. `round_trip` is missing when the trip takes over 5000 gt, but it was still flown.
+- `home` and `away`: `stops`, `triggers` and `arrivals` of each dock, to build a circuit from. `watched` means change that cell. `pulse` means power it for two ticks and no longer. `delay` counts from the first trigger. An arrival cell stays empty until the machine is in, so point an observer at it.
+
+It refuses a machine that nothing starts or nothing brings back, such as a `one_way_engine`, and docks whose cells are taken.
+
+## Rescue a jammed hull
+
+Cast a 72-block, two-lane cruiser in slime alone and its lanes weld together: six pistons, and none can move its load. With the hull in the workspace:
+
+```js
+const paint = nuc.slime.optimize_adhesion();          // two colours, no block moved
+nuc.slime.from_layers({ ir: paint.ir });
+const docks = nuc.slime.solve_docks({ direction: "east", distance: 12 });
+nuc.schematic.set_blocks({ blocks: docks.blocks });
+const trip = nuc.slime.test_flight(docks.round_trip);
+// To film it: nuc.slime.render_flight({ ...docks.out, path: "flight.gif" });
+return { load: [paint.before.max_load, paint.after.max_load], verdict: trip.verdict, lost: trip.left_behind.length };
+```
+
+### With several agents
+
+The analysis calls (`inspect`, `push_preview`, `optimize_adhesion`, `solve_docks`, `test_flight`, `diagnose`, `render_flight`) change nothing, so any number of agents can run them on one workspace. Let one agent write.
+
+| Agent | Calls | Hands on |
+| --- | --- | --- |
+| Hull | `optimize_adhesion`, then `from_layers({ir})` | The finished hull |
+| Docks | `solve_docks`, then `schematic.set_blocks({blocks})` | `out` and `round_trip` |
+| Test | `test_flight(round_trip)`, `diagnose` if it fails | The verdict, or the cause for the hull agent |
+| Film | `render_flight({...out, path})` | The file |
+
+Pass the arguments on with `nuc.collab.post_note({topic:"docks", author:"docks", body:"docks are in", meta:{out, round_trip}})` and read them with `nuc.collab.list_notes({topic:"docks"})`. Solve the docks again whenever the hull changes: they are exact coordinates.
+
 ## Triggers
 
 | `kind` | What happens |
@@ -92,4 +131,4 @@ A live machine may cruise as far as it likes: the simulated world grows with it.
 
 ## Limits
 
-`slime.inspect` and `slime.from_layers` cover up to 100,000 cells per call. In a large world pass `min` and `max` around one machine to `inspect`, `push_preview`, `test_flight`, `diagnose`, `optimize_adhesion` and `render_flight`.
+`slime.inspect` and `slime.from_layers` cover up to 100,000 cells per call. In a large world pass `min` and `max` around one machine to `inspect`, `push_preview`, `test_flight`, `diagnose`, `optimize_adhesion`, `solve_docks` and `render_flight`.

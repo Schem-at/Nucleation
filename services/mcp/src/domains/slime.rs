@@ -11,9 +11,10 @@ use std::sync::Arc;
 use mc_lab::slimestone::blocks::parse_dir;
 use mc_lab::slimestone::modules::{docking_station, payload_extension, MAX_CARGO, MAX_DOCK_DISTANCE};
 use mc_lab::slimestone::{
-    analyze, preview_all, preview_pull, preview_push, AdhesionReport, BlockMap, Cell, FlightConfig,
-    FlightReport, IslandKind, Kick, Material, ModuleKind, PistonPreview, Placement, PushFailure,
-    PushPreview, SlimeIr, SlimeLayer, Stroke, Verdict, View,
+    analyze, dock_solver, preview_all, preview_pull, preview_push, AdhesionPlan, AdhesionReport,
+    BlockMap, Cell, FlightConfig, FlightReport, IslandKind, Kick, Material, ModuleKind,
+    PistonPreview, Placement, PushFailure, PushPreview, SlimeIr, SlimeLayer, Station, Stroke,
+    Verdict, View,
 };
 use mc_tick::{Dir, StateRegistry, ALL_DIRS, MAX_PUSH_DEPTH};
 use nucleation::tick::TickSettleMode;
@@ -479,8 +480,27 @@ fn optimize_adhesion(sessions: &SessionManager, ws: &str, args: &Value) -> Resul
             "cells": swap.cells
         }));
     }
-    let facts = |map: &BlockMap, r: &FlightReport| -> Result<Value, String> {
-        let (over, heaviest, total) = strain(map)?;
+    // Swaps one at a time do not part a hull whose segments run both ways, and a piston that has
+    // to wait for the segment ahead looks overloaded where it stands. mc-lab's solver colours the
+    // whole build at once and lets every piston wait for its turn.
+    let mut solved = None;
+    if load.0 > 0 {
+        if let Some(plan) = colouring(&start) {
+            flown += 1;
+            let r = fly(&plan.blocks, &triggers, ticks, placement)?;
+            if worth(&r) >= worth(&report) {
+                changes = recoloured(&start, &plan);
+                (map, report) = (plan.blocks.clone(), r);
+                solved = Some(plan);
+            }
+        }
+    }
+    let facts = |map: &BlockMap, r: &FlightReport, plan: Option<&AdhesionPlan>| -> Result<Value, String> {
+        let (mut over, mut heaviest, mut total) = strain(map)?;
+        if let Some(plan) = plan {
+            (over, heaviest) = (0, plan.load_after);
+            total = plan.strokes.iter().map(|s| s.push + s.pull).sum();
+        }
         Ok(json!({
             "max_load": heaviest,
             "headroom": MAX_PUSH_DEPTH as i64 - heaviest as i64,
@@ -490,7 +510,7 @@ fn optimize_adhesion(sessions: &SessionManager, ws: &str, args: &Value) -> Resul
             "flight": summary(r)
         }))
     };
-    let (before, after) = (facts(&start, &first.report)?, facts(&map, &report)?);
+    let (before, after) = (facts(&start, &first.report, None)?, facts(&map, &report, solved.as_ref())?);
     let held = AdhesionReport::of(&map).map_err(|e| e.to_string())?.contested;
     let mut out = json!({
         "summary": if changes.is_empty() {
@@ -510,6 +530,9 @@ fn optimize_adhesion(sessions: &SessionManager, ws: &str, args: &Value) -> Resul
     if !changes.is_empty() {
         out["ir"] = json!(SlimeIr::from_blocks_shortest(&map).to_text());
     }
+    if let Some(plan) = &solved {
+        out["waiting"] = plan.strokes.iter().filter(|s| s.waits).map(|s| json!(s.piston)).collect();
+    }
     if !held.is_empty() {
         out["held_by_two"] = held
             .iter()
@@ -518,6 +541,140 @@ fn optimize_adhesion(sessions: &SessionManager, ws: &str, args: &Value) -> Resul
             .collect();
     }
     Ok(out)
+}
+
+/// mc-lab's colouring of the whole build, if it needs one and there is one.
+fn colouring(map: &BlockMap) -> Option<AdhesionPlan> {
+    let plan = mc_lab::slimestone::optimize_adhesion(map).ok()?;
+    (!plan.recolored.is_empty()).then_some(plan)
+}
+
+/// The cells a plan changed, as one swap each way.
+fn recoloured(start: &BlockMap, plan: &AdhesionPlan) -> Vec<Value> {
+    let glue = |at: Cell| if plan.blocks.get(at).map(block_name) == Some("honey_block") { IslandKind::Slime } else { IslandKind::Honey };
+    [IslandKind::Slime, IslandKind::Honey]
+        .into_iter()
+        .filter_map(|from| {
+            let cells: Vec<Cell> = plan.recolored.iter().copied().filter(|&at| glue(at) == from).collect();
+            let first = *cells.first()?;
+            Some(json!({ "from": block_name(start.get(first)?), "to": block_name(plan.blocks.get(first)?), "cells": cells }))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- docks
+
+const OBSIDIAN: &str = "minecraft:obsidian";
+/// Ticks the ship lies at the far dock before it is called back.
+const TURNAROUND: u64 = 20;
+
+/// The solver flies every way to set off every lane. Refuse what would take minutes.
+fn solvable(map: &BlockMap, distance: u32) -> Result<(), String> {
+    affordable(map, 100)?;
+    let report = AdhesionReport::of(map).map_err(|e| e.to_string())?;
+    let flights: usize = report
+        .clusters
+        .iter()
+        .map(|c| {
+            let watching = |at: &&Cell| map.get(**at).map(block_name) == Some("observer");
+            let devices = c.pistons.len() + c.blocks.iter().filter(watching).count();
+            devices.saturating_mul(devices).saturating_mul(15 * 112).saturating_mul(c.blocks.len())
+        })
+        .fold(0, usize::saturating_add);
+    let trip = map.len().saturating_mul(distance as usize * 72 + 100);
+    if flights > 10 * MAX_WORK || trip > MAX_WORK {
+        return Err(format!(
+            "finding docks for {} blocks over {distance} blocks of travel is too much for one call; pass `min` and `max` around the machine, or a shorter distance",
+            map.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Kicks as triggers for test_flight, in order. A block that is put in a watched cell stays there
+/// until `cleared`, if it is.
+fn departure(station: &Station, on: u64, cleared: Option<u64>) -> Vec<Trigger> {
+    let mut out = Vec::new();
+    for k in station.depart(on) {
+        let pos: P = k.pos.into();
+        if k.off.is_some() {
+            out.push(Trigger { tick: k.on, ..Trigger::new("pulse", pos) });
+            continue;
+        }
+        let set = |state: &str, tick| Trigger { state: Some(state.into()), tick, ..Trigger::new("set", pos) };
+        out.push(set(&k.block, k.on));
+        out.extend(cleared.map(|tick| set("minecraft:air", tick)));
+    }
+    out.sort_by_key(|t| t.tick);
+    out
+}
+
+/// Arguments for test_flight and render_flight.
+fn flight_args(triggers: &[Trigger], ticks: u64) -> Value {
+    let mut out = json!({ "trigger": triggers[0].json(), "ticks": ticks });
+    if triggers.len() > 1 {
+        out["then"] = triggers[1..].iter().map(Trigger::json).collect();
+    }
+    out
+}
+
+fn solve_docks(sessions: &SessionManager, ws: &str, args: &Value) -> Result<Value, String> {
+    let name = args["direction"].as_str().unwrap_or("east");
+    let dir = parse_dir(name).ok_or_else(|| format!("unknown direction {name:?}"))?;
+    let distance = int_arg(args, "distance")?
+        .map_or(Some(8), |d| u32::try_from(d).ok())
+        .filter(|d| (1..=MAX_DOCK_DISTANCE).contains(d))
+        .ok_or_else(|| format!("`distance` must be 1..{MAX_DOCK_DISTANCE}"))?;
+    let map = machine(sessions, ws, args)?;
+    solvable(&map, distance)?;
+    let plan = dock_solver(&map, dir, distance).map_err(|e| e.to_string())?;
+
+    // `min` and `max` leave the rest of the world out, and it may stand where a dock has to. A
+    // stop that is there already is the dock from last time.
+    let world = blocks_of(sessions, ws, false, None)?;
+    let stations = [&plan.home, &plan.away];
+    let stops = stations.iter().flat_map(|s| &s.stops).filter(|at| world.get(**at) != Some(OBSIDIAN));
+    let triggers = stations.iter().flat_map(|s| &s.triggers).map(|t| &t.pos);
+    let taken: Vec<String> = stops
+        .chain(triggers)
+        .filter_map(|at| Some(format!("{} at {at:?}", short(world.get(*at)?))))
+        .take(4)
+        .collect();
+    if !taken.is_empty() {
+        return Err(format!("the docks need cells that are taken: {}", taken.join(", ")));
+    }
+    let blocks: Vec<Value> = stations
+        .iter()
+        .flat_map(|s| &s.stops)
+        .map(|at| json!({ "pos": at, "state": OBSIDIAN }))
+        .collect();
+    let recall = 1 + plan.ticks_out + TURNAROUND;
+    let out = departure(&plan.home, 1, None);
+    // What launched it is cleared while it is away, so that on its return the stops stop it.
+    let mut both = departure(&plan.home, 1, Some(recall - TURNAROUND / 2));
+    both.extend(departure(&plan.away, recall, None));
+    both.sort_by_key(|t| t.tick);
+    let trip = &plan.round_trip;
+    let heaviest = trip.pistons.iter().map(|p| p.max_push.max(p.max_pull)).max().unwrap_or(0);
+    let mut result = json!({
+        "summary": format!(
+            "{distance} blocks {}, {} obsidian at home and {} at the far end; {} gt out, and home again whole; heaviest stroke {heaviest}/{MAX_PUSH_DEPTH}",
+            plan.direction, plan.home.stops.len(), plan.away.stops.len(), plan.ticks_out
+        ),
+        "direction": plan.direction,
+        "distance": distance,
+        "ticks_out": plan.ticks_out,
+        "max_load": heaviest,
+        "blocks": blocks,
+        "home": plan.home,
+        "away": plan.away,
+        "out": flight_args(&out, plan.ticks_out + TURNAROUND)
+    });
+    let ticks = recall + plan.ticks_out + 2 * TURNAROUND;
+    if ticks <= MAX_FLIGHT && both.len() <= 65 {
+        result["round_trip"] = flight_args(&both, ticks);
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------- inspect
@@ -1814,7 +1971,7 @@ pub fn register(reg: &mut OpRegistry) {
         "slime",
         "Slimestone and flying machines: compact layer strings, exact 12-block push previews, verified engine modules, flight tests, first-failure diagnosis, slime/honey optimisation and animated renders. Playbook: skill://slimestone/SKILL.md",
     );
-    let ops: [Entry; 8] = [
+    let ops: [Entry; 9] = [
         (
             "slime.inspect",
             "Draw a contraption as oriented layers with a legend, plus push/pull load per piston and slime/honey adhesion islands. `text`, or view+origin+legend+layers, feeds straight back into slime.from_layers.",
@@ -1860,12 +2017,26 @@ pub fn register(reg: &mut OpRegistry) {
         ),
         (
             "slime.optimize_adhesion",
-            "Search slime and honey swaps that take load off the pistons, and keep only those with which the machine still flies as well as before. Finds the lanes that should alternate. Changes nothing: apply the result with slime.from_layers({ir}).",
+            "Search slime and honey swaps that take load off the pistons, and keep only those with which the machine still flies as well as before. Finds the lanes that should alternate, and colours a hull of one glue in two. Changes nothing: apply the result with slime.from_layers({ir}).",
             &["slimestone", "slime", "honey", "adhesion", "push-limit", "optimize", "lanes"],
             false,
             flight_schema(200, MAX_FLIGHT, json!({})),
-            "(args?: { ticks?: number; trigger?: Trigger; then?: Trigger[]; settle?: 'quiet'|'placement'; min?: P3; max?: P3 }): { summary: string; before: Load; after: Load; changes: { from: string; to: string; cells: P3[] }[]; ir?: string; held_by_two?: string[]; trigger: Trigger; then?: Trigger[]; tried: { previews: number; flights: number } } /* Load = { max_load: number; headroom: number; over_limit: number; total_load: number; verdict: string; flight: string } */",
+            "(args?: { ticks?: number; trigger?: Trigger; then?: Trigger[]; settle?: 'quiet'|'placement'; min?: P3; max?: P3 }): { summary: string; before: Load; after: Load; changes: { from: string; to: string; cells: P3[] }[]; ir?: string; waiting?: P3[]; held_by_two?: string[]; trigger: Trigger; then?: Trigger[]; tried: { previews: number; flights: number } } /* Load = { max_load: number; headroom: number; over_limit: number; total_load: number; verdict: string; flight: string } */",
             optimize_adhesion,
+        ),
+        (
+            "slime.solve_docks",
+            "Work out where the docks and triggers of a two-way machine go: obsidian it stops against at both ends, and the cells that send it off again, proven by a flight out and back. Changes nothing: place `blocks` with schematic.set_blocks, then pass `out` or `round_trip` to slime.test_flight or slime.render_flight.",
+            &["slimestone", "flying-machine", "dock", "docking-station", "shuttle", "return", "trigger", "solve"],
+            false,
+            json!({ "type": "object", "properties": {
+                "direction": { "type": "string", "enum": ["north", "south", "east", "west", "up", "down"], "default": "east", "description": "The way out" },
+                "distance": { "type": "integer", "minimum": 1, "maximum": MAX_DOCK_DISTANCE, "default": 8, "description": "Blocks between the machine at one dock and at the other" },
+                "min": point("With `max`: the box around the machine, without anything else"),
+                "max": point("With `min`: the box around the machine, without anything else")
+            } }),
+            "(args?: { direction?: string; distance?: number; min?: P3; max?: P3 }): { summary: string; direction: string; distance: number; ticks_out: number; max_load: number; blocks: { pos: P3; state: string }[]; home: Station; away: Station; out: Flight; round_trip?: Flight } /* Station = { stops: P3[]; triggers: { pos: P3; kind: 'watched'|'pulse'; delay: number; device: P3 }[]; arrivals: P3[] }; Flight = { trigger: Trigger; then?: Trigger[]; ticks: number } */",
+            solve_docks,
         ),
         (
             "slime.place_module",
@@ -1946,7 +2117,7 @@ pub fn register(reg: &mut OpRegistry) {
             mutates,
             long_running: matches!(
                 name,
-                "slime.test_flight" | "slime.diagnose" | "slime.render_flight" | "slime.optimize_adhesion"
+                "slime.test_flight" | "slime.diagnose" | "slime.render_flight" | "slime.optimize_adhesion" | "slime.solve_docks"
             ),
             args_schema,
             ts_sig,
