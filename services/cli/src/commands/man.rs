@@ -35,15 +35,22 @@ const PORT_SYNOPSIS: &str = ".Op Fl -format Cm litematic | schem\n";
 fn remarks(name: &str) -> &'static str {
     match name {
         "init" => {
-            "Writes a lever, two redstone dust and a lamp as\n\
+            "Writes a build as\n\
              .Pa .snbt ,\n\
-             two tests for it as\n\
+             tests for it as\n\
              .Pa .test.json ,\n\
              both in one\n\
              .Pa .litematic ,\n\
              and a\n\
              .Pa README.md\n\
              on how to change them.\n\
+             The template\n\
+             .Cm redstone\n\
+             is a lever that lights a lamp,\n\
+             .Cm slimestone\n\
+             a slime and honey flying machine that goes out and comes back, and\n\
+             .Cm circuit\n\
+             a 2-bit adder with typed ports.\n\
              Files that already exist are kept unless\n\
              .Fl -force\n\
              is given.\n"

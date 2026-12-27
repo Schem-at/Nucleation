@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! nucleation                    open the TUI shell (browser / inspector / tests)
-//! nucleation init <name>        scaffold a self-testing schematic to start from
+//! nucleation init <name> [--template redstone|slimestone|circuit]
+//!                               scaffold a self-testing schematic to start from
 //! nucleation test [--path P]... [--filter S] [--specs DIR] [--json] [--trace-window N] [paths...]
 //! nucleation port [--path P]... [--specs DIR] [--max-ticks N] --out DIR
 //! nucleation doctor [--json]    check ffmpeg, the resource pack, disk space and the engine

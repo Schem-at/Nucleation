@@ -377,6 +377,10 @@ mod tests {
             ask(&["nucleation", "port", "--format", ""]),
             "litematic schem"
         );
+        assert_eq!(
+            ask(&["nucleation", "init", "x", "--template", ""]),
+            "redstone slimestone circuit"
+        );
         assert_eq!(ask(&["nucleation", "query", "b"]), "block-entities");
         assert_eq!(ask(&["nucleation", "help", "evo"]), "evolve");
         // Nothing of ours: readline completes the file name.
