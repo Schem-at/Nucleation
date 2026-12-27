@@ -30,6 +30,15 @@
         .equ    CMD_PLOT,       4
         .equ    CMD_LINE,       8
 
+# \out = \a * \b >> 8, by the hardware multiplier. Both operands and the result have to
+# fit in 16 signed bits. Writing MUL_B starts the multiplier, so it always comes second,
+# but MUL_A may stay the same for several products.
+        .macro  MULQ out, a, b
+        sw      \a, MUL_A(s0)
+        sw      \b, MUL_B(s0)
+        lw      \out, MUL_Q8(s0)
+        .endm
+
 # Spin until the graphics unit is idle. \base holds MMIO_BASE.
         .macro  GPU_WAIT base, tmp
 .Lgpu_wait\@:
@@ -39,7 +48,8 @@
         .endm
 
 # Start a frame: a dark back buffer, with the color left at lit.
-# (A clear fills with FB_COLOR, and FB_COLOR is 1 after reset.)
+# (The hardware always clears to dark. FB_COLOR is set to match for models of it that
+# fill with FB_COLOR, which is 1 after reset.)
         .macro  FRAME_BEGIN base, tmp
         GPU_WAIT \base, \tmp
         sw      zero, FB_COLOR(\base)

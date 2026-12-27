@@ -87,25 +87,22 @@ transform:
         la      a2, vertices
         la      a3, vertices_end
         la      a4, points
-        li      a5, 64 << 11 | 1 << 10          # screen center, and rounding
+        li      a5, 64 << 8 | 1 << 7            # screen center, and rounding
         li      a6, 0x7F00
 1:      lw      t0, 0(a2)
         add     t1, t0, s1
         sw      t1, TRIG_ANGLE(s0)              # only bits 7:0 count
-        srli    t0, t0, 8                       # radius, 3 fraction bits
-        sw      t0, MUL_A(s0)
+        srli    t0, t0, 16                      # radius, 8 fraction bits
         lw      t1, TRIG_COS(s0)
-        sw      t1, MUL_B(s0)
-        lw      a0, MUL_LO(s0)                  # dx, 11 fraction bits
+        MULQ    a0, t0, t1                      # dx, 8 fraction bits
         lw      t1, TRIG_SIN(s0)
         sw      t1, MUL_B(s0)
-        lw      a1, MUL_LO(s0)                  # dz, 11 fraction bits
-        lw      t0, 4(a2)                       # Y(h) and rounding, 11 fraction bits
+        lw      a1, MUL_Q8(s0)                  # dz, 8 fraction bits
+        lw      t0, 4(a2)                       # Y(h) and rounding, 8 fraction bits
         add     a0, a0, a5
-        srai    a0, a0, 11
+        srai    a0, a0, 8
         srai    a1, a1, 2
         add     t0, t0, a1
-        srli    t0, t0, 11 - 8
         and     t0, t0, a6
         or      t0, t0, a0
         sw      t0, 0(a4)
@@ -143,9 +140,8 @@ draw_mesh:
         addi    s11, s11, 4
         beqz    a1, segment
         addi    t0, s10, -1
-        sw      t0, MUL_A(s0)
-        sw      s11, MUL_B(s0)
-        lw      t0, MUL_LO(s0)
+        slli    t0, t0, 8
+        MULQ    t0, t0, s11
         add     s3, s3, t0
         neg     s11, s11
 
@@ -250,15 +246,18 @@ trace_edge:
         andi    a1, a1, 127
         beqz    t1, 6f
         sub     a1, a1, a0
-        slli    t2, t1, 2
-        add     t2, t2, a7
-        lw      t2, 0(t2)
-        sw      t2, MUL_A(s0)
-        sw      a1, MUL_B(s0)
-        lw      t2, MUL_LO(s0)                  # step in x, 16 fraction bits
+        slli    t1, t1, 3
+        add     t5, t1, a7
+        lw      t3, 0(t5)                       # the reciprocal's upper and lower half,
+        lw      t2, 4(t5)                       # 8 bits each, to keep the products small
+        slli    a1, a1, 8
+        MULQ    t3, a1, t3
+        sw      t2, MUL_B(s0)
+        lw      t2, MUL_Q8(s0)
+        slli    t3, t3, 8
+        add     t2, t2, t3                      # step in x, 16 fraction bits
         slli    a0, a0, 16
         add     a0, a0, t6
-        slli    t1, t1, 3
         add     t1, t1, t0                      # last row
 3:      srli    t3, a0, 16
         lw      t5, 0(t0)

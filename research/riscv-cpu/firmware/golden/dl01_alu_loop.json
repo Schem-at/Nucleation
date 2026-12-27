@@ -9,6 +9,7 @@
  "pc": "000000cc",
  "registers": "00000000 00000555 00555000 00555555 55555555 aaaaaaaa 000007ff ffffffff aaaaaaab 00000001 00000001 80000000 000007d0 00000fd5 fd555555 aaaaaaa8 aaaaaffd aafffffd aaaaaaa8 fffffffd aaaaaaa7 aaaaa2a8 55555d57 00000802 00000801 00001002 80001002 800017d2 80001807 82aac2b2 2d556d5a 87ffc2a7",
  "dmem_after_sha256": "9f1dcbc35c350d6027f98be0f5c8b43b42ca52b7604459c0c42be3aa88913d47",
+ "dmem_words_used": 0,
  "dmem_changed": {},
  "mmio": {
   "FB_X0": "00000000",

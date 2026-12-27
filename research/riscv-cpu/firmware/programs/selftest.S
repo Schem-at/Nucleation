@@ -1,7 +1,9 @@
 # Teapot-1 self-test ROM. Flash this first on new hardware.
 #
-# Every RV32I computational, memory and control instruction, the sine table, the
-# multiplier and the drawing registers are checked against literal expected values. The result is drawn on the screen and left in DMEM:
+# Every RV32I computational, memory and control instruction, all 11 address lines of
+# DMEM, the sine table and the multiplier are checked against literal expected values.
+# Of the graphics registers it uses only those that every other program needs too.
+# The result is drawn on the screen and left in DMEM:
 #
 #     pass   word 0 = 0        a check mark
 #     fail   word 0 = test     a cross, with the test number as 8 binary dots
@@ -70,10 +72,18 @@ start:
         CHECK
         .endm
 
-        .macro  MM reg, value, from, want       # write one MMIO register, read another
-        li      t0, \value
-        sw      t0, \reg(s0)
+        .macro  TRIG angle, from, want
+        li      t0, \angle
+        sw      t0, TRIG_ANGLE(s0)
         lw      t2, \from(s0)
+        li      t3, \want
+        CHECK
+        .endm
+
+        .macro  MUL a, b, want                  # bits 23:8 of the product, with its sign
+        li      t0, \a
+        li      t1, \b
+        MULQ    t2, t0, t1
         li      t3, \want
         CHECK
         .endm
@@ -241,31 +251,48 @@ pcrel:  auipc   t2, 0x12345
         li      t3, 0x10002137                  # lui sp, 0x10002
         CHECK
 
-        li      s0, MMIO_BASE
-        MM      TRIG_ANGLE, 64, TRIG_SIN, 256
-        MM      TRIG_ANGLE, 0x100 + 160, TRIG_SIN, -181 # only bits 7:0 count
-        MM      TRIG_ANGLE, 128, TRIG_COS, -256
-        MM      TRIG_ANGLE, 224, TRIG_SINCOS, 0x00B5FF4B
-        MM      MUL_A, -3, MUL_A, -3
-        MM      MUL_B, 0x7FFFFFFF, MUL_LO, 0x80000003
-        lw      t2, MUL_Q8(s0)
-        li      t3, 0xFE800000
-        CHECK
-        MM      FB_X0, -5, FB_X0, -5
-        MM      FB_Y1, 300, FB_Y1, 300
-        MM      FB_COLOR, 0, FB_COLOR, 0
-        lw      t2, FRAME_COUNT(s0)             # no frame shown yet
+# DMEM address lines. The word at LINES and the 11 words whose address differs from it
+# in one bit receive their own address. They lie between the data and the stack.
+        .equ    LINES, DMEM_BASE + 0xAA8
+        li      t0, LINES
+        sw      t0, 0(t0)
+        li      t1, 4
+        li      a1, DMEM_SIZE
+1:      xor     a0, t0, t1
+        sw      a0, 0(a0)
+        slli    t1, t1, 1
+        bne     t1, a1, 1b
+        lw      t2, 0(t0)                       # t2 collects every bit that differs
+        xor     t2, t2, t0
+        li      t1, 4
+1:      xor     a0, t0, t1
+        lw      a2, 0(a0)
+        xor     a2, a2, a0
+        or      t2, t2, a2
+        slli    t1, t1, 1
+        bne     t1, a1, 1b
         li      t3, 0
         CHECK
-        lw      t0, CYCLE_LO(s0)                # counts instructions
-        nop
-        lw      t2, CYCLE_LO(s0)
-        sub     t2, t2, t0
-        li      t3, 2
+
+        li      s0, MMIO_BASE
+        TRIG    64, TRIG_SIN, 256
+        TRIG    0x100 + 160, TRIG_SIN, -181     # only bits 7:0 count
+        TRIG    128, TRIG_COS, -256
+        TRIG    224, TRIG_COS, 181
+        MUL     3, 0x7F00, 0x17D
+        MUL     -3, 0x7FFF, -384                # rounded down
+        MUL     0x7FFF, 256, 0x7FFF
+        MUL     -0x8000, 256, -0x8000
+        MUL     -0x8000, -255, 0x7F80
+        MUL     -181, -181, 127
+        li      t0, 0x5A5A                      # MUL_A stays for the next product
+        sw      t0, MUL_B(s0)
+        lw      t2, MUL_Q8(s0)
+        li      t3, -16354
         CHECK
-        lw      t2, FB_STATUS(s0)               # size and revision
-        srli    t2, t2, 8
-        li      t3, 0x018080
+        lw      t2, FB_STATUS(s0)               # nothing drawn yet, so not busy
+        andi    t2, t2, 1
+        li      t3, 0
         CHECK
         j       pass
 

@@ -568,7 +568,7 @@
 000008dc  00118193  addi    gp, gp, 1
 000008e0  f3c39663  bne     t2, t3, fail
 000008e4  00a00513  li      a0, 10                          # recursion on the stack: fib(10)
-000008e8  17c000ef  call    fib
+000008e8  200000ef  call    fib
 000008ec  00050393  mv      t2, a0
 000008f0  03700e13  li      t3, 55
 000008f4  00118193  addi    gp, gp, 1
@@ -583,101 +583,134 @@
 00000918  137e0e13
 0000091c  00118193  addi    gp, gp, 1
 00000920  efc39663  bne     t2, t3, fail
-00000924  40000437  li      s0, MMIO_BASE
-00000928  04000293  li      t0, 64
-0000092c  02542023  sw      t0, TRIG_ANGLE(s0)
-00000930  02442383  lw      t2, TRIG_SIN(s0)
-00000934  10000e13  li      t3, 256
-00000938  00118193  addi    gp, gp, 1
-0000093c  edc39863  bne     t2, t3, fail
-00000940  1a000293  li      t0, 0x100 + 160
-00000944  02542023  sw      t0, TRIG_ANGLE(s0)
-00000948  02442383  lw      t2, TRIG_SIN(s0)
-0000094c  f4b00e13  li      t3, -181
-00000950  00118193  addi    gp, gp, 1
-00000954  ebc39c63  bne     t2, t3, fail
-00000958  08000293  li      t0, 128
-0000095c  02542023  sw      t0, TRIG_ANGLE(s0)
-00000960  02842383  lw      t2, TRIG_COS(s0)
-00000964  f0000e13  li      t3, -256
-00000968  00118193  addi    gp, gp, 1
-0000096c  ebc39063  bne     t2, t3, fail
-00000970  0e000293  li      t0, 224
-00000974  02542023  sw      t0, TRIG_ANGLE(s0)
-00000978  02c42383  lw      t2, TRIG_SINCOS(s0)
-0000097c  00b60e37  li      t3, 0x00B5FF4B
-00000980  f4be0e13
-00000984  00118193  addi    gp, gp, 1
-00000988  e9c39263  bne     t2, t3, fail
-0000098c  ffd00293  li      t0, -3
-00000990  02542823  sw      t0, MUL_A(s0)
-00000994  03042383  lw      t2, MUL_A(s0)
-00000998  ffd00e13  li      t3, -3
-0000099c  00118193  addi    gp, gp, 1
-000009a0  e7c39663  bne     t2, t3, fail
-000009a4  800002b7  li      t0, 0x7FFFFFFF
-000009a8  fff28293
-000009ac  02542a23  sw      t0, MUL_B(s0)
-000009b0  03842383  lw      t2, MUL_LO(s0)
-000009b4  80000e37  li      t3, 0x80000003
-000009b8  003e0e13
+00000924  100012b7  li      t0, LINES
+00000928  aa828293
+0000092c  0052a023  sw      t0, 0(t0)
+00000930  00400313  li      t1, 4
+00000934  000025b7  li      a1, DMEM_SIZE
+00000938  0062c533  1:      xor     a0, t0, t1
+0000093c  00a52023  sw      a0, 0(a0)
+00000940  00131313  slli    t1, t1, 1
+00000944  feb31ae3  bne     t1, a1, 1b
+00000948  0002a383  lw      t2, 0(t0)                       # t2 collects every bit that differs
+0000094c  0053c3b3  xor     t2, t2, t0
+00000950  00400313  li      t1, 4
+00000954  0062c533  1:      xor     a0, t0, t1
+00000958  00052603  lw      a2, 0(a0)
+0000095c  00a64633  xor     a2, a2, a0
+00000960  00c3e3b3  or      t2, t2, a2
+00000964  00131313  slli    t1, t1, 1
+00000968  feb316e3  bne     t1, a1, 1b
+0000096c  00000e13  li      t3, 0
+00000970  00118193  addi    gp, gp, 1
+00000974  e9c39c63  bne     t2, t3, fail
+00000978  40000437  li      s0, MMIO_BASE
+0000097c  04000293  li      t0, 64
+00000980  02542023  sw      t0, TRIG_ANGLE(s0)
+00000984  02442383  lw      t2, TRIG_SIN(s0)
+00000988  10000e13  li      t3, 256
+0000098c  00118193  addi    gp, gp, 1
+00000990  e7c39e63  bne     t2, t3, fail
+00000994  1a000293  li      t0, 0x100 + 160
+00000998  02542023  sw      t0, TRIG_ANGLE(s0)
+0000099c  02442383  lw      t2, TRIG_SIN(s0)
+000009a0  f4b00e13  li      t3, -181
+000009a4  00118193  addi    gp, gp, 1
+000009a8  e7c39263  bne     t2, t3, fail
+000009ac  08000293  li      t0, 128
+000009b0  02542023  sw      t0, TRIG_ANGLE(s0)
+000009b4  02842383  lw      t2, TRIG_COS(s0)
+000009b8  f0000e13  li      t3, -256
 000009bc  00118193  addi    gp, gp, 1
 000009c0  e5c39663  bne     t2, t3, fail
-000009c4  03c42383  lw      t2, MUL_Q8(s0)
-000009c8  fe800e37  li      t3, 0xFE800000
-000009cc  00118193  addi    gp, gp, 1
-000009d0  e3c39e63  bne     t2, t3, fail
-000009d4  ffb00293  li      t0, -5
-000009d8  00542423  sw      t0, FB_X0(s0)
-000009dc  00842383  lw      t2, FB_X0(s0)
-000009e0  ffb00e13  li      t3, -5
-000009e4  00118193  addi    gp, gp, 1
-000009e8  e3c39263  bne     t2, t3, fail
-000009ec  12c00293  li      t0, 300
-000009f0  00542a23  sw      t0, FB_Y1(s0)
-000009f4  01442383  lw      t2, FB_Y1(s0)
-000009f8  12c00e13  li      t3, 300
-000009fc  00118193  addi    gp, gp, 1
-00000a00  e1c39663  bne     t2, t3, fail
-00000a04  00000293  li      t0, 0
-00000a08  00542c23  sw      t0, FB_COLOR(s0)
-00000a0c  01842383  lw      t2, FB_COLOR(s0)
-00000a10  00000e13  li      t3, 0
-00000a14  00118193  addi    gp, gp, 1
-00000a18  dfc39a63  bne     t2, t3, fail
-00000a1c  04442383  lw      t2, FRAME_COUNT(s0)             # no frame shown yet
-00000a20  00000e13  li      t3, 0
-00000a24  00118193  addi    gp, gp, 1
-00000a28  dfc39263  bne     t2, t3, fail
-00000a2c  04042283  lw      t0, CYCLE_LO(s0)                # counts instructions
-00000a30  00000013  nop
-00000a34  04042383  lw      t2, CYCLE_LO(s0)
-00000a38  405383b3  sub     t2, t2, t0
-00000a3c  00200e13  li      t3, 2
-00000a40  00118193  addi    gp, gp, 1
-00000a44  ddc39463  bne     t2, t3, fail
-00000a48  00442383  lw      t2, FB_STATUS(s0)               # size and revision
-00000a4c  0083d393  srli    t2, t2, 8
-00000a50  00018e37  li      t3, 0x018080
-00000a54  080e0e13
-00000a58  00118193  addi    gp, gp, 1
-00000a5c  dbc39863  bne     t2, t3, fail
-00000a60  dc4ff06f  j       pass
-00000a64  00200293  li      t0, 2
-00000a68  04554063  blt     a0, t0, 1f
-00000a6c  ff410113  addi    sp, sp, -12
-00000a70  00112023  sw      ra, 0(sp)
-00000a74  00812223  sw      s0, 4(sp)
-00000a78  00912423  sw      s1, 8(sp)
-00000a7c  00050413  mv      s0, a0
-00000a80  fff50513  addi    a0, a0, -1
-00000a84  fe1ff0ef  call    fib
-00000a88  00050493  mv      s1, a0
-00000a8c  ffe40513  addi    a0, s0, -2
-00000a90  fd5ff0ef  call    fib
-00000a94  00950533  add     a0, a0, s1
-00000a98  00012083  lw      ra, 0(sp)
-00000a9c  00412403  lw      s0, 4(sp)
-00000aa0  00812483  lw      s1, 8(sp)
-00000aa4  00c10113  addi    sp, sp, 12
-00000aa8  00008067  1:      ret
+000009c4  0e000293  li      t0, 224
+000009c8  02542023  sw      t0, TRIG_ANGLE(s0)
+000009cc  02842383  lw      t2, TRIG_COS(s0)
+000009d0  0b500e13  li      t3, 181
+000009d4  00118193  addi    gp, gp, 1
+000009d8  e3c39a63  bne     t2, t3, fail
+000009dc  00300293  li      t0, 3
+000009e0  00008337  li      t1, 0x7F00
+000009e4  f0030313
+000009e8  02542823  sw      t0, MUL_A(s0)
+000009ec  02642a23  sw      t1, MUL_B(s0)
+000009f0  03c42383  lw      t2, MUL_Q8(s0)
+000009f4  17d00e13  li      t3, 0x17D
+000009f8  00118193  addi    gp, gp, 1
+000009fc  e1c39863  bne     t2, t3, fail
+00000a00  ffd00293  li      t0, -3
+00000a04  00008337  li      t1, 0x7FFF
+00000a08  fff30313
+00000a0c  02542823  sw      t0, MUL_A(s0)
+00000a10  02642a23  sw      t1, MUL_B(s0)
+00000a14  03c42383  lw      t2, MUL_Q8(s0)
+00000a18  e8000e13  li      t3, -384
+00000a1c  00118193  addi    gp, gp, 1
+00000a20  dfc39663  bne     t2, t3, fail
+00000a24  000082b7  li      t0, 0x7FFF
+00000a28  fff28293
+00000a2c  10000313  li      t1, 256
+00000a30  02542823  sw      t0, MUL_A(s0)
+00000a34  02642a23  sw      t1, MUL_B(s0)
+00000a38  03c42383  lw      t2, MUL_Q8(s0)
+00000a3c  00008e37  li      t3, 0x7FFF
+00000a40  fffe0e13
+00000a44  00118193  addi    gp, gp, 1
+00000a48  ddc39263  bne     t2, t3, fail
+00000a4c  ffff82b7  li      t0, -0x8000
+00000a50  10000313  li      t1, 256
+00000a54  02542823  sw      t0, MUL_A(s0)
+00000a58  02642a23  sw      t1, MUL_B(s0)
+00000a5c  03c42383  lw      t2, MUL_Q8(s0)
+00000a60  ffff8e37  li      t3, -0x8000
+00000a64  00118193  addi    gp, gp, 1
+00000a68  dbc39263  bne     t2, t3, fail
+00000a6c  ffff82b7  li      t0, -0x8000
+00000a70  f0100313  li      t1, -255
+00000a74  02542823  sw      t0, MUL_A(s0)
+00000a78  02642a23  sw      t1, MUL_B(s0)
+00000a7c  03c42383  lw      t2, MUL_Q8(s0)
+00000a80  00008e37  li      t3, 0x7F80
+00000a84  f80e0e13
+00000a88  00118193  addi    gp, gp, 1
+00000a8c  d9c39063  bne     t2, t3, fail
+00000a90  f4b00293  li      t0, -181
+00000a94  f4b00313  li      t1, -181
+00000a98  02542823  sw      t0, MUL_A(s0)
+00000a9c  02642a23  sw      t1, MUL_B(s0)
+00000aa0  03c42383  lw      t2, MUL_Q8(s0)
+00000aa4  07f00e13  li      t3, 127
+00000aa8  00118193  addi    gp, gp, 1
+00000aac  d7c39063  bne     t2, t3, fail
+00000ab0  000062b7  li      t0, 0x5A5A                      # MUL_A stays for the next product
+00000ab4  a5a28293
+00000ab8  02542a23  sw      t0, MUL_B(s0)
+00000abc  03c42383  lw      t2, MUL_Q8(s0)
+00000ac0  ffffce37  li      t3, -16354
+00000ac4  01ee0e13
+00000ac8  00118193  addi    gp, gp, 1
+00000acc  d5c39063  bne     t2, t3, fail
+00000ad0  00442383  lw      t2, FB_STATUS(s0)               # nothing drawn yet, so not busy
+00000ad4  0013f393  andi    t2, t2, 1
+00000ad8  00000e13  li      t3, 0
+00000adc  00118193  addi    gp, gp, 1
+00000ae0  d3c39663  bne     t2, t3, fail
+00000ae4  d40ff06f  j       pass
+00000ae8  00200293  li      t0, 2
+00000aec  04554063  blt     a0, t0, 1f
+00000af0  ff410113  addi    sp, sp, -12
+00000af4  00112023  sw      ra, 0(sp)
+00000af8  00812223  sw      s0, 4(sp)
+00000afc  00912423  sw      s1, 8(sp)
+00000b00  00050413  mv      s0, a0
+00000b04  fff50513  addi    a0, a0, -1
+00000b08  fe1ff0ef  call    fib
+00000b0c  00050493  mv      s1, a0
+00000b10  ffe40513  addi    a0, s0, -2
+00000b14  fd5ff0ef  call    fib
+00000b18  00950533  add     a0, a0, s1
+00000b1c  00012083  lw      ra, 0(sp)
+00000b20  00412403  lw      s0, 4(sp)
+00000b24  00812483  lw      s1, 8(sp)
+00000b28  00c10113  addi    sp, sp, 12
+00000b2c  00008067  1:      ret

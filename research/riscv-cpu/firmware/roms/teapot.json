@@ -25,12 +25,12 @@
   ],
   "imem": {
     "base": "0x00000000",
-    "words": 306,
-    "sha256": "0ccc88241ccdc7d4a57657768e2bd635e2a0cb5b7ac3f44973dbcd73e013a86c"
+    "words": 311,
+    "sha256": "f00e309f22154df05e702c16b90815a0b4702084be0de8e6cc9e47598fe0131a"
   },
   "dmem": {
     "base": "0x10000000",
-    "words": 834,
-    "sha256": "d818d5743777b8b9d76254efb944cc745867801367c7a4c439416148fdefb52a"
+    "words": 898,
+    "sha256": "3de357e390d2248c7a31071925d396bd6aee0d5954858e4388827b290cdc48ee"
   }
 }

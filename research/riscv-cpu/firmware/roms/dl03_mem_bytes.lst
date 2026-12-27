@@ -33,32 +33,31 @@
 00000080  01042d03  lw      x26, 16(s0)                     # 80ff7f01
 00000084  fe049e23  sh      zero, -4(s1)
 00000088  01042d83  lw      x27, 16(s0)                     # 80ff0000
-0000008c  00002fb7  li      t6, DMEM_SIZE - 4
-00000090  ffcf8f93
-00000094  00842023  sw      s0, 0(s0)
-00000098  01f40f33  add     t5, s0, t6
-0000009c  01ef2023  sw      t5, 0(t5)
-000000a0  00400e93  li      t4, 4
-000000a4  01d40f33  1:      add     t5, s0, t4
-000000a8  01ef2023  sw      t5, 0(t5)
-000000ac  001e9e93  slli    t4, t4, 1
-000000b0  fffeeae3  bltu    t4, t6, 1b
-000000b4  00042883  lw      a7, 0(s0)                       # a7 collects every bit that differs
-000000b8  0088c8b3  xor     a7, a7, s0
-000000bc  01f40f33  add     t5, s0, t6
-000000c0  000f2e03  lw      t3, 0(t5)
-000000c4  01ee4e33  xor     t3, t3, t5
-000000c8  01c8e8b3  or      a7, a7, t3
-000000cc  00400e93  li      t4, 4
-000000d0  01d40f33  2:      add     t5, s0, t4
-000000d4  000f2e03  lw      t3, 0(t5)
-000000d8  01ee4e33  xor     t3, t3, t5
-000000dc  01c8e8b3  or      a7, a7, t3
-000000e0  001e9e93  slli    t4, t4, 1
-000000e4  fffee6e3  bltu    t4, t6, 2b
-000000e8  00542023  sw      x5, 0(s0)
-000000ec  01842423  sw      x24, 8(s0)
-000000f0  01b42823  sw      x27, 16(s0)
-000000f4  0018b893  seqz    a7, a7                          # 00000001  every address line works
-000000f8  01142e23  sw      a7, LINES_OK(s0)
-000000fc  00100073  ebreak
+0000008c  0fc00f93  li      t6, LAST
+00000090  00842023  sw      s0, 0(s0)
+00000094  01f40f33  add     t5, s0, t6
+00000098  01ef2023  sw      t5, 0(t5)
+0000009c  00400e93  li      t4, 4
+000000a0  01d40f33  1:      add     t5, s0, t4
+000000a4  01ef2023  sw      t5, 0(t5)
+000000a8  001e9e93  slli    t4, t4, 1
+000000ac  fffeeae3  bltu    t4, t6, 1b
+000000b0  00042883  lw      a7, 0(s0)                       # a7 collects every bit that differs
+000000b4  0088c8b3  xor     a7, a7, s0
+000000b8  01f40f33  add     t5, s0, t6
+000000bc  000f2e03  lw      t3, 0(t5)
+000000c0  01ee4e33  xor     t3, t3, t5
+000000c4  01c8e8b3  or      a7, a7, t3
+000000c8  00400e93  li      t4, 4
+000000cc  01d40f33  2:      add     t5, s0, t4
+000000d0  000f2e03  lw      t3, 0(t5)
+000000d4  01ee4e33  xor     t3, t3, t5
+000000d8  01c8e8b3  or      a7, a7, t3
+000000dc  001e9e93  slli    t4, t4, 1
+000000e0  fffee6e3  bltu    t4, t6, 2b
+000000e4  00542023  sw      x5, 0(s0)
+000000e8  01842423  sw      x24, 8(s0)
+000000ec  01b42823  sw      x27, 16(s0)
+000000f0  0018b893  seqz    a7, a7                          # 00000001  every address line works
+000000f4  01142e23  sw      a7, LINES_OK(s0)
+000000f8  00100073  ebreak

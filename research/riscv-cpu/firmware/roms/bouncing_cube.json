@@ -22,8 +22,8 @@
   ],
   "imem": {
     "base": "0x00000000",
-    "words": 218,
-    "sha256": "ff0ba470c11abd2fe7aa93220ba5441fd80de389ddccb9262a81f6e4aa27d46f"
+    "words": 215,
+    "sha256": "ec85f6d003c7ae597aec99e241af6d892f2355a3e1cf64b9a207ecdaf4f4f819"
   },
   "dmem": {
     "base": "0x10000000",

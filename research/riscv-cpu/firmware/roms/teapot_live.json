@@ -1,0 +1,33 @@
+{
+  "name": "teapot_live",
+  "entry": "0x00000000",
+  "instructions_used": [
+    "add",
+    "addi",
+    "and",
+    "andi",
+    "beq",
+    "bge",
+    "bne",
+    "jal",
+    "jalr",
+    "lui",
+    "lw",
+    "or",
+    "slli",
+    "srai",
+    "srli",
+    "sub",
+    "sw"
+  ],
+  "imem": {
+    "base": "0x00000000",
+    "words": 453,
+    "sha256": "fae65077bfe89d9728903d92fbe56c883b213971acd9c72168a8bc3a5dcef193"
+  },
+  "dmem": {
+    "base": "0x10000000",
+    "words": 196,
+    "sha256": "ed1bdee0c5ea2f7f47cb6bf0c638040ffaea9e462072e80df335ab7862ef2de7"
+  }
+}

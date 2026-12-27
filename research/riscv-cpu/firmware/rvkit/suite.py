@@ -31,6 +31,7 @@ LADDER = {
 DEMOS = {
     "bouncing_cube": Entry("bouncing_cube.S", 64, 8, 5),
     "teapot_fast": Entry("teapot_fast.S", 32, 8, 7),
+    "teapot_live": Entry("teapot_live.S", 16, 8, 14),
     "life": Entry("life.S", 30, 6, 10),
     "teapot": Entry("teapot.S", 24, 6, 8),
 }
