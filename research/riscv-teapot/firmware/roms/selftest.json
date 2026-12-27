@@ -13,6 +13,7 @@
     "blt",
     "bltu",
     "bne",
+    "ebreak",
     "fence",
     "jal",
     "jalr",
@@ -43,11 +44,11 @@
   ],
   "imem": {
     "base": "0x00000000",
-    "words": 600,
-    "sha256": "a4632c9ce6af64d54a6205508faea3b5df4381c1b6ade55fe151cd381ac7ce47"
+    "words": 683,
+    "sha256": "0508a8258e82793d9c8826e1788440c71bf82dd3057e0dcf473c60749204a23a"
   },
   "dmem": {
-    "base": "0x00010000",
+    "base": "0x10000000",
     "words": 9,
     "sha256": "ed2d4e9ca0f888cd234d84f8d32a53872933a1c615d5f5eb244be0c393277b11"
   }

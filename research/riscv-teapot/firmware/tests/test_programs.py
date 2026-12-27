@@ -4,15 +4,15 @@ import subprocess
 import sys
 import unittest
 
+from rvkit import platform as hw
+from rvkit.asm import assemble_file
+from rvkit.emu import Gpu, Machine, decode
+from tests.reference import Reference
+
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import gen_life_seed  # noqa: E402
-import gen_teapot as g  # noqa: E402
-
-from rvkit import platform as hw  # noqa: E402
-from rvkit.asm import assemble_file  # noqa: E402
-from rvkit.emu import Gpu, Machine, decode  # noqa: E402
 
 PROGRAMS = os.path.join(ROOT, "programs")
 
@@ -22,128 +22,121 @@ def machine(name, **kw):
     return Machine(p.text, p.data, **kw)
 
 
-class IdealTeapot:
-    """The same wireframe computed in floating point from Newell's control points.
-
-    Shares the ring and tube samples with the generator but none of the
-    fixed-point tables: rotation, visibility and the body outline are exact.
-    """
-
-    def __init__(self):
-        body = [g.bezier(g.PROFILE[c], t) for c, t in g.RINGS]
-        self.meshes = [([self.circle(r, h) for r, h in body], lambda j: j % 2 == 0, False)]
-        for name in g.TUBES:
-            self.meshes.append((g.tube_sections(name), lambda j: True, True))
-        self.outline = [0.0] * 128
-        for curve in g.PROFILE:
-            for i in range(60):
-                r, h = g.bezier(curve, i / 59)
-                for k in range(240):
-                    x, y, _ = self.project((r * math.cos(k * math.tau / 240), r * math.sin(k * math.tau / 240), h), 0)
-                    self.outline[round(y)] = max(self.outline[round(y)], abs(x - g.CENTER_X))
-
-    @staticmethod
-    def circle(r, h):
-        turn = math.tau / g.BODY_SIDES
-        return [(r * math.cos(j * turn), r * math.sin(j * turn), h) for j in range(g.BODY_SIDES)]
-
-    @staticmethod
-    def project(p, theta):
-        """Screen x, screen y, and distance from the axis toward the viewer."""
-        x, y, h = p
-        c, s = math.cos(theta), math.sin(theta)
-        dx, dz = x * c - y * s, x * s + y * c
-        return (
-            g.CENTER_X + g.SCALE * dx,
-            g.CENTER_Y + g.SCALE * (dz * g.SIN_TILT - h * g.COS_TILT),
-            dz,
-        )
-
-    @staticmethod
-    def normals(sections):
-        """Unit normals, pointing outward, of the faces between successive sections."""
-        out, total = [], 0.0
-        for above, below in zip(sections, sections[1:]):
-            n = len(above)
-            middle = [sum(p[k] for p in above + below) / (2 * n) for k in range(3)]
-            row = []
-            for j in range(n):
-                a, b, c, d = above[j], above[(j + 1) % n], below[(j + 1) % n], below[j]
-                v = g.cross([c[k] - a[k] for k in range(3)], [d[k] - b[k] for k in range(3)])
-                total += sum(v[k] * ((a[k] + b[k] + c[k] + d[k]) / 4 - middle[k]) for k in range(3))
-                size = math.hypot(*v) or 1
-                row.append([q / size for q in v])
-            out.append(row)
-        sign = 1 if total > 0 else -1  # winding is the same for the whole mesh
-        return [[[sign * q for q in v] for v in row] for row in out]
-
-    def edges(self, theta):
-        """Yield (end, end, certainty); certainty > 0 visible, < 0 not, near 0 borderline."""
-        for sections, has_rib, occluded in self.meshes:
-            pts = [[self.project(p, theta) for p in ring] for ring in sections]
-            n = len(pts[0])
-            hidden = [[-1.0] * n]
-            face = hidden + [
-                [(x * math.sin(theta) + y * math.cos(theta)) * g.COS_TILT + h * g.SIN_TILT for x, y, h in row]
-                for row in self.normals(sections)
-            ] + hidden  # fmt: skip
-            for i in range(len(pts)):
-                for j in range(n):
-                    k = (j + 1) % n
-                    yield self.edge(pts[i][j], pts[i][k], max(face[i][j], face[i + 1][j]), occluded)
-                    if i + 1 < len(pts) and has_rib(j):
-                        side = max(face[i + 1][j], face[i + 1][j - 1])
-                        yield self.edge(pts[i][j], pts[i + 1][j], side, occluded)
-
-    def edge(self, a, b, certainty, occluded):
-        if occluded:
-            certainty = min(certainty, max(self.in_front(a), self.in_front(b)))
-        return a, b, certainty
-
-    def in_front(self, p):
-        """Positive when a tube point is not covered by the body."""
-        x, y, dz = p
-        if dz > 0:
-            return 1.0
-        return (abs(x - g.CENTER_X) - self.outline[max(0, min(127, round(y)))]) / 10
+def teapot_angle(frame):
+    """The turn of a teapot frame in 256ths, as teapot.S rounds it."""
+    return frame % 24 * (0x4000 // 24 + 1) >> 6
 
 
 class Teapot(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.m = machine("teapot").run(frames=33)
+        cls.frames = machine("teapot").run(frames=25).gpu.frames
 
     def test_generated_tables_are_current(self):
         for tool in ("gen_teapot.py", "gen_life_seed.py"):
             subprocess.run([sys.executable, os.path.join(ROOT, "tools", tool), "--check"], check=True)
 
-    def test_full_turn_is_32_distinct_frames_and_loops(self):
-        frames = self.m.gpu.frames
-        self.assertEqual(len({tuple(f) for f in frames[:32]}), 32)
-        self.assertEqual(frames[32], frames[0])
-
-    def test_frames_match_floating_point_projection(self):
-        """Every line drawn is a real edge within 2 px, and every clearly visible edge is drawn."""
-        ideal = IdealTeapot()
-
-        def near(line, a, b, limit):
-            p, q = line[:2], line[2:]
-            return min(
-                max(math.dist(p, a[:2]), math.dist(q, b[:2])), max(math.dist(p, b[:2]), math.dist(q, a[:2]))
-            ) <= limit  # fmt: skip
-
-        for frame in range(32):
-            edges = list(ideal.edges(frame * 8 * math.tau / 256))
-            lines = self.m.gpu.frame_lines[frame]
-            for line in lines:
-                self.assertTrue(any(near(line, a, b, 2) for a, b, _ in edges), (frame, line))
-            for a, b, certainty in edges:
-                if certainty > 0.3 and math.dist(a[:2], b[:2]) > 3:
-                    self.assertTrue(any(near(line, a, b, 2) for line in lines), (frame, a, b, certainty))
+    def test_full_turn_is_24_distinct_frames_and_loops(self):
+        self.assertEqual(len({tuple(f) for f in self.frames[:24]}), 24)
+        self.assertEqual(self.frames[24], self.frames[0])
+        for k in range(24):
+            self.assertLess(abs(teapot_angle(k) - k * 256 / 24), 1)
 
     def test_works_with_any_graphics_speed(self):
-        slow = machine("teapot", gpu=Gpu(line_cycles=9, clear_cycles=500)).run(frames=3)
-        self.assertEqual(slow.gpu.frames, self.m.gpu.frames[:3])
+        slow = machine("teapot", gpu=Gpu(line_cycles=9, strobe_cycles=500)).run(frames=3)
+        self.assertEqual(slow.gpu.frames, self.frames[:3])
+
+
+class HiddenLines(unittest.TestCase):
+    """Every frame against a floating-point z-buffer: no hidden line shows, no visible line is missing."""
+
+    def judge(self, numbers):
+        frames = machine("teapot").run(frames=max(numbers) + 1).gpu.frames
+        for k in numbers:
+            wrong, missing = Reference(teapot_angle(k) * math.tau / 256).judge(frames[k])
+            self.assertEqual((wrong, missing), ([], []), f"frame {k}")
+
+
+class HiddenLinesFirstHalf(HiddenLines):
+    def test_frames(self):
+        self.judge(range(12))
+
+
+class HiddenLinesSecondHalf(HiddenLines):
+    def test_frames(self):
+        self.judge(range(12, 24))
+
+    def test_the_reference_notices_lines_that_show_through(self):
+        # The same program without its blanking step, with the spout (frame 5) or handle (17) in front.
+        p = assemble_file(os.path.join(PROGRAMS, "teapot.S"))
+        text = bytearray(p.text)
+        at = p.symbols["blank_area"]
+        text[at : at + 4] = (0x00008067).to_bytes(4, "little")  # ret
+        frames = Machine(bytes(text), p.data).run(frames=18).gpu.frames
+        for k in (5, 17):
+            wrong, _ = Reference(teapot_angle(k) * math.tau / 256).judge(frames[k])
+            self.assertGreater(len(wrong), 20)
+
+
+class BouncingCube(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.frames = machine("bouncing_cube").run(frames=65).gpu.frames
+
+    @staticmethod
+    def ideal(k):
+        """Screen corners of frame k in floating point, and the edges beside a face turned to the viewer."""
+        across = min(k, 64 - k)
+        a, b = across * 8 * math.tau / 256, k * 4 * math.tau / 256
+        t = k % 16
+        center = 36 + across * 7 / 4, 100 - t * (16 - t) * 7 / 8
+        turned, screen = [], []
+        for i in range(8):
+            x, y, z = (1 if i >> n & 1 else -1 for n in range(3))
+            x, z = x * math.cos(a) + z * math.sin(a), z * math.cos(a) - x * math.sin(a)
+            y, z = y * math.cos(b) - z * math.sin(b), y * math.sin(b) + z * math.cos(b)
+            turned.append((x, y, z))
+            screen.append(tuple(c + 16 * v / (1 - z / 4) for c, v in zip(center, (x, y))))
+        edges = {}
+        for i in range(8):
+            for n in range(3):
+                if not i >> n & 1:
+                    edges[i, i | 1 << n] = -9.0
+        for n in range(3):
+            for side in (0, 1):
+                face = [i for i in range(8) if i >> n & 1 == side]
+                middle = [sum(turned[i][k] for i in face) / 4 for k in range(3)]
+                facing = 4 * middle[2] - 1  # (eye - middle) . middle, for the eye at (0, 0, 4)
+                for e in edges:
+                    if set(e) <= set(face):
+                        edges[e] = max(edges[e], facing)
+        return screen, edges
+
+    def test_loops(self):
+        self.assertEqual(self.frames[64], self.frames[0])
+        self.assertGreater(len({tuple(f) for f in self.frames[:64]}), 60)
+
+    def test_matches_floating_point(self):
+        def segment(p, q):
+            n = 2 * math.ceil(math.dist(p, q)) + 1
+            return [tuple(a + (b - a) * i / n for a, b in zip(p, q)) for i in range(n + 1)]
+
+        def around(p, reach):
+            x, y = round(p[0]), round(p[1])
+            near = ((x + i, y + j) for i in range(-2, 3) for j in range(-2, 3))
+            return {q for q in near if math.dist(p, q) <= reach}
+
+        for k, frame in enumerate(self.frames[:64]):
+            lit = {(x, y) for y in range(121) for x in range(128) if frame[y] >> x & 1}
+            screen, edges = self.ideal(k)
+            allowed = set()
+            for (i, j), facing in edges.items():
+                for p in segment(screen[i], screen[j]):
+                    if facing > -0.1:  # visible, or too close to edge-on to tell
+                        allowed |= around(p, 2)
+                    if facing > 0.1 and p[1] < 119:
+                        self.assertFalse(lit.isdisjoint(around(p, 2)), (k, i, j, p))
+            self.assertEqual(lit - allowed, set(), k)
 
 
 class Life(unittest.TestCase):
@@ -198,14 +191,14 @@ class Life(unittest.TestCase):
 
 class Hardware(unittest.TestCase):
     def test_demos_need_only_word_memory_access_and_fit(self):
-        for name in ("teapot", "life"):
+        for name in ("teapot", "life", "bouncing_cube"):
             m = machine(name)
             used = {decode(int.from_bytes(m.imem[i : i + 4], "little"))[0] for i in range(0, len(m.imem), 4)}
             self.assertFalse(used & {"lb", "lbu", "lh", "lhu", "sb", "sh", "fence", "ecall", "ebreak"}, name)
-            self.assertLessEqual(len(m.imem), 1024, name)
             m.run(frames=2)
-            program = assemble_file(os.path.join(PROGRAMS, f"{name}.S"))
-            self.assertGreater(m.min_sp, hw.DMEM_BASE + len(program.data), name)
+            if m.min_sp is not None:  # the stack stays far above everything else
+                self.assertGreater(m.min_sp, hw.DMEM_BASE + hw.DMEM_SIZE - 64, name)
+                self.assertFalse(any(m.dmem[0x2000:-64]), name)
 
 
 if __name__ == "__main__":

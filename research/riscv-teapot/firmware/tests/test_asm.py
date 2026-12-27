@@ -138,6 +138,19 @@ class Contract(unittest.TestCase):
         for name in set(names) - {"STACK_TOP"}:
             self.assertEqual(p.symbols[name], getattr(platform, name), name)
 
+    def test_platform_py_agrees_with_the_specification(self):
+        with open(os.path.join(PROGRAMS, "..", "..", "SPEC.md"), encoding="utf-8") as f:
+            spec = f.read()
+        registers = re.findall(r"^\| `0x4000_00(\w\w)` \| `0x(\w\w)` \| `(\w+)`", spec, re.M)
+        self.assertEqual(len(registers), 19)
+        for address, offset, name in registers:
+            self.assertEqual((int(address, 16), int(offset, 16)), (getattr(platform, name),) * 2, name)
+        regions = re.findall(r"^\| `0x(\w+)` \| `0x(\w+)` \| 16 KiB .*\*\*(\w+)\*\*", spec, re.M)
+        self.assertEqual([name for _, _, name in regions], ["IMEM", "DMEM"])
+        for first, last, name in regions:
+            base = getattr(platform, f"{name}_BASE")
+            self.assertEqual((int(first, 16), int(last, 16)), (base, base + getattr(platform, f"{name}_SIZE") - 1))
+
 
 if __name__ == "__main__":
     unittest.main()

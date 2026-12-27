@@ -18,12 +18,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "programs", "teapot_data.inc")
 
-SCALE = 17.5  # pixels per Newell unit
-CENTER_X, CENTER_Y = 64, 86  # screen position of the axis at height 0
+SCALE = 19  # pixels per Newell unit
+CENTER_X, CENTER_Y = 64, 91  # screen position of the axis at height 0
 SIN_TILT = 1 / 4  # the program shifts right by 2
 COS_TILT = math.sqrt(1 - SIN_TILT**2)
 TURN = 256
 BODY_SIDES = 16
+KNOB_BANDS = 2
 
 # Newell's profile curves as (radius, height) control points, top to bottom.
 KNOB = [(0, 3.15), (0.8, 3.15), (0, 2.85), (0.2, 2.7)]
@@ -117,64 +118,62 @@ def threshold(normal_r, normal_h):
     return max(-300, min(300, round(-256 * SIN_TILT / COS_TILT * normal_h / normal_r)))
 
 
-def screen_height(h):
-    return round(CENTER_Y - h * COS_TILT * SCALE)
-
-
-def rings():
-    pts = [bezier(PROFILE[c], t) for c, t in RINGS]
-    out = []
-    for i, (r, h) in enumerate(pts):
-        limit = 300
-        if i:
-            r0, h0 = pts[i - 1]
-            limit = threshold(h0 - h, r - r0)
-        out.append((round(r * SCALE), screen_height(h), limit))
-    return out
-
-
 def cross(a, b):
     return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
-def tube_tables(name):
-    """Per section: vertex tuples (r, angle, y) and face tuples (angle, threshold)."""
-    sections = tube_sections(name)
-    out = []
-    for i, ring in enumerate(sections):
-        n = len(ring)
-        verts = [
-            (round(math.hypot(x, y) * SCALE), round(math.atan2(y, x) * TURN / math.tau) % TURN, screen_height(h))
-            for x, y, h in ring
-        ]
-        faces = [(0, 300)] * n
-        if i:
-            prev = sections[i - 1]
-            middle = [sum(p[k] for p in prev + ring) / (2 * n) for k in range(3)]
-            faces = []
-            for j in range(n):
-                a, b, c, d = prev[j], prev[(j + 1) % n], ring[(j + 1) % n], ring[j]
-                normal = cross([c[k] - a[k] for k in range(3)], [d[k] - b[k] for k in range(3)])
-                out_dir = [(a[k] + b[k] + c[k] + d[k]) / 4 - middle[k] for k in range(3)]
-                if sum(p * q for p, q in zip(normal, out_dir)) < 0:
-                    normal = [-v for v in normal]
-                angle = round(math.atan2(normal[1], normal[0]) * TURN / math.tau) % TURN
-                faces.append((angle, threshold(math.hypot(normal[0], normal[1]), normal[2])))
-        out.append((verts, faces))
+def body_sections():
+    """The body and lid as rings of (x, y, height), bottom to top."""
+    turn = math.tau / BODY_SIDES
+    profile = [bezier(PROFILE[c], t) for c, t in reversed(RINGS)]
+    return [[(r * math.cos(j * turn), r * math.sin(j * turn), h) for j in range(BODY_SIDES)] for r, h in profile]
+
+
+def meshes():
+    """{name: (sections, segment order, spacing of the lengthwise edges per segment, 0 for none)}
+
+    Segment i joins sections i and i + 1. The order is the one the program
+    paints in, or its reverse for a tube pointing away from the viewer.
+    """
+    count = len(RINGS) - 1
+    out = {"body": (body_sections(), range(count), [4 if i >= count - KNOB_BANDS else 2 for i in range(count)])}
+    for name in TUBES:
+        sections = tube_sections(name)
+        spacing = [1] * (len(sections) - 1)
+        if name == "spout":  # close its mouth, so that the whole rim shows and the inside does not
+            tip = sections[-1]
+            sections.append([tuple(sum(p[k] for p in tip) / len(tip) for k in range(3))] * len(tip))
+            spacing.append(0)
+
+        def distance(i):
+            return sum(math.hypot(p[0], p[1]) for p in sections[i] + sections[i + 1])
+
+        out[name] = sections, sorted(range(len(sections) - 1), key=distance), spacing
     return out
 
 
-def silhouette():
-    """Half-width of the body outline for each band of 4 screen rows."""
-    widths = [0.0] * 128
-    for curve in PROFILE:
-        for i in range(101):
-            r, h = bezier(curve, i / 100)
-            for k in range(721):
-                a = math.tau * k / 720
-                y = CENTER_Y + SCALE * (r * math.sin(a) * SIN_TILT - h * COS_TILT)
-                widths[round(y)] = max(widths[round(y)], abs(r * math.cos(a)) * SCALE)
-    return [round(sum(widths[y : y + 4]) / 4) for y in range(0, 128, 4)]
+def turn_angle(x, y):
+    return round(math.atan2(y, x) * TURN / math.tau) % TURN
+
+
+def segment_faces(sections, i):
+    """(normal angle, center angle, visibility threshold) of each face between sections i and i + 1."""
+    above, below = sections[i : i + 2]
+    n = len(above)
+    inside = above + below
+    if len(set(below)) == 1 and i:  # a flat cap has no inside, but the segment before it does
+        inside = sections[i - 1]
+    middle = [sum(p[k] for p in inside) / len(inside) for k in range(3)]
+    out = []
+    for j in range(n):
+        a, b, c, d = above[j], above[(j + 1) % n], below[(j + 1) % n], below[j]
+        center = [(a[k] + b[k] + c[k] + d[k]) / 4 for k in range(3)]
+        normal = cross([c[k] - a[k] for k in range(3)], [d[k] - b[k] for k in range(3)])
+        if sum(p * (q - m) for p, q, m in zip(normal, center, middle)) < 0:
+            normal = [-v for v in normal]
+        limit = threshold(math.hypot(normal[0], normal[1]), normal[2])
+        out.append((turn_angle(normal[0], normal[1]), turn_angle(center[0], center[1]), limit))
+    return out
 
 
 def word(*fields):
@@ -192,31 +191,40 @@ def emit(values):
 
 
 def generate():
-    ring_table = rings()
+    vertices, tables = [], []
+    for name, (sections, order, spacing) in meshes().items():
+        first = len(vertices)
+        for ring in sections:
+            for x, y, h in (*ring, ring[0]):
+                row = CENTER_Y - h * COS_TILT * SCALE
+                vertices.append(
+                    word((turn_angle(x, y), 0, 8), (round(8 * SCALE * math.hypot(x, y)), 8, 10), (round(8 * row), 22, 10))
+                )
+        n = len(sections[0])
+        tables += ["", f"{name}:", f"        .word   {n}, {len(order)}"]
+        for i in order:
+            faces = [word((a, 0, 8), (c, 8, 8), (t, 20, 12)) for a, c, t in segment_faces(sections, i)]
+            ribs = sum(1 << j for j in range(n) if spacing[i] and j % spacing[i] == 0)
+            tables += emit([word((4 * (first + i * (n + 1)), 0, 16), (ribs, 16, 16)), *faces])
     lines = [
         "# Generated by tools/gen_teapot.py from Newell's control points. Do not edit.",
-        f"        .equ    RING_COUNT, {len(ring_table)}",
         "",
-        "# radius[7:0] | screen y[15:8] | visibility threshold of the band above[31:20]",
-        "rings:",
-        *emit([word((r, 0, 8), (y, 8, 8), (t, 20, 12)) for r, y, t in ring_table]),
+        "# 65536 / n, for slopes",
+        "reciprocal:",
+        *emit([0, *(round(65536 / n) for n in range(1, 64))]),
         "",
-        "# Half-width of the body outline, one word per 4 screen rows.",
-        "outline:",
-        *emit(silhouette()),
+        "# Rings of vertices, each ending with its first vertex again.",
+        "#   angle[7:0] | radius[17:8] | screen y at the axis[31:22], both in 1/8 pixel",
+        "vertices:",
+        *emit(vertices),
+        "vertices_end:",
         "",
-        "# Tubes: sides, section count, then per section its vertices and its faces.",
-        "#   vertex: radius[7:0] | angle[15:8] | screen y[23:16]",
-        "#   face:   angle[7:0] | visibility threshold[31:20]",
-        "tubes:",
+        "# Meshes: faces around, segments; then per segment one word and its faces.",
+        "#   offset of its first ring in `points`[15:0] | which points get a lengthwise edge[31:16]",
+        "#   normal angle[7:0] | center angle[15:8] | visibility threshold[31:20]",
+        *tables,
+        "",
     ]
-    for name in TUBES:
-        sections = tube_tables(name)
-        lines += [f"# {name}", f"        .word   {len(sections[0][0])}, {len(sections)}"]
-        for verts, faces in sections:
-            lines += emit([word((r, 0, 8), (a, 8, 8), (y, 16, 8)) for r, a, y in verts])
-            lines += emit([word((a, 0, 8), (t, 20, 12)) for a, t in faces])
-    lines += ["        .word   0                       # end of tubes", ""]
     return "\n".join(lines)
 
 

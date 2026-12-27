@@ -73,14 +73,18 @@ class Instructions(unittest.TestCase):
         data = bytes([0x80, 0x7F, 0xFF, 0x01, 0xAA, 0xBB, 0xCC, 0xDD])
         for op, size, signed in (("lb", 1, 1), ("lbu", 1, 0), ("lh", 2, 1), ("lhu", 2, 0), ("lw", 4, 0)):
             for at in range(0, 8, size):
-                m = run(f"li x5, DMEM_BASE + 8\n{op} x7, {at - 8}(x5)\necall".replace("DMEM_BASE", "0x10000"), data=data)
+                m = run(f"li x5, DMEM_BASE + 8\n{op} x7, {at - 8}(x5)\necall".replace("DMEM_BASE", "0x10000000"), data=data)
                 self.assertEqual(m.x[7], int.from_bytes(data[at : at + size], "little", signed=bool(signed)) & M)
         for op, size in (("sb", 1), ("sh", 2), ("sw", 4)):
             for at in range(0, 8, size):
-                m = run(f"li x5, 0x10000\nli x6, 0x89ABCDEF\n{op} x6, {at}(x5)\necall", data=data)
+                m = run(f"li x5, 0x10000000\nli x6, 0x89ABCDEF\n{op} x6, {at}(x5)\necall", data=data)
                 want = bytearray(data)
                 want[at : at + size] = (0x89ABCDEF).to_bytes(4, "little")[:size]
                 self.assertEqual(m.dmem[:8], want, (op, at))
+
+    def test_imem_reads_as_data(self):
+        m = run("lw x5, 0(x0)\nlbu x6, 3(x0)\nlw x7, 1024(x0)\necall")
+        self.assertEqual(m.x[5:8], [0x00002283, 0, 0])
 
     def test_jumps_and_upper_immediates(self):
         m = run("nop\njal x5, 1f\nebreak\n1: auipc x6, 0xFFFFF\nla x7, 2f + 1\njalr x7, 0(x7)\nebreak\n2: lui x8, 0x80000\necall")
@@ -92,7 +96,7 @@ class Instructions(unittest.TestCase):
     def test_undefined_behaviour_faults(self):
         for text, message in {
             "lw x5, 1(x6)": "misaligned", "lh x5, 1(x6)": "misaligned", "sw x5, 2(x6)": "misaligned",
-            "lw x5, 0(x0)": "unmapped", "sw x5, 0(x0)": "unmapped", "lw x5, -4(x6)": "unmapped",
+            "li x7, 0x4000\nlw x5, 0(x7)": "unmapped", "sw x5, 0(x0)": "read-only", "lw x5, -4(x6)": "unmapped",
             "nop": "outside the program", "jr x6": "outside the program", "jalr x0, 2(x0)": "misaligned address",
             ".word 0": "illegal", ".word 0xFFFFFFFF": "illegal", ".word 0x02000033": "illegal",
         }.items():  # fmt: skip
@@ -123,15 +127,66 @@ sum:        beqz a0, 1f
 
 
 class Graphics(unittest.TestCase):
-    HEAD = '.include "platform.inc"\nli s0, MMIO_BASE\nsw x0, FB_CLEAR(s0)\nGPU_WAIT s0, t0\n'
-    TAIL = "\nGPU_WAIT s0, t0\nsw x0, FB_SWAP(s0)\necall"
+    HEAD = '.include "platform.inc"\nli s0, MMIO_BASE\nFRAME_BEGIN s0, t0\n'
+    TAIL = "\nFRAME_END s0, t0\necall"
 
     def draw(self, body, **kw):
         return run(self.HEAD + body + self.TAIL, **kw).gpu
 
+    @staticmethod
+    def pixels(frame):
+        return {(x, y) for y in range(128) for x in range(128) if frame[y] >> x & 1}
+
+    def registers(self, *writes, read):
+        """Write (register, value) pairs, then read one register."""
+        gpu = Gpu()
+        for off, v in writes:
+            gpu.store(off, v & M, 0)
+        return gpu.load(read, 0)
+
     def test_plot(self):
-        g = self.draw("li t1, 5 | 9 << 8\nsw t1, PLOT(s0)\nli t1, 127 | 127 << 8\nsw t1, PLOT(s0)")
-        self.assertEqual({y: r for y, r in enumerate(g.front) if r}, {9: 1 << 5, 127: 1 << 127})
+        g = self.draw("li t1, 5 | 9 << 8 | 1 << 16\nsw t1, FB_PLOT_PACKED(s0)\nli t1, 127\nsw t1, FB_X0(s0)\n"
+                      "sw t1, FB_Y0(s0)\nli t1, CMD_PLOT\nsw t1, FB_CMD(s0)")  # fmt: skip
+        self.assertEqual(self.pixels(g.front), {(5, 9), (127, 127)})
+
+    def test_colour_0_erases_and_is_what_a_clear_fills_with(self):
+        g = self.draw("li t1, 5 | 9 << 16 | 0 << 8\nsw t1, FB_LINE_PACKED(s0)\nli t1, 7\nsw t1, FB_PLOT_PACKED(s0)")
+        self.assertEqual(self.pixels(g.front), {(5, 0), (6, 0), (8, 0), (9, 0)})
+        m = run('.include "platform.inc"\nli s0, MMIO_BASE\nli t0, CMD_CLEAR | CMD_SWAP\nsw t0, FB_CMD(s0)\necall')
+        self.assertEqual(m.gpu.front, [2**128 - 1] * 128)  # FB_COLOR is 1 after reset
+
+    def test_swap_copies(self):
+        g = self.draw("li t1, 1 << 16\nsw t1, FB_PLOT_PACKED(s0)\nli t1, CMD_SWAP\nsw t1, FB_CMD(s0)")
+        self.assertEqual(self.pixels(g.frames[1]), {(0, 0)})  # still there after the first swap
+
+    def test_lines_are_clipped_and_cut_off(self):
+        def line(*ends):
+            gpu = Gpu()
+            for off, v in zip((hw.FB_X0, hw.FB_Y0, hw.FB_X1, hw.FB_Y1, hw.FB_CMD), (*ends, hw.CMD_LINE)):
+                gpu.store(off, v & M, 0)
+            return self.pixels(gpu.back)
+
+        self.assertEqual(line(-10, -10, 200, 200), {(i, i) for i in range(128)})
+        self.assertEqual(line(-5, 3, 2, 3), {(0, 3), (1, 3), (2, 3)})
+        self.assertEqual(line(-510, 3, 9, 3), {(0, 3), (1, 3)})  # 512 steps from -510 end at 1
+
+    def test_status_and_counters(self):
+        self.assertEqual(self.registers(read=hw.FB_STATUS), 0x01808000)
+        swap = (hw.FB_CMD, hw.CMD_SWAP)
+        self.assertEqual(self.registers(swap, read=hw.FB_STATUS), 0x01808002)
+        self.assertEqual(self.registers(swap, swap, read=hw.FB_STATUS), 0x01808000)
+        self.assertEqual(self.registers(swap, swap, read=hw.FRAME_COUNT), 2)
+
+    def test_sine_and_multiplier(self):
+        for a, s, c in ((0, 0, 256), (64, 256, 0), (128, 0, -256), (192, -256, 0), (32 + 256, 181, 181)):
+            turn = (hw.TRIG_ANGLE, a)
+            self.assertEqual(self.registers(turn, read=hw.TRIG_SIN), s & M)
+            self.assertEqual(self.registers(turn, read=hw.TRIG_COS), c & M)
+            self.assertEqual(self.registers(turn, read=hw.TRIG_SINCOS), (c & 0xFFFF) << 16 | s & 0xFFFF)
+        for a, b in pairs("mul"):
+            write = (hw.MUL_A, a), (hw.MUL_B, b)
+            self.assertEqual(self.registers(*write, read=hw.MUL_LO), a * b & M)
+            self.assertEqual(self.registers(*write, read=hw.MUL_Q8), sx(a, 32) * sx(b, 32) // 256 & M)
 
     def test_line_shape(self):
         rng = random.Random(4)
@@ -148,23 +203,15 @@ class Graphics(unittest.TestCase):
                 self.assertLessEqual(2 * abs((x - x0) * dy - (y - y0) * dx), n)
 
     def test_line_command(self):
-        g = self.draw("li t1, 3 | 4 << 8 | 10 << 16 | 120 << 24\nsw t1, DRAW_LINE(s0)")
-        want = [0] * 128
-        for x, y in hw.line_points(3, 4, 10, 120):
-            want[y] |= 1 << x
-        self.assertEqual(g.front, want)
-
-    def test_tables(self):
-        self.assertEqual(hw.lut("sin")[::32], [0, 181, 256, 181, 0, -181, -256, -181])
-        self.assertEqual(hw.lut("cos"), [hw.lut("sin")[(i + 64) % 256] for i in range(256)])
-        self.assertEqual(hw.lut("sin"), [-v for v in hw.lut("sin")[128:] + hw.lut("sin")[:128]])
+        g = self.draw("li t1, 3 | 4 << 8 | 10 << 16 | 120 << 24\nsw t1, FB_LINE_PACKED(s0)")
+        self.assertEqual(self.pixels(g.front), set(hw.line_points(3, 4, 10, 120)))
 
     def test_misuse_faults(self):
         for body, message in {
-            "sw x0, DRAW_LINE(s0)\nsw x0, DRAW_LINE(s0)": "busy", "lw t1, PLOT(s0)": "not readable",
-            "sw x0, GPU_STATUS(s0)": "not writable", "sb x0, PLOT(s0)": "word access",
-            "li t1, 128\nsw t1, PLOT(s0)": "outside", "li t1, -1\nsw t1, DRAW_LINE(s0)": "outside",
-            "sw x0, FB_SWAP(s0)\nGPU_WAIT s0, t0\nsw x0, PLOT(s0)": "undefined until FB_CLEAR",
+            "sw x0, FB_LINE_PACKED(s0)\nsw x0, FB_LINE_PACKED(s0)": "BUSY", "lw t1, FB_CMD(s0)": "not readable",
+            "sw x0, FB_STATUS(s0)": "not writable", "sb x0, FB_COLOR(s0)": "word access",
+            "li t1, 128\nsw t1, FB_PLOT_PACKED(s0)": "unused bits", "li t1, -1\nsw t1, FB_LINE_PACKED(s0)": "unused",
+            "sw x0, 0x4C(s0)": "not writable",
         }.items():  # fmt: skip
             with self.assertRaises(Fault, msg=body) as e:
                 self.draw(body, gpu=Gpu(line_cycles=50))
@@ -184,7 +231,7 @@ class SelfTest(unittest.TestCase):
 
     def test_passes(self):
         result, m = self.result()
-        self.assertEqual((result, m.halted, len(m.gpu.frames)), (0, "loop", 1))
+        self.assertEqual((result, m.halted, len(m.gpu.frames)), (0, "ebreak", 1))
 
     def test_detects_each_broken_instruction(self):
         # Every instruction is made to behave as each other one of its format.

@@ -33,8 +33,7 @@ generation:
 # ---------------------------------------------------------------------------
 # draw_grid: draw every live cell as two 2-pixel lines and present the frame.
 draw_grid:
-        GPU_WAIT s0, t0
-        sw      zero, FB_CLEAR(s0)
+        FRAME_BEGIN s0, t0
         la      a0, grid
         li      a1, 0                           # x0 | y0 << 8 of the current word
         li      t6, 0x01000100                  # one pixel down, both endpoints
@@ -50,10 +49,10 @@ draw_word:
 1:      andi    t0, t1, 1
         beqz    t0, 2f
         GPU_WAIT s0, t0
-        sw      t2, DRAW_LINE(s0)
+        sw      t2, FB_LINE_PACKED(s0)
         add     t3, t2, t6
         GPU_WAIT s0, t0
-        sw      t3, DRAW_LINE(s0)
+        sw      t3, FB_LINE_PACKED(s0)
 2:      li      t0, 0x00020002                  # next cell
         add     t2, t2, t0
         srli    t1, t1, 1
@@ -63,8 +62,7 @@ draw_word:
         bnez    t0, draw_word
         addi    a1, a1, 0x200                   # next row, two pixels down
         bne     a1, a5, draw_word
-        GPU_WAIT s0, t0
-        sw      zero, FB_SWAP(s0)
+        FRAME_END s0, t0
         ret
 
 # ---------------------------------------------------------------------------
