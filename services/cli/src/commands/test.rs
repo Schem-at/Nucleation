@@ -4,48 +4,19 @@
 //! subcommands share. See the crate docs for the discovery rules.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mc_test::mc_tick::Structure;
 use mc_test::oracle_world::ledger::Truth;
 use mc_test::oracle_world::run::{run_plot, Outcome};
 use mc_test::oracle_world::scan::scan;
-use mc_test::{parse_suite, run_with, Case, Engine, RunOptions, SettleMode};
+use mc_test::{parse_suite, run_with, Case, Engine, RunOptions};
 use nucleation::formats::gametest::to_gametest_snbt;
-use nucleation::formats::structure_nbt::from_structure_nbt;
 use nucleation::formats::structure_snbt::from_structure_snbt;
-use nucleation::meshing::ResourcePackSource;
-use nucleation::rendering::ticks::{Action as RenderAction, CameraKey, ExtraAction, Playback, TickMovie, TickPlan};
-use nucleation::rendering::RenderConfig;
-use nucleation::tick::TickSettleMode;
 use nucleation::UniversalSchematic;
 
+use self::render::{render_oracle_plot, render_test_case, RenderFlags, TestRenderOptions};
 use crate::usage_and_exit;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RenderScope {
-    All,
-    FailuresOnly,
-}
-
-#[derive(Clone)]
-pub(crate) struct TestRenderOptions {
-    pub(crate) out_dir: PathBuf,
-    pub(crate) scope: RenderScope,
-    pub(crate) format: String,
-    pub(crate) config: RenderConfig,
-    pub(crate) fps: f64,
-    pub(crate) tick_ms: f64,
-    pub(crate) speed: f64,
-    pub(crate) hold_start_ms: u32,
-    pub(crate) hold_end_ms: u32,
-    pub(crate) overlay: bool,
-    pub(crate) poster_tick: Option<f64>,
-    pub(crate) camera: Vec<CameraKey>,
-    pub(crate) ffmpeg: Option<PathBuf>,
-    pub(crate) pack: Arc<ResourcePackSource>,
-}
 
 pub(crate) struct Options {
     pub(crate) filter: String,
@@ -73,7 +44,7 @@ pub(crate) enum FileOutcome {
     Broken(String),
 }
 
-pub(crate) fn test_main(args: impl Iterator<Item = String>) {
+pub(crate) fn test_main(mut args: impl Iterator<Item = String>) {
     let mut options = Options {
         filter: String::new(),
         specs: None,
@@ -83,25 +54,8 @@ pub(crate) fn test_main(args: impl Iterator<Item = String>) {
         render: None,
     };
     let mut tui = false;
-    let mut render_dir: Option<PathBuf> = None;
-    let mut render_scope = RenderScope::All;
-    let mut render_format = "gif".to_string();
-    let mut pack_path: Option<PathBuf> = None;
-    let mut render_cfg = RenderConfig::isometric();
-    render_cfg.width = 960;
-    render_cfg.height = 720;
-    render_cfg.sphere_fit = false; // default tight framing for crisp test renders
-    let mut fps = 20.0f64;
-    let mut tick_ms = 50.0f64;
-    let mut speed = 1.0f64;
-    let mut hold_start_ms = 250u32;
-    let mut hold_end_ms = 750u32;
-    let mut overlay = false;
-    let mut poster_tick: Option<f64> = None;
-    let mut camera: Vec<CameraKey> = Vec::new();
-    let mut ffmpeg: Option<PathBuf> = None;
+    let mut render = RenderFlags::default();
 
-    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--path" => options.paths.push(PathBuf::from(
@@ -121,174 +75,12 @@ pub(crate) fn test_main(args: impl Iterator<Item = String>) {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or_else(|| usage_and_exit())
             }
-            "--render" => {
-                render_dir = Some(PathBuf::from(
-                    args.next().unwrap_or_else(|| usage_and_exit()),
-                ));
-                render_scope = RenderScope::All;
-            }
-            "--render-failures" => {
-                render_dir = Some(PathBuf::from(
-                    args.next().unwrap_or_else(|| usage_and_exit()),
-                ));
-                render_scope = RenderScope::FailuresOnly;
-            }
-            "--render-format" => {
-                render_format = args
-                    .next()
-                    .unwrap_or_else(|| usage_and_exit())
-                    .trim_start_matches('.')
-                    .to_ascii_lowercase();
-            }
-            "--pack" => {
-                pack_path = Some(PathBuf::from(
-                    args.next().unwrap_or_else(|| usage_and_exit()),
-                ));
-            }
-            "--width" => {
-                render_cfg.width = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--height" => {
-                render_cfg.height = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--yaw" => {
-                render_cfg.yaw = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--pitch" => {
-                render_cfg.pitch = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--zoom" => {
-                render_cfg.zoom = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--tight" => render_cfg.sphere_fit = false,
-            "--sphere-fit" => render_cfg.sphere_fit = true,
-            "--transparent" => render_cfg.background = Some([0.0; 4]),
-            "--overlay" => overlay = true,
-            "--fps" => {
-                fps = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--tick-ms" => {
-                tick_ms = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--speed" => {
-                speed = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--hold-start-ms" => {
-                hold_start_ms = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--hold-end-ms" => {
-                hold_end_ms = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_else(|| usage_and_exit());
-            }
-            "--poster-tick" => {
-                poster_tick = Some(
-                    args.next()
-                        .and_then(|n| n.parse().ok())
-                        .unwrap_or_else(|| usage_and_exit()),
-                );
-            }
-            "--camera" => {
-                let raw = args.next().unwrap_or_else(|| usage_and_exit());
-                match parse_camera_key(&raw) {
-                    Ok(key) => camera.push(key),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            "--ffmpeg" => {
-                ffmpeg = Some(PathBuf::from(
-                    args.next().unwrap_or_else(|| usage_and_exit()),
-                ));
-            }
+            other if render.accept(other, &mut args) => {}
             other if other.starts_with("--") => usage_and_exit(),
             other => options.paths.push(PathBuf::from(other)),
         }
     }
-    if let Some(out_dir) = render_dir {
-        if !matches!(render_format.as_str(), "gif" | "mp4" | "webm" | "mov" | "png") {
-            eprintln!("--render-format must be gif, mp4, webm, mov, or png");
-            std::process::exit(2);
-        }
-        if render_cfg.width == 0 || render_cfg.height == 0 || render_cfg.width > 8192 || render_cfg.height > 8192 {
-            eprintln!("render dimensions must be in 1..8192");
-            std::process::exit(2);
-        }
-        if ![render_cfg.yaw, render_cfg.pitch, render_cfg.zoom].iter().all(|v| v.is_finite()) || render_cfg.zoom <= 0.0 {
-            eprintln!("camera values must be finite and zoom positive");
-            std::process::exit(2);
-        }
-        if !fps.is_finite() || !(1.0..=240.0).contains(&fps) || !speed.is_finite() || speed <= 0.0 || !tick_ms.is_finite() || tick_ms <= 0.0 {
-            eprintln!("invalid playback timing (--fps, --speed, --tick-ms)");
-            std::process::exit(2);
-        }
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            eprintln!("creating render dir {}: {e}", out_dir.display());
-            std::process::exit(2);
-        }
-        let pack_path = pack_path.or_else(|| std::env::var_os("NUCLEATION_PACK").map(PathBuf::from));
-        let pack = if let Some(path) = pack_path {
-            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
-                ResourcePackSource::from_bytes_with_builtin_fallback(&bytes)
-                    .map_err(|e| format!("loading pack {}: {e}", path.display()))
-            }) {
-                Ok(pack) => Arc::new(pack),
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                }
-            }
-        } else {
-            Arc::new(ResourcePackSource::builtin_procedural())
-        };
-        camera.sort_by_key(|k| k.tick);
-        options.render = Some(TestRenderOptions {
-            out_dir,
-            scope: render_scope,
-            format: render_format,
-            config: render_cfg,
-            fps,
-            tick_ms,
-            speed,
-            hold_start_ms,
-            hold_end_ms,
-            overlay,
-            poster_tick,
-            camera,
-            ffmpeg,
-            pack,
-        });
-    }
+    options.render = render.finish();
     // `-` means the path list arrives on stdin, one per line — the
     // `find … | nucleation test -` shape.
     if options.paths.iter().any(|p| super::io::is_stdio(p)) {
@@ -501,12 +293,10 @@ fn run_anvil_world_rows(world_dir: &Path, options: &Options) -> Vec<(PathBuf, Fi
         let wall = start.elapsed();
         let row_outcome = match outcome {
             Outcome::Pass(_) => {
-                let render_path = options.render.as_ref().and_then(|ro| {
-                    if ro.scope == RenderScope::FailuresOnly {
-                        return None;
-                    }
-                    render_oracle_plot(plot, ro)
-                });
+                let render_path = options
+                    .render
+                    .as_ref()
+                    .and_then(|ro| ro.wants(true).then(|| render_oracle_plot(plot, ro))?);
                 FileOutcome::Ran(vec![CaseRun {
                     name: name.clone(),
                     ticks: plot.spec.horizon,
@@ -690,7 +480,7 @@ fn run_spec(
         // are captures of contraptions, not of a world's entities.
         let result = run_with(&structure, case, None, &run_options);
         let render_path = options.render.as_ref().and_then(|ro| {
-            if ro.scope == RenderScope::FailuresOnly && result.outcome.is_ok() {
+            if !ro.wants(result.outcome.is_ok()) {
                 return None;
             }
             let raw = std::fs::read(&structure_path).ok()?;
@@ -883,31 +673,6 @@ fn print_json(rows: &[(PathBuf, FileOutcome)]) -> i32 {
     i32::from(fail > 0 || broken > 0)
 }
 
-fn parse_camera_key(raw: &str) -> Result<CameraKey, String> {
-    let (tick_s, vals_s) = raw
-        .split_once(':')
-        .ok_or("--camera needs TICK:YAW,PITCH,ZOOM[,PAN_X,PAN_Y,PAN_Z]")?;
-    let tick: u64 = tick_s
-        .parse()
-        .map_err(|_| format!("invalid camera tick: {tick_s:?}"))?;
-    let parsed: Vec<f32> = vals_s
-        .split(',')
-        .map(|s| {
-            s.parse::<f32>()
-                .map_err(|_| format!("invalid camera value: {s:?}"))
-        })
-        .collect::<Result<_, _>>()?;
-    if parsed.len() != 3 && parsed.len() != 6 {
-        return Err("--camera needs 3 or 6 comma-separated values".into());
-    }
-    let mut values = [0.0; 6];
-    values[..parsed.len()].copy_from_slice(&parsed);
-    if !values.iter().all(|n| n.is_finite()) || values[2] <= 0.0 {
-        return Err("camera values must be finite and zoom positive".into());
-    }
-    Ok(CameraKey { tick, values })
-}
-
 fn sanitize_slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = false;
@@ -949,7 +714,7 @@ fn maybe_render_case(
     slug: &str,
 ) -> Option<PathBuf> {
     let ro = render?;
-    if ro.scope == RenderScope::FailuresOnly && outcome.is_ok() {
+    if !ro.wants(outcome.is_ok()) {
         return None;
     }
     match render_test_case(schematic, case, ticks, slug, ro) {
@@ -961,169 +726,556 @@ fn maybe_render_case(
     }
 }
 
-fn render_oracle_plot(
-    plot: &mc_test::oracle_world::scan::Plot,
-    ro: &TestRenderOptions,
-) -> Option<PathBuf> {
-    let bytes = match plot.template_nbt_bytes() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("render warning ({}): {e}", plot.spec.id);
-            return None;
-        }
+/// Pictures of test cases: the `--render…` flags and what they draw.
+#[cfg(feature = "render")]
+mod render {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use mc_test::{Case, SettleMode};
+    use nucleation::formats::structure_nbt::from_structure_nbt;
+    use nucleation::meshing::ResourcePackSource;
+    use nucleation::rendering::ticks::{
+        Action as RenderAction, CameraKey, ExtraAction, Playback, TickMovie, TickPlan,
     };
-    let schematic = match from_structure_nbt(&bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("render warning ({}): {e:?}", plot.spec.id);
-            return None;
+    use nucleation::rendering::RenderConfig;
+    use nucleation::tick::TickSettleMode;
+    use nucleation::UniversalSchematic;
+
+    use crate::usage_and_exit;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RenderScope {
+        All,
+        FailuresOnly,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct TestRenderOptions {
+        out_dir: PathBuf,
+        scope: RenderScope,
+        format: String,
+        config: RenderConfig,
+        fps: f64,
+        tick_ms: f64,
+        speed: f64,
+        hold_start_ms: u32,
+        hold_end_ms: u32,
+        overlay: bool,
+        poster_tick: Option<f64>,
+        camera: Vec<CameraKey>,
+        ffmpeg: Option<PathBuf>,
+        pack: Arc<ResourcePackSource>,
+    }
+
+    impl TestRenderOptions {
+        /// Whether a case that passed (or did not) gets a picture.
+        pub(super) fn wants(&self, passed: bool) -> bool {
+            self.scope == RenderScope::All || !passed
         }
-    };
-    let ticks = plot.spec.horizon.max(1);
-    match render_test_case(&schematic, &plot.spec.case, ticks, &plot.spec.id, ro) {
-        Ok(path) => Some(path),
-        Err(e) => {
-            eprintln!("render warning ({}): {e}", plot.spec.id);
+    }
+
+    /// The render flags as they are read; [`RenderFlags::finish`] checks them.
+    pub(super) struct RenderFlags {
+        out_dir: Option<PathBuf>,
+        scope: RenderScope,
+        format: String,
+        pack: Option<PathBuf>,
+        config: RenderConfig,
+        fps: f64,
+        tick_ms: f64,
+        speed: f64,
+        hold_start_ms: u32,
+        hold_end_ms: u32,
+        overlay: bool,
+        poster_tick: Option<f64>,
+        camera: Vec<CameraKey>,
+        ffmpeg: Option<PathBuf>,
+    }
+
+    impl Default for RenderFlags {
+        fn default() -> Self {
+            let mut config = RenderConfig::isometric();
+            config.width = 960;
+            config.height = 720;
+            config.sphere_fit = false; // default tight framing for crisp test renders
+            Self {
+                out_dir: None,
+                scope: RenderScope::All,
+                format: "gif".to_string(),
+                pack: None,
+                config,
+                fps: 20.0,
+                tick_ms: 50.0,
+                speed: 1.0,
+                hold_start_ms: 250,
+                hold_end_ms: 750,
+                overlay: false,
+                poster_tick: None,
+                camera: Vec::new(),
+                ffmpeg: None,
+            }
+        }
+    }
+
+    impl RenderFlags {
+        /// Take `flag`, and its value from `args`. False if it is not a render flag.
+        pub(super) fn accept(
+            &mut self,
+            flag: &str,
+            args: &mut impl Iterator<Item = String>,
+        ) -> bool {
+            match flag {
+                "--render" => {
+                    self.out_dir = Some(PathBuf::from(
+                        args.next().unwrap_or_else(|| usage_and_exit()),
+                    ));
+                    self.scope = RenderScope::All;
+                }
+                "--render-failures" => {
+                    self.out_dir = Some(PathBuf::from(
+                        args.next().unwrap_or_else(|| usage_and_exit()),
+                    ));
+                    self.scope = RenderScope::FailuresOnly;
+                }
+                "--render-format" => {
+                    self.format = args
+                        .next()
+                        .unwrap_or_else(|| usage_and_exit())
+                        .trim_start_matches('.')
+                        .to_ascii_lowercase();
+                }
+                "--pack" => {
+                    self.pack = Some(PathBuf::from(
+                        args.next().unwrap_or_else(|| usage_and_exit()),
+                    ));
+                }
+                "--width" => {
+                    self.config.width = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--height" => {
+                    self.config.height = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--yaw" => {
+                    self.config.yaw = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--pitch" => {
+                    self.config.pitch = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--zoom" => {
+                    self.config.zoom = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--tight" => self.config.sphere_fit = false,
+                "--sphere-fit" => self.config.sphere_fit = true,
+                "--transparent" => self.config.background = Some([0.0; 4]),
+                "--overlay" => self.overlay = true,
+                "--fps" => {
+                    self.fps = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--tick-ms" => {
+                    self.tick_ms = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--speed" => {
+                    self.speed = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--hold-start-ms" => {
+                    self.hold_start_ms = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--hold-end-ms" => {
+                    self.hold_end_ms = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| usage_and_exit());
+                }
+                "--poster-tick" => {
+                    self.poster_tick = Some(
+                        args.next()
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or_else(|| usage_and_exit()),
+                    );
+                }
+                "--camera" => {
+                    let raw = args.next().unwrap_or_else(|| usage_and_exit());
+                    match parse_camera_key(&raw) {
+                        Ok(key) => self.camera.push(key),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                "--ffmpeg" => {
+                    self.ffmpeg = Some(PathBuf::from(
+                        args.next().unwrap_or_else(|| usage_and_exit()),
+                    ));
+                }
+                _ => return false,
+            }
+            true
+        }
+
+        /// The options, if a render was asked for. Exits with status 2 on a bad one.
+        pub(super) fn finish(mut self) -> Option<TestRenderOptions> {
+            let out_dir = self.out_dir?;
+            if !matches!(self.format.as_str(), "gif" | "mp4" | "webm" | "mov" | "png") {
+                eprintln!("--render-format must be gif, mp4, webm, mov, or png");
+                std::process::exit(2);
+            }
+            if self.config.width == 0
+                || self.config.height == 0
+                || self.config.width > 8192
+                || self.config.height > 8192
+            {
+                eprintln!("render dimensions must be in 1..8192");
+                std::process::exit(2);
+            }
+            if ![self.config.yaw, self.config.pitch, self.config.zoom]
+                .iter()
+                .all(|v| v.is_finite())
+                || self.config.zoom <= 0.0
+            {
+                eprintln!("camera values must be finite and zoom positive");
+                std::process::exit(2);
+            }
+            if !self.fps.is_finite()
+                || !(1.0..=240.0).contains(&self.fps)
+                || !self.speed.is_finite()
+                || self.speed <= 0.0
+                || !self.tick_ms.is_finite()
+                || self.tick_ms <= 0.0
+            {
+                eprintln!("invalid playback timing (--fps, --speed, --tick-ms)");
+                std::process::exit(2);
+            }
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                eprintln!("creating render dir {}: {e}", out_dir.display());
+                std::process::exit(2);
+            }
+            let pack_path = self
+                .pack
+                .or_else(|| std::env::var_os("NUCLEATION_PACK").map(PathBuf::from));
+            let pack = if let Some(path) = pack_path {
+                match std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        ResourcePackSource::from_bytes_with_builtin_fallback(&bytes)
+                            .map_err(|e| format!("loading pack {}: {e}", path.display()))
+                    }) {
+                    Ok(pack) => Arc::new(pack),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                Arc::new(ResourcePackSource::builtin_procedural())
+            };
+            self.camera.sort_by_key(|k| k.tick);
+            Some(TestRenderOptions {
+                out_dir,
+                scope: self.scope,
+                format: self.format,
+                config: self.config,
+                fps: self.fps,
+                tick_ms: self.tick_ms,
+                speed: self.speed,
+                hold_start_ms: self.hold_start_ms,
+                hold_end_ms: self.hold_end_ms,
+                overlay: self.overlay,
+                poster_tick: self.poster_tick,
+                camera: self.camera,
+                ffmpeg: self.ffmpeg,
+                pack,
+            })
+        }
+    }
+
+    fn parse_camera_key(raw: &str) -> Result<CameraKey, String> {
+        let (tick_s, vals_s) = raw
+            .split_once(':')
+            .ok_or("--camera needs TICK:YAW,PITCH,ZOOM[,PAN_X,PAN_Y,PAN_Z]")?;
+        let tick: u64 = tick_s
+            .parse()
+            .map_err(|_| format!("invalid camera tick: {tick_s:?}"))?;
+        let parsed: Vec<f32> = vals_s
+            .split(',')
+            .map(|s| {
+                s.parse::<f32>()
+                    .map_err(|_| format!("invalid camera value: {s:?}"))
+            })
+            .collect::<Result<_, _>>()?;
+        if parsed.len() != 3 && parsed.len() != 6 {
+            return Err("--camera needs 3 or 6 comma-separated values".into());
+        }
+        let mut values = [0.0; 6];
+        values[..parsed.len()].copy_from_slice(&parsed);
+        if !values.iter().all(|n| n.is_finite()) || values[2] <= 0.0 {
+            return Err("camera values must be finite and zoom positive".into());
+        }
+        Ok(CameraKey { tick, values })
+    }
+
+    pub(super) fn render_oracle_plot(
+        plot: &mc_test::oracle_world::scan::Plot,
+        ro: &TestRenderOptions,
+    ) -> Option<PathBuf> {
+        let bytes = match plot.template_nbt_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("render warning ({}): {e}", plot.spec.id);
+                return None;
+            }
+        };
+        let schematic = match from_structure_nbt(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("render warning ({}): {e:?}", plot.spec.id);
+                return None;
+            }
+        };
+        let ticks = plot.spec.horizon.max(1);
+        match render_test_case(&schematic, &plot.spec.case, ticks, &plot.spec.id, ro) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("render warning ({}): {e}", plot.spec.id);
+                None
+            }
+        }
+    }
+
+    fn convert_settle(mode: SettleMode) -> TickSettleMode {
+        match mode {
+            SettleMode::Placement => TickSettleMode::Placement,
+            SettleMode::Quiet => TickSettleMode::Quiet,
+            SettleMode::InWorld => TickSettleMode::InWorld,
+        }
+    }
+
+    pub(super) fn render_test_case(
+        schematic: &UniversalSchematic,
+        case: &Case,
+        ticks: u64,
+        slug: &str,
+        ro: &TestRenderOptions,
+    ) -> Result<PathBuf, String> {
+        let bb = schematic.get_bounding_box();
+        let offset = [bb.min.0, bb.min.1, bb.min.2];
+        let to_input = |p: [i32; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        let to_input_f = |p: [f64; 3]| {
+            [
+                p[0] + f64::from(offset[0]),
+                p[1] + f64::from(offset[1]),
+                p[2] + f64::from(offset[2]),
+            ]
+        };
+
+        let mut actions = Vec::new();
+        let mut extra_actions = Vec::new();
+        let max_action_tick = case.actions.iter().map(|a| a.tick).max().unwrap_or(0);
+        let total_ticks = ticks.max(max_action_tick + 1).max(1);
+
+        for a in &case.actions {
+            if let Some(p) = a.use_pos {
+                actions.push(RenderAction {
+                    tick: a.tick,
+                    pos: to_input(p),
+                    state: None,
+                });
+            }
+            if let Some(p) = a.place {
+                let state = a
+                    .state
+                    .clone()
+                    .unwrap_or_else(|| "minecraft:air".to_string());
+                actions.push(RenderAction {
+                    tick: a.tick,
+                    pos: to_input(p),
+                    state: Some(state),
+                });
+            }
+            if let Some(ins) = &a.insert {
+                extra_actions.push(ExtraAction::Insert {
+                    tick: a.tick,
+                    pos: to_input(ins.at),
+                    slot: ins.slot,
+                    item: ins.id.clone(),
+                    count: ins.count,
+                });
+            }
+            if let Some(drop) = &a.drop {
+                extra_actions.push(ExtraAction::DropItem {
+                    tick: a.tick,
+                    at: to_input_f(drop.at),
+                    item: drop.id.clone(),
+                    count: drop.count,
+                });
+            }
+            if let Some(p) = a.stand {
+                extra_actions.push(ExtraAction::Stand {
+                    tick: a.tick,
+                    pos: to_input(p),
+                });
+            }
+            if let Some(arr) = &a.arrow {
+                extra_actions.push(ExtraAction::Arrow {
+                    tick: a.tick,
+                    at: to_input_f(arr.at),
+                    motion: arr.motion,
+                    owner: arr.owner,
+                });
+            }
+            if let Some(wc) = &a.wind_charge {
+                extra_actions.push(ExtraAction::WindCharge {
+                    tick: a.tick,
+                    at: to_input_f(wc.at),
+                    motion: wc.motion,
+                    entity_kind: wc.kind.clone(),
+                });
+            }
+        }
+
+        let plan = TickPlan {
+            ticks: total_ticks,
+            warmup: case.setup,
+            seed: case.seed.unwrap_or(0),
+            unseeded: case.seed.is_none(),
+            settle: convert_settle(case.settle),
+            origin: (case.origin != [0, 0, 0]).then_some(case.origin),
+            actions,
+            extra_actions,
+            random_ticks: case.random_ticks,
+            ..TickPlan::default()
+        };
+
+        let mut camera = ro.camera.clone();
+        camera.retain(|k| k.tick <= total_ticks);
+        if camera.first().is_some_and(|c| c.tick != 0) {
+            camera.insert(
+                0,
+                CameraKey {
+                    tick: 0,
+                    values: [
+                        ro.config.yaw,
+                        ro.config.pitch,
+                        ro.config.zoom,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                },
+            );
+        }
+
+        let poster_tick = if ro.format == "png" {
+            Some(
+                ro.poster_tick
+                    .unwrap_or(total_ticks as f64)
+                    .min(total_ticks as f64),
+            )
+        } else {
+            None
+        };
+
+        let playback = Playback {
+            fps: ro.fps,
+            tick_ms: ro.tick_ms,
+            speed: ro.speed,
+            hold_start_ms: ro.hold_start_ms,
+            hold_end_ms: ro.hold_end_ms,
+            camera,
+            overlay: ro.overlay,
+            poster_tick,
+        };
+
+        let out_path = ro.out_dir.join(format!("{slug}.{}", ro.format));
+        let movie = TickMovie::capture(schematic, &ro.pack, &plan)?;
+        movie.render_to_file(&ro.config, &playback, &out_path, ro.ffmpeg.as_deref())?;
+        Ok(out_path)
+    }
+}
+
+/// The same names without a renderer. [`TestRenderOptions`] has no values here,
+/// so nothing past the flags can ask for a picture.
+#[cfg(not(feature = "render"))]
+mod render {
+    use std::path::PathBuf;
+
+    use mc_test::oracle_world::scan::Plot;
+    use mc_test::Case;
+    use nucleation::UniversalSchematic;
+
+    pub(crate) enum TestRenderOptions {}
+
+    impl TestRenderOptions {
+        pub(super) fn wants(&self, _passed: bool) -> bool {
+            match *self {}
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct RenderFlags {}
+
+    impl RenderFlags {
+        /// Exits with status 2 when a render is asked for, rather than running the
+        /// tests and leaving out the pictures.
+        pub(super) fn accept(
+            &mut self,
+            flag: &str,
+            _args: &mut impl Iterator<Item = String>,
+        ) -> bool {
+            if matches!(flag, "--render" | "--render-failures") {
+                eprintln!(
+                    "{flag} is compiled out — rebuild with:\n\
+                     \x20 cargo install --path services/cli --features render"
+                );
+                std::process::exit(2);
+            }
+            false
+        }
+
+        pub(super) fn finish(self) -> Option<TestRenderOptions> {
             None
         }
     }
-}
 
-fn convert_settle(mode: SettleMode) -> TickSettleMode {
-    match mode {
-        SettleMode::Placement => TickSettleMode::Placement,
-        SettleMode::Quiet => TickSettleMode::Quiet,
-        SettleMode::InWorld => TickSettleMode::InWorld,
-    }
-}
-
-fn render_test_case(
-    schematic: &UniversalSchematic,
-    case: &Case,
-    ticks: u64,
-    slug: &str,
-    ro: &TestRenderOptions,
-) -> Result<PathBuf, String> {
-    let bb = schematic.get_bounding_box();
-    let offset = [bb.min.0, bb.min.1, bb.min.2];
-    let to_input = |p: [i32; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
-    let to_input_f = |p: [f64; 3]| {
-        [
-            p[0] + f64::from(offset[0]),
-            p[1] + f64::from(offset[1]),
-            p[2] + f64::from(offset[2]),
-        ]
-    };
-
-    let mut actions = Vec::new();
-    let mut extra_actions = Vec::new();
-    let max_action_tick = case.actions.iter().map(|a| a.tick).max().unwrap_or(0);
-    let total_ticks = ticks.max(max_action_tick + 1).max(1);
-
-    for a in &case.actions {
-        if let Some(p) = a.use_pos {
-            actions.push(RenderAction {
-                tick: a.tick,
-                pos: to_input(p),
-                state: None,
-            });
-        }
-        if let Some(p) = a.place {
-            let state = a
-                .state
-                .clone()
-                .unwrap_or_else(|| "minecraft:air".to_string());
-            actions.push(RenderAction {
-                tick: a.tick,
-                pos: to_input(p),
-                state: Some(state),
-            });
-        }
-        if let Some(ins) = &a.insert {
-            extra_actions.push(ExtraAction::Insert {
-                tick: a.tick,
-                pos: to_input(ins.at),
-                slot: ins.slot,
-                item: ins.id.clone(),
-                count: ins.count,
-            });
-        }
-        if let Some(drop) = &a.drop {
-            extra_actions.push(ExtraAction::DropItem {
-                tick: a.tick,
-                at: to_input_f(drop.at),
-                item: drop.id.clone(),
-                count: drop.count,
-            });
-        }
-        if let Some(p) = a.stand {
-            extra_actions.push(ExtraAction::Stand {
-                tick: a.tick,
-                pos: to_input(p),
-            });
-        }
-        if let Some(arr) = &a.arrow {
-            extra_actions.push(ExtraAction::Arrow {
-                tick: a.tick,
-                at: to_input_f(arr.at),
-                motion: arr.motion,
-                owner: arr.owner,
-            });
-        }
-        if let Some(wc) = &a.wind_charge {
-            extra_actions.push(ExtraAction::WindCharge {
-                tick: a.tick,
-                at: to_input_f(wc.at),
-                motion: wc.motion,
-                entity_kind: wc.kind.clone(),
-            });
-        }
+    pub(super) fn render_oracle_plot(_plot: &Plot, ro: &TestRenderOptions) -> Option<PathBuf> {
+        match *ro {}
     }
 
-    let plan = TickPlan {
-        ticks: total_ticks,
-        warmup: case.setup,
-        seed: case.seed.unwrap_or(0),
-        unseeded: case.seed.is_none(),
-        settle: convert_settle(case.settle),
-        origin: (case.origin != [0, 0, 0]).then_some(case.origin),
-        actions,
-        extra_actions,
-        random_ticks: case.random_ticks,
-        ..TickPlan::default()
-    };
-
-    let mut camera = ro.camera.clone();
-    camera.retain(|k| k.tick <= total_ticks);
-    if camera.first().is_some_and(|c| c.tick != 0) {
-        camera.insert(
-            0,
-            CameraKey {
-                tick: 0,
-                values: [ro.config.yaw, ro.config.pitch, ro.config.zoom, 0.0, 0.0, 0.0],
-            },
-        );
+    pub(super) fn render_test_case(
+        _schematic: &UniversalSchematic,
+        _case: &Case,
+        _ticks: u64,
+        _slug: &str,
+        ro: &TestRenderOptions,
+    ) -> Result<PathBuf, String> {
+        match *ro {}
     }
-
-    let poster_tick = if ro.format == "png" {
-        Some(ro.poster_tick.unwrap_or(total_ticks as f64).min(total_ticks as f64))
-    } else {
-        None
-    };
-
-    let playback = Playback {
-        fps: ro.fps,
-        tick_ms: ro.tick_ms,
-        speed: ro.speed,
-        hold_start_ms: ro.hold_start_ms,
-        hold_end_ms: ro.hold_end_ms,
-        camera,
-        overlay: ro.overlay,
-        poster_tick,
-    };
-
-    let out_path = ro.out_dir.join(format!("{slug}.{}", ro.format));
-    let movie = TickMovie::capture(schematic, &ro.pack, &plan)?;
-    movie.render_to_file(&ro.config, &playback, &out_path, ro.ffmpeg.as_deref())?;
-    Ok(out_path)
 }
