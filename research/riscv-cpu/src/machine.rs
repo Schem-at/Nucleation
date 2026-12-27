@@ -9,8 +9,11 @@ use std::ops::{Deref, DerefMut};
 use mc_tick::{Pos, Simulation};
 use mc_tick_jit::{NativeTickGraph, TickGraph, NATIVE_JIT_NODE_THRESHOLD};
 
+use crate::assembly::{flipped, Flip};
 use crate::contract::{add, neg, BuiltTile, P3};
 use crate::cpu::BuiltCpu;
+use crate::gpu_link::{gpu::PHASE_GT, index::FB_CMD, CMD_SWAP};
+use crate::parts;
 use crate::verify::{load, with_levers, Levers};
 
 /// The registers a program left behind.
@@ -186,6 +189,41 @@ impl DerefMut for TileRun {
     }
 }
 
+/// Give all blocks of a machine with GPU the state they have at rest.
+///
+/// Blocks that are pasted in some other state send pulses around until they agree. The CPU forgets
+/// them at the first reset, but the GPU has none, and may have been clocked by then. So it gets the
+/// state of a GPU on its own that sees the same inputs, and never saw a clock.
+pub(crate) fn settle(cpu: &mut BuiltCpu) -> Result<(), String> {
+    let mut m = Machine::load(cpu)?;
+    m.save(cpu);
+    let mut gpu = flipped(parts::gpu_with_levers(), Flip::X);
+    let corner = cpu.placed["gpu"].0;
+    let mut alone = TileRun::load(&gpu)?;
+    for (signal, port) in [
+        ("gpu_addr", "addr"),
+        ("gpu_wdata", "wdata"),
+        ("gpu_we", "we"),
+        ("gpu_re", "re"),
+    ] {
+        alone.set(port, m.word(&cpu.probes.signals[signal]))?;
+    }
+    if m.word(&cpu.probes.signals["gpu_clk"]) != 0 {
+        return Err("the clock of the GPU does not rest low".into());
+    }
+    drop(m);
+    alone.tick(2_000);
+    alone.save(&mut gpu.blocks);
+    for (p, block) in gpu.blocks {
+        if let Some(b) = cpu.tile.blocks.get_mut(&add(p, corner)) {
+            if !block.contains("lever") {
+                *b = block;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The computer.
 pub struct Machine {
     engine: Engine,
@@ -276,6 +314,39 @@ impl Machine {
             self.tick(step);
         }
         Ok(self.now() - start)
+    }
+
+    /// Whether each pixel of the wall is lit, row by row from the top left.
+    pub fn screen(&self, cpu: &BuiltCpu) -> Vec<bool> {
+        cpu.probes.pixels.iter().map(|&p| self.is_on(p)).collect()
+    }
+
+    /// Tick until the GPU is clocked with the command to show the next frame, which is when this one
+    /// is complete. Returns every store it was clocked with, as register and value.
+    pub fn run_until_swap(
+        &mut self,
+        cpu: &BuiltCpu,
+        budget: u64,
+    ) -> Result<Vec<(u32, u32)>, String> {
+        let pins = |name: &str| &cpu.probes.signals[name][..];
+        let (clk, we) = (pins("gpu_clk"), pins("gpu_we"));
+        let (addr, wdata) = (pins("gpu_addr"), pins("gpu_wdata"));
+        let start = self.now();
+        let mut stores = Vec::new();
+        let mut was = self.word(clk) == 1;
+        while self.now() - start < budget {
+            // A fraction of a phase of the clock.
+            self.tick(u64::from(PHASE_GT) / 4);
+            let up = self.word(clk) == 1;
+            if up && !was && self.word(we) == 1 {
+                stores.push((self.word(addr), self.word(wdata)));
+                if stores.last() == Some(&(FB_CMD, CMD_SWAP)) {
+                    return Ok(stores);
+                }
+            }
+            was = up;
+        }
+        Err(format!("no frame after {budget} gt"))
     }
 
     /// Write the state of all blocks back into the schematic.

@@ -16,6 +16,7 @@ fn the_real_components_are_accepted() {
         ("regfile", parts::regfile()),
         ("pc_unit", parts::pc_unit()),
         ("alu", parts::alu()),
+        ("gpu", parts::gpu()),
     ];
     for (name, mut tile) in tiles {
         // `parts` takes the test levers off the pins.
@@ -38,6 +39,8 @@ fn the_real_components_are_accepted() {
 #[test]
 fn an_instruction_fits_the_clock() {
     let cpu = build_cpu(CpuConfig::default()).unwrap();
+    // The least that must be left; the delays themselves are exact.
+    let spare = 4;
     for b in cpu.budgets() {
         println!(
             "{:5} of {:5}, margin {:4}  {}",
@@ -46,7 +49,7 @@ fn an_instruction_fits_the_clock() {
             b.margin(),
             b.path
         );
-        assert!(b.margin() >= 0, "{}", b.path);
+        assert!(b.margin() >= spare, "{}", b.path);
     }
     // The build refuses a clock that is too fast for its wires.
     let clock = ClockConfig::FASTEST;

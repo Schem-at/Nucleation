@@ -1,15 +1,16 @@
 //! Programs on the wired computer: real blocks in `mc-tick-jit`, touched only at the RUN and RESET
 //! levers, against the golden results of the firmware's emulator.
 //!
-//! The memories are as small as each program allows. `dl02` has 133 instructions and `dl03`
-//! writes to the last of 2,048 words.
+//! The memories are as small as each program allows. `dl03` writes to the last of 2,048 words.
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use common::{flash_and_run, rom, run};
+use riscv_cpu::contract::{add, P3, UP};
 use riscv_cpu::cpu::{build_cpu, BuiltCpu, CpuConfig};
 use riscv_cpu::BuiltTile;
 
@@ -66,6 +67,7 @@ fn the_shipped_schematic_runs() {
     let _space = Space::take(1);
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("riscv_cpu_core.schem");
     let mut cpu = small();
+    cpu.flash_imem(&rom("dl01_alu_loop", "imem"));
     let blocks = BuiltTile::import_schem(&file, cpu.tile.bounds().0).unwrap();
     assert!(blocks.keys().eq(cpu.tile.blocks.keys()), "a stale export");
     cpu.tile.blocks = blocks;
@@ -75,7 +77,7 @@ fn the_shipped_schematic_runs() {
 #[test]
 fn dl02_branch_fib() {
     let _space = Space::take(1);
-    flash_and_run(&mut build(192, 64), "dl02_branch_fib");
+    flash_and_run(&mut small(), "dl02_branch_fib");
 }
 
 #[test]
@@ -84,7 +86,8 @@ fn dl03_mem_bytes() {
     flash_and_run(&mut build(64, 2048), "dl03_mem_bytes");
 }
 
-/// Two programs on one schematic. Between them only bulbs of the instruction memory change.
+/// Two programs on one schematic. Between them only the taps of the instruction memory change: a
+/// torch or block on its floor, and the arms of the dust beside it.
 #[test]
 fn dl05_reprogram_pair() {
     let _space = Space::take(1);
@@ -99,15 +102,34 @@ fn dl05_reprogram_pair() {
     drop(m);
     let before = cpu.tile.blocks.clone();
     cpu.flash_imem(&rom("dl05_prog_b", "imem"));
-    let changed = before.iter().zip(&cpu.tile.blocks).filter(|(a, b)| a != b);
-    let changed: Vec<_> = changed.map(|((p, a), (_, b))| (p, a, b)).collect();
-    assert!(!changed.is_empty());
-    for (p, a, b) in changed {
-        assert!(
-            a.contains("copper_bulb") && b.contains("copper_bulb"),
-            "{p:?}: {a} → {b}"
-        );
+    let (lo, hi) = cpu.placed["imem"];
+    let inside = |p: &P3| {
+        (lo.0..=hi.0).contains(&p.0) && (lo.1..=hi.1).contains(&p.1) && (lo.2..=hi.2).contains(&p.2)
+    };
+    let taps: BTreeSet<P3> = (0..64 * 32)
+        .map(|i| cpu.imem_cell(i / 32, i % 32))
+        .collect();
+    let is_tap = |p: &P3| taps.contains(p) || taps.contains(&add(*p, UP));
+    let after = &cpu.tile.blocks;
+    let (mut set, mut removed) = (0, 0);
+    for p in before
+        .keys()
+        .chain(after.keys().filter(|p| !before.contains_key(p)))
+    {
+        match (before.get(p), after.get(p)) {
+            (Some(a), Some(b)) => assert!(
+                a == b || inside(p) && a.contains("redstone_wire") && b.contains("redstone_wire"),
+                "{p:?}: {a} → {b}"
+            ),
+            (a, b) => {
+                assert!(is_tap(p), "{p:?}: {a:?} → {b:?}");
+                set += usize::from(b.is_some() && taps.contains(p));
+                removed += usize::from(a.is_some() && taps.contains(p));
+            }
+        }
     }
+    println!("{set} taps set, {removed} removed");
+    assert!(set > 0 && removed > 0);
     drop(before);
     run(&cpu, "dl05_prog_b", &mut dmem);
 }

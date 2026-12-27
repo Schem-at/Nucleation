@@ -1,384 +1,286 @@
 //! Runs the GPU on behalf of the CPU.
 //!
-//! A store to a command register, to `TRIG_ANGLE` or to one of the factors starts the engine. At
-//! the `MEM` strobe it latches the command, raises `stall` and then clocks the GPU:
+//! The GPU of `components/gpu` holds all graphics and math registers itself. Address and data reach
+//! it as the CPU computes them and stay as they are until the next instruction. What is missing is
+//! its clock. A store raises `stall` at the `MEM` strobe and then goes around this loop until the
+//! GPU is done:
 //!
 //! ```text
-//!  store ─► 6,800 gt low ─► clock up, 6,000 gt ─► clock down, 6,800 gt ─► busy? ─ yes ─► up again
-//!            data settle       we falls with the clock                     │ no
-//!                                                                          ▼
-//!                      stall falls ◄─ read enable off ◄─ latch result ◄─ math?
+//!  store ─► clock up ─► 250 gt ─► clock down, we down ─► 250 gt ─► busy? ─ yes ─► clock up
+//!                                                                    └──── no ──► stall down
 //! ```
 //!
-//! The clock comes from a latch that two taps of a delay line set and reset, so it has no
-//! glitches and every phase is as long as the GPU wants. The CPU never sees the GPU busy: it
-//! stands still until the command is complete.
+//! The clock comes from a latch that the ends of two delay lines set and reset, so it has no
+//! glitches and exact phases. The CPU never sees the GPU busy, neither drawing nor multiplying.
 //!
-//! The tile holds its own copy of the registers, written by the same stores as those of
-//! [`crate::mmio_bridge`], and sorts their lanes into the command words of the GPU.
-//!
-//! Of several bits set in one store to `FB_CMD` only the first is drawn: clear, plot, line. A swap
-//! can go with any of them.
+//! **Row 0 is the top one** for the firmware and the bottom one on the wall. So the link inverts
+//! the row numbers in what is stored to `FB_Y0`, `FB_Y1`, `FB_PLOT_PACKED` and `FB_LINE_PACKED`,
+//! and `flip_back` asks for the same when the first two are read.
 
 use crate::assembly::Assembly;
-use crate::bus::latch;
-use crate::contract::{add, diode_flow, scale, BuiltTile, EAST, NORTH, P3, SOUTH, WEST};
+use crate::contract::{add, diode_flow, scale, BuiltTile, EAST, NORTH, P3, SOUTH};
 use crate::logic::{delay_line, sr_latch, Literal, Sum};
-use crate::lsu::{shift, stack};
-use crate::mmio_bridge::{any, any_of, at, index::*, write_logic, A, L, PITCH, READ_X, REGISTERS};
-use crate::wall::{Wall, Walls, TOWER_GT};
+use crate::lsu::{invert_if, stack};
+use crate::wall::{Wall, Walls, INVERTED_GT};
 use crate::wiring::Wiring;
 
-/// From `mem` to `stall`, measured by the tests.
-pub const STALL_GT: u32 = 110;
-/// From the address to `raw`.
-pub const READ_BACK_GT: u32 = 160;
-/// Greatest delay of one logic array and the wire behind it.
-pub const DECODE_GT: u32 = 80;
+/// Level of bit 0 of the data.
+pub const L: i32 = 16;
+/// From an input of a set/reset latch to its output.
+const SET_GT: u32 = 14;
+/// From the pin of a delay line to its first tap.
+const LINE_GT: u32 = 10;
 
-/// How long the link waits for the GPU. `phase + settle` and `phase` are multiples of 8 gt.
+/// Word index of each register, `(address & 0x7F) >> 2`.
+pub mod index {
+    pub const FB_CMD: u32 = 0;
+    pub const FB_STATUS: u32 = 1;
+    pub const FB_X0: u32 = 2;
+    pub const FB_Y0: u32 = 3;
+    pub const FB_X1: u32 = 4;
+    pub const FB_Y1: u32 = 5;
+    pub const FB_COLOR: u32 = 6;
+    pub const FB_PLOT_PACKED: u32 = 7;
+    pub const TRIG_ANGLE: u32 = 8;
+    pub const TRIG_SIN: u32 = 9;
+    pub const TRIG_COS: u32 = 10;
+    pub const TRIG_SINCOS: u32 = 11;
+    pub const MUL_A: u32 = 12;
+    pub const MUL_B: u32 = 13;
+    pub const MUL_LO: u32 = 14;
+    pub const MUL_Q8: u32 = 15;
+    pub const CYCLE_LO: u32 = 16;
+    pub const FRAME_COUNT: u32 = 17;
+    pub const FB_LINE_PACKED: u32 = 18;
+}
+use index::*;
+
+/// Written to `FB_CMD`, shows the next frame.
+pub const CMD_SWAP: u32 = 2;
+
+/// What arrives at the GPU when the CPU stores `value`: rows counted from the bottom.
+pub fn from_the_bottom(index: u32, value: u32) -> u32 {
+    value
+        ^ match index {
+            FB_Y0 | FB_Y1 => 0x7F,
+            FB_PLOT_PACKED => 0x7F00,
+            FB_LINE_PACKED => 0x7F00_7F00,
+            _ => 0,
+        }
+}
+
+/// What the GPU asks for, from its `DESIGN.md` and measured in `tests/gpu_link.rs`.
+pub mod gpu {
+    /// Least length of either phase of the clock, and setup of the inputs before it rises.
+    pub const PHASE_GT: u32 = 248;
+    /// From the rising clock to a new value of `busy`, at the pin [`crate::parts::gpu`] gives it.
+    pub const BUSY_GT: u32 = 400;
+    /// From a new address, and from a new `re`, to valid data.
+    pub const READ_GT: u32 = 450;
+    pub const ENABLE_GT: u32 = 376;
+}
+
+/// Length of the delay lines behind the two phases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkTiming {
-    /// Setup and half-cycle time of the GPU.
-    pub phase: u32,
-    /// From the store to settled inputs of the GPU, on top of its setup time.
-    pub settle: u32,
-    /// `re` to valid `gpu_rdata`, and back to 0.
-    pub read: u32,
+    pub high: u32,
+    pub low: u32,
 }
 
 impl LinkTiming {
-    /// For the GPU of `components/gpu` and the wires of [`crate::graphics`], which checks it.
-    pub const GPU: Self = Self {
-        phase: 6_000,
-        settle: 800,
-        read: 2_400,
+    /// For the wires of the machine; `build_cpu` checks it.
+    pub const MACHINE: Self = Self {
+        high: 212,
+        low: 248,
     };
+}
+
+pub struct GpuLink {
+    pub tile: BuiltTile,
+    /// Exact lengths of the clock's phases.
+    pub high_gt: u32,
+    pub low_gt: u32,
+    /// From the rising `gpu_clk` to the moment at which `busy` is looked at.
+    pub busy_gt: u32,
+    /// From `mem` to `stall` and to `gpu_clk`.
+    pub stall_gt: u32,
+    pub clock_gt: u32,
+    /// From `we` to `gpu_we`, from `a` and `re` to `flip_back` and to the GPU, and from data and address to `gpu_wdata`.
+    pub enable_gt: u32,
+    pub flip_gt: u32,
+    pub data_gt: u32,
 }
 
 const YES: bool = true;
 const NO: bool = false;
-/// Column of the bus to the GPU.
-const COMMAND_X: i32 = 134;
+const A: [&str; 5] = ["a0", "a1", "a2", "a3", "a4"];
 
-/// Lane 0 of each register in the command word is this many lanes higher.
-const LIFT: [(&str, i32); 8] = [
-    ("x0", 0),
-    ("y0", -1),
-    ("x1", -2),
-    ("y1", -3),
-    ("color", 12),
-    ("angle", 0),
-    ("mul_a", 0),
-    ("mul_b", 16),
-];
-
-/// `g0`–`g2` are the address of the command in the GPU: 0 plot, 1 line, 2 clear, 3 multiply,
-/// 4 angle. `go` starts the engine.
-fn command_logic() -> Vec<Sum> {
-    let cmd = |bits: &[Literal]| [at(FB_CMD), bits.to_vec()].concat();
-    let clear = cmd(&[("d0", YES)]);
-    let line = cmd(&[("d0", NO), ("d2", NO), ("d3", YES)]);
-    let start = |p: Vec<Literal>| [p, vec![("we", YES), ("mem", YES)]].concat();
-    vec![
-        any("g0.d", vec![at(FB_LINE_PACKED), line, at(MUL_A), at(MUL_B)]),
-        any("g1.d", vec![clear.clone(), at(MUL_A), at(MUL_B)]),
-        any("g2.d", vec![at(TRIG_ANGLE)]),
-        any(
-            "go",
-            [
-                at(FB_PLOT_PACKED),
-                at(FB_LINE_PACKED),
-                at(TRIG_ANGLE),
-                at(MUL_A),
-                at(MUL_B),
-                clear,
-                cmd(&[("d2", YES)]),
-                cmd(&[("d3", YES)]),
-            ]
-            .map(start)
-            .to_vec(),
-        ),
-    ]
-}
-
-/// From the latched command: which registers make up the word, and the address pins.
-fn select_logic() -> Vec<Sum> {
-    let draw = |name| {
-        Sum::new(
-            name,
-            &[&[("g2", NO), ("g0", NO)], &[("g2", NO), ("g1", NO)]],
-        )
+fn any_of(name: &'static str, indices: &[u32]) -> Sum {
+    let at = |i: &u32| -> Vec<Literal> {
+        let bits = A.iter().enumerate();
+        bits.map(|(b, &a)| (a, i >> b & 1 == 1)).collect()
     };
-    let multiply = |name| Sum::new(name, &[&[("g2", NO), ("g0", YES), ("g1", YES)]]);
-    let copy = |name, input| Sum::new(name, &[&[(input, YES)]]);
-    vec![
-        draw("send_x0"),
-        draw("send_y0"),
-        draw("send_x1"),
-        draw("send_y1"),
-        draw("send_color"),
-        copy("send_angle", "g2"),
-        multiply("send_mul_a"),
-        multiply("send_mul_b"),
-        Sum::new("math", &[&[("g2", YES)], &[("g0", YES), ("g1", YES)]]),
-        copy("trig", "g2"),
-        copy("addr0", "g0"),
-        copy("addr1", "g1"),
-        copy("addr2", "g2"),
-    ]
+    let products: Vec<Vec<Literal>> = indices.iter().map(at).collect();
+    let slices: Vec<&[Literal]> = products.iter().map(Vec::as_slice).collect();
+    Sum::new(name, &slices)
 }
 
-/// The state machine. `low` and `high` are the ends of the clock phases, `r1`–`r3` the steps of a
-/// read, `first` is high until the command has seen its rising edge.
-pub fn engine() -> (Vec<&'static str>, Vec<Sum>) {
+/// Which lanes hold a row number, by address, and copies for the GPU.
+fn decoder() -> (Vec<&'static str>, Vec<Sum>) {
+    let single = [FB_Y0, FB_Y1];
+    let packed = [FB_PLOT_PACKED, FB_LINE_PACKED];
     let copy = |name, input| Sum::new(name, &[&[(input, YES)]]);
+    let back = |name| {
+        let mut sum = any_of(name, &single);
+        sum.products.iter_mut().for_each(|p| p.push(("re", YES)));
+        sum
+    };
+    let sums = vec![
+        any_of("row.pass", &single),
+        any_of("row.kill", &single),
+        any_of("first.pass", &packed),
+        any_of("first.kill", &packed),
+        any_of("second.pass", &packed[1..]),
+        any_of("second.kill", &packed[1..]),
+        back("flip_back0"),
+        back("flip_back1"),
+        copy("gpu_a0", "a0"),
+        copy("gpu_a1", "a1"),
+        copy("gpu_a2", "a2"),
+        copy("gpu_a3", "a3"),
+        copy("gpu_a4", "a4"),
+        copy("gpu_re", "re"),
+    ];
+    ([&A[..], &["re"]].concat(), sums)
+}
+
+/// The state machine. `low` and `high` are the ends of the phases; `done` says that the GPU has
+/// seen the store, and is cleared by the next `FETCH`.
+fn engine() -> (Vec<&'static str>, Vec<Sum>) {
+    let copy = |name, input| Sum::new(name, &[&[(input, YES)]]);
+    let go = [("we", YES), ("mem", YES)];
     let up = |name| {
-        Sum::new(
-            name,
-            &[
-                &[("low", YES), ("first", YES)],
-                &[("low", YES), ("busy", YES)],
-            ],
-        )
+        let more = |busy| [("low", YES), (busy, YES)];
+        Sum::new(name, &[&go, &more("drawing"), &more("multiplying")])
     };
-    let idle = [("low", YES), ("first", NO), ("busy", NO)];
-    let then = |math: bool| [&idle[..], &[("math", math)]].concat();
+    let idle = [("low", YES), ("drawing", NO), ("multiplying", NO)];
     (
         vec![
-            "low", "high", "first", "busy", "math", "trig", "go", "r1", "r2", "r3",
+            "we",
+            "mem",
+            "fetch",
+            "low",
+            "high",
+            "drawing",
+            "multiplying",
+            "done",
         ],
         vec![
             up("high_l.in"),
             up("clk_l.set"),
-            any("low_l.in", vec![vec![("go", YES)], vec![("high", YES)]]),
+            copy("low_l.in", "high"),
             copy("clk_l.reset", "high"),
-            copy("we_l.reset", "high"),
-            copy("we_l.set", "go"),
-            copy("run_l.set", "go"),
-            copy("op_l.en", "go"),
-            any("read_l.in", vec![then(YES)]),
-            any("re_l.set", vec![then(YES)]),
-            Sum::new("take_trig", &[&[("r1", YES), ("trig", YES)]]),
-            Sum::new("take_product", &[&[("r1", YES), ("trig", NO)]]),
-            copy("re_l.reset", "r2"),
-            any("run_l.reset", vec![then(NO), vec![("r3", YES)]]),
+            copy("done_l.set", "high"),
+            copy("done_l.reset", "fetch"),
+            Sum::new("run_l.set", &[&go]),
+            Sum::new("run_l.reset", &[&idle]),
+            Sum::new("gpu_we", &[&[("we", YES), ("done", NO)]]),
         ],
     )
 }
 
-fn store_logic() -> Vec<Sum> {
-    let spread = |name| any_of(name, &[FB_Y0, FB_X1, FB_Y1, FB_COLOR]);
-    vec![
-        spread("byte.pass"),
-        spread("byte.kill"),
-        spread("half.pass"),
-        spread("half.kill"),
-        Sum::new("clear", &[&[("rst", YES)]]),
-        Sum::new("set_color", &[&[("rst", YES)]]),
-        any_of("rd_trig", &[TRIG_SIN, TRIG_COS, TRIG_SINCOS]),
-        any_of("rd_product", &[MUL_Q8]),
-    ]
-}
-
-fn copies(arrays: &[(&str, &[&'static str])]) -> Vec<(String, &'static str)> {
-    arrays
-        .iter()
-        .flat_map(|(array, inputs)| inputs.iter().map(move |&i| (format!("{i}.{array}"), i)))
-        .collect()
-}
-
 /// Build the link.
 ///
-/// Inputs from the CPU as for the bridge, with `d[3]` = `wdata` bits 0, 2, 3 in place of `swap`;
-/// from the GPU `busy` and `gpu_rdata[32]`. Outputs to the GPU `gpu_addr[3]`, `gpu_wdata[32]`,
-/// `gpu_we`, `gpu_re`, `gpu_clk`; to the CPU `stall` and `raw[32]` for the bridge.
-pub fn gpu_link(timing: LinkTiming) -> Result<BuiltTile, String> {
+/// Inputs from the CPU: `wdata[32]`, `a[5]` (the address bits 6 to 2), `we` (a store to the
+/// registers), `re` (an address there), the strobes `mem` and `fetch`; from the GPU `busy[2]`. Outputs to the GPU
+/// `gpu_wdata[32]`, `gpu_addr[5]`, `gpu_we`, `gpu_re`, `gpu_clk`; to the CPU `stall` and `flip_back[2]`.
+pub fn gpu_link(timing: LinkTiming) -> Result<GpuLink, String> {
     let mut asm = Assembly::new("gpu_link");
     let mut walls = Walls::default();
     let start = (0, L, 0);
-    let main = Wall::branch("wdata", 0..32, start, SOUTH);
-    let main = shift(&mut walls, main, "byte", 0..8, 16, 8..16);
-    let main = shift(&mut walls, main, "half", 0..16, 32, 16..32);
-    let main = main.ahead(4).kill("clear", WEST);
-    let first = main.pos().2 + 12;
-    let last = first + PITCH * (REGISTERS.len() as i32 - 1);
-    walls.add(main.to(last).ahead(1));
-    for (k, ((name, lanes, _), (same, lift))) in REGISTERS.into_iter().zip(LIFT).enumerate() {
-        assert_eq!(name, same);
-        // The GPU multiplies 16-bit numbers.
-        let lanes = lanes.start..lanes.end.min(if name.starts_with("mul") { 16 } else { 32 });
-        let z = first + PITCH * k as i32;
-        let mut row = Wall::branch(name, lanes, (1, L, z), EAST).ahead(6);
-        if name == "color" {
-            row = row.force("set_color", SOUTH, vec![16]);
-        }
-        let row = row
-            .to(18)
-            .latch(&format!("we_{name}"), SOUTH)
-            .to(33)
-            .pass(&format!("send_{name}"), SOUTH)
-            .ramp(2 * lift)
-            .to(COMMAND_X - 1)
-            .finish();
-        walls.add(row);
-    }
-    let command = Wall::new("command", 0..32, (COMMAND_X, L, last), NORTH)
-        .to(first - 8)
-        .finish();
-    let command_pins = stack(command.pos(), 0..32);
-    walls.add(command);
-
-    // What comes back: one bus, two latches, one column that leads to the bridge.
-    let (row1, row2) = (-30, -44);
-    let back = (READ_X + 70, L, row1);
-    let results = Wall::branch("gpu_rdata", 0..32, back, WEST)
-        .to(back.0 - 12)
-        .open(1)
-        .to(READ_X + 40)
-        .latch("take_trig", NORTH)
-        .to(READ_X + 20)
-        .pass("rd_trig", NORTH)
-        .to(READ_X + 1)
-        .finish();
-    walls.add(results);
-    let product = Wall::branch("product", 0..32, (back.0 - 13, L, row1 - 1), NORTH)
-        .to(row2)
-        .turn(WEST)
-        .to(READ_X + 40)
-        .latch("take_product", NORTH)
-        .to(READ_X + 20)
-        .pass("rd_product", NORTH)
-        .to(READ_X + 1)
-        .finish();
-    walls.add(product);
-    let raw = Wall::new("raw", 0..32, (READ_X, L, row1), NORTH)
-        .to(row2 - 8)
-        .finish();
-    let raw_pins = stack(raw.pos(), 0..32);
-    walls.add(raw);
+    let data = Wall::branch("wdata", 0..32, start, SOUTH);
+    let data = invert_if(&mut walls, data, "row", EAST, 0..7);
+    let data = invert_if(&mut walls, data, "first", EAST, 8..15);
+    let data = invert_if(&mut walls, data, "second", EAST, 24..31).finish();
+    let data_pins = stack(data.pos(), 0..32);
+    let south = data.pos().2;
+    walls.add(data);
     let delays = walls.build(&mut asm)?;
 
-    // Control.
     let mut w = Wiring::default();
-    let write_in = [&A[..], &["we", "mem", "rst", "wb"]].concat();
-    let command_in = [&A[..], &["we", "mem", "d0", "d2", "d3"]].concat();
-    let store_in = [&A[..], &["rst"]].concat();
-    let shared = copies(&[("w", &write_in), ("go", &command_in[..7]), ("s", &store_in)]);
-    let names: Vec<&'static str> = shared.iter().map(|c| &*c.0.clone().leak()).collect();
-    let sums: Vec<Sum> = names
-        .iter()
-        .zip(&shared)
-        .map(|(&n, &(_, i))| Sum::new(n, &[&[(i, YES)]]))
-        .collect();
-    let (engine_in, engine_out) = engine();
-    w.logic(
-        &mut asm,
-        "s",
-        &store_in,
-        &store_logic(),
-        (52, 0, first - 70),
-    );
-    w.logic(&mut asm, "copy", &write_in, &sums, (0, 0, first - 62));
-    w.logic(&mut asm, "w", &write_in, &write_logic(), (0, 0, first + 6));
-    w.logic(
-        &mut asm,
-        "go",
-        &command_in,
-        &command_logic(),
-        (0, 0, first + 72),
-    );
-    let engine_at = (0, 0, first + 124);
-    w.logic(&mut asm, "engine", &engine_in, &engine_out, engine_at);
-    w.logic(
-        &mut asm,
-        "sel",
-        &["g0", "g1", "g2"],
-        &select_logic(),
-        (66, 0, first + 124),
-    );
-    for (k, name) in ["run_l", "we_l", "clk_l", "re_l"].into_iter().enumerate() {
-        let corner = (104 + 16 * k as i32, 0, first + 150);
+    let (flips_in, flips_out) = decoder();
+    w.logic(&mut asm, "flips", &flips_in, &flips_out, (16, 0, 12));
+    let (inputs, sums) = engine();
+    let engine_z = south - 8;
+    w.logic(&mut asm, "engine", &inputs, &sums, (16, 0, engine_z));
+    for (k, name) in ["run_l", "clk_l", "done_l"].into_iter().enumerate() {
+        let corner = (76, 0, engine_z - 14 + 14 * k as i32);
         w.tile(&mut asm, name, &sr_latch(false), corner);
     }
-    let (op, _) = latch(3);
-    w.tile(&mut asm, "op_l", &op, (58, 1, first + 90));
-    let quarter = |gt: u32| vec![gt / 4; 4];
-    for (name, x, segments) in [
-        ("low_l", 58, quarter(timing.phase + timing.settle)),
-        ("high_l", 84, quarter(timing.phase)),
-        ("read_l", 110, vec![timing.read, 40, timing.read]),
-    ] {
+    let quarter = |gt: u32| {
+        let part = gt / 8 * 2;
+        vec![part, part, part, gt - 3 * part]
+    };
+    for (k, (name, gt)) in [("high_l", timing.high), ("low_l", timing.low)]
+        .into_iter()
+        .enumerate()
+    {
+        let line = delay_line(name, &quarter(gt), NORTH)?;
         w.tile(
             &mut asm,
             name,
-            &delay_line(name, &segments, NORTH)?,
-            (x, 0, first + 76),
+            &line,
+            (18 + 26 * k as i32, 0, engine_z - 14),
         );
     }
-    for (name, input) in &shared {
-        let array = name.split('.').nth(1).unwrap_or_default();
-        w.link(name, &format!("{array}.{input}"));
-    }
     for (from, to) in [
-        ("low_l.taps4", "engine.low"),
         ("high_l.taps4", "engine.high"),
-        ("read_l.taps1", "engine.r1"),
-        ("read_l.taps2", "engine.r2"),
-        ("read_l.taps3", "engine.r3"),
-        ("we_l.q2", "engine.first"),
-        ("math", "engine.math"),
-        ("trig", "engine.trig"),
-        ("go", "engine.go"),
-        ("g0.d", "op_l.in0"),
-        ("g1.d", "op_l.in1"),
-        ("g2.d", "op_l.in2"),
-        ("op_l.out0", "sel.g0"),
-        ("op_l.out1", "sel.g1"),
-        ("op_l.out2", "sel.g2"),
+        ("low_l.taps4", "engine.low"),
+        ("done_l.q2", "engine.done"),
     ] {
         w.link(from, to);
     }
-    for sum in engine_out.iter().filter(|s| s.name.contains("_l.")) {
+    for sum in sums.iter().filter(|s| s.name.contains("_l.")) {
         w.link(sum.name, sum.name);
     }
 
-    let copy = |name: &str| vec![w.pin(&format!("copy.{name}"))];
+    let one = |name: &str| vec![w.pin(&format!("engine.{name}"))];
     let inputs: Vec<(&str, Vec<P3>)> = vec![
-        ("wdata", stack(start, 0..32)),
-        ("a", A.iter().flat_map(|a| copy(a)).collect()),
-        ("we", copy("we")),
-        ("mem", copy("mem")),
-        ("rst", copy("rst")),
-        ("wb", copy("wb")),
+        ("a", A.map(|a| w.pin(&format!("flips.{a}"))).to_vec()),
+        ("re", vec![w.pin("flips.re")]),
+        ("we", one("we")),
+        ("mem", one("mem")),
+        ("fetch", one("fetch")),
         (
-            "d",
-            ["d0", "d2", "d3"]
-                .map(|d| w.pin(&format!("go.{d}")))
+            "busy",
+            ["drawing", "multiplying"]
+                .map(|b| w.pin(&format!("engine.{b}")))
                 .to_vec(),
         ),
-        ("busy", vec![w.pin("engine.busy")]),
-        ("gpu_rdata", stack(back, 0..32)),
+        ("wdata", stack(start, 0..32)),
     ];
     let outputs: Vec<(&str, Vec<P3>)> = vec![
         (
             "gpu_addr",
-            ["addr0", "addr1", "addr2"].map(|a| w.output(a)).to_vec(),
+            ["gpu_a0", "gpu_a1", "gpu_a2", "gpu_a3", "gpu_a4"]
+                .map(|a| w.output(a))
+                .to_vec(),
         ),
-        ("gpu_wdata", command_pins),
-        ("gpu_we", vec![w.output("we_l.q")]),
-        ("gpu_re", vec![w.output("re_l.q")]),
+        ("gpu_re", vec![w.output("gpu_re")]),
+        ("gpu_we", vec![w.output("gpu_we")]),
         ("gpu_clk", vec![w.output("clk_l.q")]),
         ("stall", vec![w.output("run_l.q")]),
-        ("raw", raw_pins),
+        (
+            "flip_back",
+            ["flip_back0", "flip_back1"].map(|f| w.output(f)).to_vec(),
+        ),
+        ("gpu_wdata", data_pins),
     ];
     // Room for whoever connects the pins.
     let mut keep = Vec::new();
-    for (name, pins) in &inputs[1..8] {
-        for &p in pins {
-            debug_assert!(asm.tile.blocks.contains_key(&p), "{name}");
-            keep.extend((1..6).map(|n| add(p, scale(NORTH, n))));
-        }
+    for (_, pins) in &inputs[..6] {
+        let before = |&p: &P3| (1..6).map(move |n| add(p, scale(NORTH, n)));
+        keep.extend(pins.iter().flat_map(before));
     }
     for (_, pins) in &outputs {
         for &p in pins {
@@ -390,20 +292,42 @@ pub fn gpu_link(timing: LinkTiming) -> Result<BuiltTile, String> {
     }
     let (lo, hi) = asm.tile.bounds();
     let region = (add(lo, (-8, 1, -8)), (hi.0 + 8, L + 40, hi.2 + 8));
-    let logic = w.logic_gt;
+    let logic = |name: &str, inputs: &[&'static str], sums: &[Sum]| {
+        crate::logic::pla(name, inputs, sums).latency_gt
+    };
+    let (engine_in, engine_out) = engine();
+    let (engine_gt, flips_gt) = (
+        logic("engine", &engine_in, &engine_out),
+        logic("flips", &flips_in, &flips_out),
+    );
     let wires = w.connect(&mut asm, &keep, region)?;
-    let slowest = |names: &[&str]| Wiring::slowest(&wires, names);
-    let copies = A.map(|a| format!("{a}.s"));
-    let copies = slowest(&copies.each_ref().map(String::as_str));
-    let rows = delays["gpu_rdata"].max(delays["product"]) + delays["raw"];
-    let read = 2 * logic + copies + slowest(&["rd_trig", "rd_product"]) + TOWER_GT + rows;
-    if read > READ_BACK_GT {
-        return Err(format!("the link needs {read} gt to show a result"));
-    }
-    let wires = wires.values().max().copied().unwrap_or(0);
+    let wire = |name: &str| {
+        let found = wires.iter().find(|(n, _)| n.starts_with(name));
+        found.map(|w| *w.1).ok_or(format!("no wire {name}"))
+    };
+    // From the end of one phase to that of the next, and from there to the clock's latch.
+    let high_end = wire("high_l.in to")? + LINE_GT + timing.high + wire("high_l.taps4")?;
+    let low_end = wire("low_l.in to")? + LINE_GT + timing.low + wire("low_l.taps4")?;
+    let (set, reset) = (wire("clk_l.set to")?, wire("clk_l.reset to")?);
+    let towers = wires
+        .iter()
+        .filter(|(n, _)| n.contains(".pass") || n.contains(".kill"));
+    let towers = towers.map(|w| *w.1).max().unwrap_or(0);
     let named =
         |ports: Vec<(&str, Vec<P3>)>| ports.into_iter().map(|(n, p)| (n.to_string(), p)).collect();
     asm.tile.inputs = named(inputs);
     asm.tile.outputs = named(outputs);
-    Ok(asm.finish(3 * (logic + wires) + delays["wdata"])?.0)
+    let data_gt = delays["wdata"] + delays["row"] + delays["first"] + delays["second"];
+    let data_gt = data_gt + flips_gt + towers + INVERTED_GT;
+    Ok(GpuLink {
+        high_gt: high_end + engine_gt + reset - set,
+        low_gt: low_end + engine_gt + set - reset,
+        busy_gt: high_end + engine_gt + low_end - set - SET_GT,
+        stall_gt: engine_gt + wire("run_l.set to")? + SET_GT,
+        clock_gt: engine_gt + set + SET_GT,
+        enable_gt: engine_gt,
+        flip_gt: flips_gt,
+        data_gt,
+        tile: asm.finish(data_gt)?.0,
+    })
 }

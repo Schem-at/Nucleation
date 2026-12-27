@@ -20,7 +20,6 @@
 //! component may shrink without a change here.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Range;
 
 use crate::assembly::{after, flipped, Assembly, Flip};
 use crate::bus::{latch, Bus, Path};
@@ -28,18 +27,16 @@ use crate::clock::{sequencer, ClockConfig};
 use crate::contract::{
     add, diode_flow, neg, scale, BuiltTile, DrcReport, EAST, NORTH, P3, SOUTH, STONE, UP, WEST,
 };
-use crate::graphics::graphics;
 use crate::logic::{operand_select, pla, region_decoder, sr_latch, Literal, Sum};
 use crate::lsu::{load_aligner, net, store_aligner};
-use crate::mmio_bridge::mmio_bridge;
 use crate::parts;
 use crate::plan::{budgets, Budget};
 use crate::route::Net;
 use crate::wall::{Wall, Walls};
 
 /// Level of bit 0 in walls along z and along x.
-const Z: i32 = 46;
-const X: i32 = Z + 1;
+pub(crate) const Z: i32 = 46;
+pub(crate) const X: i32 = Z + 1;
 const YES: bool = true;
 const NO: bool = false;
 
@@ -57,7 +54,19 @@ impl Default for CpuConfig {
             imem_words: 64,
             dmem_words: 64,
             include_gpu: false,
-            clock: ClockConfig::MACHINE,
+            clock: ClockConfig::CORE,
+        }
+    }
+}
+
+impl CpuConfig {
+    /// The computer with its GPU.
+    pub fn with_gpu(imem_words: usize, dmem_words: usize) -> Self {
+        Self {
+            imem_words,
+            dmem_words,
+            include_gpu: true,
+            clock: ClockConfig::WITH_GPU,
         }
     }
 }
@@ -85,65 +94,100 @@ pub struct BuiltCpu {
     pub report: DrcReport,
     /// Delay of every wall, bus and control wire.
     pub delays: BTreeMap<String, u32>,
+    /// The box around each component.
+    pub placed: BTreeMap<String, (P3, P3)>,
     imem: Bank,
     dmem: Bank,
 }
 
 /// Where a memory tile was placed.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Bank {
-    ram: bool,
     words: usize,
     flip: Flip,
     shift: P3,
+    /// For the instruction memory, the blocks of every one, see [`parts::imem_ones`].
+    ones: Option<Vec<Vec<(P3, String)>>>,
 }
 
 impl Bank {
-    fn cell(&self, word: usize, bit: usize) -> P3 {
-        assert!(word < self.words && bit < 32, "no word {word}");
-        let p = astra_memory::flash_point(self.ram, word, bit);
-        add(self.flip.point(p), self.shift)
-    }
-
-    /// The property that holds the bit.
-    fn states(&self) -> (&'static str, &'static str) {
-        if self.ram {
-            ("powered=false", "powered=true")
-        } else {
-            ("lit=false", "lit=true")
+    /// `tile` as the component made it, `flipped` as it is placed at `at`.
+    fn new(
+        words: usize,
+        ones: Option<Vec<Vec<(P3, String)>>>,
+        dims: P3,
+        flip: Flip,
+        at: P3,
+    ) -> Self {
+        // The reflection moved the far corner to the origin.
+        let far = |on: bool, size: i32| if on { size - 1 } else { 0 };
+        let shift = add(at, (far(flip.x, dims.0), 0, far(flip.z, dims.2)));
+        let place = |(p, block): (P3, String)| (add(flip.point(p), shift), flip.block(&block));
+        let ones = ones.map(|bits| {
+            bits.into_iter()
+                .map(|bit| bit.into_iter().map(place).collect())
+                .collect()
+        });
+        Self {
+            words,
+            flip,
+            shift,
+            ones,
         }
     }
 
-    fn flash(&self, blocks: &mut BTreeMap<P3, String>, data: &[u32]) {
+    fn cell(&self, word: usize, bit: usize) -> P3 {
+        assert!(word < self.words && bit < 32, "no word {word}");
+        let p = astra_memory::flash_point(self.ones.is_none(), word, bit);
+        add(self.flip.point(p), self.shift)
+    }
+
+    fn flash(&self, tile: &mut BuiltTile, data: &[u32]) {
         assert!(data.len() <= self.words, "{} words do not fit", data.len());
-        let (off, on) = self.states();
-        for w in 0..self.words {
-            let value = data.get(w).copied().unwrap_or(0);
-            for b in 0..32 {
-                let block = blocks.get_mut(&self.cell(w, b)).expect("a memory cell");
-                let (from, to) = if value >> b & 1 == 1 {
-                    (off, on)
-                } else {
-                    (on, off)
-                };
-                if block.contains(from) {
-                    *block = block.replace(from, to);
-                }
-                assert!(block.contains(to), "{block} is not a memory cell");
+        let bit = |i: usize| data.get(i / 32).copied().unwrap_or(0) >> (i % 32) & 1 == 1;
+        let Some(ones) = &self.ones else {
+            for i in 0..32 * self.words {
+                let cell = self.cell(i / 32, i % 32);
+                let block = tile.blocks.get_mut(&cell).expect("a memory cell");
+                let state = |on| format!("powered={on}");
+                *block = block.replace(&state(!bit(i)), &state(bit(i)));
+                assert!(block.contains(&state(bit(i))), "{block} is no memory cell");
             }
+            return;
+        };
+        let mut changed: Option<(P3, P3)> = None;
+        for (i, blocks) in ones.iter().enumerate() {
+            if bit(i) == tile.blocks.contains_key(&blocks[0].0) {
+                continue;
+            }
+            for (p, block) in blocks {
+                match bit(i) {
+                    true => tile.blocks.insert(*p, block.clone()),
+                    false => tile.blocks.remove(p),
+                };
+                let (lo, hi) = changed.unwrap_or((*p, *p));
+                changed = Some((
+                    (lo.0.min(p.0), lo.1.min(p.1), lo.2.min(p.2)),
+                    (hi.0.max(p.0), hi.1.max(p.1), hi.2.max(p.2)),
+                ));
+            }
+        }
+        // The read line beside a tap reaches out to a repeater, but not to a torch or to air.
+        if let Some((lo, hi)) = changed {
+            tile.reshape((add(lo, (-1, -1, -1)), add(hi, (1, 1, 1))));
         }
     }
 }
 
 impl BuiltCpu {
-    /// Set the copper bulbs of the instruction memory. Unused words become 0.
+    /// Set or remove the taps of the instruction memory. Unused words become 0.
     pub fn flash_imem(&mut self, data: &[u32]) {
-        self.imem.flash(&mut self.tile.blocks, data);
+        self.imem.flash(&mut self.tile, data);
     }
 
     /// Set the locked repeaters of the data memory. Unused words become 0.
     pub fn flash_dmem(&mut self, data: &[u32]) {
-        self.dmem.flash(&mut self.tile.blocks, data);
+        self.dmem.flash(&mut self.tile, data);
     }
 
     /// How much time every signal has and needs.
@@ -160,30 +204,25 @@ impl BuiltCpu {
     }
 }
 
-/// What the machine needs to know about the graphics tile.
-struct Placed {
-    wdata: P3,
-    pixels: Vec<P3>,
-    link: (P3, P3),
-    /// The box around the parts placed before.
-    before: (P3, P3),
-}
-
 /// The pieces while they are being put together.
-struct Work {
-    asm: Assembly,
-    walls: Walls,
-    nets: Vec<(String, Net)>,
-    delays: BTreeMap<String, u32>,
+pub(crate) struct Work {
+    pub asm: Assembly,
+    pub walls: Walls,
+    pub nets: Vec<(String, Net)>,
+    pub delays: BTreeMap<String, u32>,
+    placed: BTreeMap<String, (P3, P3)>,
     /// Pins the control wires start from and end at, by name.
-    from: HashMap<String, P3>,
-    to: HashMap<String, (P3, P3)>,
+    pub from: HashMap<String, P3>,
+    pub to: HashMap<String, (P3, P3)>,
 }
 
 impl Work {
     /// Place a tile with its reflected corner at `at`; returns its pins by port name.
-    fn place(&mut self, tile: &BuiltTile, at: P3, name: &str) -> impl Fn(&str) -> Vec<P3> {
+    pub fn place(&mut self, tile: &BuiltTile, at: P3, name: &str) -> impl Fn(&str) -> Vec<P3> {
         self.asm.place(tile, at, name);
+        let (lo, hi) = tile.bounds();
+        self.placed
+            .insert(name.to_string(), (add(lo, at), add(hi, at)));
         self.delays
             .insert(format!("{name} latency"), tile.latency_gt);
         let ports: HashMap<String, Vec<P3>> = tile
@@ -230,61 +269,7 @@ impl Work {
         self.from.insert(name.to_string(), pin);
     }
 
-    /// Place the GPU and its link so that its results run straight into the bridge. The link stays
-    /// north of `south`, the GPU at least `clear` blocks away in the west.
-    fn place_graphics(&mut self, raw: &[P3], south: i32, clear: i32) -> Result<Placed, String> {
-        let before = self.asm.tile.bounds();
-        let g = graphics(clear)?.flipped(Flip::XZ);
-        let out = g.tile.outputs["raw"][0];
-        let shift = (raw[0].0 - out.0, raw[0].1 - out.1, south - g.link.1 .2);
-        let at = self.place(&g.tile, shift, "link");
-        let pixels = (0..128).flat_map(|y| (0..128).map(move |x| (x, y)));
-        let placed = Placed {
-            wdata: at("wdata")[0],
-            pixels: pixels.map(|(x, y)| add(g.pixel(x, y), shift)).collect(),
-            link: (add(g.link.0, shift), add(g.link.1, shift)),
-            before,
-        };
-        let back = Wall::new("link_raw", 0..32, after(at("raw")[0], SOUTH), SOUTH)
-            .to(raw[0].2 - 1)
-            .finish();
-        self.walls.add(back);
-        for name in ["a", "d", "we", "mem", "wb", "rst"] {
-            let pins = at(name);
-            for (b, &p) in pins.iter().enumerate() {
-                let bit = if pins.len() == 1 {
-                    String::new()
-                } else {
-                    b.to_string()
-                };
-                self.to.insert(format!("link.{name}{bit}"), (p, NORTH));
-            }
-        }
-        self.from.insert("link.stall".into(), at("stall")[0]);
-        Ok(placed)
-    }
-
-    /// The box around everything but the GPU: the router needs memory for each cell of it.
-    fn bounds_without_gpu(&self, g: &Placed) -> (P3, P3) {
-        let low = |a: P3, b: P3| (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2));
-        let high = |a: P3, b: P3| (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2));
-        let of = |x: Range<i32>| {
-            let part = self
-                .asm
-                .tile
-                .blocks
-                .range((x.start, i32::MIN, i32::MIN)..(x.end, 0, 0));
-            part.fold(g.link, |b, (&p, _)| (low(b.0, p), high(b.1, p)))
-        };
-        // Whatever was placed after the GPU lies east of the link's western end.
-        let rest = of(g.link.0 .0..i32::MAX);
-        (
-            low(low(rest.0, g.link.0), g.before.0),
-            high(high(rest.1, g.link.1), g.before.1),
-        )
-    }
-
-    fn connect(&mut self, from: &str, to: &str) {
+    pub fn connect(&mut self, from: &str, to: &str) {
         let start = *self
             .from
             .get(from)
@@ -311,6 +296,15 @@ impl Work {
         self.nets
             .push((format!("{from} to {to}"), net(start, pin, flow)));
     }
+
+    /// Route all nets collected so far.
+    pub fn route(&mut self, keep: &[P3], region: (P3, P3)) -> Result<(), String> {
+        let nets = std::mem::take(&mut self.nets);
+        let gts = self.asm.connect(&nets, keep, region)?;
+        let names = nets.into_iter().map(|n| n.0);
+        self.delays.extend(names.zip(gts));
+        Ok(())
+    }
 }
 
 fn fan(name: &'static str, input: &'static str) -> Sum {
@@ -328,6 +322,7 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         walls: Walls::default(),
         nets: Vec::new(),
         delays: BTreeMap::new(),
+        placed: BTreeMap::new(),
         from: HashMap::new(),
         to: HashMap::new(),
     };
@@ -341,9 +336,13 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
     let row_y = alu_depth + 10;
     let memory_south = row_y - 34;
 
-    let dmem_tile = flipped(parts::dmem(config.dmem_words), Flip::XZ);
-    let imem_tile = flipped(parts::imem(config.imem_words), Flip::Z);
-    let dmem_east = -32;
+    let dmem_tile = flipped(parts::dmem(config.dmem_words), Flip::Z);
+    let imem_tile = parts::imem(config.imem_words);
+    let imem_ones = parts::imem_ones(&imem_tile, config.imem_words);
+    let imem_tile = flipped(imem_tile, Flip::Z);
+    // Decoder and immediate generator stand side by side north of the memories and must end
+    // before the operand gates.
+    let dmem_east = (dmem_tile.dims.0 - 250).min(-32);
     let dmem_at = (
         dmem_east - dmem_tile.dims.0 + 1,
         X - dmem_tile.outputs["rdata"][0].1,
@@ -360,23 +359,9 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         memory_south - imem_tile.dims.2 + 1,
     );
     let imem = w.place(&imem_tile, imem_at, "imem");
-    let bank = |ram: bool, words: usize, flip: Flip, tile: &BuiltTile, at: P3| {
-        // The reflection moved the far corner to the origin.
-        let far = add(tile.dims, (-1, -1, -1));
-        let shift = (
-            if flip.x { far.0 } else { 0 },
-            0,
-            if flip.z { far.2 } else { 0 },
-        );
-        Bank {
-            ram,
-            words,
-            flip,
-            shift: add(shift, at),
-        }
-    };
-    let dmem_bank = bank(true, config.dmem_words, Flip::XZ, &dmem_tile, dmem_at);
-    let imem_bank = bank(false, config.imem_words, Flip::Z, &imem_tile, imem_at);
+    let dmem_bank = Bank::new(config.dmem_words, None, dmem_tile.dims, Flip::Z, dmem_at);
+    let ones = Some(imem_ones);
+    let imem_bank = Bank::new(config.imem_words, ones, imem_tile.dims, Flip::Z, imem_at);
     let memory_north = dmem_at.2.min(imem_at.2);
     drop((dmem_tile, imem_tile));
 
@@ -417,9 +402,9 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
 
     // Word addresses: a wall of 11 bits becomes a flat bus at the pins.
     let address = 2..13;
-    let flat_address = |w: &mut Work, wall_end: P3, pins: Vec<P3>, mirrored: bool, name: &str| {
+    let flat_address = |w: &mut Work, wall_end: P3, pins: Vec<P3>, name: &str| {
         let start = add(after(wall_end, NORTH), scale(UP, 2 * address.start));
-        let bus = Bus::stacked(start, NORTH, pins.len()).unstack(mirrored);
+        let bus = Bus::stacked(start, NORTH, pins.len()).unstack(false);
         let bus = bus.sink(start.1 - pins[0].1);
         let left = bus.position(0).2 - pins[0].2;
         if left < 1 {
@@ -436,7 +421,7 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
     )
     .ahead(2)
     .finish();
-    flat_address(&mut w, dmem_address.pos(), pins, true, "dmem_addr")?;
+    flat_address(&mut w, dmem_address.pos(), pins, "dmem_addr")?;
     w.walls.add(dmem_address);
 
     let pins = imem("addr");
@@ -454,7 +439,7 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         .step(-1)
         .to(pins[0].0 + 1)
         .finish();
-    flat_address(&mut w, fetch.pos(), pins, false, "imem_addr")?;
+    flat_address(&mut w, fetch.pos(), pins, "imem_addr")?;
     w.walls.add(fetch);
     w.walls.add(load);
 
@@ -497,34 +482,6 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         .to(r_x + 1)
         .finish();
     w.walls.add(from_imem);
-    // The MMIO bridge lies further west, its ports at the south.
-    let bridge_tile = flipped(mmio_bridge(config.include_gpu)?, Flip::XZ);
-    let row_mmio = row_imem - 7;
-    let wdata_x = load_at.0 - 10;
-    let bridge_at = (
-        wdata_x - 8 - bridge_tile.dims.0,
-        Z - bridge_tile.inputs["wdata"][0].1,
-        row_mmio - 8 - bridge_tile.dims.2,
-    );
-    let bridge = w.place(&bridge_tile, bridge_at, "bridge");
-    drop(bridge_tile);
-    // The GPU link follows north of the bridge, the GPU itself lies in the far west.
-    let graphics = match config.include_gpu {
-        true => {
-            // The way to the GPU goes around the instruction memory.
-            let clear = bridge("wdata")[0].0 - imem_at.0 + 8;
-            Some(w.place_graphics(&bridge("raw"), bridge_at.2 - 12, clear)?)
-        }
-        false => None,
-    };
-    let from_bridge = Wall::new("mmio_rdata", 0..32, after(bridge("rdata")[0], SOUTH), SOUTH)
-        .to(row_mmio)
-        .turn(EAST)
-        .to(r_x - 12)
-        .pass("sel_mmio", SOUTH)
-        .to(r_x - 1)
-        .finish();
-    w.walls.add(from_bridge);
     let row_ir = row_imem - 24;
     let decoder_tile = flipped(parts::decoder(), Flip::Z);
     let imm_tile = flipped(parts::imm_gen(), Flip::Z);
@@ -666,47 +623,30 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         .to(b_pin.0 - 1)
         .finish();
     w.walls.add(rs2);
-    // The same for the bridge, around the north of the register file.
-    let mut row_north = rf_z - 20;
-    if let Some(g) = &graphics {
-        // It passes the link on the way.
-        let pin = g.wdata;
-        row_north = row_north.min(pin.2 - 40);
-        let store = Wall::branch("rs2_to_link", 0..32, (wdata_x - 1, Z, pin.2 + 4), WEST)
+
+    let graphics = if config.include_gpu {
+        // Store data goes around the north of the register file.
+        let row_north = rf_z - 20;
+        let read = (r_x - 1, Z, row_imem - 5);
+        let (graphics, pin) = w.place_gpu(row_north, read, load_at.0)?;
+        let store = Wall::branch("rs2_to_link", 0..32, (gates_x - 100, X, row2 - 1), NORTH)
+            .ahead(2)
+            .step(-1)
+            .to(row_north - 1)
+            .bend(WEST, 1)
             .to(pin.0)
-            .turn(NORTH)
-            .to(pin.2 + 1)
+            .bend(SOUTH, -1)
+            .to(pin.2 - 1)
             .finish();
         w.walls.add(store);
-        for (k, (name, bit)) in [("d0", 0), ("d2", 2), ("d3", 3)].into_iter().enumerate() {
-            w.tap(name, bit, (wdata_x, Z, pin.2 - 8 - 4 * k as i32), EAST);
+        for b in 0..5 {
+            let name = ["index0", "index1", "index2", "index3", "index4"][b as usize];
+            w.tap(name, 2 + b, (y_x, Z, memory_north + 20 - 4 * b), EAST);
         }
-        for (b, name) in ["g0", "g1", "g2", "g3", "g4"].into_iter().enumerate() {
-            w.tap(
-                name,
-                2 + b as i32,
-                (y_x, Z, memory_north + 20 - 4 * b as i32),
-                EAST,
-            );
-        }
-    }
-    let bridge_pin = bridge("wdata")[0];
-    let to_bridge = Wall::branch("rs2_to_bridge", 0..32, (gates_x - 100, X, row2 - 1), NORTH)
-        .ahead(2)
-        .step(-1)
-        .to(row_north - 1)
-        .bend(WEST, 1)
-        .to(wdata_x)
-        .bend(SOUTH, -1)
-        .to(bridge_pin.2 + 8)
-        .open(1)
-        .ahead(2)
-        .turn(WEST)
-        .to(bridge_pin.0)
-        .turn(NORTH)
-        .to(bridge_pin.2 + 1)
-        .finish();
-    w.walls.add(to_bridge);
+        Some(graphics)
+    } else {
+        None
+    };
     let row_a = memory_north - 14;
     w.walls.add(
         pc_wall
@@ -729,7 +669,7 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
     let store_at = (
         store_x - store_main.0,
         Z - store_main.1,
-        wdata.2 - 3 * fall - 8 - store_tile.dims.2,
+        wdata.2 - Wall::ramp_length(fall) - 8 - store_tile.dims.2,
     );
     let store = w.place(&store_tile, store_at, "store");
     let store_data = Wall::branch(
@@ -781,16 +721,6 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         w.tap(name, bit, (10 - 4 * k as i32, X, row_y), NORTH);
     }
 
-    for (b, name) in ["m0", "m1", "m2", "m3", "m4"].into_iter().enumerate() {
-        w.tap(
-            name,
-            2 + b as i32,
-            (y_x, Z, memory_north + 40 - 4 * b as i32),
-            EAST,
-        );
-    }
-    w.tap("swap", 1, (wdata_x, Z, bridge_pin.2 + 9), EAST);
-
     let delays = std::mem::take(&mut w.walls).build(&mut w.asm)?;
     w.delays.extend(delays);
     for port in ["rs1_addr", "rs2_addr"] {
@@ -826,6 +756,7 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         w.from.insert(name.into(), seq(name)[0]);
     }
     w.to.insert("halt_req".into(), (seq("halt_req")[0], EAST));
+    w.to.insert("stall".into(), (seq("stall")[0], EAST));
 
     for name in [
         "rs1_addr",
@@ -881,10 +812,6 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
     pin("load.a", align("a"), NORTH);
     pin("load.size", align("size"), NORTH);
     pin("load.unsigned", align("unsigned"), NORTH);
-    for name in ["we", "mem", "wb", "rst", "swap"] {
-        pin(&format!("bridge.{name}"), bridge(name), NORTH);
-    }
-    pin("bridge.a", bridge("a"), NORTH);
     pin("store.a", store("a"), SOUTH);
     pin("store.size", store("size"), SOUTH);
     w.from.insert("br_taken".into(), alu("br_taken")[0]);
@@ -892,22 +819,29 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         w.from.insert(format!("mask{b}"), p);
     }
 
+    if let Some(g) = &graphics {
+        w.wire_gpu(g)?;
+    }
+
     // Copies and simple decodes of the decoder's outputs.
+    let mut steer = vec![
+        all_of("sel_wb_alu", &[("wb0", NO), ("wb1", NO)]),
+        all_of("sel_wb_mem", &[("wb0", YES), ("wb1", NO)]),
+        all_of("sel_wb_pc4", &[("wb0", NO), ("wb1", YES)]),
+        all_of("sel_wb_imm", &[("wb0", YES), ("wb1", YES)]),
+        fan("size0_load", "size0"),
+        fan("size1_load", "size1"),
+        fan("size0_store", "size0"),
+        fan("size1_store", "size1"),
+        fan("write_south", "write"),
+    ];
+    if graphics.is_some() {
+        steer.push(fan("write_north", "write"));
+    }
     w.logic(
         "steer",
         &["wb0", "wb1", "size0", "size1", "write"],
-        &[
-            all_of("sel_wb_alu", &[("wb0", NO), ("wb1", NO)]),
-            all_of("sel_wb_mem", &[("wb0", YES), ("wb1", NO)]),
-            all_of("sel_wb_pc4", &[("wb0", NO), ("wb1", YES)]),
-            all_of("sel_wb_imm", &[("wb0", YES), ("wb1", YES)]),
-            fan("size0_load", "size0"),
-            fan("size1_load", "size1"),
-            fan("size0_store", "size0"),
-            fan("size1_store", "size1"),
-            fan("write_south", "write"),
-            fan("write_north", "write"),
-        ],
+        &steer,
         (decoder_x + 40, 14, decoder_at.2 - 40),
     );
     let (inputs, sums) = operand_select();
@@ -918,15 +852,20 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         (decoder_x + 84, 14, decoder_at.2 - 40),
     );
     let (inputs, sums) = region_decoder();
-    let mut north: Vec<Sum> = sums.into_iter().filter(|s| s.name != "dmem_we").collect();
-    if graphics.is_some() {
-        let same = north.iter().find(|s| s.name == "mmio_we").cloned();
-        north.extend(same.map(|s| Sum {
-            name: "link_we",
-            ..s
-        }));
-    }
-    w.logic("region", &inputs, &north, (r_x + 10, 8, memory_north - 4));
+    let (_, load_inputs) = inputs.split_last().expect("mem_write comes last");
+    let (region_inputs, used) = match graphics {
+        Some(_) => (
+            &inputs[..],
+            &["sel_imem", "sel_dmem", "sel_mmio", "mmio_we"][..],
+        ),
+        None => (load_inputs, &["sel_imem", "sel_dmem"][..]),
+    };
+    let north: Vec<Sum> = sums
+        .into_iter()
+        .filter(|s| used.contains(&s.name))
+        .collect();
+    let region_at = (r_x + 10, 8, memory_north - 4);
+    w.logic("region", region_inputs, &north, region_at);
     let store_en = region_decoder().1.remove(3);
     w.logic(
         "store_en",
@@ -943,9 +882,6 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         fan("exec_taken", "exec"),
         fan("mem_latch", "mem"),
         fan("mem_dmem", "mem"),
-        fan("mem_bridge", "mem"),
-        fan("wb_bridge", "wb"),
-        fan("rst_bridge", "rst"),
         fan("wb_rf", "wb"),
         fan("wb_pc", "wb"),
         fan("rst_rf", "rst"),
@@ -954,11 +890,7 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         fan("data_y", "data"),
     ];
     if graphics.is_some() {
-        strobes.extend([
-            fan("mem_link", "mem"),
-            fan("wb_link", "wb"),
-            fan("rst_link", "rst"),
-        ]);
+        strobes.extend([fan("fetch_link", "fetch"), fan("mem_link", "mem")]);
     }
     w.logic(
         "strobes",
@@ -1034,18 +966,6 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         ("a31n", "region.a31"),
         ("sel_imem", "sel_imem"),
         ("sel_dmem", "sel_dmem"),
-        ("sel_mmio", "sel_mmio"),
-        ("write_north", "region.mem_write"),
-        ("mmio_we", "bridge.we"),
-        ("m0", "bridge.a0"),
-        ("m1", "bridge.a1"),
-        ("m2", "bridge.a2"),
-        ("m3", "bridge.a3"),
-        ("m4", "bridge.a4"),
-        ("swap", "bridge.swap"),
-        ("mem_bridge", "bridge.mem"),
-        ("wb_bridge", "bridge.wb"),
-        ("rst_bridge", "bridge.rst"),
         ("a0s", "store.a0"),
         ("a1s", "store.a1"),
         ("a28s", "store_en.a28"),
@@ -1083,23 +1003,22 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
     }
     if graphics.is_some() {
         for (a, b) in [
-            ("g0", "link.a0"),
-            ("g1", "link.a1"),
-            ("g2", "link.a2"),
-            ("g3", "link.a3"),
-            ("g4", "link.a4"),
-            ("d0", "link.d0"),
-            ("d2", "link.d1"),
-            ("d3", "link.d2"),
-            ("link_we", "link.we"),
+            ("index0", "link.a0"),
+            ("index1", "link.a1"),
+            ("index2", "link.a2"),
+            ("index3", "link.a3"),
+            ("index4", "link.a4"),
+            ("write_north", "region.mem_write"),
+            ("sel_mmio", "link.re"),
+            ("mmio_we", "link.we"),
             ("mem_link", "link.mem"),
-            ("wb_link", "link.wb"),
-            ("rst_link", "link.rst"),
-            ("link.stall", "stall"),
+            ("fetch_link", "link.fetch"),
+            ("stall0", "stall"),
+            ("flip_back0", "flip_back.pass"),
+            ("flip_back1", "flip_back.kill"),
         ] {
             link(a, b);
         }
-        w.to.insert("stall".into(), (seq("stall")[0], EAST));
     }
     links.iter().for_each(|(a, b)| w.connect(a, b));
 
@@ -1118,16 +1037,19 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         .into_iter()
         .for_each(|p| w.asm.contact(p));
 
-    let (lo, hi) = match &graphics {
-        Some(g) => w.bounds_without_gpu(g),
-        None => w.asm.tile.bounds(),
-    };
+    // The router keeps out of the GPU.
+    let west = graphics.as_ref().map_or(i32::MIN, |g| g.west());
+    let cells = w.asm.tile.blocks.range((west, i32::MIN, i32::MIN)..);
+    let (lo, hi) = cells.fold((run, run), |(lo, hi), (p, _)| {
+        (
+            (lo.0.min(p.0), lo.1.min(p.1), lo.2.min(p.2)),
+            (hi.0.max(p.0), hi.1.max(p.1), hi.2.max(p.2)),
+        )
+    });
     // Room to pass below and above everything.
     let region = (add(lo, (-4, -6, -4)), add(hi, (4, 8, 4)));
     let keep = [add(run, WEST), add(reset, WEST), add(lamp, EAST)];
-    let names: Vec<String> = w.nets.iter().map(|n| n.0.clone()).collect();
-    let gts = w.asm.connect(&w.nets, &keep, region)?;
-    w.delays.extend(names.into_iter().zip(gts));
+    w.route(&keep, region)?;
     for b in budgets(&config.clock, &w.delays) {
         if b.margin() < 0 {
             return Err(format!(
@@ -1146,10 +1068,7 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
         halt_lamp: lamp,
         run_lever: run,
         reset_lever: reset,
-        pixels: graphics
-            .as_ref()
-            .map(|g| g.pixels.clone())
-            .unwrap_or_default(),
+        pixels: graphics.as_ref().map_or(Vec::new(), |g| g.pixels()),
         signals: BTreeMap::new(),
     };
     let up = |p: P3| {
@@ -1195,22 +1114,42 @@ pub fn build_cpu(config: CpuConfig) -> Result<BuiltCpu, String> {
     }
     w.asm.tile.inputs.clear();
     w.asm.tile.outputs.clear();
-    for name in ["run", "reset", "stall"] {
-        if name == "stall" && graphics.is_some() {
-            continue;
+    if let Some(g) = &graphics {
+        for name in [
+            "gpu_addr",
+            "gpu_wdata",
+            "gpu_we",
+            "gpu_re",
+            "gpu_clk",
+            "gpu_rdata",
+            "drawing",
+            "multiplying",
+        ] {
+            probes.signals.insert(name.into(), g.pins(name));
         }
+    }
+    let inputs = ["run", "reset", "stall"];
+    for name in &inputs[..if graphics.is_some() { 2 } else { 3 }] {
+        let name = *name;
         w.asm.tile.inputs.insert(name.into(), seq(name));
     }
     let (tile, report) = w.asm.finish(config.clock.slots())?;
-    Ok(BuiltCpu {
+    let mut cpu = BuiltCpu {
         tile,
         config,
         probes,
         report,
         delays: w.delays,
+        placed: w.placed,
         imem: imem_bank,
         dmem: dmem_bank,
-    })
+    };
+    // It was checked with every bit set.
+    cpu.flash_imem(&[]);
+    if config.include_gpu {
+        crate::machine::settle(&mut cpu)?;
+    }
+    Ok(cpu)
 }
 
 /// The locked repeaters that hold register `r` for the first read port, from the layout in the

@@ -12,7 +12,6 @@ pub mod hash;
 pub mod logic;
 pub mod lsu;
 pub mod machine;
-pub mod mmio_bridge;
 pub mod parts;
 pub mod plan;
 pub mod route;

@@ -30,10 +30,21 @@ pub fn rom(name: &str, memory: &str) -> Vec<u32> {
         .collect()
 }
 
+/// What the emulator recorded.
+pub fn golden(name: &str) -> Value {
+    serde_json::from_str(&firmware(&format!("golden/{name}.json"))).unwrap()
+}
+
+/// The registers in a record of the emulator.
+pub fn registers(record: &Value) -> Vec<u32> {
+    let all = record["registers"].as_str().unwrap().split_whitespace();
+    all.map(hex).collect()
+}
+
 /// Reset, run to the HALT lamp and compare everything the program can leave behind. `dmem` is what
 /// the data memory held before.
 pub fn run(cpu: &BuiltCpu, name: &str, dmem: &mut [u32]) -> Machine {
-    let golden: Value = serde_json::from_str(&firmware(&format!("golden/{name}.json"))).unwrap();
+    let golden = golden(name);
     let mut m = Machine::load(cpu).unwrap();
     m.tap_reset(cpu).unwrap();
     assert!(
@@ -43,11 +54,12 @@ pub fn run(cpu: &BuiltCpu, name: &str, dmem: &mut [u32]) -> Machine {
     assert_eq!(m.state(cpu).pc, 0, "{name}: reset");
     m.set_run(cpu, true).unwrap();
     let instructions = golden["instructions"].as_u64().unwrap();
-    // Pixels of a line and steps of a multiplication take a cycle of the GPU each.
+    // Pixels of a line and steps of a multiplication take a cycle of the GPU each. The polls that
+    // the emulator counted for a slow GPU are not needed.
     let count = |what: &str| golden["graphics"][what].as_u64().unwrap_or(0);
     let mmio = u64::from(cpu.config.include_gpu) * 26 * instructions;
     let gpu_cycles = count("line pixels") + count("plot") + count("clear") + mmio;
-    let budget = (instructions + 4) * u64::from(cpu.config.clock.period()) + gpu_cycles * 13_000;
+    let budget = (instructions + 4) * u64::from(cpu.config.clock.period()) + gpu_cycles * 600;
     let gt = m.run_until_halt(cpu, budget).unwrap();
     println!(
         "{name}: {instructions} instructions in {gt} gt, {} gates",
@@ -55,12 +67,7 @@ pub fn run(cpu: &BuiltCpu, name: &str, dmem: &mut [u32]) -> Machine {
     );
 
     let state = m.state(cpu);
-    let registers = golden["registers"]
-        .as_str()
-        .unwrap()
-        .split_whitespace()
-        .map(hex);
-    let registers: Vec<u32> = registers.collect();
+    let registers = registers(&golden);
     assert_eq!(registers.len(), 32);
     for (r, (got, want)) in state.registers.iter().zip(&registers).enumerate() {
         assert_eq!(got, want, "{name}: x{r} is {got:08x}, not {want:08x}");

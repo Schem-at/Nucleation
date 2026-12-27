@@ -1,13 +1,14 @@
 //! `cargo run -- check` builds, checks and simulates every backplane tile, `export DIR` writes them
 //! as `.schem`. `plan [IMEM DMEM [gpu]]` builds the computer and prints the timing of its paths,
-//! `core HEX FILE` saves it with a program in its memory.
+//! `core HEX FILE` saves it with a program in its memory. `full PROGRAM FILE` does the same with GPU
+//! and with the program's first frame on the wall.
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use riscv_cpu::clock::{sequencer, ClockConfig};
 use riscv_cpu::contract::{add, neg, P3};
-use riscv_cpu::cpu::{build_cpu, CpuConfig};
+use riscv_cpu::cpu::{build_cpu, BuiltCpu, CpuConfig};
 use riscv_cpu::machine::Machine;
 use riscv_cpu::{bus, dataloop, drc, logic, BuiltTile, TileSim};
 
@@ -36,7 +37,8 @@ fn tiles() -> Result<Vec<BuiltTile>, String> {
         plas.iter()
             .map(|(name, (inputs, sums))| logic::pla(name, inputs, sums)),
     );
-    out.push(sequencer(&ClockConfig::MACHINE)?);
+    out.push(sequencer(&ClockConfig::CORE)?);
+    out.push(sequencer(&ClockConfig::WITH_GPU)?);
     let loop_clock = ClockConfig {
         wb: 220,
         ..ClockConfig::FASTEST
@@ -94,21 +96,55 @@ fn plan(config: CpuConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn rom(path: &Path) -> Result<Vec<u32>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    text.lines()
+        .map(|l| u32::from_str_radix(l.trim(), 16))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Build the computer without GPU, flash a program, let the blocks settle and save them.
 fn core(program: &Path, file: &Path) -> Result<(), String> {
-    let text =
-        std::fs::read_to_string(program).map_err(|e| format!("{}: {e}", program.display()))?;
-    let words: Result<Vec<u32>, _> = text
-        .lines()
-        .map(|l| u32::from_str_radix(l.trim(), 16))
-        .collect();
-    let words = words.map_err(|e| format!("{}: {e}", program.display()))?;
+    let words = rom(program)?;
     let mut cpu = build_cpu(CpuConfig {
         imem_words: words.len().next_multiple_of(64),
         ..CpuConfig::default()
     })?;
     cpu.flash_imem(&words);
     Machine::load(&cpu)?.save(&mut cpu);
+    save(&cpu, file)
+}
+
+/// Build the computer with GPU, flash a program of the firmware, run it until its first frame is on
+/// the wall, stop it there and save the blocks. RUN goes on from that point.
+fn full(program: &str, file: &Path) -> Result<(), String> {
+    let roms = Path::new(env!("CARGO_MANIFEST_DIR")).join("firmware/roms");
+    let mut cpu = build_cpu(CpuConfig::with_gpu(512, 256))?;
+    cpu.flash_imem(&rom(&roms.join(format!("{program}.imem.hex")))?);
+    cpu.flash_dmem(&rom(&roms.join(format!("{program}.dmem.hex")))?);
+    let mut m = Machine::load(&cpu)?;
+    m.tap_reset(&cpu)?;
+    m.set_run(&cpu, true)?;
+    let start = m.now();
+    m.run_until_swap(&cpu, 10_000_000)?;
+    let gt = m.now() - start;
+    // The token parks at the end of the instruction that shows the frame.
+    m.set_run(&cpu, false)?;
+    m.tick(2 * u64::from(cpu.config.clock.period()));
+    let lit = m.screen(&cpu).iter().filter(|&&on| on).count();
+    println!("the first frame took {gt} gt and has {lit} pixels");
+    m.save(&mut cpu);
+    save(&cpu, file)?;
+    if let [first, .., last] = cpu.probes.pixels[..] {
+        let corner = neg(cpu.tile.bounds().0);
+        let (first, last) = (add(first, corner), add(last, corner));
+        println!("The screen looks north, top left {first:?}, bottom right {last:?}");
+    }
+    Ok(())
+}
+
+fn save(cpu: &BuiltCpu, file: &Path) -> Result<(), String> {
     let bytes = cpu.tile.export_schem(file)?;
     println!(
         "{} ({} blocks, {bytes} bytes)",
@@ -158,18 +194,23 @@ fn main() -> ExitCode {
         ["plan", imem, dmem] | ["plan", imem, dmem, "gpu"] => {
             let words = |s: &str| s.parse().map_err(|e| format!("{s}: {e}"));
             words(imem).and_then(|imem_words| {
-                plan(CpuConfig {
-                    imem_words,
-                    dmem_words: words(dmem)?,
-                    include_gpu: args.len() == 4,
-                    ..CpuConfig::default()
+                let dmem_words = words(dmem)?;
+                plan(match args.len() {
+                    4 => CpuConfig::with_gpu(imem_words, dmem_words),
+                    _ => CpuConfig {
+                        imem_words,
+                        dmem_words,
+                        ..CpuConfig::default()
+                    },
                 })
             })
         }
         ["core", program, file] => core(Path::new(program), Path::new(file)),
+        ["full", program, file] => full(program, Path::new(file)),
         ["export", dir] => export(Path::new(dir)),
         _ => Err(
-            "usage: riscv-cpu [check | plan [IMEM DMEM [gpu]] | core HEX FILE | export DIR]".into(),
+            "usage: riscv-cpu [check | plan [IMEM DMEM [gpu]] | core HEX FILE | full PROGRAM FILE | export DIR]"
+                .into(),
         ),
     };
     match result {

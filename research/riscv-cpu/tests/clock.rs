@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 use std::thread;
 
-use riscv_cpu::clock::{sequencer, ClockConfig, LEVELS, RELAUNCH_GT, STROBES};
+use riscv_cpu::clock::{sequencer, ClockConfig, LEVELS, RELAUNCH_GT, STALL_SETUP_GT, STROBES};
 use riscv_cpu::{drc, BuiltTile, TileSim};
 
 static FAST: LazyLock<BuiltTile> = LazyLock::new(|| sequencer(&ClockConfig::FASTEST).unwrap());
@@ -46,7 +46,7 @@ impl Bench {
     /// Run until `port` goes high.
     fn until(&mut self, port: &str) {
         let from = self.trace.len();
-        for _ in 0..4 * PERIOD {
+        for _ in 0..8 * PERIOD {
             self.run(1);
             if self.trace[from..].iter().any(|e| e.1 == port && e.2) {
                 return;
@@ -138,7 +138,8 @@ fn strobes_are_exact() {
                 tail: 200,
                 pulse: 12,
             },
-            ClockConfig::MACHINE,
+            ClockConfig::CORE,
+            ClockConfig::WITH_GPU,
         ] {
             scope.spawn(move || check_timing(cfg));
         }
@@ -344,4 +345,36 @@ fn bad_configurations_are_refused() {
     ] {
         assert!(sequencer(&bad).is_err(), "{bad:?}");
     }
+}
+
+/// `stall` holds the next instruction back if it comes `STALL_SETUP_GT` before the end of the last
+/// slot. A few ticks later is too late.
+#[test]
+fn stall_is_heard_in_time() {
+    thread::scope(|scope| {
+        for cfg in [
+            ClockConfig::FASTEST,
+            ClockConfig::CORE,
+            ClockConfig::WITH_GPU,
+        ] {
+            scope.spawn(move || {
+                let held = |setup: u32| {
+                    let mut b = Bench::new(&sequencer(&cfg).unwrap());
+                    b.s.set("run", 1);
+                    // The second cycle, which follows another one.
+                    b.run(cfg.period());
+                    b.until("mem");
+                    b.run(cfg.wb + cfg.tail - setup);
+                    b.s.set("stall", 1);
+                    b.trace.clear();
+                    b.run(cfg.period());
+                    !b.trace.iter().any(|e| e.1 == "fetch")
+                };
+                for setup in (STALL_SETUP_GT..STALL_SETUP_GT + 30).step_by(6) {
+                    assert!(held(setup), "stall {setup} gt before the end, {cfg:?}");
+                }
+                assert!(!held(0), "the setup time could be shorter");
+            });
+        }
+    });
 }

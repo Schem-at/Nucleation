@@ -211,6 +211,27 @@ impl BuiltTile {
         self
     }
 
+    /// Settle the arms of the dust between `lo` and `hi`, after blocks there were exchanged.
+    pub fn reshape(&mut self, (lo, hi): (P3, P3)) {
+        let inside = |p: P3, m: i32| {
+            (lo.0 - m..=hi.0 + m).contains(&p.0)
+                && (lo.1 - m..=hi.1 + m).contains(&p.1)
+                && (lo.2 - m..=hi.2 + m).contains(&p.2)
+        };
+        let from = (lo.0 - 2, i32::MIN, i32::MIN);
+        let part: BTreeMap<P3, String> = self
+            .blocks
+            .range(from..=(hi.0 + 2, i32::MAX, i32::MAX))
+            .filter(|(&p, _)| inside(p, 2))
+            .map(|(&p, b)| (p, b.clone()))
+            .collect();
+        for (p, block) in Geometry::new(&part).expected_wires() {
+            if inside(p, 0) {
+                self.blocks.insert(p, block);
+            }
+        }
+    }
+
     pub fn bounds(&self) -> (P3, P3) {
         let mut it = self.blocks.keys();
         let first = *it.next().expect("empty tile");
