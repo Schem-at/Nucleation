@@ -1,42 +1,67 @@
-# ASTRA RV32I decode
+# ASTRA folded RV32I decode
 
-Both combinational tiles accept a raw instruction at the same instant. Hold it stable
-for **44 game ticks**. Every output keeps the previous word through tick 43 and
-presents the new word on tick 44. Outputs drive 0 or 15. No reset or clock is needed.
+Drive the 32 input bits together. Hold the instruction stable for **30 game
+ticks** when driving both tiles. The decoder keeps the previous controls
+through tick 29 and changes all affected bits on tick 30. The immediate
+generator keeps the old immediate through tick 27 and switches on tick 28.
+Outputs drive 0 or 15. Neither tile needs a clock or reset.
 
 | Schematic | Inclusive local bounds (X, Y, Z) | Dimensions | Non-air blocks | Latency |
 |---|---|---|---:|---:|
-| [rv32i_decoder.schem](rv32i_decoder.schem) | (0,0,0)–(119,7,135) | 120 × 8 × 136 | 24,903 | 44 gt |
-| [imm_gen.schem](imm_gen.schem) | (0,0,0)–(101,7,151) | 102 × 8 × 152 | 21,423 | 44 gt |
+| [rv32i_decoder.schem](rv32i_decoder.schem) | (0,0,0)–(65,17,51) | 66 × 18 × 52 | 9,041 | 30 gt |
+| [imm_gen.schem](imm_gen.schem) | (0,0,0)–(63,13,43) | 64 × 14 × 44 | 8,346 | 28 gt |
+
+Together the two tiles use 17,387 blocks, down from 46,326. Their combined
+XZ footprint falls from 31,824 to 6,248 square blocks, excluding routing.
 
 ## Pins
 
-Coordinates identify repeaters. Both `instr[b]` inputs are at **(0,7,2b)**,
-b = 0…31. Drive from the west at (−1,7,2b). Outputs face south electrically
-(Minecraft state `facing=north`). Take power one block farther along +Z.
-All buses are active high and LSB first. Output bit b is at **(X₀ + 2b,1,Z)**.
+All pins are active-high repeaters carrying signals south (+Z, block state
+`facing=north`). Buses are LSB first. Drive `instr[b]` from one block north
+at Z = −1. The input repeaters are at **(2b,17,0)** on the decoder and
+**(2b,13,0)** on the immediate generator, for b = 0…31.
 
-| Output | Width | X₀ | Z |
-|---|---:|---:|---:|
-| is_jal | 1 | 25 | 135 |
-| is_lui | 1 | 27 | 135 |
-| br_op | 3 | 33 | 135 |
-| mem_unsigned | 1 | 39 | 135 |
-| alu_src_a | 1 | 41 | 135 |
-| is_branch | 1 | 43 | 135 |
-| is_jalr | 1 | 45 | 135 |
-| mem_read | 1 | 47 | 135 |
-| mem_size | 2 | 49 | 135 |
-| mem_write | 1 | 53 | 135 |
-| wb_sel | 2 | 55 | 135 |
-| alu_op | 4 | 59 | 135 |
-| alu_src_b | 1 | 67 | 135 |
-| rf_we | 1 | 69 | 135 |
-| rd_addr | 5 | 71 | 135 |
-| rs1_addr | 5 | 89 | 135 |
-| rs2_addr | 5 | 109 | 135 |
-| is_halt | 1 | 119 | 135 |
-| imm (imm_gen only) | 32 | 39 | 151 |
+Take output bit b one block south of **(X₀ + 2b,Y,Z)**.
+
+| Output | Width | X₀ | Y | Z |
+|---|---:|---:|---:|---:|
+| rd_addr | 5 | 14 | 17 | 51 |
+| br_op | 3 | 24 | 17 | 51 |
+| rs1_addr | 5 | 30 | 17 | 51 |
+| rs2_addr | 5 | 40 | 17 | 51 |
+| is_jal | 1 | 13 | 5 | 51 |
+| is_lui | 1 | 15 | 5 | 51 |
+| is_branch | 1 | 17 | 5 | 51 |
+| alu_src_a | 1 | 19 | 5 | 51 |
+| wb_sel | 2 | 21 | 5 | 51 |
+| is_jalr | 1 | 25 | 5 | 51 |
+| alu_src_b | 1 | 27 | 5 | 51 |
+| mem_read | 1 | 29 | 5 | 51 |
+| mem_size | 2 | 33 | 5 | 51 |
+| mem_write | 1 | 37 | 5 | 51 |
+| alu_op | 4 | 41 | 5 | 51 |
+| is_halt | 1 | 49 | 5 | 51 |
+| mem_unsigned | 1 | 51 | 5 | 51 |
+| rf_we | 1 | 31 | 1 | 51 |
+| imm (imm_gen only) | 32 | 1 | 1 | 43 |
+
+### IMEM and IR integration
+
+[IMEM rdata](../memory/DESIGN.md) travels east with bit b at Y = 25 + 2b.
+The [IR wall](../../src/cpu.rs) also stacks bits at two-block Y pitch.
+The pitch matches, but the axis differs. That vertical row spans 63 blocks
+from the bottom pin to the top pin inclusive, before adding a support.
+Both tiles therefore use a horizontal X row.
+
+The parent CPU at `25136106` still routes `flat_instr` east into the old
+west edge and budgets eight blocks of height. It needs a placement and
+routing update before using these tiles. With its Z flip retained, drive
+the new input row **north** at the appropriate Y for each tile. A stacked
+bus traveling north with [`unstack(false)`](../../src/bus.rs) spreads the
+bits toward +X in the required order. Allow for the unstack and height
+change in the route budget. To align both tiles at a common destination
+with otherwise equal wiring delays, add one redstone tick on the immediate
+path. All pin names and bus widths are unchanged.
 
 ## Control truth table
 
@@ -87,37 +112,63 @@ give the field encodings. The control codes and halt convention belong to ASTRA.
 
 ## Circuit and timing
 
-The design adapts the dual-rail PLA in [nucleation-hdl](../../../../crates/nucleation-hdl/src/pla.rs).
-It places the torch on the side of a dust support, feeding the next plane directly
-below the torch. Flat tracks two blocks apart have no dust stairs or shared edges.
-The four planes alternate direction.
+The only parts are concrete, redstone dust, repeaters and wall torches.
+A torch on the side of a dust support feeds the complement into the wire
+two levels below the original wire. Multiple taps on a destination line
+OR the inverted inputs, forming a NAND. Each pair of planes implements
+a product and its sum. Product planes are four blocks apart vertically.
+Disjoint segments reuse a row, and short paths can enter a row from
+either end. There are at most 15 consecutive dust cells.
 
-* Y7 runs east. Input repeaters drive blocks and wall torches, creating inverted
-  instruction rails. A second torch or a one-tick repeater into concrete supplies
-  the true or complemented literal at equal delay.
-* Y5 runs south. Five torch taps share one rail to form rd ≠ 0. Other rails carry
-  individual literals. At a selected crossing the torch on the east side of a
-  support turns on for a failed literal.
-* Y3 runs east. Each row ORs the failed literals of one masked match. Its south
-  torch therefore fires exactly when the entire pattern matches.
-* Y1 runs south. Each lane ORs its matching products and ends in a buffered
-  repeater. Identical products share rows, including the sign-bit fanout.
+| Direction | Decoder Y | Immediate Y | Function |
+|---|---:|---:|---|
+| Z | 17 | 13 | Instruction, inline inversions, buffered raw fields on decoder |
+| X | 15 | 11 | Literal fanout and partial field tests |
+| Z | 13 | 9 | True and complemented literals, data distribution |
+| X | 11 | 7 | Opcode and funct3 products, immediate field permutation |
+| Z | 9 | 5 | Shared instruction groups or format selects |
+| X | 7 | 3 | Control or selected data products |
+| Z | 5 | 1 | Sum of products and output buffers |
+| X | 3 | — | Write eligibility AND nonzero rd, inverted |
+| Z | 1 | — | Active-high rf_we buffer |
 
-[Repeaters](https://minecraft.wiki/w/Repeater) refresh after at most 15 dust
-cells. X groups span 16 blocks from X=4. Z boundaries are 14, 28, 42, 56, 70,
-then every 16 blocks. The shorter initial groups leave room for a source on a
-boundary. Input delay replaces skipped Z groups and output delay replaces
-remaining X groups. In redstone ticks, the fixed cost is 3 for input conditioning,
-1 for literal generation, 2 for the two NAND planes and 1 for the output.
-The decoder crosses 7 X and 8 Z boundaries, the mux 6 X and 9 Z. Both paths
-take (7 + 15) × 2 = 44 gt.
+The [decoder plan](src/decoder.rs) shares the ordinary register ALU
+match with OP-IMM for non-shifts. Shift and subtraction rows check the
+high field separately. The SYSTEM match ignores only instruction bit 20
+above the opcode. The [immediate plan](src/immediate.rs) folds LOAD and
+OP-IMM into one match and LUI and AUIPC into another. Three products
+of bit 31 with format selects supply the sign for bit 11, bits 12–19
+and bits 20–31 respectively.
+
+Each `rail` entry specifies a name, lane, sources from the previous plane
+and a list of (coordinate, signed repeater delay) pairs. The lane is X for
+a Z track and Z for an X track. The coordinate runs along the track.
+Positive delays drive toward increasing coordinates. The
+[layout generator](src/layout.rs) applies the one-block offsets for the
+east, south, west and north torch attachments in turn. It derives track
+lengths from crossings and pins. It sums the repeater settings and one
+redstone tick per torch from every driver to each tap, rejecting reversed
+repeaters and unequal arrival times. The common output delay determines
+the reported latency, 15 or 14 redstone ticks.
 
 ## Reproduction
 
-Run `cargo run` here to regenerate both zero-input schematics using nucleation.
-`cargo test` compares the saved states, supports, wire lengths and pin pitches.
-It drives 32 external floor levers through 1,070 words per tile, including all
-37 data/control instructions plus FENCE, ECALL and EBREAK. In this checkout
-the engines are `mc_tick::Simulation` and `mc_tick_jit::NativeTickGraph`.
-The tests require every graph node to compile, sample both engines every
-game tick and check quiescence at tick 44.
+Run these commands in this directory.
+
+```sh
+cargo run
+cargo test -- --nocapture
+cargo clippy -- -D warnings
+```
+
+The exporter settles zero inputs before writing both schematics. The
+geometry test compares every saved block state, checks the size and latency
+budgets, supports, dust runs and pin pitches, and runs the
+[backplane DRC](../../src/contract.rs) with no exempt wires.
+
+The simulation tests drive 32 external levers through 1,966 words per tile,
+including all 37 data/control instructions, FENCE, ECALL, EBREAK, signed
+immediate extremes and sweeps of all primary opcodes and funct7 values.
+They require Cranelift to compile every node of `mc_tick_jit::NativeTickGraph`.
+Both that graph and `mc_tick::Simulation` must match the independent reference
+on every pin every game tick and be quiescent at the specified latency.

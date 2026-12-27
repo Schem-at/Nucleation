@@ -1,6 +1,7 @@
 //! Standalone ASTRA instruction tiles. Coordinates are local, buses LSB first.
+mod decoder;
+mod immediate;
 mod layout;
-mod logic;
 
 use mc_tick::{embed::SimulationBuilder, Bounds, Pos, Simulation};
 use nucleation::{formats::schematic, UniversalSchematic};
@@ -54,9 +55,9 @@ impl BuiltTile {
 }
 
 pub fn build_rv32i_decoder() -> BuiltTile {
-    layout::build("rv32i_decoder", logic::decoder())
+    layout::build("rv32i_decoder", decoder::PLAN, 52)
 }
 
 pub fn build_imm_gen() -> BuiltTile {
-    layout::build("imm_gen", logic::immediate())
+    layout::build("imm_gen", immediate::PLAN, 44)
 }
