@@ -5,7 +5,7 @@ pub const Z: i32 = -240;
 impl Board {
     // A 19-block climb in three repeater delays. Restore at the top of
     // each alternating glass staircase. Four stages fit the deck spacing.
-    fn express(&mut self, x: i32, y: i32, z: i32, d: i32) {
+    pub fn express(&mut self, x: i32, y: i32, z: i32, d: i32) {
         for dy in 1..=10 {
             self.t.wire((x + d * (1 - dy % 2), y + dy, z));
         }

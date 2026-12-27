@@ -35,12 +35,88 @@ impl Board {
         self.choose(start, origin, q, aux);
         self.close(origin, q - 1);
     }
+    // Reduce the seven mismatch bits while climbing to deck two.
+    // Only the boolean result needs to make the turn.
+    fn endpoint_turn(&mut self) -> (BuiltTile, i32) {
+        let z = self.z(12);
+        self.free(12);
+        let (mut base, end) = self.bend(2, 33, 2, 0);
+        let mut reduction = Board::new();
+        reduction.resume(12, 127, z);
+        reduction.up(12, 0, 10, false);
+        let turn = end + 12;
+        reduction.stretch(12, turn - 1);
+        for x in 48..=50 {
+            reduction.t.wire((x, 20, turn));
+        }
+        for k in end..turn {
+            if k == end {
+                reduction.t.rep((50, 20, k), "south");
+            } else {
+                reduction.t.wire((50, 20, k));
+            }
+        }
+        for (p, state) in reduction.t.blocks {
+            base.put(p, state);
+        }
+        self.resume(12, 1, 0);
+        (base, end)
+    }
+
+    // Register the error beside its adder. Crossing the first two bends
+    // in each direction would miss the next 400 gt clock edge. Take a
+    // second clock branch straight up from the back of the input lever.
+    fn error_register(&mut self, origin: i32) {
+        self.t.rep((68, -40, -origin - 1), "south");
+        self.t.put((68, -40, -origin - 2), crate::ROCK);
+        for h in [-40, -21] {
+            self.express(68, h, -origin - 2, -1);
+        }
+        self.t.wire((68, -1, -origin - 2));
+        self.t.wire((68, 0, -origin - 1));
+        self.resume(17, 1, -origin - 1);
+        self.resume(16, 0, -origin - 1);
+        self.resume(15, 0, -origin - 1);
+        self.clock(17, 16, 8);
+        self.reg(15, 16, 255, 17);
+        self.free(17);
+    }
+    // Static X0 and Y0 are read twice. Send the second tap
+    // directly to the axis multiplexers to bypass all four bends.
+    fn axis_inputs(&mut self, origin: i32) {
+        for i in [2, 32] {
+            let x = 4 * i as i32;
+            for b in 0..7 {
+                let d = if b % 2 == 0 { 1 } else { -1 };
+                // The low bit taps the lever directly. The others fan
+                // out behind it, alternating sides for tower clearance.
+                let z = if b == 0 { -origin } else { -origin - 1 - b };
+                if b > 0 {
+                    self.along(i, b - 40, -origin, z + 1);
+                    self.t.put((x, 2 * b - 80, z), crate::ROCK);
+                }
+                self.t.riser((x, 2 * b - 80, z), 80, d);
+                self.along(i, b, z, 0);
+            }
+            self.resume(i, 127, 0);
+        }
+    }
+
     pub fn raster(&mut self) {
         // x0 x1 y0 y1 at 2,3,32,33. clock 17, start 18.
-        for (r, m) in [(15, 255), (19, 1), (21, 127)] {
+        for (r, m) in [(19, 1), (21, 127)] {
             self.reserve(r, m)
         }
-        self.copy(17, 35);
+        // Only the MMIO layout has the clear strobe on track 37.
+        let standalone = self.m(37) == 0;
+        if !standalone {
+            self.reserve(15, 255);
+        }
+        let mut turns = Vec::new();
+        self.copy(17, if standalone { 0 } else { 35 });
+        if standalone {
+            self.copy(17, 34);
+        }
         self.clock(17, 16, 8);
         if self.m(38) != 0 {
             self.wait_signal(38, 12);
@@ -50,20 +126,48 @@ impl Board {
         self.delta(4, 3, 2);
         self.reg(10, 11, 127, 17);
         self.reg(21, 22, 127, 17);
-        self.reg(15, 16, 255, 17);
+        if !standalone {
+            self.reg(15, 16, 255, 17);
+        }
         self.reg(19, 20, 1, 17);
         self.free(17);
         self.delta(24, 33, 32);
+        if standalone {
+            self.free(2);
+            self.free(32);
+        }
         self.copy(11, 1);
-        self.copy(22, 34);
-        self.copy(20, 0);
+        self.copy(22, if standalone { 31 } else { 34 });
+        if standalone {
+            // End the three output buses here, below all four turns.
+            self.copy(20, 4);
+            self.copy(4, 5);
+            self.output(5, 1, "busy");
+
+            self.copy(0, 6);
+            self.wait_signal(0, 4);
+            self.blank(1, 0, "px", 10);
+            self.wait_signal(34, 5);
+            self.blank(31, 34, "py", 5);
+            self.wait_signal(6, 4);
+            self.blank(4, 6, "plot_strobe", 5);
+            for i in [0, 1, 4, 5, 6, 31, 34] {
+                self.free(i);
+            }
+        } else {
+            self.copy(20, 0);
+        }
         // Endpoint reduction and run bit.
         self.copy(11, 12);
         self.xor(12, 3, 13);
         self.copy(22, 23);
         self.xor(23, 33, 24);
         self.mov(23, 12);
-        self.reduce(12, 7);
+        if standalone {
+            turns.push(self.endpoint_turn());
+        } else {
+            self.reduce(12, 7);
+        }
         self.copy(20, 14);
         self.inv(12);
         self.sub(12, 14);
@@ -72,8 +176,8 @@ impl Board {
             self.sub(38, 14);
         }
         self.free(38);
-        self.copy(20, 38);
-        if self.m(37) != 0 {
+        if !standalone {
+            self.copy(20, 38);
             self.sub(35, 38);
             self.sub(35, 37);
         }
@@ -98,11 +202,15 @@ impl Board {
         self.choose(23, 29, 9, 14); // major
         self.choose(23, 12, 13, 14); // minor
         self.cut(23, 1);
-        // Clear the vertical connections to the MMIO register bank.
-        if self.m(37) != 0 {
+        if standalone {
+            // Leave room on the return for both 24-block ramps.
+            turns.push(self.bend(2, 33, -2, 90));
+            self.error_register(turns[0].1 - turns[1].1);
+        } else {
+            // Clear the vertical connections to the MMIO register bank.
             self.stretch(12, self.z(12) + 7);
+            turns.push(self.bend(2, 33, 2, 0));
         }
-        let mut base = self.bend(2, 33);
         self.copy(29, 26);
         self.shift(26, -1);
         self.extend(26, 255);
@@ -112,6 +220,9 @@ impl Board {
         self.copy(13, 14);
         self.mov(29, 16);
         self.add(14, 16, 12, 8, true, Some(24));
+        if standalone {
+            turns.push(self.bend(2, 33, 2, 0));
+        }
         self.shift(24, -7);
         self.spread(24, 8);
         self.choose(24, 13, 14, 12);
@@ -129,15 +240,14 @@ impl Board {
         self.inv(20);
         self.or(20, 23);
         self.or(20, 25);
+        if standalone {
+            turns.push(self.bend(2, 33, -2, 0));
+            self.axis_inputs(turns[0].1 - turns[1].1 + turns[2].1 - turns[3].1);
+        }
         self.axis(11, 7, 23, 18, 2);
         self.axis(22, 27, 25, 18, 32);
-        for ((x, h, z), s) in std::mem::take(&mut self.t).blocks {
-            base.put(
-                (x + 2, h + 20, self.seam - z),
-                crate::fold::mirrored(s, "north", "south"),
-            );
-        }
-        self.t = base;
+        turns.push((std::mem::take(&mut self.t), 0));
+        self.t = crate::fold::assemble(turns);
     }
 }
 pub fn build_bresenham_unit() -> BuiltTile {
@@ -148,17 +258,5 @@ pub fn build_bresenham_unit() -> BuiltTile {
     s.input(17, 1, "clk");
     s.input(18, 1, "start");
     s.raster();
-    s.output(0, 1, "busy");
-    // The folded return ramps end at 238. Leave clearance for the clock.
-    for i in 2..34 {
-        s.resume(i, 0, 241)
-    }
-    s.stretch(35, 241);
-    s.copy(35, 2);
-    s.copy(35, 33);
-    s.copy(35, 37);
-    s.blank(1, 2, "px", 6);
-    s.blank(34, 33, "py", 16);
-    s.blank(38, 37, "plot_strobe", 15);
-    s.t.finish("gpu_bresenham", 126)
+    s.t.finish("gpu_bresenham", 108)
 }

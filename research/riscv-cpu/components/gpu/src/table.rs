@@ -1,6 +1,6 @@
 use crate::{slice::*, BuiltTile, ROCK, TORCH};
 impl Board {
-    pub fn table(&mut self, i: usize) {
+    pub fn table_rows(&mut self, i: usize) {
         let s = i + 1;
         let c = i + 2;
         let h = i + 3;
@@ -84,10 +84,17 @@ impl Board {
         // This halves the number of long, nine-bit staircases.
         self.mov(i - 1, s);
         self.mov(i - 2, c);
-        for l in [s, c] {
+    }
+    pub fn table(&mut self, i: usize) {
+        self.table_rows(i);
+        for l in [i + 1, i + 2] {
             self.shift(l, -7);
             self.extend(l, 1023);
         }
+        self.quadrants(i);
+    }
+    pub fn quadrants(&mut self, i: usize) {
+        let [s, c, h, j, a, b] = [1, 2, 3, 4, 5, 6].map(|k| i + k);
         self.stretch(h, self.z(c));
         self.spread(h, 10);
         self.copy(s, a);
@@ -114,11 +121,14 @@ impl Board {
 pub fn build_rom() -> BuiltTile {
     let mut s = Board::new();
     s.input(2, 255, "angle");
-    s.table(2);
-    s.input(11, 1, "clk");
-    s.copy(11, 3);
-    s.copy(11, 8);
-    s.blank(4, 3, "sin", 4);
-    s.blank(7, 8, "cos", 5);
-    s.t.finish("gpu_rom", 72)
+    s.table_rows(2);
+    let mut upper = s.fold_table(2, None);
+    upper.quadrants(2);
+    upper.input(11, 1, "clk");
+    upper.copy(11, 3);
+    upper.copy(11, 8);
+    upper.blank(4, 3, "sin", 4);
+    upper.blank(7, 8, "cos", 5);
+    s.attach_return(upper);
+    s.t.finish("gpu_rom", 54)
 }

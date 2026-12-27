@@ -62,16 +62,19 @@ pub fn build_math_mmio() -> crate::BuiltTile {
     s.copy(7, 15);
     s.product(0, 24);
     s.input(20, 255, "angle");
-    s.table(20);
+    s.table_rows(20);
     s.cut(14, mask(24) & !255);
     // Split the blanking clock before the ROM. End the product bus at
     // the accumulator instead of running 16 bits alongside the lookup.
     s.copy(15, 16);
-    s.wait_signal(15, 2);
+    s.wait_signal(15, 7);
     s.blank(14, 15, "product", 15);
-    s.copy(16, 21);
-    s.copy(16, 26);
-    s.blank(22, 21, "sin", 6);
-    s.blank(25, 26, "cos", 4);
-    s.t.finish("gpu_math", 86)
+    let mut upper = s.fold_table(20, Some(16));
+    upper.quadrants(20);
+    upper.copy(16, 21);
+    upper.copy(16, 26);
+    upper.blank(22, 21, "sin", 6);
+    upper.blank(25, 26, "cos", 4);
+    s.attach_return(upper);
+    s.t.finish("gpu_math", 126)
 }
