@@ -97,9 +97,7 @@ fn entity_outside_bounds_survives_litematic_roundtrip() {
     let reloaded = litematic::from_litematic(&bytes).expect("import");
 
     let entities: Vec<_> = reloaded
-        .get_all_regions()
-        .into_iter()
-        .flat_map(|(_, r)| r.entities.clone())
+        .get_all_regions().into_values().flat_map(|r| r.entities.clone())
         .collect();
 
     assert!(
@@ -143,9 +141,7 @@ fn entity_outside_bounds_survives_schem_roundtrip() {
     let reloaded = schematic::from_schematic(&bytes).expect("import");
 
     let entities: Vec<_> = reloaded
-        .get_all_regions()
-        .into_iter()
-        .flat_map(|(_, r)| r.entities.clone())
+        .get_all_regions().into_values().flat_map(|r| r.entities.clone())
         .collect();
 
     assert!(

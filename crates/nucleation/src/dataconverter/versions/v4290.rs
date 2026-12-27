@@ -7,7 +7,7 @@
 //! routes its `hoverEvent` sub-reads through the right schematic types:
 //!   * `show_text`   -> `contents` is a nested TEXT_COMPONENT
 //!   * `show_item`   -> `contents` is an ITEM_NAME (when a bare string) or an
-//!                      ITEM_STACK (otherwise)
+//!     ITEM_STACK (otherwise)
 //!   * `show_entity` -> `type` is an ENTITY_NAME; `name` is a nested TEXT_COMPONENT
 //!
 //! Skipped / not applicable:

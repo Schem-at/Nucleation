@@ -3,8 +3,6 @@ use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::fmt;
 #[cfg(test)]
-use std::io::BufReader;
-#[cfg(test)]
 use std::io::Read;
 
 use super::nbt_stream;
@@ -15,12 +13,10 @@ use crate::region::Region;
 use crate::{BlockState, UniversalSchematic};
 use crate::nbt::{NbtMap, NbtValue};
 #[cfg(test)]
-use flate2::read::GzDecoder;
-#[cfg(test)]
 use flate2::write::GzEncoder;
 use flate2::Compression;
 #[cfg(test)]
-use quartz_nbt::io::{read_nbt, Flavor};
+use quartz_nbt::io::Flavor;
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
 // enum for versions of schematics
@@ -38,6 +34,7 @@ impl SchematicVersion {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(version: &str) -> Option<SchematicVersion> {
         match version {
             "v2" => Some(SchematicVersion::V2),
@@ -185,7 +182,7 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
     blocks_container.insert("BlockEntities", NbtTag::List(NbtList::new()));
 
     // Entities are stored at root (Schematic) level in v3 per Sponge spec.
-    let entities = convert_entities_v3(&compact_region);
+    let entities = convert_entities_v3(compact_region);
 
     // Add the Blocks container to schematic data
     schematic_data.insert("Blocks", NbtTag::Compound(blocks_container));
@@ -232,13 +229,13 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
     let data_version = schematic.metadata.mc_version;
     super::gzip_nbt(&root, compression, |path, w| {
         if path == ["Schematic", "Blocks", "Data"] {
-            stream_sponge_block_data(w, &compact_region, Some(&palette_mapping), max_mapped_id)?;
+            stream_sponge_block_data(w, compact_region, Some(&palette_mapping), max_mapped_id)?;
             return Ok(true);
         }
         if path != ["Schematic", "Blocks", "BlockEntities"] {
             return Ok(false);
         }
-        write_block_entities(w, &compact_region, |w, be, pos| {
+        write_block_entities(w, compact_region, |w, be, pos| {
             nbt_stream::write_block_entity_v3(w, be, pos, data_version)
         })?;
         Ok(true)
@@ -297,7 +294,7 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
     schematic_data.insert("BlockData", NbtTag::ByteArray(Vec::new()));
 
     // Block entities are streamed into this list by `gzip_nbt` below.
-    let entities = convert_entities_v2(&compact_region);
+    let entities = convert_entities_v2(compact_region);
 
     schematic_data.insert("BlockEntities", NbtTag::List(NbtList::new()));
     schematic_data.insert("Entities", NbtTag::List(entities));
@@ -342,27 +339,27 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
     let max_v2_id = compact_region.palette.len().saturating_sub(1) as i32;
     super::gzip_nbt(&root, compression, |path, w| {
         if path == ["Schematic", "BlockData"] {
-            stream_sponge_block_data(w, &compact_region, None, max_v2_id)?;
+            stream_sponge_block_data(w, compact_region, None, max_v2_id)?;
             return Ok(true);
         }
         if path != ["Schematic", "BlockEntities"] {
             return Ok(false);
         }
-        write_block_entities(w, &compact_region, nbt_stream::write_block_entity_v2)?;
+        write_block_entities(w, compact_region, nbt_stream::write_block_entity_v2)?;
         Ok(true)
     })
 }
 
 // Palette conversion for v3 (creates clean sequential indices)
 #[cfg(test)]
-fn convert_palette(palette: &Vec<BlockState>) -> (NbtCompound, i32) {
+fn convert_palette(palette: &[BlockState]) -> (NbtCompound, i32) {
     let (nbt_palette, _, _) = convert_palette_with_mapping(palette);
     let max_id = nbt_palette.len() as i32 - 1;
     (nbt_palette, max_id)
 }
 
 // Helper function that returns palette, index mapping, and max assigned palette id.
-fn convert_palette_with_mapping(palette: &Vec<BlockState>) -> (NbtCompound, Vec<i32>, i32) {
+fn convert_palette_with_mapping(palette: &[BlockState]) -> (NbtCompound, Vec<i32>, i32) {
     let mut nbt_palette = NbtCompound::new();
     let mut seen: FxHashMap<String, i32> =
         FxHashMap::with_capacity_and_hasher(palette.len() + 1, Default::default());
@@ -418,7 +415,7 @@ fn convert_palette_with_mapping(palette: &Vec<BlockState>) -> (NbtCompound, Vec<
 }
 
 // Palette conversion for v2 (legacy behavior with air at index 0)
-fn convert_palette_v2(palette: &Vec<BlockState>) -> (NbtCompound, i32) {
+fn convert_palette_v2(palette: &[BlockState]) -> (NbtCompound, i32) {
     let mut nbt_palette = NbtCompound::new();
     let mut max_id = 0;
 
@@ -1204,6 +1201,11 @@ mod tests {
 
     use super::*;
 
+    fn read_root(bytes: &[u8]) -> NbtCompound {
+        let limits = crate::formats::limits::DecodeLimits::default();
+        crate::formats::limits::parse_gzip_nbt(bytes, &limits).expect("decode .schem")
+    }
+
     #[test]
     fn already_compact_single_region_round_trips_in_both_versions() {
         let mut original = UniversalSchematic::new("compact-export".into());
@@ -1260,8 +1262,7 @@ mod tests {
         let mut build = UniversalSchematic::new("palette".into());
         build.set_block(0, 0, 0, &BlockState::new("minecraft:stone".to_string()));
         let bytes = to_schematic_version(&build, SchematicVersion::V2).unwrap();
-        let (mut root, name) =
-            read_nbt(&mut GzDecoder::new(&bytes[..]), Flavor::Uncompressed).unwrap();
+        let mut root = read_root(&bytes);
         let schem = match root.get_mut::<_, &mut NbtCompound>("Schematic") {
             Ok(schem) => schem,
             Err(_) => &mut root,
@@ -1271,7 +1272,7 @@ mod tests {
         let mut out = Vec::new();
         quartz_nbt::io::write_nbt(
             &mut out,
-            Some(&name),
+            None,
             &root,
             Flavor::GzCompressedWith(Compression::fast()),
         )
@@ -1349,10 +1350,7 @@ mod tests {
         schematic.set_block(0, 0, 0, &BlockState::new("minecraft:stone".to_string()));
 
         let bytes = to_schematic(&schematic).expect("write .schem");
-        let (mut root, root_name) = {
-            let mut gz = GzDecoder::new(BufReader::new(&bytes[..]));
-            read_nbt(&mut gz, Flavor::Uncompressed).expect("decode .schem")
-        };
+        let mut root = read_root(&bytes);
 
         {
             let schem = root
@@ -1376,7 +1374,7 @@ mod tests {
         }
 
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        quartz_nbt::io::write_nbt(&mut encoder, Some(&root_name), &root, Flavor::Uncompressed)
+        quartz_nbt::io::write_nbt(&mut encoder, None, &root, Flavor::Uncompressed)
             .expect("re-encode .schem");
         let without_block_entities = encoder.finish().expect("finish gzip");
 
@@ -1750,9 +1748,7 @@ mod tests {
         let schem_data = to_schematic_v3(&schematic, DEFAULT_COMPRESSION).unwrap();
 
         // Parse back the raw NBT
-        let reader = std::io::BufReader::new(schem_data.as_slice());
-        let mut gz = GzDecoder::new(reader);
-        let (root, _) = read_nbt(&mut gz, Flavor::Uncompressed).unwrap();
+        let root = read_root(&schem_data);
         let schem = root.get::<_, &NbtCompound>("Schematic").unwrap();
 
         // Offset should be at (10, 20, 30) - the compact region position
@@ -1779,9 +1775,7 @@ mod tests {
         // Test entity positions via v2 (v3 has a pre-existing bug where entities
         // are filtered out due to case-sensitive "Id" vs "id" check)
         let schem_v2_data = to_schematic_v2(&schematic, DEFAULT_COMPRESSION).unwrap();
-        let reader_v2 = std::io::BufReader::new(schem_v2_data.as_slice());
-        let mut gz_v2 = GzDecoder::new(reader_v2);
-        let (root_v2, _) = read_nbt(&mut gz_v2, Flavor::Uncompressed).unwrap();
+        let root_v2 = read_root(&schem_v2_data);
         let schem_v2 = root_v2.get::<_, &NbtCompound>("Schematic").unwrap();
 
         let entities_v2 = schem_v2.get::<_, &NbtList>("Entities").unwrap();

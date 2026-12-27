@@ -82,13 +82,17 @@ impl UniversalSchematic {
     /// Ensure the default region covers the given bounds.
     pub fn ensure_bounds(&mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
         let region = &self.default_region;
-        if region.is_empty() && region.entities.is_empty() && region.block_entities.is_empty() {
+        let (width, height, length) = BoundingBox::new(min, max).extents();
+        // A region built from a size cannot span more than `i32::MAX` cells.
+        let sizable = width.max(height).max(length) <= i64::from(i32::MAX);
+        if sizable
+            && region.is_empty()
+            && region.entities.is_empty()
+            && region.block_entities.is_empty()
+        {
             // Nothing to keep: allocate exactly the requested bounds.
-            let size = (
-                (max.0 - min.0 + 1).max(1),
-                (max.1 - min.1 + 1).max(1),
-                (max.2 - min.2 + 1).max(1),
-            );
+            let cells = |extent: i64| extent.max(1) as i32;
+            let size = (cells(width), cells(height), cells(length));
             self.default_region = Region::new(self.default_region_name.clone(), min, size);
         } else {
             self.default_region.ensure_bounds(min, max);

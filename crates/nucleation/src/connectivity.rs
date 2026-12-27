@@ -99,7 +99,7 @@ impl UniversalSchematic {
         let bounds = self.get_bounding_box();
         let mut comps =
             connected_components_collect(iter_bounds(&bounds), &mask, conn, &Limits::unbounded());
-        comps.sort_by(|a, b| b.blocks.len().cmp(&a.blocks.len()));
+        comps.sort_by_key(|c| std::cmp::Reverse(c.blocks.len()));
         comps
     }
 

@@ -5,9 +5,40 @@ use crate::bounding_box::BoundingBox;
 use crate::entity::Entity;
 use crate::item::ItemStack;
 use crate::utils::NbtValue;
-use quartz_nbt::io::{read_nbt, write_nbt};
+use quartz_nbt::io::write_nbt;
 use smol_str::SmolStr;
 use std::io::Cursor;
+
+/// Regions too far apart for `i32` arithmetic; the build itself is tiny.
+#[test]
+fn dimensions_of_regions_2_pow_31_apart_saturate() {
+    let stone = BlockState::new("minecraft:stone");
+    let mut schematic = UniversalSchematic::new("far".to_string());
+    let far = 1_500_000_000;
+    assert!(schematic.set_block_in_region("west", -far, 0, 0, &stone));
+    assert!(schematic.set_block_in_region("up", 0, far, -far, &stone));
+    assert!(schematic.set_block_in_region("east", far, -far, far, &stone));
+
+    assert_eq!(schematic.get_dimensions(), (i32::MAX, i32::MAX, i32::MAX));
+    let extent = 2 * i64::from(far) + 1;
+    assert_eq!(schematic.get_bounding_box().extents(), (extent, extent, extent));
+    assert_eq!(schematic.total_blocks(), 3);
+}
+
+/// An emptied schematic moves to the next block, however far away that is.
+#[test]
+fn an_emptied_region_can_move_across_the_whole_coordinate_range() {
+    let stone = BlockState::new("minecraft:stone");
+    let air = BlockState::new("minecraft:air");
+    let mut schematic = UniversalSchematic::new("far".to_string());
+    for x in [i32::MIN, i32::MAX, i32::MIN] {
+        assert!(schematic.set_block(x, -x.max(-i32::MAX), 0, &stone));
+        assert_eq!(schematic.get_dimensions(), (1, 1, 1));
+        assert_eq!(schematic.get_bounding_box().min.0, x);
+        assert_eq!(schematic.get_block(x, -x.max(-i32::MAX), 0), Some(&stone));
+        assert!(schematic.set_block(x, -x.max(-i32::MAX), 0, &air));
+    }
+}
 
 #[test]
 fn plain_set_fast_path_replaces_block_entities() {
@@ -1494,14 +1525,13 @@ fn test_nbt_serialization_deserialization() {
     .unwrap();
 
     // Read NBT from the buffer
-    let (read_nbt, _) = read_nbt(
-        &mut Cursor::new(buffer),
-        quartz_nbt::io::Flavor::Uncompressed,
-    )
-    .unwrap();
+    let read = crate::nbt::io::read_nbt(&mut Cursor::new(buffer), crate::nbt::Endian::Big).unwrap();
+    let NbtValue::Compound(read) = read else {
+        panic!("the root is a compound");
+    };
 
     // Deserialize from NBT
-    let deserialized_schematic = UniversalSchematic::from_nbt(read_nbt).unwrap();
+    let deserialized_schematic = UniversalSchematic::from_nbt(read.into_quartz_nbt()).unwrap();
 
     // Compare original and deserialized schematics
     assert_eq!(schematic.metadata, deserialized_schematic.metadata);

@@ -8,6 +8,7 @@
 //!   * otherwise, reconcile `filtered_messages` against `messages`, replacing the
 //!     "empty component" sentinel with the corresponding non-filtered message,
 //!     and dropping `filtered_messages` entirely if the result is all-empty.
+//!
 //! Then the legacy fields (`Text1..4`, `FilteredText1..4`, `Color`,
 //! `GlowingText`) are removed from the root.
 //!

@@ -67,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v.split(',').collect())
             .unwrap_or_default();
         if name == "minecraft:air"
-            || !machine(&state)
+            || !machine(state)
             || excluded.iter().any(|e| !e.is_empty() && name.contains(e))
         {
             continue;
@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 continue;
             }
-            if !machine(&state) {
+            if !machine(state) {
                 continue;
             }
             *per_x.entry(pos.x).or_default() += 1;

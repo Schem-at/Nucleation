@@ -440,9 +440,7 @@ pub fn perlin3_x8(
     let y = ys[0];
     let z = zs[0];
     if !coords_safe(&[y, z]) {
-        for i in 0..len {
-            out[i] = 0.0;
-        }
+        out[..len].fill(0.0);
         return;
     }
 
@@ -556,9 +554,7 @@ pub fn value_noise3_x8(
     let y = ys[0];
     let z = zs[0];
     if !coords_safe(&[y, z]) {
-        for i in 0..len {
-            out[i] = 0.5;
-        }
+        out[..len].fill(0.5);
         return;
     }
 
@@ -718,8 +714,8 @@ pub fn fbm3_params_x8(
             perlin3_x8(&sxs, &sys, &szs, len, s, true, &mut samples);
         } else {
             value_noise3_x8(&sxs, &sys, &szs, len, s, true, &mut samples);
-            for i in 0..len {
-                samples[i] = samples[i] * 2.0 - 1.0;
+            for sample in &mut samples[..len] {
+                *sample = *sample * 2.0 - 1.0;
             }
         }
 
@@ -773,9 +769,7 @@ pub fn perlin2_x8(
     }
     let z = zs[0];
     if !z.is_finite() || (z as f64).abs() >= MAX_SAFE_LATTICE_COORD {
-        for i in 0..len {
-            out[i] = 0.0;
-        }
+        out[..len].fill(0.0);
         return;
     }
     let z0 = floor_i(z);
@@ -847,9 +841,7 @@ pub fn value_noise2_x8(
     }
     let z = zs[0];
     if !z.is_finite() || (z as f64).abs() >= MAX_SAFE_LATTICE_COORD {
-        for i in 0..len {
-            out[i] = 0.5;
-        }
+        out[..len].fill(0.5);
         return;
     }
     let z0 = floor_i(z);
@@ -971,8 +963,8 @@ pub fn fbm2_params_x8(
             perlin2_x8(&sxs, &szs, len, s, true, &mut samples);
         } else {
             value_noise2_x8(&sxs, &szs, len, s, true, &mut samples);
-            for i in 0..len {
-                samples[i] = samples[i] * 2.0 - 1.0;
+            for sample in &mut samples[..len] {
+                *sample = *sample * 2.0 - 1.0;
             }
         }
 

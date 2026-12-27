@@ -107,10 +107,10 @@ impl UniversalSchematic {
                     });
                 }
                 ChunkLoadingStrategy::TopDown => {
-                    ordered_chunks.sort_by(|a, b| b.chunk_y.cmp(&a.chunk_y));
+                    ordered_chunks.sort_by_key(|chunk| std::cmp::Reverse(chunk.chunk_y));
                 }
                 ChunkLoadingStrategy::BottomUp => {
-                    ordered_chunks.sort_by(|a, b| a.chunk_y.cmp(&b.chunk_y));
+                    ordered_chunks.sort_by_key(|a| a.chunk_y);
                 }
                 ChunkLoadingStrategy::CenterOutward => {
                     let (width, height, depth) = self.get_dimensions();
@@ -271,12 +271,12 @@ impl UniversalSchematic {
                             if let Some(palette_index) = region.get_block_index(x, y, z) {
                                 // Skip if it matches the air index
                                 let is_air = match air_index {
-                                    Some(idx) => palette_index as usize == idx,
+                                    Some(idx) => palette_index == idx,
                                     None => false, // If no air in palette, assume no blocks are air
                                 };
 
                                 if !is_air {
-                                    blocks.push((BlockPosition { x, y, z }, palette_index as usize));
+                                    blocks.push((BlockPosition { x, y, z }, palette_index));
                                 }
                             }
                         }
@@ -340,11 +340,11 @@ impl UniversalSchematic {
                 }
                 ChunkLoadingStrategy::TopDown => {
                     // Sort by y-coordinate, highest first
-                    ordered_chunks.sort_by(|a, b| b.chunk_y.cmp(&a.chunk_y));
+                    ordered_chunks.sort_by_key(|chunk| std::cmp::Reverse(chunk.chunk_y));
                 }
                 ChunkLoadingStrategy::BottomUp => {
                     // Sort by y-coordinate, lowest first
-                    ordered_chunks.sort_by(|a, b| a.chunk_y.cmp(&b.chunk_y));
+                    ordered_chunks.sort_by_key(|a| a.chunk_y);
                 }
                 ChunkLoadingStrategy::CenterOutward => {
                     // Calculate schematic center in chunk coordinates

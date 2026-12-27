@@ -189,7 +189,7 @@ impl BlockFacts {
     /// like `mineable/pickaxe`).
     pub fn has_tag(&self, tag: &str) -> bool {
         if tag.contains(':') {
-            self.tags.iter().any(|t| *t == tag)
+            self.tags.contains(&tag)
         } else {
             self.tags
                 .iter()
@@ -587,16 +587,13 @@ impl BlockState {
                             }
                         }
                     }
-                    "output_lit_bit" => {
-                        if value == "1" {
-                            if BLOCKS
+                    "output_lit_bit"
+                        if value == "1"
+                            && BLOCKS
                                 .get(&java_id)
-                                .map(|b| b.has_property("powered"))
-                                .unwrap_or(false)
-                            {
-                                java_state = java_state.with("powered", "true")?;
-                            }
-                        }
+                                .is_some_and(|b| b.has_property("powered")) =>
+                    {
+                        java_state = java_state.with("powered", "true")?;
                     }
                     // Add more procedural rules here
                     _ => {}

@@ -240,6 +240,7 @@ pub(crate) fn parse_gzip_nbt_map_skip_large_bytes(
 
 /// Open a buffered gzipped reader positioned at the first byte of a target
 /// `ByteArray` in the NBT tree, returning `(reader, byte_len)`.
+#[allow(clippy::type_complexity)]
 pub(crate) fn open_gzip_nbt_byte_array<'a>(
     data: &'a [u8],
     limits: &DecodeLimits,
@@ -327,12 +328,17 @@ mod tests {
         root.insert("message".into(), NbtValue::String("hello".into()));
         let data = gzip_nbt(&root);
 
-        let mut limits = DecodeLimits::default();
-        limits.max_decompressed_bytes = 8;
+        let limits = DecodeLimits {
+            max_decompressed_bytes: 8,
+            ..Default::default()
+        };
         assert!(parse_gzip_nbt(&data, &limits).is_err());
 
-        limits.max_decompressed_bytes = 1024;
-        limits.max_nbt_string_bytes = 4;
+        let limits = DecodeLimits {
+            max_decompressed_bytes: 1024,
+            max_nbt_string_bytes: 4,
+            ..Default::default()
+        };
         assert!(parse_gzip_nbt(&data, &limits).is_err());
     }
 
@@ -342,8 +348,10 @@ mod tests {
         schematic.set_block(0, 0, 0, &BlockState::new("minecraft:stone"));
         schematic.set_block(1, 0, 0, &BlockState::new("minecraft:stone"));
         let data = crate::formats::litematic::to_litematic(&schematic).unwrap();
-        let mut limits = DecodeLimits::default();
-        limits.max_volume = 1;
+        let limits = DecodeLimits {
+            max_volume: 1,
+            ..Default::default()
+        };
         let manager = get_manager();
         assert!(manager
             .lock()

@@ -467,7 +467,7 @@ pub(crate) fn canonical_block_entity(be: &BlockEntity) -> Result<NbtTag> {
         }
     }
     for key in ["Id", "id", "Pos", "x", "y", "z"] {
-        compound.inner_mut().remove(key);
+        compound.inner_mut().swap_remove(key);
     }
     compound.insert("Id", NbtTag::String(be.id.to_string()));
     compound.insert("Pos", NbtTag::IntArray(vec![be.position.0, be.position.1, be.position.2]));
@@ -565,7 +565,7 @@ fn encode_nbt(tag: &NbtTag, out: &mut Vec<u8>) {
         NbtTag::Compound(v) => {
             out.push(10); write_len(v.inner().len(), out);
             let mut fields: Vec<_> = v.inner().iter().collect();
-            fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            fields.sort_unstable_by_key(|(a, _)| *a);
             for (key, value) in fields {
                 write_len(key.len(), out); out.extend_from_slice(key.as_bytes());
                 encode_nbt(value, out);

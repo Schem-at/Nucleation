@@ -541,9 +541,7 @@ impl BlockPalette {
         const INF: f32 = f32::MAX / 4.0;
         let mut dp = vec![vec![INF; n + 1]; steps + 1];
         let mut take = vec![vec![false; n + 1]; steps + 1];
-        for j in 0..=n {
-            dp[0][j] = 0.0;
-        }
+        dp[0].fill(0.0);
         for i in 1..=steps {
             for j in 1..=n {
                 let skip = dp[i][j - 1];
@@ -1183,6 +1181,7 @@ pub struct PointGradientBrush {
 }
 
 impl PointGradientBrush {
+    #[allow(clippy::type_complexity)]
     pub fn new(points: Vec<((i32, i32, i32), (u8, u8, u8))>) -> Self {
         let gradient_points = points
             .into_iter()

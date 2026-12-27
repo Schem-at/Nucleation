@@ -494,7 +494,7 @@ mod tests {
         let bed = BlockEntityTranslator::translate_java_to_bedrock(&nbt);
         assert_eq!(bed.get("id"), Some(&cmp("Furnace")));
         assert_eq!(bed.get("BurnDuration"), Some(&NbtValue::Short(200)));
-        assert!(bed.get("BurnTime").is_none());
+        assert!(!bed.contains_key("BurnTime"));
     }
 
     #[test]

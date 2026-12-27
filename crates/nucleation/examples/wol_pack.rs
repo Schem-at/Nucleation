@@ -38,6 +38,7 @@ struct Cli {
     spacing: i32,
     base_y: i32,
     /// (key, path, explicit offset)
+    #[allow(clippy::type_complexity)]
     inputs: Vec<(String, PathBuf, Option<(i32, i32, i32)>)>,
 }
 

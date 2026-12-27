@@ -581,11 +581,7 @@ pub(crate) fn simulate_placement_into_world(
         return Ok(1);
     }
 
-    check_volume((
-        bb.max.0 - bb.min.0 + 1,
-        bb.max.1 - bb.min.1 + 1,
-        bb.max.2 - bb.min.2 + 1,
-    ))?;
+    check_volume(bb.get_dimensions())?;
 
     // The world is the schematic *without* the new block; gametest SNBT
     // rebases everything to the bounding box's low corner, so the engine

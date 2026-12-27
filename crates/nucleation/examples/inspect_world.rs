@@ -120,7 +120,7 @@ fn main() {
     // Build a legend
     let mut legend: HashMap<String, char> = HashMap::new();
     let chars = "SsOoPpRrLlDdNnCcQqBbWwEeFfGgHhIiJjKkMm";
-    let mut char_idx = 0;
+    let mut chars = chars.chars();
     for (name, _) in &sorted {
         let _short = name
             .strip_prefix("minecraft:")
@@ -128,13 +128,8 @@ fn main() {
             .split('[')
             .next()
             .unwrap();
-        let c = if char_idx < chars.len() {
-            chars.chars().nth(char_idx).unwrap()
-        } else {
-            '?'
-        };
+        let c = chars.next().unwrap_or('?');
         legend.insert(name.to_string(), c);
-        char_idx += 1;
     }
 
     println!("Legend:");

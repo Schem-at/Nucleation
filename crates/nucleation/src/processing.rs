@@ -339,6 +339,7 @@ impl TransformPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum TransformSpec {
     CanonicalizePalette,
     RemapMaterials { profile: MaterialProfile },
@@ -2065,8 +2066,10 @@ impl Uuid128 {
 
     fn ints(self) -> Vec<i32> {
         self.0
-            .chunks_exact(4)
-            .map(|part| i32::from_be_bytes(part.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|part| i32::from_be_bytes(*part))
             .collect()
     }
 
@@ -2130,10 +2133,9 @@ fn uuid_role(key: &str, policy: &UuidPolicy) -> Option<UuidRole> {
         .unwrap_or(key);
     if policy.definition_keys.contains(base) {
         Some(UuidRole::Definition)
-    } else if policy.reference_keys.contains(base) {
-        Some(UuidRole::Reference)
-    } else if policy.scope == UuidScope::AllRecognized
-        && (base.to_ascii_lowercase().contains("uuid") || base.ends_with("Owner"))
+    } else if policy.reference_keys.contains(base)
+        || (policy.scope == UuidScope::AllRecognized
+            && (base.to_ascii_lowercase().contains("uuid") || base.ends_with("Owner")))
     {
         Some(UuidRole::Reference)
     } else {
@@ -3159,9 +3161,11 @@ mod tests {
             BlockPosition { x: 0, y: 0, z: 0 },
             BlockEntity::new("minecraft:chest".into(), (0, 0, 0)),
         );
-        let mut policy = ContentPolicy::default();
-        policy.allowed_namespaces = Some(["minecraft".into()].into_iter().collect());
-        policy.namespace_action = Action::Remove;
+        let policy = ContentPolicy {
+            allowed_namespaces: Some(["minecraft".into()].into_iter().collect()),
+            namespace_action: Action::Remove,
+            ..Default::default()
+        };
         let plan = TransformPlan::new(
             "minecraft-only",
             vec![TransformSpec::ContentPolicy { policy }],

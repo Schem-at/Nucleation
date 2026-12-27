@@ -290,9 +290,9 @@ impl UniversalSchematic {
             return Ok(None); // malformed braces are the ordinary parser's error to report
         };
         let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        let full_world = if parts.iter().any(|p| *p == "simulate=true") {
+        let full_world = if parts.contains(&"simulate=true") {
             false
-        } else if parts.iter().any(|p| *p == "simulate=world") {
+        } else if parts.contains(&"simulate=world") {
             true
         } else {
             return Ok(None);

@@ -4,16 +4,16 @@
 //! Ported steps (Java step in parens):
 //!   * (0) TILE_ENTITY `trapped_chest` Items walker.
 //!   * (2) TILE_ENTITY `piston` blockId/blockData -> flattened `blockState`
-//!         (`HelperBlockFlatteningV1450.getNBTForId`) + its BLOCK_STATE walker.
+//!     (`HelperBlockFlatteningV1450.getNBTForId`) + its BLOCK_STATE walker.
 //!   * (3) `ConverterFlattenEntity` (falling_block + arrows/minecarts/… legacy
-//!         numeric block fields -> flattened state), ITEM_STACK `filled_map`
-//!         Damage->tag.map, and the V3 ENTITY walkers (block states / items /
-//!         spawner / command output in vehicles & projectiles).
+//!     numeric block fields -> flattened state), ITEM_STACK `filled_map`
+//!     Damage->tag.map, and the V3 ENTITY walkers (block states / items /
+//!     spawner / command output in vehicles & projectiles).
 //!   * (4) BLOCK_NAME numeric/string -> flattened name, ITEM_STACK
-//!         `ConverterFlattenItemStack` (id+Damage subtype -> flattened id,
-//!         durability Damage migrated to tag).
+//!     `ConverterFlattenItemStack` (id+Damage subtype -> flattened id,
+//!     durability Damage migrated to tag).
 //!   * (5) ITEM_STACK `spawn_egg` (EntityTag.id -> egg id), TILE_ENTITY `banner`
-//!         colour inversion (Base/Patterns 15-x).
+//!     colour inversion (Base/Patterns 15-x).
 //!   * (6) TILE_ENTITY `jukebox` numeric `Record` -> `RecordItem`.
 //!   * (7) ENTITY `villager` trade pumpkin fix (carved_pumpkin -> pumpkin).
 //!

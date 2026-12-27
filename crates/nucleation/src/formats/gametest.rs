@@ -112,7 +112,7 @@ fn value_snbt(value: &crate::nbt::NbtValue) -> String {
         V::Int(v) => v.to_string(),
         V::Long(v) => format!("{v}L"),
         V::Float(v) => format!("{v}f"),
-        V::Double(v) => format!("{}", snbt_double(*v)),
+        V::Double(v) => snbt_double(*v).to_string(),
         V::String(v) => quoted_snbt(v),
         V::ByteArray(values) => {
             let body: Vec<String> = values.iter().map(|v| format!("{v}b")).collect();

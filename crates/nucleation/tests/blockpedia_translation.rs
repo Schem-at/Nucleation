@@ -87,8 +87,7 @@ fn test_block_entity_translation() {
 
     let item_tag = NbtValue::Compound(item);
 
-    let mut items_list = Vec::new();
-    items_list.push(item_tag);
+    let items_list = vec![item_tag];
 
     let mut bedrock_nbt = HashMap::new();
     bedrock_nbt.insert("id".to_string(), NbtValue::String("Chest".to_string()));

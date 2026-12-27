@@ -60,6 +60,7 @@ impl Revolve {
     }
     /// Exact Euclidean signed distance, negative inside. The rotation axis
     /// is not a surface. Only the profile and the two end disks contribute.
+    #[allow(clippy::needless_range_loop)]
     pub fn signed_distance(&self, p: [f64; 3]) -> f64 {
         let [h, r] = self.axial(p);
         let stations = &self.profile;

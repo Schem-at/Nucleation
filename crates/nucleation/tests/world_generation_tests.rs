@@ -298,7 +298,7 @@ fn generated_stream_is_lazy_and_uses_canonical_region_major_order() {
 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let mut coordinates = Vec::new();
-    while let Some(result) = stream.next() {
+    for result in stream.by_ref() {
         let result = result.unwrap();
         coordinates.push((result.chunk().cx(), result.chunk().cz()));
         assert_eq!(calls.load(Ordering::SeqCst), coordinates.len());
@@ -563,7 +563,6 @@ fn cellular_sdf_source_varies_cells_deterministically() {
                         .unwrap()
                         .chunk()
                         .blocks()
-                        .into_iter()
                         .map(|(x, y, z, _)| (x, y, z)),
                 );
             }

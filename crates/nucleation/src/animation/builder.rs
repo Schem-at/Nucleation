@@ -782,6 +782,7 @@ impl BuildAnimation {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_operation(
         &mut self,
         targets: Vec<GroupId>,
@@ -974,6 +975,7 @@ impl BuildAnimation {
             .collect()
     }
 
+    #[allow(clippy::type_complexity)]
     fn validate_transform_coverage(
         &self,
         targets: &[GroupId],
@@ -1026,6 +1028,7 @@ impl BuildAnimation {
         self.translate_region("Main", dx, dy, dz, duration_ms)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_stamp_draws(
         &mut self,
         source: &UniversalSchematic,

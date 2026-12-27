@@ -11,7 +11,9 @@ keywords = ["minecraft", "schematic", "parser", "voxel"]
 categories = ["game-development", "parser-implementations", "wasm"]
 # Explicit allowlist: the repo carries generated bindings, test samples, and
 # packaging trees that ballooned `cargo package` to 448 MB compressed —
-# crates.io rejects anything over 10 MB. Ship the library and world worker sources.
+# crates.io rejects anything over 10 MB. Ship the library sources. The binaries
+# under tools/ sit outside this directory, which cargo cannot package from, so
+# `segment_world` is only in the repository and the GitHub release archives.
 include = [
     "/src/**",
     "/build.rs",

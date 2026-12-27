@@ -45,17 +45,20 @@ pub fn register(reg: &mut RegistryBuilder) {
 
             if let Some(equipment) = equipment {
                 if !equipment.is_empty() && data.get_list("HandItems").is_none() {
-                    let mut hand_items: Vec<NbtValue> = Vec::new();
-                    hand_items.push(NbtValue::Compound(equipment[0].clone()));
-                    hand_items.push(NbtValue::Compound(NbtMap::new()));
+                    let hand_items = vec![
+                        NbtValue::Compound(equipment[0].clone()),
+                        NbtValue::Compound(NbtMap::new()),
+                    ];
                     data.set_list("HandItems", hand_items);
                 }
 
                 if equipment.len() > 1 && data.get_list("ArmorItems").is_none() {
-                    let mut armor_items: Vec<NbtValue> = Vec::new();
-                    for i in 1..equipment.len().min(5) {
-                        armor_items.push(NbtValue::Compound(equipment[i].clone()));
-                    }
+                    let armor_items = equipment
+                        .iter()
+                        .take(5)
+                        .skip(1)
+                        .map(|item| NbtValue::Compound(item.clone()))
+                        .collect();
                     data.set_list("ArmorItems", armor_items);
                 }
             }
@@ -136,16 +139,14 @@ pub fn register(reg: &mut RegistryBuilder) {
 
                 // Offhand item (HandItems[1]) cannot survive the merge — drop it
                 // if it carries real data.
-                if let Some(offhand) = hand.get(1) {
-                    if let NbtValue::Compound(m) = offhand {
-                        if !m.is_empty() {
-                            report_loss(
-                                VERSION,
-                                LossKind::UnsupportedInTarget,
-                                Severity::Loss,
-                                "entity offhand item (HandItems[1]) has no legacy Equipment slot",
-                            );
-                        }
+                if let Some(NbtValue::Compound(m)) = hand.get(1) {
+                    if !m.is_empty() {
+                        report_loss(
+                            VERSION,
+                            LossKind::UnsupportedInTarget,
+                            Severity::Loss,
+                            "entity offhand item (HandItems[1]) has no legacy Equipment slot",
+                        );
                     }
                 }
 

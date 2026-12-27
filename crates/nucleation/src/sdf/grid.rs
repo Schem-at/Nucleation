@@ -400,14 +400,14 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     }
 
     let mut k = 0usize;
-    for q in 0..n {
+    for (q, out) in d[..n].iter_mut().enumerate() {
         let qf = q as f32;
         while z[k + 1] < qf {
             k += 1;
         }
         let vk = v[k];
         let diff = qf - vk as f32;
-        d[q] = diff * diff + f[vk];
+        *out = diff * diff + f[vk];
     }
 }
 

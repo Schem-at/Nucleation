@@ -762,8 +762,7 @@ mod tests {
             },
         ] {
             let error = from_classic_schematic_bounded(&bytes, &limits)
-                .err()
-                .expect("dimension and volume limits must still apply");
+                .expect_err("dimension and volume limits must still apply");
             assert!(error.to_string().contains("limit exceeded"));
         }
     }

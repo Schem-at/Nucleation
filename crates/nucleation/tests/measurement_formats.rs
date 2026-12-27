@@ -84,8 +84,10 @@ fn cropped_world_preserves_rules_inventory_and_nested_passengers() {
     cart.nbt
         .insert("Passengers".into(), riders(-5.0, 9.0, -11.0));
     s.add_entity(cart);
-    let mut options = world::WorldExportOptions::default();
-    options.data_version = 3700;
+    let options = world::WorldExportOptions {
+        data_version: 3700,
+        ..Default::default()
+    };
     let zip = world::to_world_zip(&s, Some(options)).unwrap();
     let mut crop = world::from_world_zip_bounded(&zip, -5, 9, -11, -4, 11, -9).unwrap();
     assert_eq!(crop.simulation_origin(), Some((-5, 9, -11)));

@@ -161,6 +161,7 @@ impl Condition {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn not(self) -> Self {
         Condition::Not(Box::new(self))
     }
@@ -253,6 +254,7 @@ pub struct MaterialLayer {
 
 /// Composable block shader evaluated for each solid voxel.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Material {
     /// Fixed block state.
     Solid(BlockState),
@@ -1120,6 +1122,7 @@ pub(crate) struct CompiledLayer {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CompiledMaterial {
     Solid(u32),
     Skip,
@@ -1536,6 +1539,7 @@ impl CompiledScatterRule {
 
 /// Per-worker cache of `(cached_y, dither_pair)` for `WorldY` `ChannelGradient` nodes.
 pub(crate) struct YGradientCache {
+    #[allow(clippy::type_complexity)]
     slots: Vec<(i32, bool, Option<(usize, usize, f32)>)>,
 }
 

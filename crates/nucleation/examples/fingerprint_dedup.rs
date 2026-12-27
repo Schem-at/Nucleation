@@ -133,7 +133,7 @@ fn main() {
 
     let mut dups: Vec<(u128, Vec<Build>)> =
         clusters.into_iter().filter(|(_, v)| v.len() > 1).collect();
-    dups.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    dups.sort_by_key(|(_, builds)| std::cmp::Reverse(builds.len()));
 
     // ── markdown report ──
     let mut md = String::new();

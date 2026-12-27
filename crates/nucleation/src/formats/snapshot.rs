@@ -275,7 +275,7 @@ impl<'de> PackedBlocksBorrowed<'de> {
             2 => {
                 let mut out = Vec::with_capacity(volume);
                 let mut max_val = 0u32;
-                for c in cells.chunks_exact(2) {
+                for c in cells.as_chunks::<2>().0 {
                     let v = u16::from_le_bytes([c[0], c[1]]) as u32;
                     max_val = max_val.max(v);
                     out.push(v);
@@ -288,7 +288,7 @@ impl<'de> PackedBlocksBorrowed<'de> {
             _ => {
                 let mut out = Vec::with_capacity(volume);
                 let mut max_val = 0u32;
-                for c in cells.chunks_exact(4) {
+                for c in cells.as_chunks::<4>().0 {
                     let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                     max_val = max_val.max(v);
                     out.push(v);

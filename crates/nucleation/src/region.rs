@@ -366,10 +366,11 @@ impl Region {
             && self.is_empty()
         {
             let (dx, dy, dz) = (
-                position.0 - self.position.0,
-                position.1 - self.position.1,
-                position.2 - self.position.2,
+                position.0.wrapping_sub(self.position.0),
+                position.1.wrapping_sub(self.position.1),
+                position.2.wrapping_sub(self.position.2),
             );
+            // The offset may wrap; adding it back wraps to `position`.
             self.storage.translate(dx, dy, dz);
             self.position = position;
             self.bbox = BoundingBox::from_position_and_size(position, self.size);
@@ -674,7 +675,9 @@ impl Region {
     }
 
     pub fn volume(&self) -> usize {
-        self.size.0 as usize * self.size.1 as usize * self.size.2 as usize
+        (self.size.0 as usize)
+            .saturating_mul(self.size.1 as usize)
+            .saturating_mul(self.size.2 as usize)
     }
 
     /// Grow the region so it contains `(x, y, z)`. Fast path for single-point
@@ -2501,6 +2504,7 @@ impl Region {
     }
 
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub(crate) fn chunked_grid_info(&self) -> Option<((i32, i32, i32), (usize, usize, usize))> {
         self.storage.chunked_grid_info()
     }

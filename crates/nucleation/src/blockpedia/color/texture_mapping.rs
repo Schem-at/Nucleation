@@ -261,6 +261,7 @@ pub fn resolve_texture(block_name: &str, available: &HashSet<String>) -> Option<
     }
 
     // Suffix-based derivations
+    #[allow(clippy::type_complexity)]
     let suffix_rules: [(&str, fn(&str) -> Vec<String>); 14] = [
         // Wooden variants must resolve to planks before the generic prefix
         // scan can pick e.g. oak_log_top for oak_stairs.
@@ -318,10 +319,8 @@ pub fn resolve_texture(block_name: &str, available: &HashSet<String>) -> Option<
 
     // Special slab/base spellings that recursion can't guess
     if let Some(base) = name.strip_suffix("_slab").or(name.strip_suffix("_stairs")) {
-        if base == "petrified_oak" {
-            if available.contains("oak_planks") {
-                return Some("oak_planks".to_string());
-            }
+        if base == "petrified_oak" && available.contains("oak_planks") {
+            return Some("oak_planks".to_string());
         }
     }
 

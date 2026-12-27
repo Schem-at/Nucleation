@@ -583,8 +583,7 @@ fn palette_from_block_ids_and_introspection() {
             "minecraft:stone",
             "minecraft:oak_planks",
             "minecraft:definitely_not_a_block",
-        ]
-        .into_iter(),
+        ],
     );
     // Unknown ids are skipped; both real blocks have colors in blockpedia.
     assert_eq!(palette.len(), 2);
@@ -1003,7 +1002,7 @@ fn dithered_palette_blends_between_ramp_steps() {
     // A two-block palette and a color exactly between them: hard snap picks
     // one block everywhere; the dithered palette must mix both.
     let two =
-        BlockPalette::from_block_ids(["minecraft:white_wool", "minecraft:black_wool"].into_iter());
+        BlockPalette::from_block_ids(["minecraft:white_wool", "minecraft:black_wool"]);
 
     let fill_with = |palette: BlockPalette| {
         let mut s = UniversalSchematic::new("dither".to_string());
@@ -1026,7 +1025,7 @@ fn dithered_palette_blends_between_ramp_steps() {
     };
 
     let hard = fill_with(BlockPalette::from_block_ids(
-        ["minecraft:white_wool", "minecraft:black_wool"].into_iter(),
+        ["minecraft:white_wool", "minecraft:black_wool"],
     ));
     assert_eq!(hard.len(), 1, "hard snap should pick one block: {hard:?}");
 

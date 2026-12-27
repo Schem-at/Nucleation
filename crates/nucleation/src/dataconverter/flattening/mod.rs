@@ -231,17 +231,14 @@ struct Tables {
     /// Flattened block *name* -> every `(flat_props, pres)` registered under it,
     /// so a modern state carrying extra properties (waterlogged, shape, …) the
     /// flattening never set can still be matched by property subset.
-    variants_by_flat_name: HashMap<
-        &'static str,
-        Vec<(
-            &'static [(&'static str, &'static str)],
-            &'static [FlatState],
-        )>,
-    >,
+    variants_by_flat_name: HashMap<&'static str, Vec<FlatVariant>>,
     /// Flattened block name -> canonical pre-flattening name (inverse of
     /// `getNewBlockName`). First registration wins.
     old_name_by_new: HashMap<&'static str, &'static str>,
 }
+
+/// `(flat_props, pres)` of one registration.
+type FlatVariant = (&'static [(&'static str, &'static str)], &'static [FlatState]);
 
 static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     let mut flattened_by_id: Vec<Option<FlatState>> = vec![None; 4096];
@@ -251,13 +248,7 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     let mut id_by_old_name: HashMap<&'static str, u16> = HashMap::new();
 
     let mut pre_by_flat: HashMap<String, &'static [FlatState]> = HashMap::new();
-    let mut variants_by_flat_name: HashMap<
-        &'static str,
-        Vec<(
-            &'static [(&'static str, &'static str)],
-            &'static [FlatState],
-        )>,
-    > = HashMap::new();
+    let mut variants_by_flat_name: HashMap<&'static str, Vec<FlatVariant>> = HashMap::new();
     let mut old_name_by_new: HashMap<&'static str, &'static str> = HashMap::new();
 
     // Registrations are in ascending-id source order, so the first state seen for
@@ -297,7 +288,7 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     // Match the most specific variant first (most flat-props), so a stairs state
     // resolves to the registration that pins facing+half rather than a barer one.
     for variants in variants_by_flat_name.values_mut() {
-        variants.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        variants.sort_by_key(|(props, _)| std::cmp::Reverse(props.len()));
     }
 
     Tables {

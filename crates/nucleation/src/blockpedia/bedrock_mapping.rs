@@ -280,8 +280,7 @@ impl BedrockBlockStateMapper {
             let block_id = &blockstate[..bracket_pos];
             let props_str = &blockstate[bracket_pos + 1..];
 
-            if props_str.ends_with(']') {
-                let props_str = &props_str[..props_str.len() - 1];
+            if let Some(props_str) = props_str.strip_suffix(']') {
                 if props_str.is_empty() {
                     return format!("{}[]", block_id);
                 }

@@ -815,7 +815,7 @@ fn compute_heightmaps(chunk: &ChunkData) -> NbtCompound {
 
     // Sort sections by Y descending so we scan from top down
     let mut sorted_sections: Vec<&ChunkSection> = chunk.sections.iter().collect();
-    sorted_sections.sort_by(|a, b| b.y.cmp(&a.y));
+    sorted_sections.sort_by_key(|section| std::cmp::Reverse(section.y));
 
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -1267,10 +1267,7 @@ mod tests {
     #[test]
     fn test_pack_unpack_exact_4bit_palette() {
         // Exactly 16 entries: needs exactly 4 bits, 16 entries per long, 256 longs
-        let mut indices = vec![0u16; 4096];
-        for i in 0..4096 {
-            indices[i] = (i % 16) as u16;
-        }
+        let indices: Vec<u16> = (0..4096).map(|i| i % 16).collect();
 
         let palette_size = 16;
         let packed = pack_block_states(&indices, palette_size);
@@ -1282,10 +1279,7 @@ mod tests {
     #[test]
     fn test_pack_unpack_5bit() {
         // 17-32 entries: needs 5 bits, floor(64/5)=12 entries per long
-        let mut indices = vec![0u16; 4096];
-        for i in 0..4096 {
-            indices[i] = (i % 32) as u16;
-        }
+        let indices: Vec<u16> = (0..4096).map(|i| i % 32).collect();
 
         let palette_size = 32;
         let packed = pack_block_states(&indices, palette_size);
@@ -1298,10 +1292,7 @@ mod tests {
     #[test]
     fn test_pack_unpack_6bit() {
         // 33-64 entries: needs 6 bits, floor(64/6)=10 entries per long
-        let mut indices = vec![0u16; 4096];
-        for i in 0..4096 {
-            indices[i] = (i % 64) as u16;
-        }
+        let indices: Vec<u16> = (0..4096).map(|i| i % 64).collect();
 
         let palette_size = 64;
         let packed = pack_block_states(&indices, palette_size);
@@ -1314,10 +1305,7 @@ mod tests {
     #[test]
     fn test_pack_unpack_8bit() {
         // 129-256 entries: needs 8 bits, floor(64/8)=8 entries per long
-        let mut indices = vec![0u16; 4096];
-        for i in 0..4096 {
-            indices[i] = (i % 256) as u16;
-        }
+        let indices: Vec<u16> = (0..4096).map(|i| i % 256).collect();
 
         let palette_size = 256;
         let packed = pack_block_states(&indices, palette_size);
@@ -1329,10 +1317,7 @@ mod tests {
     #[test]
     fn test_pack_unpack_12bit_max() {
         // Max palette 4096 entries: 12 bits, floor(64/12)=5 entries per long
-        let mut indices = vec![0u16; 4096];
-        for i in 0..4096 {
-            indices[i] = i as u16;
-        }
+        let indices: Vec<u16> = (0..4096).collect();
 
         let palette_size = 4096;
         let packed = pack_block_states(&indices, palette_size);

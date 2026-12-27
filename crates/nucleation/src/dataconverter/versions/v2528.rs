@@ -6,6 +6,7 @@
 //!   * BLOCK_NAME (+ BLOCK_STATE Name + FLAT_BLOCK_STATE): `soul_fire_torch` ->
 //!     `soul_torch`, `soul_fire_wall_torch` -> `soul_wall_torch`,
 //!     `soul_fire_lantern` -> `soul_lantern`.
+//!
 //! (V2528.java:14-26). Nothing non-schematic is present.
 //!
 //! VERSION = MCVersions.V20W16A (2526) + 2 = 2528.

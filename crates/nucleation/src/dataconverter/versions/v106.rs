@@ -5,6 +5,7 @@
 //!    `SpawnPotentials[]` entry's `Type`/`Properties` -> standard `Entity` format.
 //!  - structure walker: recurse `SpawnData` and each `SpawnPotentials[].Entity`
 //!    as ENTITY (the first spawner walker registered in Java).
+//!
 //! No other (LEVEL/CHUNK/etc.) registrations exist in this file.
 
 use std::sync::Arc;
