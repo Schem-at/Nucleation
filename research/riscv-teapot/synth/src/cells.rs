@@ -110,7 +110,7 @@ pub fn build_datapath_stage_macro(
             "minecraft:lever[face=wall,facing=west,powered=false]",
         );
         t.build.force(1, y, 0, FLOOR);
-        t.build.force(2, y - 1, 0, GLASS);
+        t.build.force(2, y - 1, 0, "minecraft:smooth_stone_slab[type=top]");
         t.build.force(2, y, 0, &repeater_delay("west", 1));
         t.inputs.entry("a".into()).or_default().push((0, y, 0));
 
@@ -123,22 +123,22 @@ pub fn build_datapath_stage_macro(
                 "minecraft:lever[face=wall,facing=west,powered=false]",
             );
             t.build.force(1, y, 2, FLOOR);
-            t.build.force(2, y - 1, 2, GLASS);
+            t.build.force(2, y - 1, 2, "minecraft:smooth_stone_slab[type=top]");
             t.build.force(2, y, 2, &repeater_delay("west", 1));
             t.inputs.entry("b".into()).or_default().push((0, y, 2));
             for z in 0..=2 {
-                t.build.force(3, y - 1, z, GLASS);
+                t.build.force(3, y - 1, z, "minecraft:smooth_stone_slab[type=top]");
                 t.build.force(3, y, z, DUST);
                 t.build.labels.insert((3, y, z), lbl.clone());
             }
         } else {
-            t.build.force(3, y - 1, 0, GLASS);
+            t.build.force(3, y - 1, 0, "minecraft:smooth_stone_slab[type=top]");
             t.build.force(3, y, 0, DUST);
             t.build.labels.insert((3, y, 0), lbl.clone());
         }
 
         for x in 4..length {
-            t.build.force(x, y - 1, 0, GLASS);
+            t.build.force(x, y - 1, 0, "minecraft:smooth_stone_slab[type=top]");
             if x == length - 1 || (x - 2) % 10 == 0 {
                 t.build.force(x, y, 0, &repeater_delay("west", 1));
             } else {
@@ -146,7 +146,7 @@ pub fn build_datapath_stage_macro(
                 t.build.labels.insert((x, y, 0), lbl.clone());
             }
         }
-        t.build.force(length, y - 1, 0, GLASS);
+        t.build.force(length, y - 1, 0, "minecraft:smooth_stone_slab[type=top]");
         t.build.force(length, y, 0, DUST);
         t.build.labels.insert((length, y, 0), lbl);
         t.outputs
@@ -193,22 +193,22 @@ pub fn build_bus_channel_segment(width: usize, length: i32) -> Result<(Tile, Vec
     Ok((r.into_tile(), issues))
 }
 
-/// Build a physical 32-bit copper-bulb + comparator register strip for Zone 2 placement.
+/// Build a physical 32-bit copper-bulb + comparator register strip for Zone 2 placement (`z = 17..19`).
 pub fn build_copper_register_strip(reg_idx: usize, init_val: u32) -> Vec<((i32, i32, i32), &'static str)> {
     let mut blocks = Vec::with_capacity(32 * 4);
     let x_base = (reg_idx as i32) * 2;
     for bit in 0..32usize {
         let y = (bit as i32) * 2;
         let lit = reg_idx != 0 && ((init_val >> bit) & 1) != 0;
-        // Copper bulb storage cell at z=68 (exact SPEC.md §5.4 probe coordinate!)
-        blocks.push(((x_base, y, 68), bulb_state(lit)));
-        // Support & direct comparator readout at z=69 (no solid separator -> mc-tick-jit native!)
-        blocks.push(((x_base, y, 69), "minecraft:comparator[facing=north,mode=compare,powered=false]"));
+        // Copper bulb storage cell at z=18 (exact SPEC.md §5.4 probe coordinate!)
+        blocks.push(((x_base, y, 18), bulb_state(lit)));
+        // Support & direct comparator readout at z=19 (no solid separator -> mc-tick-jit native!)
+        blocks.push(((x_base, y, 19), "minecraft:comparator[facing=north,mode=compare,powered=false]"));
         if y > 0 {
-            blocks.push(((x_base, y - 1, 69), "minecraft:smooth_stone_slab[type=top]"));
+            blocks.push(((x_base, y - 1, 19), "minecraft:smooth_stone_slab[type=top]"));
         }
-        // Write-enable pulse observer at z=67
-        blocks.push(((x_base, y, 67), OBS_NORTH));
+        // Write-enable pulse observer at z=17
+        blocks.push(((x_base, y, 17), OBS_NORTH));
     }
     blocks
 }

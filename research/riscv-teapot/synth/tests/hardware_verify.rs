@@ -22,15 +22,15 @@ use riscv_teapot_synth::display::{
     build_testable_display_patch, pulse_display_patch_pixel, read_display_patch_pixel,
 };
 use riscv_teapot_synth::rtl::{
-    build_sin_lut_q8, enc, TeapotCpu, CMD_CLEAR, CMD_DRAW_LINE, CMD_PLOT, CMD_SWAP, DMEM_BASE,
-    FB_HEIGHT, FB_WIDTH, MMIO_BASE, REG_CYCLE_LO, REG_FB_CMD, REG_FB_COLOR, REG_FB_LINE_PACKED,
-    REG_FB_PLOT_PACKED, REG_FB_STATUS, REG_FB_X0, REG_FB_X1, REG_FB_Y0, REG_FB_Y1, REG_FRAME_COUNT,
-    REG_MUL_A, REG_MUL_B, REG_MUL_LO, REG_MUL_Q8, REG_TRIG_ANGLE, REG_TRIG_COS, REG_TRIG_SIN,
+    build_sin_lut_q8, enc, TeapotCpu, DMEM_BASE, FB_HEIGHT, FB_WIDTH, MMIO_BASE, REG_COS_LUT_BASE,
+    REG_CYCLE_LO, REG_DRAW_LINE, REG_FB_CLEAR, REG_FB_COLOR, REG_FB_INFO, REG_FB_LINE_COLOR,
+    REG_FB_PLOT_COLOR, REG_FB_SWAP, REG_FRAME_COUNT, REG_GPU_STATUS, REG_MUL_A, REG_MUL_B,
+    REG_MUL_LO, REG_MUL_Q8, REG_PLOT, REG_SIN_LUT_BASE, REG_TRIG_ANGLE, REG_TRIG_COS, REG_TRIG_SIN,
     REG_TRIG_SINCOS,
 };
 use riscv_teapot_synth::schematic::{
-    build_riscv_teapot_schematic, export_schem, flash_program, load_schem, read_dmem,
-    read_framebuffer, read_imem, write_framebuffer,
+    build_riscv_teapot_schematic, check_schematic_support_validity, export_schem, flash_program,
+    load_schem, read_dmem, read_framebuffer, read_imem, write_framebuffer,
 };
 
 #[test]
@@ -138,9 +138,14 @@ fn rv32i_all_37_instructions_and_edge_cases() {
 fn graphics_mmio_bresenham_double_buffer_trig_and_mul() {
     let mut p = vec![
         enc::lui(10, MMIO_BASE), // x10 = 0x4000_0000
-        // Verify FB_STATUS reports 128x128 rev 1, idle
-        enc::lw(1, 10, REG_FB_STATUS as i32),
-        // Verify SIN/COS LUT at cardinal angles 0, 64, 128, 192
+        // Verify FB_INFO (128x128 rev 1) & firmware-native GPU_STATUS (0 = ready)
+        enc::lw(1, 10, REG_FB_INFO as i32),
+        enc::lw(20, 10, REG_GPU_STATUS as i32),
+        // Verify firmware-native SIN_LUT[64] (+256) and COS_LUT[64] (0)
+        enc::lui(21, MMIO_BASE + REG_SIN_LUT_BASE),
+        enc::lw(22, 21, 64 * 4),
+        enc::lw(23, 21, (REG_COS_LUT_BASE - REG_SIN_LUT_BASE + 64 * 4) as i32),
+        // Verify extended TRIG_ANGLE / TRIG_SIN / TRIG_COS / TRIG_SINCOS
         enc::addi(2, 0, 64),
         enc::sw(2, 10, REG_TRIG_ANGLE as i32),
         enc::lw(3, 10, REG_TRIG_SIN as i32),    // +256
@@ -153,57 +158,71 @@ fn graphics_mmio_bresenham_double_buffer_trig_and_mul() {
         enc::sw(7, 10, REG_MUL_B as i32),
         enc::lw(8, 10, REG_MUL_LO as i32), // -76800
         enc::lw(9, 10, REG_MUL_Q8 as i32), // -300
-        // Plot pixel (10, 20) in back buffer -> front buffer must STILL be dark before FB_SWAP!
-        enc::addi(11, 0, 10),
-        enc::addi(12, 0, 20),
-        enc::sw(11, 10, REG_FB_X0 as i32),
-        enc::sw(12, 10, REG_FB_Y0 as i32),
-        enc::addi(13, 0, CMD_PLOT as i32),
-        enc::sw(13, 10, REG_FB_CMD as i32),
-        // Draw line from (-10, -10) to (15, 15) (verifies out-of-bounds clipping + diagonal octant)
-        enc::addi(11, 0, -10),
-        enc::sw(11, 10, REG_FB_X0 as i32),
-        enc::sw(11, 10, REG_FB_Y0 as i32),
-        enc::addi(12, 0, 15),
-        enc::sw(12, 10, REG_FB_X1 as i32),
-        enc::sw(12, 10, REG_FB_Y1 as i32),
-        enc::addi(13, 0, CMD_DRAW_LINE as i32),
-        enc::sw(13, 10, REG_FB_CMD as i32),
+        // Firmware-native FB_CLEAR (0x00)
+        enc::sw(0, 10, REG_FB_CLEAR as i32),
     ];
 
-    // Draw line in reverse octant (100, 30) -> (80, 10) via FB_LINE_PACKED
+    // Firmware-native PLOT (10, 20) at 0x08 -> front buffer still dark before FB_SWAP!
+    let plot_10_20 = (20u32 << 8) | 10u32;
+    let p_hi = plot_10_20.wrapping_add(0x800) & 0xFFFF_F000;
+    let p_lo = plot_10_20.wrapping_sub(p_hi) as i32;
+    p.push(enc::lui(11, p_hi));
+    p.push(enc::addi(11, 11, p_lo));
+    p.push(enc::sw(11, 10, REG_PLOT as i32));
+
+    // Firmware-native DRAW_LINE (0, 0) -> (15, 15) at 0x0C
+    let diag = (15u32 << 24) | (15u32 << 16);
+    let d_hi = diag.wrapping_add(0x800) & 0xFFFF_F000;
+    let d_lo = diag.wrapping_sub(d_hi) as i32;
+    p.push(enc::lui(12, d_hi));
+    p.push(enc::addi(12, 12, d_lo));
+    p.push(enc::sw(12, 10, REG_DRAW_LINE as i32));
+
+    // Draw line in reverse octant (100, 30) -> (80, 10) via firmware-native DRAW_LINE
     let packed_line = (10u32 << 24) | (80u32 << 16) | (30u32 << 8) | 100u32;
     let hi = (packed_line.wrapping_add(0x800)) & 0xFFFF_F000;
     let lo = (packed_line.wrapping_sub(hi)) as i32;
     p.push(enc::lui(14, hi));
     p.push(enc::addi(14, 14, lo));
-    p.push(enc::sw(14, 10, REG_FB_LINE_PACKED as i32));
+    p.push(enc::sw(14, 10, REG_DRAW_LINE as i32));
 
-    // Fast plot (5, 7) color=1 via FB_PLOT_PACKED
+    // Fast plot (5, 7) color=1 via extended FB_PLOT_COLOR
     let packed_plot = (1u32 << 16) | (7u32 << 8) | 5u32;
     let phi = (packed_plot.wrapping_add(0x800)) & 0xFFFF_F000;
     let plo = (packed_plot.wrapping_sub(phi)) as i32;
     p.push(enc::lui(15, phi));
     p.push(enc::addi(15, 15, plo));
-    p.push(enc::sw(15, 10, REG_FB_PLOT_PACKED as i32));
+    p.push(enc::sw(15, 10, REG_FB_PLOT_COLOR as i32));
 
-    // Swap back -> front, then read FRAME_COUNT and CYCLE_LO
-    p.push(enc::addi(16, 0, CMD_SWAP as i32));
-    p.push(enc::sw(16, 10, REG_FB_CMD as i32));
+    // Erase single pixel (85, 15) using FB_COLOR=0 + FB_LINE_COLOR
+    p.push(enc::sw(0, 10, REG_FB_COLOR as i32));
+    let erase_line = (15u32 << 24) | (85u32 << 16) | (15u32 << 8) | 85u32;
+    let ehi = (erase_line.wrapping_add(0x800)) & 0xFFFF_F000;
+    let elo = (erase_line.wrapping_sub(ehi)) as i32;
+    p.push(enc::lui(16, ehi));
+    p.push(enc::addi(16, 16, elo));
+    p.push(enc::sw(16, 10, REG_FB_LINE_COLOR as i32));
+
+    // Firmware-native FB_SWAP (0x04), then read FRAME_COUNT and CYCLE_LO
+    p.push(enc::sw(0, 10, REG_FB_SWAP as i32));
     p.push(enc::lw(17, 10, REG_FRAME_COUNT as i32));
     p.push(enc::lw(18, 10, REG_CYCLE_LO as i32));
     // Clear back buffer to 0 (front buffer must remain intact!)
-    p.push(enc::sw(0, 10, REG_FB_COLOR as i32));
-    p.push(enc::addi(19, 0, CMD_CLEAR as i32));
-    p.push(enc::sw(19, 10, REG_FB_CMD as i32));
+    p.push(enc::sw(0, 10, REG_FB_CLEAR as i32));
     p.push(enc::ebreak());
 
     let mut cpu = TeapotCpu::new();
     cpu.load_imem(&p);
+    // Mid-run check before FB_SWAP: front buffer must stay dark!
+    cpu.run(22);
+    assert_eq!(cpu.front_lit_count(), 0);
     cpu.run(500);
 
     assert!(cpu.halted);
     assert_eq!(cpu.regs[1], 0x0180_8000);
+    assert_eq!(cpu.regs[20], 0);
+    assert_eq!(cpu.regs[22], 256);
+    assert_eq!(cpu.regs[23], 0);
     assert_eq!(cpu.regs[3] as i32, 256);
     assert_eq!(cpu.regs[4] as i32, 0);
     assert_eq!(cpu.regs[5], 256);
@@ -216,14 +235,15 @@ fn graphics_mmio_bresenham_double_buffer_trig_and_mul() {
     assert!(cpu.front_pixel(10, 20));
     assert!(cpu.front_pixel(5, 7));
     for i in 0..=15 {
-        assert!(cpu.front_pixel(i, i), "clipped diagonal missing ({i},{i})");
+        assert!(cpu.front_pixel(i, i), "diagonal missing ({i},{i})");
     }
     for i in 0..=20 {
-        assert!(
-            cpu.front_pixel(80 + i, 10 + i),
-            "reverse diagonal missing ({},{})",
-            80 + i,
-            10 + i
+        let px = 80 + i;
+        let py = 10 + i;
+        assert_eq!(
+            cpu.front_pixel(px, py),
+            !(px == 85 && py == 15),
+            "reverse diagonal mismatch ({px},{py})"
         );
     }
     // Back buffer was cleared to 0 while front stayed lit!
@@ -359,12 +379,22 @@ fn autoplan_core_datapath_and_full_schematic_flash_roundtrip() {
     let (_, bus_issues) = build_bus_channel_segment(32, 24).expect("32-bit bus channel routes");
     assert!(bus_issues.is_empty());
 
-    // 2. Build full 128x128x130 schematic, flash arbitrary IMEM + DMEM + framebuffer,
-    //    export Sponge .schem, reload, and verify every word & pixel bit-for-bit!
+    // 2. Build full 128x128x47 schematic, verify 0 floating redstone components, flash arbitrary
+    //    IMEM + DMEM + framebuffer, export Sponge .schem, reload, and verify every word & pixel!
     let t0 = Instant::now();
     let (mut schem, metrics) = build_riscv_teapot_schematic(&[], &[], None, None).unwrap();
-    assert_eq!(metrics.dims, (128, 128, 130));
-    assert!(metrics.fill_density_pct > 15.0, "density too low: {:.2}%", metrics.fill_density_pct);
+    assert_eq!(metrics.dims, (128, 128, 47));
+    assert!(
+        metrics.fill_density_pct > 35.0,
+        "density too low: {:.2}%",
+        metrics.fill_density_pct
+    );
+    let support_issues = check_schematic_support_validity(&schem);
+    assert!(
+        support_issues.is_empty(),
+        "floating redstone components detected: {:?}",
+        &support_issues[..support_issues.len().min(5)]
+    );
 
     let test_imem = vec![0xDEADBEEF, 0x0010_0073, 0x1234_5678, 0x0000_0000, 0xFFFF_FFFF];
     let test_dmem = vec![0xCAFE_BABE, 0x0001_0002, 0x8000_0001];
@@ -388,7 +418,7 @@ fn autoplan_core_datapath_and_full_schematic_flash_roundtrip() {
     assert_eq!(read_dmem(&reloaded, test_dmem.len()), test_dmem);
     assert_eq!(read_framebuffer(&reloaded), front_fb);
     eprintln!(
-        "[PASS] Full 128x128x130 schematic roundtrip in {:.1}ms | {} blocks ({:.2}% fill) | {} KB .schem",
+        "[PASS] Full 128x128x47 schematic roundtrip in {:.1}ms | {} blocks ({:.2}% fill) | {} KB .schem",
         t0.elapsed().as_secs_f64() * 1000.0,
         metrics.total_blocks,
         metrics.fill_density_pct,

@@ -1,13 +1,14 @@
 //! Physical 128×128 Double-Buffered `waxed_copper_bulb` Display Wall & `mc-tick` /
 //! `mc-tick-jit` Pixel Isolation + Frame Verification Driver.
 //!
-//! Coordinates match `SPEC.md §5.1` and `§5.6` exactly:
-//! - Front visible screen (`z = 128`): `128 × 128` `waxed_copper_bulb` at `(px, 127 - py, 128)`
-//! - Front observer trigger layer (`z = 127`): `observer[facing=north]` at `(px, 127 - py, 127)`
-//! - Swap gate / glass isolation plane (`z = 125..=126`)
-//! - Back buffer (`z = 124`): `128 × 128` `waxed_copper_bulb` at `(px, 127 - py, 124)`
-//! - Back observer trigger layer (`z = 123`): `observer[facing=north]` at `(px, 127 - py, 123)`
-//! - Control & Status Panel (`z = 129`, bottom edge)
+//! Coordinates match `SPEC.md §5.1` and `§5.6` v1.1 (`128 × 128 × 47` ultra-dense layout):
+//! - X/Y 7-to-128 display address decoders (`z = 38..=39`)
+//! - Back observer trigger layer (`z = 40`): `observer[facing=north]` at `(px, 127 - py, 40)`
+//! - Back buffer (`z = 41`): `128 × 128` `waxed_copper_bulb` at `(px, 127 - py, 41)`
+//! - Swap gate / top-slab support plane (`z = 42..=43`)
+//! - Front observer trigger layer (`z = 44`): `observer[facing=north]` at `(px, 127 - py, 44)`
+//! - Front visible screen (`z = 45`): `128 × 128` `waxed_copper_bulb` at `(px, 127 - py, 45)`
+//! - Control & Status Panel (`z = 46`, bottom edge)
 
 use mc_tick::embed::SimulationBuilder;
 use mc_tick::pos::{Bounds, Pos};
@@ -16,11 +17,15 @@ use mc_tick::Simulation;
 use crate::cells::{bulb_state, BULB_OFF, LAMP_OFF, OBS_NORTH};
 use crate::rtl::{FB_HEIGHT, FB_WIDTH};
 
-pub const DISPLAY_FRONT_Z: i32 = 128;
-pub const DISPLAY_FRONT_OBS_Z: i32 = 127;
-pub const DISPLAY_BACK_Z: i32 = 124;
-pub const DISPLAY_BACK_OBS_Z: i32 = 123;
-pub const CONTROL_PANEL_Z: i32 = 129;
+pub const DISPLAY_DECODER_X_Z: i32 = 38;
+pub const DISPLAY_DECODER_Y_Z: i32 = 39;
+pub const DISPLAY_BACK_OBS_Z: i32 = 40;
+pub const DISPLAY_BACK_Z: i32 = 41;
+pub const DISPLAY_SWAP_COMP_Z: i32 = 42;
+pub const DISPLAY_SWAP_REP_Z: i32 = 43;
+pub const DISPLAY_FRONT_OBS_Z: i32 = 44;
+pub const DISPLAY_FRONT_Z: i32 = 45;
+pub const CONTROL_PANEL_Z: i32 = 46;
 
 /// Exact world coordinate of visible front pixel `(px, py)` (`SPEC.md §5.1`).
 #[inline]
@@ -104,42 +109,72 @@ where
             put(x, y, DISPLAY_BACK_OBS_Z, OBS_NORTH);
             put(x, y, DISPLAY_BACK_Z, bulb_state(back_lit));
 
-            // Swap/isolation layer at z = 125..126:
+            // Swap/isolation layer at z = 42..43:
             // Direct comparator reading back bulb (every even Y row) + top-slab support on odd Y rows
             if y % 2 == 0 {
                 put(
                     x,
                     y,
-                    125,
+                    DISPLAY_SWAP_COMP_Z,
                     "minecraft:comparator[facing=north,mode=compare,powered=false]",
                 );
-                put(x, y, 126, "minecraft:repeater[facing=north,delay=1,locked=true,powered=false]");
+                put(
+                    x,
+                    y,
+                    DISPLAY_SWAP_REP_Z,
+                    "minecraft:repeater[facing=north,delay=1,locked=true,powered=false]",
+                );
             } else {
-                put(x, y, 125, "minecraft:smooth_stone_slab[type=top]");
-                put(x, y, 126, "minecraft:smooth_stone_slab[type=top]");
+                put(x, y, DISPLAY_SWAP_COMP_Z, "minecraft:smooth_stone_slab[type=top]");
+                put(x, y, DISPLAY_SWAP_REP_Z, "minecraft:smooth_stone_slab[type=top]");
             }
 
-            // Front buffer trigger observer (z = 127) + Visible 128x128 Front Wall (z = 128)
+            // Front buffer trigger observer (z = 44) + Visible 128x128 Front Wall (z = 45)
             put(x, y, DISPLAY_FRONT_OBS_Z, OBS_NORTH);
             put(x, y, DISPLAY_FRONT_Z, bulb_state(front_lit));
         }
     }
 
-    // 7-to-128 X & Y Address Decoder Distribution Spine at z = 121..122 (bottom & left bezel rails)
-    for x in 0..128i32 {
-        put(x, 0, 121, "minecraft:smooth_stone");
-        put(x, 1, 121, if x % 14 == 7 {
-            "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]"
-        } else {
-            "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]"
-        });
+    // 7-to-128 X & Y Address Decoder Distribution Spines at z = 38..39
+    // Horizontal X-select redstone bus on every even row's base + 16-row staggered bus rails
+    for row in (0..128i32).step_by(8) {
+        let bus_y = row + 1;
+        for x in 0..128i32 {
+            put(x, row, DISPLAY_DECODER_X_Z, "minecraft:smooth_stone_slab[type=top]");
+            put(
+                x,
+                bus_y,
+                DISPLAY_DECODER_X_Z,
+                if x % 14 == 7 {
+                    "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]"
+                } else {
+                    "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]"
+                },
+            );
+        }
     }
+    // Vertical Y-select copper-bulb latch & comparator column at z = 39
     for y in (0..128i32).step_by(2) {
-        put(0, y, 122, "minecraft:glass");
-        put(1, y, 122, "minecraft:waxed_copper_bulb[lit=false,powered=false]");
+        for col in (0..128i32).step_by(16) {
+            put(col, y, DISPLAY_DECODER_Y_Z, BULB_OFF);
+            put(
+                col + 1,
+                y,
+                DISPLAY_DECODER_Y_Z,
+                "minecraft:comparator[facing=west,mode=compare,powered=false]",
+            );
+            if y > 0 {
+                put(
+                    col + 1,
+                    y - 1,
+                    DISPLAY_DECODER_Y_Z,
+                    "minecraft:smooth_stone_slab[type=top]",
+                );
+            }
+        }
     }
 
-    // Control & Debug Panel along bottom South front bezel (z = 129, exact SPEC.md §5.6!)
+    // Control & Debug Panel along bottom South front bezel (z = 46, exact SPEC.md §5.6!)
     // Floor platform at y = 0, z = 129
     for x in 0..42i32 {
         put(x, 0, CONTROL_PANEL_Z, "minecraft:polished_deepslate");
