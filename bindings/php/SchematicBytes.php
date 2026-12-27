@@ -19,11 +19,11 @@ final class SchematicBytes {
         return $ret;
     }
 
-    public function copyInto( $offset, array $out) {
+    public function copyInto( $offset, array &$out) {
         $__n1 = count($out);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($out as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -31,6 +31,7 @@ final class SchematicBytes {
         }
         $__view1->len = $__n1;
         $ret = Lib::ffi()->SchematicBytes_copy_into($this->ptr, $offset, $__view1);
+        foreach (array_keys($out) as $__i1) { $out[$__i1] = $__arr1[$__i1]; }
         return $ret;
     }
 

@@ -18,7 +18,7 @@ final class Material {
         $__n0 = strlen($block);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $block, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -51,7 +51,7 @@ final class Material {
         $__n1 = count($stops);
         $__view1 = Lib::ffi()->new('DiplomatF32View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]");
             foreach ($stops as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -61,7 +61,7 @@ final class Material {
         $__n2 = count($colors);
         $__view2 = Lib::ffi()->new('DiplomatU8View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             foreach ($colors as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -79,7 +79,7 @@ final class Material {
         $__n1 = count($stops);
         $__view1 = Lib::ffi()->new('DiplomatF32View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]");
             foreach ($stops as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -89,7 +89,7 @@ final class Material {
         $__n2 = count($colors);
         $__view2 = Lib::ffi()->new('DiplomatU8View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             foreach ($colors as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -107,7 +107,7 @@ final class Material {
         $__n3 = strlen($blocks_json);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $blocks_json, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -125,7 +125,7 @@ final class Material {
         $__n3 = strlen($blocks_json);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $blocks_json, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -143,7 +143,7 @@ final class Material {
         $__n0 = strlen($blocks_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $blocks_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -153,7 +153,7 @@ final class Material {
         $__n1 = count($weights);
         $__view1 = Lib::ffi()->new('DiplomatF32View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]");
             foreach ($weights as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {

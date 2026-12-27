@@ -58,6 +58,7 @@ class MeshBytes internal constructor (
 
         val returnVal = lib.MeshBytes_copy_into(handle, FFIUint32(offset), outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getUByteArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()

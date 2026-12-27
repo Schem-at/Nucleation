@@ -53,7 +53,7 @@ final class AnimationEffect {
         $__n0 = strlen($property_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $property_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -63,7 +63,7 @@ final class AnimationEffect {
         $__n3 = strlen($easing_name);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $easing_name, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -80,7 +80,7 @@ final class AnimationEffect {
         $__n0 = strlen($property_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $property_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -90,7 +90,7 @@ final class AnimationEffect {
         $__n3 = strlen($easing_name);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $easing_name, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {

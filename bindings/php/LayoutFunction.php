@@ -28,7 +28,7 @@ final class LayoutFunction {
         $__n0 = count($mapping);
         $__view0 = Lib::ffi()->new('DiplomatU32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint32_t[" . $__n0 . "]");
             foreach ($mapping as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {

@@ -18,7 +18,7 @@ final class WsSegmentJob {
         $__n3 = strlen($source_id);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $source_id, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -28,7 +28,7 @@ final class WsSegmentJob {
         $__n4 = strlen($snapshot_id);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $snapshot_id, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {

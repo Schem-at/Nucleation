@@ -18,7 +18,7 @@ final class WsRunResult {
         $__n3 = strlen($world_dir);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $world_dir, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -121,7 +121,7 @@ final class WsRunResult {
         $__n1 = strlen($path);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $path, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {

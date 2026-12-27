@@ -26,7 +26,7 @@ final class Grid2D {
         $__n2 = count($values);
         $__view2 = Lib::ffi()->new('DiplomatF32View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("float[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("float[" . $__n2 . "]");
             foreach ($values as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -83,11 +83,11 @@ final class Grid2D {
         return $ret;
     }
 
-    public function copyDataInto(array $out) {
+    public function copyDataInto(array &$out) {
         $__n0 = count($out);
         $__view0 = Lib::ffi()->new('DiplomatF32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]");
             foreach ($out as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -95,14 +95,15 @@ final class Grid2D {
         }
         $__view0->len = $__n0;
         $ret = Lib::ffi()->Grid2D_copy_data_into($this->ptr, $__view0);
+        foreach (array_keys($out) as $__i0) { $out[$__i0] = $__arr0[$__i0]; }
         return $ret;
     }
 
-    public function copyRgbaInto(int $colormap, array $out) {
+    public function copyRgbaInto(int $colormap, array &$out) {
         $__n1 = count($out);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($out as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -110,6 +111,7 @@ final class Grid2D {
         }
         $__view1->len = $__n1;
         $ret = Lib::ffi()->Grid2D_copy_rgba_into($this->ptr, $colormap, $__view1);
+        foreach (array_keys($out) as $__i1) { $out[$__i1] = $__arr1[$__i1]; }
         return $ret;
     }
 
@@ -195,7 +197,7 @@ final class Grid2D {
         $__n3 = strlen($surface_block);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $surface_block, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -205,7 +207,7 @@ final class Grid2D {
         $__n4 = strlen($subsurface_block);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $subsurface_block, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -215,7 +217,7 @@ final class Grid2D {
         $__n5 = strlen($deep_block);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $deep_block, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -225,7 +227,7 @@ final class Grid2D {
         $__n6 = strlen($water_block);
         $__view6 = Lib::ffi()->new('DiplomatStringView');
         if ($__n6 > 0) {
-            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]");
             \FFI::memcpy($__buf6, $water_block, $__n6);
             $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
         } else {
@@ -243,7 +245,7 @@ final class Grid2D {
         $__n4 = strlen($water_block);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $water_block, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -253,7 +255,7 @@ final class Grid2D {
         $__n5 = strlen($biomes_json);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $biomes_json, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {

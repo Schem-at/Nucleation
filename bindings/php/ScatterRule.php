@@ -18,7 +18,7 @@ final class ScatterRule {
         $__n2 = strlen($blocks_json);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $blocks_json, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -28,7 +28,7 @@ final class ScatterRule {
         $__n3 = count($weights);
         $__view3 = Lib::ffi()->new('DiplomatF32View');
         if ($__n3 > 0) {
-            $__arr3 = Lib::ffi()->new("float[" . $__n3 . "]", false);
+            $__arr3 = Lib::ffi()->new("float[" . $__n3 . "]");
             foreach ($weights as $__i3 => $__v3) { $__arr3[$__i3] = $__v3; }
             $__view3->data = \FFI::addr($__arr3[0]);
         } else {
@@ -50,7 +50,7 @@ final class ScatterRule {
         $__n0 = strlen($prefix);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $prefix, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {

@@ -18,7 +18,7 @@ final class WorldGenerator {
         $__n4 = strlen($source_id);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $source_id, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -28,7 +28,7 @@ final class WorldGenerator {
         $__n5 = strlen($version);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $version, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -46,7 +46,7 @@ final class WorldGenerator {
         $__n3 = strlen($source_id);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $source_id, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -56,7 +56,7 @@ final class WorldGenerator {
         $__n4 = strlen($version);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $version, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -74,7 +74,7 @@ final class WorldGenerator {
         $__n5 = strlen($source_id);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $source_id, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -84,7 +84,7 @@ final class WorldGenerator {
         $__n6 = strlen($version);
         $__view6 = Lib::ffi()->new('DiplomatStringView');
         if ($__n6 > 0) {
-            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]");
             \FFI::memcpy($__buf6, $version, $__n6);
             $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
         } else {
@@ -102,7 +102,7 @@ final class WorldGenerator {
         $__n0 = strlen($buildings_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $buildings_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -112,7 +112,7 @@ final class WorldGenerator {
         $__n1 = strlen($base_block);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $base_block, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -122,7 +122,7 @@ final class WorldGenerator {
         $__n2 = strlen($source_id);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $source_id, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -132,7 +132,7 @@ final class WorldGenerator {
         $__n3 = strlen($version);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $version, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -150,7 +150,7 @@ final class WorldGenerator {
         $__n0 = strlen($source_id);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $source_id, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -160,7 +160,7 @@ final class WorldGenerator {
         $__n1 = strlen($version);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $version, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {

@@ -24,7 +24,7 @@ final class Renderer {
         $__n1 = count($pack_zip);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($pack_zip as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -43,7 +43,7 @@ final class Renderer {
         $__n1 = count($pack_zip);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($pack_zip as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -62,7 +62,7 @@ final class Renderer {
         $__n1 = count($pack_zip);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($pack_zip as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -72,7 +72,7 @@ final class Renderer {
         $__n3 = strlen($plan_json);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $plan_json, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -82,7 +82,7 @@ final class Renderer {
         $__n4 = strlen($playback_json);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $playback_json, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -92,7 +92,7 @@ final class Renderer {
         $__n5 = strlen($path);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $path, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -111,7 +111,7 @@ final class Renderer {
         $__n1 = count($pack_zip);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($pack_zip as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -121,7 +121,7 @@ final class Renderer {
         $__n3 = strlen($path);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $path, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -138,7 +138,7 @@ final class Renderer {
         $__n3 = strlen($path);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $path, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {

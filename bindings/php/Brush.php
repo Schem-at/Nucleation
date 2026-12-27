@@ -18,7 +18,7 @@ final class Brush {
         $__n0 = strlen($block_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $block_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -56,7 +56,7 @@ final class Brush {
         $__n0 = count($positions);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]");
             foreach ($positions as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -66,7 +66,7 @@ final class Brush {
         $__n1 = count($colors);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($colors as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -93,7 +93,7 @@ final class Brush {
         $__n0 = count($stops);
         $__view0 = Lib::ffi()->new('DiplomatF32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]");
             foreach ($stops as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -103,7 +103,7 @@ final class Brush {
         $__n1 = count($colors);
         $__view1 = Lib::ffi()->new('DiplomatU8View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             foreach ($colors as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -121,7 +121,7 @@ final class Brush {
         $__n1 = count($stops);
         $__view1 = Lib::ffi()->new('DiplomatF32View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("float[" . $__n1 . "]");
             foreach ($stops as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -131,7 +131,7 @@ final class Brush {
         $__n2 = count($colors);
         $__view2 = Lib::ffi()->new('DiplomatU8View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             foreach ($colors as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {

@@ -68,11 +68,11 @@ final class RawMeshExport {
         return Lib::readAndFreeWrite($write);
     }
 
-    public function copyPositions(array $out) {
+    public function copyPositions(array &$out) {
         $__n0 = count($out);
         $__view0 = Lib::ffi()->new('DiplomatF32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]");
             foreach ($out as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -80,14 +80,15 @@ final class RawMeshExport {
         }
         $__view0->len = $__n0;
         $ret = Lib::ffi()->RawMeshExport_copy_positions($this->ptr, $__view0);
+        foreach (array_keys($out) as $__i0) { $out[$__i0] = $__arr0[$__i0]; }
         return $ret;
     }
 
-    public function copyNormals(array $out) {
+    public function copyNormals(array &$out) {
         $__n0 = count($out);
         $__view0 = Lib::ffi()->new('DiplomatF32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]");
             foreach ($out as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -95,14 +96,15 @@ final class RawMeshExport {
         }
         $__view0->len = $__n0;
         $ret = Lib::ffi()->RawMeshExport_copy_normals($this->ptr, $__view0);
+        foreach (array_keys($out) as $__i0) { $out[$__i0] = $__arr0[$__i0]; }
         return $ret;
     }
 
-    public function copyUvs(array $out) {
+    public function copyUvs(array &$out) {
         $__n0 = count($out);
         $__view0 = Lib::ffi()->new('DiplomatF32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]");
             foreach ($out as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -110,14 +112,15 @@ final class RawMeshExport {
         }
         $__view0->len = $__n0;
         $ret = Lib::ffi()->RawMeshExport_copy_uvs($this->ptr, $__view0);
+        foreach (array_keys($out) as $__i0) { $out[$__i0] = $__arr0[$__i0]; }
         return $ret;
     }
 
-    public function copyColors(array $out) {
+    public function copyColors(array &$out) {
         $__n0 = count($out);
         $__view0 = Lib::ffi()->new('DiplomatF32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]");
             foreach ($out as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -125,14 +128,15 @@ final class RawMeshExport {
         }
         $__view0->len = $__n0;
         $ret = Lib::ffi()->RawMeshExport_copy_colors($this->ptr, $__view0);
+        foreach (array_keys($out) as $__i0) { $out[$__i0] = $__arr0[$__i0]; }
         return $ret;
     }
 
-    public function copyIndices(array $out) {
+    public function copyIndices(array &$out) {
         $__n0 = count($out);
         $__view0 = Lib::ffi()->new('DiplomatU32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint32_t[" . $__n0 . "]");
             foreach ($out as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -140,6 +144,7 @@ final class RawMeshExport {
         }
         $__view0->len = $__n0;
         $ret = Lib::ffi()->RawMeshExport_copy_indices($this->ptr, $__view0);
+        foreach (array_keys($out) as $__i0) { $out[$__i0] = $__arr0[$__i0]; }
         return $ret;
     }
 
@@ -148,11 +153,11 @@ final class RawMeshExport {
         return $ret;
     }
 
-    public function copyTextureRgba(array $out) {
+    public function copyTextureRgba(array &$out) {
         $__n0 = count($out);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($out as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -160,6 +165,7 @@ final class RawMeshExport {
         }
         $__view0->len = $__n0;
         $ret = Lib::ffi()->RawMeshExport_copy_texture_rgba($this->ptr, $__view0);
+        foreach (array_keys($out) as $__i0) { $out[$__i0] = $__arr0[$__i0]; }
         return $ret;
     }
 

@@ -29,7 +29,7 @@ final class TickSimulation {
         $__n0 = strlen($snbt);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $snbt, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -39,7 +39,7 @@ final class TickSimulation {
         $__n5 = strlen($extra_states);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $extra_states, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -57,7 +57,7 @@ final class TickSimulation {
         $__n5 = strlen($extra_states);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $extra_states, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -75,7 +75,7 @@ final class TickSimulation {
         $__n5 = strlen($palette);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $palette, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -85,7 +85,7 @@ final class TickSimulation {
         $__n6 = count($cells);
         $__view6 = Lib::ffi()->new('DiplomatU16View');
         if ($__n6 > 0) {
-            $__arr6 = Lib::ffi()->new("uint16_t[" . $__n6 . "]", false);
+            $__arr6 = Lib::ffi()->new("uint16_t[" . $__n6 . "]");
             foreach ($cells as $__i6 => $__v6) { $__arr6[$__i6] = $__v6; }
             $__view6->data = \FFI::addr($__arr6[0]);
         } else {
@@ -103,7 +103,7 @@ final class TickSimulation {
         $__n5 = strlen($palette);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $palette, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -113,7 +113,7 @@ final class TickSimulation {
         $__n6 = count($cells);
         $__view6 = Lib::ffi()->new('DiplomatU16View');
         if ($__n6 > 0) {
-            $__arr6 = Lib::ffi()->new("uint16_t[" . $__n6 . "]", false);
+            $__arr6 = Lib::ffi()->new("uint16_t[" . $__n6 . "]");
             foreach ($cells as $__i6 => $__v6) { $__arr6[$__i6] = $__v6; }
             $__view6->data = \FFI::addr($__arr6[0]);
         } else {
@@ -123,7 +123,7 @@ final class TickSimulation {
         $__n8 = count($kicks);
         $__view8 = Lib::ffi()->new('DiplomatI32View');
         if ($__n8 > 0) {
-            $__arr8 = Lib::ffi()->new("int32_t[" . $__n8 . "]", false);
+            $__arr8 = Lib::ffi()->new("int32_t[" . $__n8 . "]");
             foreach ($kicks as $__i8 => $__v8) { $__arr8[$__i8] = $__v8; }
             $__view8->data = \FFI::addr($__arr8[0]);
         } else {
@@ -186,7 +186,7 @@ final class TickSimulation {
         $__n3 = strlen($state);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $state, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -226,7 +226,7 @@ final class TickSimulation {
         $__n0 = strlen($positions_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $positions_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -438,7 +438,7 @@ final class TickSimulation {
         $__n5 = strlen($palette);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $palette, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -448,7 +448,7 @@ final class TickSimulation {
         $__n6 = count($cells);
         $__view6 = Lib::ffi()->new('DiplomatU16View');
         if ($__n6 > 0) {
-            $__arr6 = Lib::ffi()->new("uint16_t[" . $__n6 . "]", false);
+            $__arr6 = Lib::ffi()->new("uint16_t[" . $__n6 . "]");
             foreach ($cells as $__i6 => $__v6) { $__arr6[$__i6] = $__v6; }
             $__view6->data = \FFI::addr($__arr6[0]);
         } else {

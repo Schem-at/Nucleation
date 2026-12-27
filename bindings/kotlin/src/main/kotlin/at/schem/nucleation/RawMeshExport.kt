@@ -156,6 +156,7 @@ class RawMeshExport internal constructor (
 
         val returnVal = lib.RawMeshExport_copy_positions(handle, outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getFloatArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()
@@ -169,6 +170,7 @@ class RawMeshExport internal constructor (
 
         val returnVal = lib.RawMeshExport_copy_normals(handle, outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getFloatArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()
@@ -182,6 +184,7 @@ class RawMeshExport internal constructor (
 
         val returnVal = lib.RawMeshExport_copy_uvs(handle, outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getFloatArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()
@@ -195,6 +198,7 @@ class RawMeshExport internal constructor (
 
         val returnVal = lib.RawMeshExport_copy_colors(handle, outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getFloatArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()
@@ -208,6 +212,7 @@ class RawMeshExport internal constructor (
 
         val returnVal = lib.RawMeshExport_copy_indices(handle, outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getUIntArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()
@@ -229,6 +234,7 @@ class RawMeshExport internal constructor (
 
         val returnVal = lib.RawMeshExport_copy_texture_rgba(handle, outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getUByteArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()

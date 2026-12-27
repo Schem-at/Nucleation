@@ -18,7 +18,7 @@ final class Diff {
         $__n2 = strlen($preset);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $preset, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -36,7 +36,7 @@ final class Diff {
         $__n2 = strlen($preset);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $preset, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -46,7 +46,7 @@ final class Diff {
         $__n7 = strlen($symmetry);
         $__view7 = Lib::ffi()->new('DiplomatStringView');
         if ($__n7 > 0) {
-            $__buf7 = Lib::ffi()->new("uint8_t[" . $__n7 . "]", false);
+            $__buf7 = Lib::ffi()->new("uint8_t[" . $__n7 . "]");
             \FFI::memcpy($__buf7, $symmetry, $__n7);
             $__view7->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf7[0]));
         } else {
@@ -64,7 +64,7 @@ final class Diff {
         $__n0 = strlen($json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -129,7 +129,7 @@ final class Diff {
         $__n0 = count($after_glb);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($after_glb as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {

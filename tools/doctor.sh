@@ -122,7 +122,7 @@ fi
 if command -v ffmpeg >/dev/null 2>&1; then
   ok "$(ffmpeg -version 2>/dev/null | sed -n '1s/^\(ffmpeg version [^ ]*\).*/\1/p')"
 else
-  note "no ffmpeg: needed to render videos and GIFs (nucleation render, test --render)"
+  note "no ffmpeg: needed to render mp4, webm and mov (nucleation render, test --render)"
   ((QUIET)) || fix "$(pkg ffmpeg ffmpeg ffmpeg ffmpeg)"
 fi
 

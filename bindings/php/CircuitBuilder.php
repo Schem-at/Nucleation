@@ -31,7 +31,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -41,7 +41,7 @@ final class CircuitBuilder {
         $__n3 = count($region_positions);
         $__view3 = Lib::ffi()->new('DiplomatI32View');
         if ($__n3 > 0) {
-            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]", false);
+            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]");
             foreach ($region_positions as $__i3 => $__v3) { $__arr3[$__i3] = $__v3; }
             $__view3->data = \FFI::addr($__arr3[0]);
         } else {
@@ -58,7 +58,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -68,7 +68,7 @@ final class CircuitBuilder {
         $__n3 = count($region_positions);
         $__view3 = Lib::ffi()->new('DiplomatI32View');
         if ($__n3 > 0) {
-            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]", false);
+            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]");
             foreach ($region_positions as $__i3 => $__v3) { $__arr3[$__i3] = $__v3; }
             $__view3->data = \FFI::addr($__arr3[0]);
         } else {
@@ -85,7 +85,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -95,7 +95,7 @@ final class CircuitBuilder {
         $__n2 = count($region_positions);
         $__view2 = Lib::ffi()->new('DiplomatI32View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]");
             foreach ($region_positions as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -112,7 +112,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -122,7 +122,7 @@ final class CircuitBuilder {
         $__n2 = count($region_positions);
         $__view2 = Lib::ffi()->new('DiplomatI32View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]");
             foreach ($region_positions as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -139,7 +139,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -149,7 +149,7 @@ final class CircuitBuilder {
         $__n3 = count($region_positions);
         $__view3 = Lib::ffi()->new('DiplomatI32View');
         if ($__n3 > 0) {
-            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]", false);
+            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]");
             foreach ($region_positions as $__i3 => $__v3) { $__arr3[$__i3] = $__v3; }
             $__view3->data = \FFI::addr($__arr3[0]);
         } else {
@@ -166,7 +166,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -176,7 +176,7 @@ final class CircuitBuilder {
         $__n3 = count($region_positions);
         $__view3 = Lib::ffi()->new('DiplomatI32View');
         if ($__n3 > 0) {
-            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]", false);
+            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]");
             foreach ($region_positions as $__i3 => $__v3) { $__arr3[$__i3] = $__v3; }
             $__view3->data = \FFI::addr($__arr3[0]);
         } else {
@@ -193,7 +193,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -203,7 +203,7 @@ final class CircuitBuilder {
         $__n2 = count($region_positions);
         $__view2 = Lib::ffi()->new('DiplomatI32View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]");
             foreach ($region_positions as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -220,7 +220,7 @@ final class CircuitBuilder {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -230,7 +230,7 @@ final class CircuitBuilder {
         $__n2 = count($region_positions);
         $__view2 = Lib::ffi()->new('DiplomatI32View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]");
             foreach ($region_positions as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -254,7 +254,7 @@ final class CircuitBuilder {
         $__n0 = strlen($mode);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $mode, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {

@@ -57,7 +57,7 @@ final class Field {
         $__n0 = count($bytes);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($bytes as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -75,7 +75,7 @@ final class Field {
         $__n0 = count($bytes);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($bytes as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -93,7 +93,7 @@ final class Field {
         $__n0 = strlen($obj_text);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $obj_text, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -111,7 +111,7 @@ final class Field {
         $__n0 = strlen($obj_text);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $obj_text, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -696,7 +696,7 @@ final class Field {
         $__n0 = count($offsets);
         $__view0 = Lib::ffi()->new('DiplomatF32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("float[" . $__n0 . "]");
             foreach ($offsets as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -762,7 +762,7 @@ final class Field {
         $__n0 = strlen($source);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $source, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -851,7 +851,7 @@ final class Field {
         $__n0 = strlen($json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
