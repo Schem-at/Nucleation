@@ -18,7 +18,7 @@ final class Blocks {
         $__n0 = strlen($id);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $id, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -52,7 +52,7 @@ final class Blocks {
         $__n0 = strlen($tag);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $tag, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -71,7 +71,7 @@ final class Blocks {
         $__n0 = strlen($kind);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $kind, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -90,7 +90,7 @@ final class Blocks {
         $__n0 = strlen($base_id);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $base_id, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -115,7 +115,7 @@ final class Blocks {
         $__n0 = strlen($id);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $id, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {

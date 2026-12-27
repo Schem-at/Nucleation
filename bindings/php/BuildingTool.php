@@ -30,7 +30,7 @@ final class BuildingTool {
         $__n3 = strlen($targets_json);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $targets_json, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {

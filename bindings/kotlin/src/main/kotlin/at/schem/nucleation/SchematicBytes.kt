@@ -60,6 +60,7 @@ class SchematicBytes internal constructor (
 
         val returnVal = lib.SchematicBytes_copy_into(handle, FFIUint32(offset), outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getUByteArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toUInt())
         } finally {
             outSliceMemory.close()

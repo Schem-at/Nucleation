@@ -42,7 +42,7 @@ final class MeshResult {
         $__n2 = strlen($timeline_json);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $timeline_json, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {

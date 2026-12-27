@@ -34,7 +34,7 @@ final class MchprsWorld {
         $__n3 = count($custom_io_positions);
         $__view3 = Lib::ffi()->new('DiplomatI32View');
         if ($__n3 > 0) {
-            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]", false);
+            $__arr3 = Lib::ffi()->new("int32_t[" . $__n3 . "]");
             foreach ($custom_io_positions as $__i3 => $__v3) { $__arr3[$__i3] = $__v3; }
             $__view3->data = \FFI::addr($__arr3[0]);
         } else {
@@ -52,7 +52,7 @@ final class MchprsWorld {
         $__n2 = count($events_xyz);
         $__view2 = Lib::ffi()->new('DiplomatI32View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("int32_t[" . $__n2 . "]");
             foreach ($events_xyz as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {

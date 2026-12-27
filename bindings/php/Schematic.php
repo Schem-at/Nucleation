@@ -18,7 +18,7 @@ final class Schematic {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -42,7 +42,7 @@ final class Schematic {
         $__n0 = strlen($plan_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $plan_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -61,7 +61,7 @@ final class Schematic {
         $__n0 = strlen($plan_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $plan_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -102,7 +102,7 @@ final class Schematic {
         $__n3 = strlen($block_name);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $block_name, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -129,7 +129,7 @@ final class Schematic {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -146,7 +146,7 @@ final class Schematic {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -163,7 +163,7 @@ final class Schematic {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -181,7 +181,7 @@ final class Schematic {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -199,7 +199,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -217,7 +217,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -227,7 +227,7 @@ final class Schematic {
         $__n1 = strlen($limits_json);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $limits_json, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -245,7 +245,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -280,7 +280,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -321,7 +321,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -347,7 +347,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -382,7 +382,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -409,7 +409,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -427,7 +427,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -445,7 +445,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -463,7 +463,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -481,7 +481,7 @@ final class Schematic {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -499,7 +499,7 @@ final class Schematic {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -517,7 +517,7 @@ final class Schematic {
         $__n0 = strlen($options_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $options_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -536,7 +536,7 @@ final class Schematic {
         $__n0 = strlen($directory);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $directory, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -546,7 +546,7 @@ final class Schematic {
         $__n1 = strlen($options_json);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $options_json, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -563,7 +563,7 @@ final class Schematic {
         $__n0 = strlen($options_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $options_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -582,7 +582,7 @@ final class Schematic {
         $__n3 = strlen($block_name);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $block_name, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -592,7 +592,7 @@ final class Schematic {
         $__n4 = strlen($properties_json);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $properties_json, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -609,7 +609,7 @@ final class Schematic {
         $__n3 = strlen($block_string);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $block_string, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -626,7 +626,7 @@ final class Schematic {
         $__n0 = strlen($block_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $block_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -651,7 +651,7 @@ final class Schematic {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]");
             foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -669,7 +669,7 @@ final class Schematic {
         $__n0 = count($positions);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]");
             foreach ($positions as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -679,7 +679,7 @@ final class Schematic {
         $__n1 = strlen($block_name);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $block_name, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -697,7 +697,7 @@ final class Schematic {
         $__n0 = count($positions);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]");
             foreach ($positions as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -707,7 +707,7 @@ final class Schematic {
         $__n1 = count($indices);
         $__view1 = Lib::ffi()->new('DiplomatU32View');
         if ($__n1 > 0) {
-            $__arr1 = Lib::ffi()->new("uint32_t[" . $__n1 . "]", false);
+            $__arr1 = Lib::ffi()->new("uint32_t[" . $__n1 . "]");
             foreach ($indices as $__i1 => $__v1) { $__arr1[$__i1] = $__v1; }
             $__view1->data = \FFI::addr($__arr1[0]);
         } else {
@@ -717,7 +717,7 @@ final class Schematic {
         $__n2 = strlen($palette_json);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $palette_json, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -735,7 +735,7 @@ final class Schematic {
         $__n0 = count($positions);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]");
             foreach ($positions as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -745,7 +745,7 @@ final class Schematic {
         $__n1 = strlen($block_name);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $block_name, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -763,7 +763,7 @@ final class Schematic {
         $__n0 = count($positions);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]");
             foreach ($positions as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -773,7 +773,7 @@ final class Schematic {
         $__n1 = strlen($block_name);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $block_name, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -791,7 +791,7 @@ final class Schematic {
         $__n0 = count($positions);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]");
             foreach ($positions as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -810,7 +810,7 @@ final class Schematic {
         $__n10 = strlen($excluded_blocks_json);
         $__view10 = Lib::ffi()->new('DiplomatStringView');
         if ($__n10 > 0) {
-            $__buf10 = Lib::ffi()->new("uint8_t[" . $__n10 . "]", false);
+            $__buf10 = Lib::ffi()->new("uint8_t[" . $__n10 . "]");
             \FFI::memcpy($__buf10, $excluded_blocks_json, $__n10);
             $__view10->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf10[0]));
         } else {
@@ -827,7 +827,7 @@ final class Schematic {
         $__n1 = strlen($source_region_name);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $source_region_name, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -837,7 +837,7 @@ final class Schematic {
         $__n5 = strlen($excluded_blocks_json);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $excluded_blocks_json, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -854,7 +854,7 @@ final class Schematic {
         $__n10 = strlen($excluded_blocks_json);
         $__view10 = Lib::ffi()->new('DiplomatStringView');
         if ($__n10 > 0) {
-            $__buf10 = Lib::ffi()->new("uint8_t[" . $__n10 . "]", false);
+            $__buf10 = Lib::ffi()->new("uint8_t[" . $__n10 . "]");
             \FFI::memcpy($__buf10, $excluded_blocks_json, $__n10);
             $__view10->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf10[0]));
         } else {
@@ -887,7 +887,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -905,7 +905,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -942,7 +942,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -978,7 +978,7 @@ final class Schematic {
         $__n0 = strlen($id);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $id, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -988,7 +988,7 @@ final class Schematic {
         $__n4 = strlen($nbt_json);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $nbt_json, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -1005,7 +1005,7 @@ final class Schematic {
         $__n4 = strlen($armor_material);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $armor_material, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -1073,7 +1073,7 @@ final class Schematic {
         $__n3 = strlen($id);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $id, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -1083,7 +1083,7 @@ final class Schematic {
         $__n4 = strlen($snbt);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $snbt, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -1119,7 +1119,7 @@ final class Schematic {
         $__n0 = strlen($snbt);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $snbt, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1142,7 +1142,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1173,7 +1173,7 @@ final class Schematic {
         $__n0 = strlen($map_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $map_json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1214,11 +1214,11 @@ final class Schematic {
         return Lib::readAndFreeWrite($write);
     }
 
-    public function regionBlockIndices(string $region_name,  $start, array $out) {
+    public function regionBlockIndices(string $region_name,  $start, array &$out) {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1228,7 +1228,7 @@ final class Schematic {
         $__n2 = count($out);
         $__view2 = Lib::ffi()->new('DiplomatU32View');
         if ($__n2 > 0) {
-            $__arr2 = Lib::ffi()->new("uint32_t[" . $__n2 . "]", false);
+            $__arr2 = Lib::ffi()->new("uint32_t[" . $__n2 . "]");
             foreach ($out as $__i2 => $__v2) { $__arr2[$__i2] = $__v2; }
             $__view2->data = \FFI::addr($__arr2[0]);
         } else {
@@ -1236,6 +1236,7 @@ final class Schematic {
         }
         $__view2->len = $__n2;
         $result = Lib::ffi()->Schematic_region_block_indices($this->ptr, $__view0, $start, $__view2);
+        foreach (array_keys($out) as $__i2) { $out[$__i2] = $__arr2[$__i2]; }
         if (!$result->is_ok) {
             throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
         }
@@ -1252,7 +1253,7 @@ final class Schematic {
         $__n3 = strlen($strategy);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $strategy, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -1323,7 +1324,7 @@ final class Schematic {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1349,7 +1350,7 @@ final class Schematic {
         $__n0 = strlen($author);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $author, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1375,7 +1376,7 @@ final class Schematic {
         $__n0 = strlen($description);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $description, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1446,7 +1447,7 @@ final class Schematic {
         $__n0 = strlen($json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1517,7 +1518,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1534,7 +1535,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1551,7 +1552,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1568,7 +1569,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1585,7 +1586,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1602,7 +1603,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1619,7 +1620,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1685,7 +1686,7 @@ final class Schematic {
         $__n6 = strlen($block_name);
         $__view6 = Lib::ffi()->new('DiplomatStringView');
         if ($__n6 > 0) {
-            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]");
             \FFI::memcpy($__buf6, $block_name, $__n6);
             $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
         } else {
@@ -1702,7 +1703,7 @@ final class Schematic {
         $__n4 = strlen($block_name);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $block_name, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -1726,7 +1727,7 @@ final class Schematic {
         $__n6 = strlen($block_name);
         $__view6 = Lib::ffi()->new('DiplomatStringView');
         if ($__n6 > 0) {
-            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]");
             \FFI::memcpy($__buf6, $block_name, $__n6);
             $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
         } else {
@@ -1744,7 +1745,7 @@ final class Schematic {
         $__n6 = strlen($block_name);
         $__view6 = Lib::ffi()->new('DiplomatStringView');
         if ($__n6 > 0) {
-            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]");
             \FFI::memcpy($__buf6, $block_name, $__n6);
             $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
         } else {
@@ -1762,7 +1763,7 @@ final class Schematic {
         $__n6 = strlen($block_name);
         $__view6 = Lib::ffi()->new('DiplomatStringView');
         if ($__n6 > 0) {
-            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]");
             \FFI::memcpy($__buf6, $block_name, $__n6);
             $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
         } else {
@@ -1786,7 +1787,7 @@ final class Schematic {
         $__n6 = strlen($expr_source);
         $__view6 = Lib::ffi()->new('DiplomatStringView');
         if ($__n6 > 0) {
-            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]");
             \FFI::memcpy($__buf6, $expr_source, $__n6);
             $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
         } else {
@@ -1796,7 +1797,7 @@ final class Schematic {
         $__n7 = strlen($palette_json);
         $__view7 = Lib::ffi()->new('DiplomatStringView');
         if ($__n7 > 0) {
-            $__buf7 = Lib::ffi()->new("uint8_t[" . $__n7 . "]", false);
+            $__buf7 = Lib::ffi()->new("uint8_t[" . $__n7 . "]");
             \FFI::memcpy($__buf7, $palette_json, $__n7);
             $__view7->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf7[0]));
         } else {
@@ -1814,7 +1815,7 @@ final class Schematic {
         $__n0 = strlen($format);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $format, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1824,7 +1825,7 @@ final class Schematic {
         $__n1 = strlen($version);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $version, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -1834,7 +1835,7 @@ final class Schematic {
         $__n2 = strlen($settings);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $settings, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -1853,7 +1854,7 @@ final class Schematic {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1863,7 +1864,7 @@ final class Schematic {
         $__n1 = strlen($format);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $format, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -1873,7 +1874,7 @@ final class Schematic {
         $__n2 = strlen($version);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $version, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -1890,7 +1891,7 @@ final class Schematic {
         $__n0 = strlen($version);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $version, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1918,7 +1919,7 @@ final class Schematic {
         $__n3 = strlen($block_name);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $block_name, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -1928,7 +1929,7 @@ final class Schematic {
         $__n4 = strlen($nbt_json);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $nbt_json, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -1945,7 +1946,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1955,7 +1956,7 @@ final class Schematic {
         $__n4 = strlen($block_name);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $block_name, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -1972,7 +1973,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -1990,7 +1991,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -2007,7 +2008,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -2024,7 +2025,7 @@ final class Schematic {
         $__n0 = strlen($old_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $old_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -2034,7 +2035,7 @@ final class Schematic {
         $__n1 = strlen($new_name);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $new_name, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -2057,7 +2058,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -2107,7 +2108,7 @@ final class Schematic {
         $__n0 = strlen($json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $json, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -2163,7 +2164,7 @@ final class Schematic {
         $__n0 = strlen($region_name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region_name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {

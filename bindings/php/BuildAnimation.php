@@ -18,7 +18,7 @@ final class BuildAnimation {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -103,7 +103,7 @@ final class BuildAnimation {
         $__n3 = strlen($block);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $block, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -121,7 +121,7 @@ final class BuildAnimation {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -138,7 +138,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -148,7 +148,7 @@ final class BuildAnimation {
         $__n4 = strlen($block);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $block, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -173,7 +173,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -218,7 +218,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -235,7 +235,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -252,7 +252,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -311,7 +311,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -328,7 +328,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -345,7 +345,7 @@ final class BuildAnimation {
         $__n0 = strlen($region);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $region, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -383,7 +383,7 @@ final class BuildAnimation {
         $__n1 = strlen($region);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $region, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -393,7 +393,7 @@ final class BuildAnimation {
         $__n5 = strlen($exclusions);
         $__view5 = Lib::ffi()->new('DiplomatStringView');
         if ($__n5 > 0) {
-            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]", false);
+            $__buf5 = Lib::ffi()->new("uint8_t[" . $__n5 . "]");
             \FFI::memcpy($__buf5, $exclusions, $__n5);
             $__view5->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf5[0]));
         } else {
@@ -410,7 +410,7 @@ final class BuildAnimation {
         $__n10 = strlen($exclusions);
         $__view10 = Lib::ffi()->new('DiplomatStringView');
         if ($__n10 > 0) {
-            $__buf10 = Lib::ffi()->new("uint8_t[" . $__n10 . "]", false);
+            $__buf10 = Lib::ffi()->new("uint8_t[" . $__n10 . "]");
             \FFI::memcpy($__buf10, $exclusions, $__n10);
             $__view10->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf10[0]));
         } else {
@@ -431,7 +431,7 @@ final class BuildAnimation {
         $__n0 = strlen($name);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $name, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {
@@ -449,7 +449,7 @@ final class BuildAnimation {
         $__n1 = strlen($name);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $name, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -528,7 +528,7 @@ final class BuildAnimation {
         $__n4 = strlen($armor_material);
         $__view4 = Lib::ffi()->new('DiplomatStringView');
         if ($__n4 > 0) {
-            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]", false);
+            $__buf4 = Lib::ffi()->new("uint8_t[" . $__n4 . "]");
             \FFI::memcpy($__buf4, $armor_material, $__n4);
             $__view4->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf4[0]));
         } else {
@@ -555,7 +555,7 @@ final class BuildAnimation {
         $__n0 = count($pack_zip);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($pack_zip as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -565,7 +565,7 @@ final class BuildAnimation {
         $__n2 = strlen($path);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $path, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -583,7 +583,7 @@ final class BuildAnimation {
         $__n3 = strlen($path);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $path, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -601,7 +601,7 @@ final class BuildAnimation {
         $__n0 = count($pack_zip);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($pack_zip as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -611,7 +611,7 @@ final class BuildAnimation {
         $__n3 = strlen($path);
         $__view3 = Lib::ffi()->new('DiplomatStringView');
         if ($__n3 > 0) {
-            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]", false);
+            $__buf3 = Lib::ffi()->new("uint8_t[" . $__n3 . "]");
             \FFI::memcpy($__buf3, $path, $__n3);
             $__view3->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf3[0]));
         } else {
@@ -629,7 +629,7 @@ final class BuildAnimation {
         $__n0 = count($pack_zip);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             foreach ($pack_zip as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {
@@ -639,7 +639,7 @@ final class BuildAnimation {
         $__n2 = strlen($prefix);
         $__view2 = Lib::ffi()->new('DiplomatStringView');
         if ($__n2 > 0) {
-            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]", false);
+            $__buf2 = Lib::ffi()->new("uint8_t[" . $__n2 . "]");
             \FFI::memcpy($__buf2, $prefix, $__n2);
             $__view2->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf2[0]));
         } else {
@@ -657,7 +657,7 @@ final class BuildAnimation {
         $__n0 = strlen($path);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
         if ($__n0 > 0) {
-            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]");
             \FFI::memcpy($__buf0, $path, $__n0);
             $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
         } else {

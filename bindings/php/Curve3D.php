@@ -18,7 +18,7 @@ final class Curve3D {
         $__n0 = count($coordinates);
         $__view0 = Lib::ffi()->new('DiplomatF64View');
         if ($__n0 > 0) {
-            $__arr0 = Lib::ffi()->new("double[" . $__n0 . "]", false);
+            $__arr0 = Lib::ffi()->new("double[" . $__n0 . "]");
             foreach ($coordinates as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
             $__view0->data = \FFI::addr($__arr0[0]);
         } else {

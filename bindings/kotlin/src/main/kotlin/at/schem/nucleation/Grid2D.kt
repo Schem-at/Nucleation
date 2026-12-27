@@ -169,6 +169,7 @@ class Grid2D internal constructor (
 
         val returnVal = lib.Grid2D_copy_data_into(handle, outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getFloatArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toULong())
         } finally {
             outSliceMemory.close()
@@ -183,6 +184,7 @@ class Grid2D internal constructor (
 
         val returnVal = lib.Grid2D_copy_rgba_into(handle, colormap.toNative(), outSliceMemory.slice);
         try {
+            if (out.isNotEmpty()) PrimitiveArrayTools.getUByteArray(outSliceMemory.slice).copyInto(out)
             return (returnVal.toULong())
         } finally {
             outSliceMemory.close()

@@ -27,8 +27,12 @@ command -v "$DT" >/dev/null || {
 }
 
 # python/ and kotlin/ keep hand-maintained packaging at their roots (pyproject/CMake,
-# gradle); only their generated subtrees are wiped.
-rm -rf bindings/c bindings/cpp bindings/js bindings/kotlin/src bindings/python/src bindings/php
+# gradle); only their generated subtrees are wiped. cpp/ and php/ are generated
+# except for custom/ (hand-written helpers) and examples/.
+rm -rf bindings/c bindings/js bindings/kotlin/src bindings/python/src
+mkdir -p bindings/cpp bindings/php
+find bindings/cpp bindings/php -mindepth 1 -maxdepth 1 \
+    ! -name custom ! -name examples ! -name README.md -exec rm -rf {} +
 
 "$DT" c       bindings/c       -e "$ENTRY" -s
 "$DT" cpp     bindings/cpp     -e "$ENTRY" -s
@@ -56,6 +60,7 @@ grep -rq 'result === 1' bindings/js || {
 # Reapply narrow target-specific compatibility layers after generation.
 python3 tools/patch-js-bindings.py
 python3 tools/patch-kotlin-bindings.py
+python3 tools/patch-php-bindings.py
 python3 tools/patch-python-bindings.py
 
 echo "bindings regenerated from $ENTRY"

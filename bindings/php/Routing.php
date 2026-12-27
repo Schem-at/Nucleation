@@ -18,7 +18,7 @@ final class Routing {
         $__n7 = strlen($label);
         $__view7 = Lib::ffi()->new('DiplomatStringView');
         if ($__n7 > 0) {
-            $__buf7 = Lib::ffi()->new("uint8_t[" . $__n7 . "]", false);
+            $__buf7 = Lib::ffi()->new("uint8_t[" . $__n7 . "]");
             \FFI::memcpy($__buf7, $label, $__n7);
             $__view7->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf7[0]));
         } else {
@@ -37,7 +37,7 @@ final class Routing {
         $__n1 = strlen($nets_json);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $nets_json, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -56,7 +56,7 @@ final class Routing {
         $__n1 = strlen($intent_json);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $intent_json, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
@@ -84,7 +84,7 @@ final class Routing {
         $__n1 = strlen($netlist_json);
         $__view1 = Lib::ffi()->new('DiplomatStringView');
         if ($__n1 > 0) {
-            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]", false);
+            $__buf1 = Lib::ffi()->new("uint8_t[" . $__n1 . "]");
             \FFI::memcpy($__buf1, $netlist_json, $__n1);
             $__view1->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf1[0]));
         } else {
