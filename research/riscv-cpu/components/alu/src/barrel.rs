@@ -1,170 +1,204 @@
-//! The two barrels are mirror images. Along each local X axis the
-//! unshifted arm is at 0 and the diagonal arm at 4.
+//! Mirror the left and right barrels around the descending shift bus.
+//! Positive dir shifts toward higher bits. Lane 32 supplies sign fill.
 use crate::layout::*;
-const EXT: u64 = (1 << 48) - 1;
-
+const CENTER: i32 = 53;
+const GATES: [i32; 5] = [16, 23, 34, 43, 52];
+// Both data and shift controls must incur the same delay per stage.
+const DELAYS: [i32; 5] = [2, 2, 3, 5, 7];
 impl Board {
-    // Program a pass/shift pair with a single crossing of the data lane.
-    // Both subtractors see the same rear data. Only one has a powered side.
-    fn fork(&mut self, i: Track, dx: i32, z: i32, t: i32, distance: i32) {
-        let ctrl = (i as i32 - dx) as usize;
-        let a = x(i);
-        let full = self.lanes[i].mask;
-        let mut shifted = 0;
-        for b in bits(full) {
-            let p = |u, v| (a + dx * u, y(b), z + v);
-            let pass = b < 32;
-            let shift = (0..32).contains(&(b as i32 + dx * distance));
-            self.drive(i, b, z - 1, t);
-            self.put(p(0, 0), SOLID);
-            self.dust(p(0, 1));
-            self.dust(p(0, 2));
-            if pass || shift {
-                self.drive(ctrl, b, z - 1, t - 3);
-                self.put(p(-4, 0), SOLID);
-            }
-            if pass {
-                self.rep(p(-4, 1), 2);
-                self.dust(p(-4, 2));
-                for u in -4..=-2 {
-                    self.dust(p(u, 3));
-                }
-                self.side_rep(p(-1, 3), dx, 1);
-                self.sub(p(0, 3));
-            } else {
-                // Keep the sign extension available to every later stage.
-                self.rep(p(0, 3), 1);
-            }
-            if shift {
-                shifted |= 1 << b;
-                self.dust(p(8, 0));
-                self.dust(p(8, 1));
-                self.put(p(8, 2), SOLID);
-                self.wall(p(8, 3));
-                self.dust(p(7, 3));
-                self.dust(p(6, 3));
-                self.side_rep(p(5, 3), -dx, 1);
-                for u in 1..=4 {
-                    self.dust(p(u, 2));
-                }
-                self.sub(p(4, 3));
-            }
-        }
-        self.bridge(ctrl, (i as i32 + 2 * dx) as usize, z, shifted, &[4]);
-        self.clear(ctrl, z + 3);
-        self.set(i, z + 3, t + 1, full);
-    }
-
-    // Fold long slopes into an even number of transverse runs. A
-    // south-facing propagation step between runs restores all 32 lines.
-    fn slope(&mut self, a: i32, dx: i32, z: i32, b: u32, d: i32) -> (i32, i32) {
-        let dy = dx;
-        let (lower, upper) = (GLASS, SOLID);
-        let (s1, s2) = if dy > 0 {
-            (lower, upper)
+    // Straight and displaced paths have complementary side inhibits.
+    fn select(&mut self, dir: i32, g: i32, k: usize) {
+        let x = |u| CENTER + dir * u;
+        let distance = 1 << k;
+        let (lo, top) = if dir < 0 {
+            (y(distance), y(32))
         } else {
-            (upper, lower)
+            (y(0), y(31 - distance))
         };
-        let mut time = 0;
-        let mut zz = z;
-        let h = y(b);
-        if d <= 2 {
-            for j in 0..2 * d {
-                self.device((a, h + dy * j, zz + 1), DUST, s1);
-                self.device((a, h + dy * (j + 1), zz + 2), DUST, s2);
-                zz += 2;
-            }
-        } else {
-            let runs: &[i32] = match d {
-                4 => &[4, 4],
-                8 => &[4, 4, 4, 4],
-                16 => &[6, 6, 5, 5, 5, 5],
-                _ => unreachable!(),
-            };
-            let mut xx = a;
-            let mut h = h;
-            for (run, &len) in runs.iter().enumerate() {
-                let dir = if run % 2 == 0 { dx } else { -dx };
-                zz += 1;
-                for _ in 0..len {
-                    self.device((xx, h, zz), DUST, s1);
-                    self.device((xx + dir, h + dy, zz), DUST, s2);
-                    xx += 2 * dir;
-                    h += dy;
-                }
-                xx -= dir;
-                if run + 1 < runs.len() {
-                    zz += 1;
-                    time += 1;
-                    self.rep((xx, h, zz), 1);
-                }
-            }
-            assert_eq!(xx, a);
+        let z = g - 4;
+        for u in 1..=6 {
+            self.dust((x(u), 1, z));
         }
-        (zz, time)
+        self.rep((x(2), 1, z + 1), S, 2);
+        self.tower(
+            (x(2), 1, g - 2),
+            67,
+            [(S, dir), (dir, -dir), (dir, N)],
+            5,
+            4,
+        );
+        self.put((x(7), 1, z), SOLID);
+        self.wall((x(8), 1, z), dir);
+        for u in 9..=15 {
+            self.dust((x(u), 1, z));
+        }
+        self.dust((x(15), 1, z + 1));
+        self.rep((x(15), 1, g - 2), S, 1);
+        self.dust((x(15), 1, g - 1));
+        self.dust((x(15), 1, g));
+        self.put((x(15), 2, g - 1), SOLID);
+        self.tower((x(14), 1, g), top, [(-dir, N); 3], lo, (71 - top).min(12));
     }
-
-    fn stage(&mut self, i: Track, dx: i32, bus: Track, k: i32) {
-        let ctrl = (i as i32 - dx) as usize;
-        let width = if dx > 0 { 32 } else { 32 + (1 << k) };
-        self.send(bus, ctrl, 1);
-        if k < 4 {
-            self.shift(bus, -1);
+    // Drop B[0..5] together, peeling the lowest remaining bit off
+    // at each gate. The first descent bridges four blocks to the floor.
+    fn shift_bus(&mut self) {
+        let mut z = 4;
+        for (i, g) in GATES.into_iter().enumerate() {
+            let n = if i == 0 { 4 } else { 2 };
+            for b in 0..5 - i as i32 {
+                let mut h = 1 + 2 * b + n;
+                let mut q = g - 4 - 2 * n;
+                if i > 0 {
+                    self.run((CENTER, h, z + 1), S, q - z, DELAYS[i - 1]);
+                }
+                for _ in 0..n {
+                    self.dust((CENTER, h, q + 1));
+                    h -= 1;
+                    self.glass((CENTER, h, q + 2));
+                    q += 2;
+                }
+            }
+            z = g - 4;
+            for dir in [-1, 1] {
+                self.select(dir, g, i);
+            }
         }
-        self.broadcast(ctrl, 0, width);
-        let (z, t) = self.align(&[(i, 0), (ctrl, 3)], 2);
-        let d = 1 << k;
-        self.fork(i, dx, z, t, d);
-        let a = x(i);
-        let mut merge = (0, 0);
-        for b in 0..width {
-            let dest = b as i32 + dx * d;
+    }
+    fn stage(&mut self, dir: i32, k: usize) {
+        let x = |u| CENTER + dir * u;
+        let g = GATES[k];
+        let next = GATES.get(k + 1).copied().unwrap_or(67);
+        let t = DELAYS[k];
+        for b in 0..=if dir < 0 { 32 } else { 31 } {
+            let h = y(b);
+            for u in 6..=8 {
+                self.dust((x(u), h, g - 1));
+            }
+            // Sign fill passes every stage unchanged. The final stage
+            // only needs its displaced output.
+            if b != 32 || k != 4 {
+                if b == 32 {
+                    self.rep((x(6), h, g), S, 1);
+                } else {
+                    self.sub((x(6), h, g), S);
+                }
+                self.run((x(6), h, g + 1), S, next - g - 2, t - 1);
+            }
+            let dest = b + dir * (1 << k);
             if !(0..32).contains(&dest) {
                 continue;
             }
-            let boost = i32::from(d > 8);
-            if boost == 1 {
-                self.rep((a + 4 * dx, y(b), z + 4), 1);
+            self.sub((x(8), h, g), S);
+            if k >= 2 {
+                continue;
             }
-            if matches!(d, 4 | 8) {
-                self.dust((a + 4 * dx, y(b), z + 4));
-            }
-            let (end, delay) = self.slope(a + 4 * dx, dx, z + 3 + i32::from(d > 2), b, d);
-            merge = (end + 2, t + 2 + boost + delay);
-            self.rep((a + 4 * dx, y(dest as u32), end + 1), 1);
-        }
-        let (end, time) = merge;
-        for b in bits(self.lanes[i].mask) {
-            self.drive(i, b, end - 1, time);
-            for u in 0..=if b < 32 { 4 } else { 0 } {
-                self.dust((a + u * dx, y(b), end));
+            self.slope((x(8), h, g + 1), S, dir, 2 << k, b == 32);
+            for l in dest..=if b == 32 { 31 } else { dest } {
+                self.rep((x(8), y(l), next - 2), S, 1);
             }
         }
-        self.set(i, end, time, self.lanes[i].mask);
+        if k >= 2 {
+            self.paired(dir, k, next);
+        }
     }
-
-    pub fn barrel(&mut self, i: Track, dx: i32, bus: Track) {
-        let sign = i - 1;
-        if dx < 0 {
-            // The high sixteen positions carry the arithmetic fill.
-            let (z, t) = self.align(&[(i, 0), (sign, 0)], 2);
-            for b in 0..48 {
-                let tr = if b < 32 { i } else { sign };
-                self.drive(tr, b, z - 1, t);
-                self.dust((x(i), y(b), z));
-                if b >= 32 {
-                    for u in 1..=4 {
-                        self.dust((x(i) - u, y(b), z));
+    // Shifts by 4, 8 and 16. Splitting adjacent bits across two Z
+    // rows leaves four blocks of vertical clearance in each row. This
+    // permits a full step per dust cell with concrete supports.
+    fn paired(&mut self, dir: i32, k: usize, next: i32) {
+        let rise = if k == 2 { 4 } else { 8 };
+        let count = if k == 4 { 4 } else { 2 };
+        let mut x = CENTER + dir * 8;
+        let mut dx = dir;
+        let mut z = next - 4 - 3 * (count - 1);
+        let mut low = if dir == 1 { 0 } else { 1 << k };
+        let mut high = if dir == 1 { 31 - (1 << k) } else { 32 };
+        for b in low..=high {
+            if k == 2 {
+                self.put((x, y(b), z - 1), SOLID);
+            } else {
+                self.rep((x, y(b), z - 1), S, 1);
+            }
+            if b % 2 == 1 {
+                if k == 2 {
+                    self.dust((x, y(b), z));
+                } else {
+                    self.put((x, y(b), z), SOLID);
+                }
+            }
+        }
+        for j in 0..count {
+            let tail = j + 1 == count;
+            for b in low..=high {
+                let lane = b % 2;
+                for i in 0i32..=rise + 1 {
+                    // Place the flat landing before a rise or after a fall.
+                    let dy = if dir == 1 {
+                        (i - 1).max(0)
+                    } else {
+                        -i.min(rise)
+                    };
+                    self.dust((x + dx * i, y(b) + dy, z + lane));
+                }
+            }
+            if dir < 0 {
+                // Fan out the roof bit to each newly vacated lane.
+                for offset in (2..=rise).step_by(2) {
+                    let lane = offset / 2 % 2;
+                    self.dust((x + dx * (offset - 1), 69, z + lane));
+                    for i in offset..=rise + 1 {
+                        self.dust((x + dx * i, 69 - (i.min(rise) - offset), z + lane));
                     }
                 }
             }
-            self.set(i, z, t, EXT);
-            self.clear(sign, z);
+            x += dx * (rise + 1);
+            dx = -dx;
+            low += dir * rise / 2;
+            if dir > 0 {
+                high += rise / 2;
+            }
+            for b in low..=high {
+                if tail && b == 32 {
+                    continue;
+                }
+                let r = z + 1 + b % 2;
+                self.rep((x, y(b), r), S, if k > 2 && j == 1 { 2 } else { 1 });
+                if !tail || b % 2 == 0 {
+                    self.put((x, y(b), r + 1), SOLID);
+                }
+            }
+            z += 3;
         }
-        for k in 0..5 {
-            self.stage(i, dx, bus, k);
+    }
+    // Short shifts keep the two-block pitch. Alternate glass and
+    // concrete to isolate the dust on vertically adjacent lanes.
+    fn slope(&mut self, p: crate::Point, d: i32, dy: i32, n: i32, fill: bool) {
+        for i in 0..2 * n {
+            let mut q = step(p, d, i);
+            let dh = (i + 1) / 2;
+            q.1 += dy * dh;
+            if (i % 2 == 0) == (dy > 0) {
+                self.glass(q)
+            } else {
+                self.dust(q)
+            }
+            if fill {
+                for k in 1..=dh / 2 {
+                    let r = (q.0, q.1 + 2 * k, q.2);
+                    if i % 2 == 0 {
+                        self.dust(r)
+                    } else {
+                        self.glass(r)
+                    }
+                }
+            }
         }
-        self.drop_lane(bus);
-        self.lanes[i].mask = ALL;
+    }
+    pub fn barrels(&mut self) {
+        self.shift_bus();
+        for dir in [-1, 1] {
+            for k in 0..5 {
+                self.stage(dir, k);
+            }
+        }
     }
 }

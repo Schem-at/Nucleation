@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 
 mod barrel;
 mod circuit;
+mod compare;
 mod gates;
 mod layout;
+mod output;
+mod select;
 mod word;
 pub use circuit::build_alu_32;
 
