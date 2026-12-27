@@ -728,6 +728,8 @@ pub enum PendingSpawn {
     IgnitedTnt {
         /// Spawn position (feet centre).
         pos: [f64; 3],
+        /// The hop it takes off with.
+        vel: [f64; 3],
         /// Ticks until detonation.
         fuse: i32,
     },

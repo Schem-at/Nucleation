@@ -2875,6 +2875,7 @@ impl<P: PowerSource> Tnt<P> {
         if self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos) {
             ctx.set(pos, StateId::AIR);
             ctx.vibrate(pos, crate::sculk::OPENS);
+            let vel = crate::explosion::ignition_hop(ctx.item_entities.rng.as_mut());
             ctx.item_entities
                 .pending_spawns
                 .push(crate::entity::PendingSpawn::IgnitedTnt {
@@ -2883,6 +2884,7 @@ impl<P: PowerSource> Tnt<P> {
                         f64::from(pos.y),
                         f64::from(pos.z) + 0.5,
                     ],
+                    vel,
                     fuse: 80,
                 });
         }

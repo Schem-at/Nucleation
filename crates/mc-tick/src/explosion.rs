@@ -42,6 +42,22 @@ pub fn tnt_aabb(pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     ([x - 0.49, y, z - 0.49], [x + 0.49, y + 0.98, z + 0.49])
 }
 
+/// The velocity `PrimedTnt`'s constructor gives TNT lit in place: up at 0.2 and
+/// 0.02 sideways in a direction that costs one `nextDouble`. Without a seeded
+/// rng the engine uses the mean, straight up.
+pub(crate) fn ignition_hop(rng: Option<&mut JavaRandom>) -> [f64; 3] {
+    // The float constants vanilla compiles in: `(float) (Math.PI * 2)`, `0.2F`.
+    const TURN: f64 = std::f32::consts::TAU as f64;
+    const UP: f64 = 0.2_f32 as f64;
+    match rng {
+        Some(rng) => {
+            let angle = rng.next_double() * TURN;
+            [-angle.sin() * 0.02, UP, -angle.cos() * 0.02]
+        }
+        None => [0.0, UP, 0.0],
+    }
+}
+
 /// One tick of `PrimedTnt.tick`, up to but not including the explosion:
 /// gravity 0.04, move, 0.98 drag, 0.7/-0.5 ground response, fuse countdown.
 /// Returns `true` when the fuse ran out — the caller owns the explosion,
@@ -69,7 +85,8 @@ pub fn tick_tnt(tnt: &mut PrimedTnt, world: &dyn CollisionWorld) -> bool {
         if moved[axis] != tnt.vel[axis] {
             tnt.vel[axis] = 0.0;
         }
-        tnt.vel[axis] *= 0.98;
+        // `getAirDrag` is a float.
+        tnt.vel[axis] *= f64::from(0.98_f32);
     }
     if on_ground {
         tnt.vel[0] *= 0.7;

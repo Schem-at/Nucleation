@@ -783,8 +783,8 @@ impl Simulation {
                 carts.push((*kind, *pos));
                 false
             }
-            crate::entity::PendingSpawn::IgnitedTnt { pos, fuse } => {
-                tnts.push((*pos, *fuse));
+            crate::entity::PendingSpawn::IgnitedTnt { pos, vel, fuse } => {
+                tnts.push((*pos, *vel, *fuse));
                 false
             }
             _ => true,
@@ -792,13 +792,13 @@ impl Simulation {
         for (kind, pos) in carts {
             self.spawn_minecart(kind.to_string(), pos, [0.0; 3]);
         }
-        for (pos, fuse) in tnts {
+        for (pos, vel, fuse) in tnts {
             let id = self.item_entities.next_id;
             self.item_entities.next_id += 1;
             self.tnts.push(crate::explosion::PrimedTnt {
                 id,
                 pos,
-                vel: [0.0; 3],
+                vel,
                 fuse,
                 removed: false,
             });
@@ -810,15 +810,20 @@ impl Simulation {
         let pending: Vec<crate::entity::PendingSpawn> =
             self.item_entities.pending_spawns.drain(..).collect();
         for spawn in pending {
+            // A summoned TNT starts at rest; only the block's constructor hops.
+            let vel = match &spawn {
+                crate::entity::PendingSpawn::IgnitedTnt { vel, .. } => *vel,
+                _ => [0.0; 3],
+            };
             match spawn {
                 crate::entity::PendingSpawn::Tnt { pos, fuse }
-                | crate::entity::PendingSpawn::IgnitedTnt { pos, fuse } => {
+                | crate::entity::PendingSpawn::IgnitedTnt { pos, fuse, .. } => {
                     let id = self.item_entities.next_id;
                     self.item_entities.next_id += 1;
                     self.tnts.push(crate::explosion::PrimedTnt {
                         id,
                         pos,
-                        vel: [0.0; 3],
+                        vel,
                         fuse,
                         removed: false,
                     });
@@ -1314,8 +1319,11 @@ impl Simulation {
                 body.physics,
                 crate::entity::BodyPhysics::Chick { death_time: 20.., .. }
             ));
-            // Vanilla `MinecartTNT.tick()`: decrement an active fuse BEFORE
-            // `super.tick()` checks the pre-move rail for `activateMinecart`.
+            // Vanilla `MinecartTNT.tick()` (26.2) runs `super.tick()`, which may
+            // prime the fuse at 80, then burns one tick or, on a fuse already
+            // at 0, explodes. Burning the old fuse before looking at the rail
+            // and exploding on reaching 0 lands on the same tick, 80 after the
+            // priming one, and never burns a fuse in the tick that lit it.
             if self.has_tnt_minecarts {
                 for cart in &mut self.minecarts {
                     if cart.removed || cart.kind != "minecraft:tnt_minecart" {
