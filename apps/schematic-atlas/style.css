@@ -175,7 +175,7 @@ main{margin-left:232px;padding:0 48px;max-width:1900px}.topbar{height:84px;borde
 .shortcuts::backdrop{background:#0d1117b3}
 .shortcuts header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
 .shortcuts h2{font-size:18px;font-weight:600}
-.shortcuts dl{display:grid;grid-template-columns:auto 1fr;gap:11px 18px;margin:0;font-size:13px;align-items:center}
+.shortcuts dl{display:grid;grid-template-columns:104px 1fr;gap:11px 18px;margin:0;font-size:13px;align-items:center}
 .shortcuts dt{white-space:nowrap}.shortcuts dd{margin:0;color:var(--muted)}
 kbd{font-family:var(--mono);font-size:12px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:2px 7px;background:var(--faint);color:var(--ink)}
 .detail-step{display:flex;gap:4px}

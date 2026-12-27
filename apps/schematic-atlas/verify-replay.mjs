@@ -26,8 +26,29 @@ const frame = tick => ({ tick, blocks: blocksAt(tick), players: 0, comparator_ou
 const capture = { fixture: blocksAt(0).map(b => ({ pos: b.slice(0, 3) })), initial: frame(0),
   snapshots: Array.from({ length: TICKS }, (_, i) => frame(i + 1)), actions: [{ tick: 5, type: 'pull_lever', pos: [0, 1, 1] }] };
 const entry = { sha256: sha, title: 'Lamp line', source: 'redstonepedia', path: 'x/lamp.litematic', kind: 'schematic', dimensions: [9, 4, 4], declared_blocks: 47 };
-const api = { '/api/library': { summary: {}, entries: [entry] }, '/api/capture/one': capture,
-  [`/api/entry/${sha}`]: { entries: [entry], inspection: {}, captures: [{ id: 'one', label: 'Lamp line', ticks: TICKS }], capabilities: {} } };
+
+// A 128 × 128 lamp wall, two thick, with a bright column sweeping across it.
+const wallAt = tick => {
+  const blocks = [];
+  for (let x = 0; x < 128; x++) for (let y = 0; y < 128; y++) blocks.push([x, y, 1, `minecraft:redstone_lamp[lit=${x === tick * 3}]`], [x, y, 0, 'minecraft:stone']);
+  return blocks;
+};
+// A machine five long that flies 60 blocks east, one a tick, from a pad saved around tick 0.
+const FLIGHT = 60;
+const flyerAt = tick => {
+  const blocks = [];
+  for (let x = 0; x < 5; x++) for (let z = 0; z < 5; z++) blocks.push([x, 0, z, 'minecraft:stone']);
+  for (let x = 0; x < 5; x++) blocks.push([x + tick, 3, 2, x % 2 ? 'minecraft:slime_block' : 'minecraft:sticky_piston[facing=east]']);
+  return blocks;
+};
+const record = (at, ticks) => {
+  const one = tick => ({ tick, blocks: at(tick), players: 0, comparator_outputs: [], inventories: [] });
+  return { fixture: at(0).map(b => ({ pos: b.slice(0, 3) })), initial: one(0), snapshots: Array.from({ length: ticks }, (_, i) => one(i + 1)), actions: [] };
+};
+const captures = { one: capture, wall: record(wallAt, 20), flight: record(flyerAt, FLIGHT) };
+const api = { '/api/library': { summary: {}, entries: [entry] },
+  ...Object.fromEntries(Object.entries(captures).map(([id, body]) => [`/api/capture/${id}`, body])),
+  [`/api/entry/${sha}`]: { entries: [entry], inspection: {}, captures: Object.entries(captures).map(([id, body]) => ({ id, label: id, ticks: body.snapshots.length })), capabilities: {} } };
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 const server = createServer(async (request, response) => {
   const { pathname } = new URL(request.url, 'http://localhost');
@@ -46,13 +67,30 @@ async function open(options) {
   const context = await browser.newContext(options), page = await context.newPage();
   page.setDefaultTimeout(15000); page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${base}/#entry=${sha}`);
-  await page.locator('#capture-count', { hasText: '1' }).waitFor();
+  await page.locator('#capture-count', { hasText: '3' }).waitFor();
   await page.getByRole('tab', { name: /Captured run/ }).click();
   await page.locator('.atlas-replay').waitFor();
   return page;
 }
 const tick = page => page.locator('.atlas-replay output').innerText();
 const pressed = page => page.locator('[data-view][aria-pressed=true]').evaluateAll(nodes => nodes.map(n => n.dataset.view).join());
+const badge = (page, name) => page.locator(`[data-hud=${name}]`).innerText();
+/** Where the picture is painted, as fractions of the canvas: left, right, top, bottom. `bright` counts only the machine. */
+const extent = (page, bright = false) => page.locator('.replay-stage-canvas').evaluate((canvas, bright) => {
+  const { width, height } = canvas, { data } = canvas.getContext('2d').getImageData(0, 0, width, height);
+  let [l, r, t, b] = [1, 0, 1, 0];
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const i = (y * width + x) * 4;
+    if (data[i + 3] < 128 || (bright && data[i + 1] - data[i + 2] < 40)) continue;
+    l = Math.min(l, x / width); r = Math.max(r, (x + 1) / width); t = Math.min(t, y / height); b = Math.max(b, (y + 1) / height);
+  }
+  return [l, r, t, b];
+}, bright);
+const inside = ([l, r, t, b]) => l > 0 && r < 1 && t > 0 && b < 1 && l < r;
+async function choose(page, id) {
+  await page.locator('#capture-select').selectOption(id);
+  await page.waitForFunction(end => document.querySelector('.atlas-replay output')?.textContent === `Tick 0 / ${end}`, captures[id].snapshots.length);
+}
 const picture = page => page.locator('.replay-stage-canvas').evaluate(canvas => canvas.toDataURL());
 try {
   const page = await open({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' });
@@ -129,7 +167,12 @@ try {
   await page.keyboard.press('Shift+?');
   const behind = await pressed(page); await page.keyboard.press('2');
   assert(await page.locator('#shortcuts[open]').isVisible() && await pressed(page) === behind, 'the shortcut list keeps keys to itself');
-  await page.keyboard.press('Escape');
+  await page.keyboard.press('Shift+?');
+  assert(!await page.locator('#shortcuts[open]').count(), '? closes the shortcut list again');
+  await page.keyboard.press('Shift+?'); await page.locator('#shortcuts-title').click();
+  assert(await page.locator('#shortcuts[open]').isVisible(), 'a click inside the shortcut list leaves it open');
+  await page.mouse.click(5, 5);
+  assert(!await page.locator('#shortcuts[open]').count() && await page.locator('#detail[open]').isVisible(), 'a click beside the list closes it, and only it');
   await page.getByRole('tab', { name: 'Overview' }).click(); await page.keyboard.press('2');
   await page.getByRole('tab', { name: /Captured run/ }).click();
   assert(await pressed(page) === behind, 'keys do nothing while another tab is showing');
@@ -157,6 +200,67 @@ try {
   }
   assert(!unringed.some(Boolean), `every control shows a whole focus ring ${[...new Set(unringed.filter(Boolean))].join('; ')}`.trim());
 
+  // ---- a big display and a machine that leaves its pad ----
+  const big = await open({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' });
+  await choose(big, 'wall'); await big.keyboard.press('2');
+  assert(await badge(big, 'size') === '128 × 128 × 2', 'the badge gives the size of the display');
+  const wall = await extent(big);
+  assert(inside(wall) && wall[3] - wall[2] > .75, `the display fills the height of the stage (${wall.map(v => v.toFixed(2))})`);
+  const speck = await big.locator('.replay-stage-canvas').evaluate((canvas, [l, r, t, b]) => {
+    const { width, height } = canvas, inset = 3, w = Math.floor((r - l) * width) - inset * 2, h = Math.floor((b - t) * height) - inset * 2;
+    const { data } = canvas.getContext('2d').getImageData(Math.ceil(l * width) + inset, Math.ceil(t * height) + inset, w, h);
+    let gaps = 0; for (let i = 3; i < data.length; i += 4) if (data[i] < 250) gaps++;
+    return gaps;
+  }, wall);
+  assert(speck === 0, `no gaps show between the lamps of the wall (${speck})`);
+  await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'wall-front.png') });
+  await big.keyboard.press('1');
+  await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'wall-iso.png') });
+  const turn = await big.locator('.replay-stage-canvas').evaluate(canvas => {
+    canvas.focus(); const times = [];
+    for (let i = 0; i < 9; i++) {
+      const from = performance.now();
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); canvas.getContext('2d').getImageData(0, 0, 1, 1);
+      times.push(performance.now() - from);
+    }
+    return times.sort((a, b) => a - b)[4];
+  });
+  checks.push(`turning the wall takes ${turn.toFixed(0)} ms a picture`);
+  await big.keyboard.press('2');
+  const face = await big.locator('.replay-stage-canvas').boundingBox();
+  const hover = async (x, y) => { await big.mouse.move(face.x + x * face.width, face.y + y * face.height); return big.locator('.replay-block').innerText(); };
+  assert((await hover(wall[0] + .002, wall[2] + .004)).startsWith('[0, 127, 1]'), 'hovering the top left lamp names that lamp');
+  assert((await hover(wall[1] - .002, wall[3] - .004)).startsWith('[127, 0, 1]'), 'hovering the bottom right lamp names that lamp');
+  for (let i = 0; i < 20; i++) await big.keyboard.press('+');
+  await big.locator('.replay-stage-canvas').focus();
+  for (let i = 0; i < 20; i++) await big.keyboard.press('+');
+  assert(parseFloat(await badge(big, 'zoom')) > 8, `zoom goes in to single lamps (${await badge(big, 'zoom')})`);
+  for (let i = 0; i < 80; i++) await big.keyboard.press('Shift+ArrowLeft');
+  assert((await hover(.501, .52)).startsWith('[0, '), 'moving left stops at the left edge of the wall');
+  assert(await pressed(big) === 'front', 'moving keeps the named view');
+  await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'wall-close.png') });
+  await big.keyboard.press('5');
+
+  await choose(big, 'flight');
+  assert(await badge(big, 'size') === '65 × 4 × 5', 'the size takes in the whole flight');
+  await big.locator('[data-action=last]').click();
+  assert(inside(await extent(big)) && inside(await extent(big, true)), 'the machine is still in the picture at the end of its flight');
+  await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'flight-end.png') });
+  await big.locator('[data-action=first]').click();
+  await big.waitForFunction(() => !document.querySelector('.replay-stats').textContent.includes('comparing'));
+  await big.keyboard.press('f');
+  assert(await badge(big, 'follow') === 'Following' && parseFloat(await badge(big, 'zoom')) > 1.2, `F follows, closer in (${await badge(big, 'zoom')})`);
+  const held60 = [];
+  for (const at of [10, 30, 55]) {
+    await big.getByRole('slider', { name: 'Captured tick' }).fill(String(at)); await big.waitForTimeout(60);
+    held60.push(await extent(big, true));
+  }
+  assert(held60.every(box => inside(box) && box[0] > .15 && box[1] < .85), `following keeps the machine near the middle (${held60.map(b => b.slice(0, 2).map(v => v.toFixed(2)).join('–')).join(', ')})`);
+  await big.locator('.replay-stage-canvas').screenshot({ path: path.join(output, 'flight-follow.png') });
+  await big.keyboard.press('5');
+  assert(!await big.locator('[data-hud=follow]').isVisible() && await badge(big, 'zoom') === '1.0× zoom', '5 stops following and fits the whole flight');
+  await big.context().close();
+
   for (const width of [390, 320]) {
     const phone = await open({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true });
     const spill = await phone.evaluate(width => [document.documentElement, ...document.querySelectorAll('#detail, .atlas-replay *')]
@@ -182,7 +286,7 @@ try {
   checks.push('closing the entry takes the player and its keys away');
 
   assert(errors.length === 0, `no uncaught browser errors ${errors.join('; ')}`.trim());
-  const result = { status: 'pass', browser: browser.version(), checks, scope: 'Replay controls, camera and layout over a made-up capture; not evidence about any schematic.' };
+  const result = { status: 'pass', browser: browser.version(), checks, scope: 'Replay controls, camera and layout over made-up captures; not evidence about any schematic.' };
   await writeFile(path.join(output, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
   console.log(JSON.stringify(result));
 } catch (error) {
