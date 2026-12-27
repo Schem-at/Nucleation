@@ -1,0 +1,683 @@
+00000000  10002137  li      sp, STACK_TOP
+00000004  0ff00193  li      gp, 255                         # reported if this jump does not work
+00000008  0d40006f  j       tests
+0000000c  100002b7  la      t0, result
+00000010  00028293
+00000014  0032a023  sw      gp, 0(t0)
+00000018  10000937  la      s2, cross
+0000001c  01490913
+00000020  00000e63  beqz    zero, report                    # not a jump, which may be what failed
+00000024  100002b7  la      t0, result
+00000028  00028293
+0000002c  0002a023  sw      zero, 0(t0)
+00000030  00000193  li      gp, 0
+00000034  10000937  la      s2, tick
+00000038  01c90913
+0000003c  40000437  li      s0, MMIO_BASE
+00000040  00442283  lw      t0, FB_STATUS(s0)
+00000044  0012f293  andi    t0, t0, 1
+00000048  fe029ce3  bnez    t0, .Lgpu_wait2
+0000004c  00042c23  sw      zero, FB_COLOR(s0)
+00000050  00100293  li      t0, CMD_CLEAR
+00000054  00542023  sw      t0, FB_CMD(s0)
+00000058  00442283  lw      t0, FB_STATUS(s0)
+0000005c  0012f293  andi    t0, t0, 1
+00000060  fe029ce3  bnez    t0, .Lgpu_wait3
+00000064  00100293  li      t0, 1
+00000068  00542c23  sw      t0, FB_COLOR(s0)
+0000006c  00092303  lw      t1, 0(s2)
+00000070  00442283  lw      t0, FB_STATUS(s0)
+00000074  0012f293  andi    t0, t0, 1
+00000078  fe029ce3  bnez    t0, .Lgpu_wait4
+0000007c  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000080  00492303  lw      t1, 4(s2)
+00000084  00442283  lw      t0, FB_STATUS(s0)
+00000088  0012f293  andi    t0, t0, 1
+0000008c  fe029ce3  bnez    t0, .Lgpu_wait5
+00000090  04642423  sw      t1, FB_LINE_PACKED(s0)
+00000094  00017337  li      t1, 92 | 110 << 8 | 1 << 16     # dots from the low bit leftwards
+00000098  e5c30313
+0000009c  02018463  1:      beqz    gp, 3f
+000000a0  0011f393  andi    t2, gp, 1
+000000a4  00038a63  beqz    t2, 2f
+000000a8  00442283  lw      t0, FB_STATUS(s0)
+000000ac  0012f293  andi    t0, t0, 1
+000000b0  fe029ce3  bnez    t0, .Lgpu_wait6
+000000b4  00642e23  sw      t1, FB_PLOT_PACKED(s0)
+000000b8  0011d193  2:      srli    gp, gp, 1
+000000bc  ff830313  addi    t1, t1, -8
+000000c0  fddff06f  j       1b
+000000c4  00442283  lw      t0, FB_STATUS(s0)
+000000c8  0012f293  andi    t0, t0, 1
+000000cc  fe029ce3  bnez    t0, .Lgpu_wait8
+000000d0  00200293  li      t0, CMD_SWAP
+000000d4  00542023  sw      t0, FB_CMD(s0)
+000000d8  00100073  ebreak                                  # lights HALT_LAMP
+000000dc  00000193  li      gp, 0
+000000e0  800002b7  li      t0, 0x7FFFFFFF
+000000e4  fff28293
+000000e8  00100313  li      t1, 1
+000000ec  006283b3  add     t2, t0, t1
+000000f0  80000e37  li      t3, 0x80000000
+000000f4  00118193  addi    gp, gp, 1
+000000f8  f1c39ae3  bne     t2, t3, fail
+000000fc  fff00293  li      t0, 0xFFFFFFFF
+00000100  fff00313  li      t1, 0xFFFFFFFF
+00000104  006283b3  add     t2, t0, t1
+00000108  ffe00e13  li      t3, 0xFFFFFFFE
+0000010c  00118193  addi    gp, gp, 1
+00000110  efc39ee3  bne     t2, t3, fail
+00000114  00000293  li      t0, 0
+00000118  00100313  li      t1, 1
+0000011c  406283b3  sub     t2, t0, t1
+00000120  fff00e13  li      t3, 0xFFFFFFFF
+00000124  00118193  addi    gp, gp, 1
+00000128  efc392e3  bne     t2, t3, fail
+0000012c  800002b7  li      t0, 0x80000000
+00000130  80000337  li      t1, 0x7FFFFFFF
+00000134  fff30313
+00000138  406283b3  sub     t2, t0, t1
+0000013c  00100e13  li      t3, 1
+00000140  00118193  addi    gp, gp, 1
+00000144  edc394e3  bne     t2, t3, fail
+00000148  ff0102b7  li      t0, 0xFF00FF00
+0000014c  f0028293
+00000150  0ff01337  li      t1, 0x0FF00FF0
+00000154  ff030313
+00000158  0062f3b3  and     t2, t0, t1
+0000015c  0f001e37  li      t3, 0x0F000F00
+00000160  f00e0e13
+00000164  00118193  addi    gp, gp, 1
+00000168  ebc392e3  bne     t2, t3, fail
+0000016c  ff0102b7  li      t0, 0xFF00FF00
+00000170  f0028293
+00000174  0ff01337  li      t1, 0x0FF00FF0
+00000178  ff030313
+0000017c  0062e3b3  or     t2, t0, t1
+00000180  fff10e37  li      t3, 0xFFF0FFF0
+00000184  ff0e0e13
+00000188  00118193  addi    gp, gp, 1
+0000018c  e9c390e3  bne     t2, t3, fail
+00000190  ff0102b7  li      t0, 0xFF00FF00
+00000194  f0028293
+00000198  0ff01337  li      t1, 0x0FF00FF0
+0000019c  ff030313
+000001a0  0062c3b3  xor     t2, t0, t1
+000001a4  f0f0fe37  li      t3, 0xF0F0F0F0
+000001a8  0f0e0e13
+000001ac  00118193  addi    gp, gp, 1
+000001b0  e5c39ee3  bne     t2, t3, fail
+000001b4  212122b7  li      t0, 0x21212121
+000001b8  12128293
+000001bc  00e00313  li      t1, 14
+000001c0  006293b3  sll     t2, t0, t1
+000001c4  48484e37  li      t3, 0x48484000
+000001c8  00118193  addi    gp, gp, 1
+000001cc  e5c390e3  bne     t2, t3, fail
+000001d0  00100293  li      t0, 1
+000001d4  fff00313  li      t1, 0xFFFFFFFF
+000001d8  006293b3  sll     t2, t0, t1
+000001dc  80000e37  li      t3, 0x80000000
+000001e0  00118193  addi    gp, gp, 1
+000001e4  e3c394e3  bne     t2, t3, fail
+000001e8  800002b7  li      t0, 0x80000000
+000001ec  01f00313  li      t1, 31
+000001f0  0062d3b3  srl     t2, t0, t1
+000001f4  00100e13  li      t3, 1
+000001f8  00118193  addi    gp, gp, 1
+000001fc  e1c398e3  bne     t2, t3, fail
+00000200  818182b7  li      t0, 0x81818181
+00000204  18128293
+00000208  fe700313  li      t1, 0xFFFFFFE7
+0000020c  0062d3b3  srl     t2, t0, t1
+00000210  01030e37  li      t3, 0x01030303
+00000214  303e0e13
+00000218  00118193  addi    gp, gp, 1
+0000021c  dfc398e3  bne     t2, t3, fail
+00000220  800002b7  li      t0, 0x80000000
+00000224  01f00313  li      t1, 31
+00000228  4062d3b3  sra     t2, t0, t1
+0000022c  fff00e13  li      t3, 0xFFFFFFFF
+00000230  00118193  addi    gp, gp, 1
+00000234  ddc39ce3  bne     t2, t3, fail
+00000238  800002b7  li      t0, 0x7FFFFFFF
+0000023c  fff28293
+00000240  fe700313  li      t1, 0xFFFFFFE7
+00000244  4062d3b3  sra     t2, t0, t1
+00000248  01000e37  li      t3, 0x00FFFFFF
+0000024c  fffe0e13
+00000250  00118193  addi    gp, gp, 1
+00000254  dbc39ce3  bne     t2, t3, fail
+00000258  800002b7  li      t0, 0x80000000
+0000025c  80000337  li      t1, 0x7FFFFFFF
+00000260  fff30313
+00000264  0062a3b3  slt     t2, t0, t1
+00000268  00100e13  li      t3, 1
+0000026c  00118193  addi    gp, gp, 1
+00000270  d9c39ee3  bne     t2, t3, fail
+00000274  800002b7  li      t0, 0x7FFFFFFF
+00000278  fff28293
+0000027c  80000337  li      t1, 0x80000000
+00000280  0062a3b3  slt     t2, t0, t1
+00000284  00000e13  li      t3, 0
+00000288  00118193  addi    gp, gp, 1
+0000028c  d9c390e3  bne     t2, t3, fail
+00000290  00500293  li      t0, 5
+00000294  00500313  li      t1, 5
+00000298  0062a3b3  slt     t2, t0, t1
+0000029c  00000e13  li      t3, 0
+000002a0  00118193  addi    gp, gp, 1
+000002a4  d7c394e3  bne     t2, t3, fail
+000002a8  800002b7  li      t0, 0x80000000
+000002ac  80000337  li      t1, 0x7FFFFFFF
+000002b0  fff30313
+000002b4  0062b3b3  sltu     t2, t0, t1
+000002b8  00000e13  li      t3, 0
+000002bc  00118193  addi    gp, gp, 1
+000002c0  d5c396e3  bne     t2, t3, fail
+000002c4  00000293  li      t0, 0
+000002c8  fff00313  li      t1, 0xFFFFFFFF
+000002cc  0062b3b3  sltu     t2, t0, t1
+000002d0  00100e13  li      t3, 1
+000002d4  00118193  addi    gp, gp, 1
+000002d8  d3c39ae3  bne     t2, t3, fail
+000002dc  800002b7  li      t0, 0x7FFFFFFF
+000002e0  fff28293
+000002e4  7ff28393  addi     t2, t0, 2047
+000002e8  80000e37  li      t3, 0x800007FE
+000002ec  7fee0e13
+000002f0  00118193  addi    gp, gp, 1
+000002f4  d1c39ce3  bne     t2, t3, fail
+000002f8  00000293  li      t0, 0
+000002fc  80028393  addi     t2, t0, -2048
+00000300  80000e13  li      t3, 0xFFFFF800
+00000304  00118193  addi    gp, gp, 1
+00000308  d1c392e3  bne     t2, t3, fail
+0000030c  0ff012b7  li      t0, 0x0FF00FF0
+00000310  ff028293
+00000314  f0f2f393  andi     t2, t0, -241
+00000318  0ff01e37  li      t3, 0x0FF00F00
+0000031c  f00e0e13
+00000320  00118193  addi    gp, gp, 1
+00000324  cfc394e3  bne     t2, t3, fail
+00000328  0ff012b7  li      t0, 0x0FF00FF0
+0000032c  ff028293
+00000330  0f02e393  ori     t2, t0, 0x0F0
+00000334  0ff01e37  li      t3, 0x0FF00FF0
+00000338  ff0e0e13
+0000033c  00118193  addi    gp, gp, 1
+00000340  cdc396e3  bne     t2, t3, fail
+00000344  00000293  li      t0, 0
+00000348  8002e393  ori     t2, t0, -2048
+0000034c  80000e13  li      t3, 0xFFFFF800
+00000350  00118193  addi    gp, gp, 1
+00000354  cbc39ce3  bne     t2, t3, fail
+00000358  00ff12b7  li      t0, 0x00FF0F00
+0000035c  f0028293
+00000360  f0f2c393  xori     t2, t0, -241
+00000364  ff00fe37  li      t3, 0xFF00F00F
+00000368  00fe0e13
+0000036c  00118193  addi    gp, gp, 1
+00000370  c9c39ee3  bne     t2, t3, fail
+00000374  212122b7  li      t0, 0x21212121
+00000378  12128293
+0000037c  00729393  slli     t2, t0, 7
+00000380  90909e37  li      t3, 0x90909080
+00000384  080e0e13
+00000388  00118193  addi    gp, gp, 1
+0000038c  c9c390e3  bne     t2, t3, fail
+00000390  00100293  li      t0, 1
+00000394  01f29393  slli     t2, t0, 31
+00000398  80000e37  li      t3, 0x80000000
+0000039c  00118193  addi    gp, gp, 1
+000003a0  c7c396e3  bne     t2, t3, fail
+000003a4  818182b7  li      t0, 0x81818181
+000003a8  18128293
+000003ac  00e2d393  srli     t2, t0, 14
+000003b0  00020e37  li      t3, 0x00020606
+000003b4  606e0e13
+000003b8  00118193  addi    gp, gp, 1
+000003bc  c5c398e3  bne     t2, t3, fail
+000003c0  818182b7  li      t0, 0x81818181
+000003c4  18128293
+000003c8  40e2d393  srai     t2, t0, 14
+000003cc  fffe0e37  li      t3, 0xFFFE0606
+000003d0  606e0e13
+000003d4  00118193  addi    gp, gp, 1
+000003d8  c3c39ae3  bne     t2, t3, fail
+000003dc  800002b7  li      t0, 0x80000000
+000003e0  0012a393  slti     t2, t0, 1
+000003e4  00100e13  li      t3, 1
+000003e8  00118193  addi    gp, gp, 1
+000003ec  c3c390e3  bne     t2, t3, fail
+000003f0  00000293  li      t0, 0
+000003f4  fff2a393  slti     t2, t0, -1
+000003f8  00000e13  li      t3, 0
+000003fc  00118193  addi    gp, gp, 1
+00000400  c1c396e3  bne     t2, t3, fail
+00000404  fff00293  li      t0, -1
+00000408  0002a393  slti     t2, t0, 0
+0000040c  00100e13  li      t3, 1
+00000410  00118193  addi    gp, gp, 1
+00000414  bfc39ce3  bne     t2, t3, fail
+00000418  00000293  li      t0, 0
+0000041c  fff2b393  sltiu     t2, t0, -1
+00000420  00100e13  li      t3, 1
+00000424  00118193  addi    gp, gp, 1
+00000428  bfc392e3  bne     t2, t3, fail
+0000042c  800002b7  li      t0, 0x80000000
+00000430  0012b393  sltiu     t2, t0, 1
+00000434  00000e13  li      t3, 0
+00000438  00118193  addi    gp, gp, 1
+0000043c  bdc398e3  bne     t2, t3, fail
+00000440  fffff3b7  lui     t2, 0xFFFFF
+00000444  fffffe37  li      t3, -4096
+00000448  00118193  addi    gp, gp, 1
+0000044c  bdc390e3  bne     t2, t3, fail
+00000450  12345397  pcrel:  auipc   t2, 0x12345
+00000454  12345e37  la      t3, 0x12345000 + pcrel
+00000458  450e0e13
+0000045c  00118193  addi    gp, gp, 1
+00000460  bbc396e3  bne     t2, t3, fail
+00000464  100004b7  la      s1, scratch + 4                 # negative and positive offsets
+00000468  00848493
+0000046c  ffc4a383  lw     t2, -4(s1)
+00000470  8000fe37  li      t3, 0x8000F17F
+00000474  17fe0e13
+00000478  00118193  addi    gp, gp, 1
+0000047c  b9c398e3  bne     t2, t3, fail
+00000480  ffc49383  lh     t2, -4(s1)
+00000484  fffffe37  li      t3, 0xFFFFF17F
+00000488  17fe0e13
+0000048c  00118193  addi    gp, gp, 1
+00000490  b7c39ee3  bne     t2, t3, fail
+00000494  ffe49383  lh     t2, -2(s1)
+00000498  ffff8e37  li      t3, 0xFFFF8000
+0000049c  00118193  addi    gp, gp, 1
+000004a0  b7c396e3  bne     t2, t3, fail
+000004a4  ffc4d383  lhu     t2, -4(s1)
+000004a8  0000fe37  li      t3, 0x0000F17F
+000004ac  17fe0e13
+000004b0  00118193  addi    gp, gp, 1
+000004b4  b5c39ce3  bne     t2, t3, fail
+000004b8  ffe4d383  lhu     t2, -2(s1)
+000004bc  00008e37  li      t3, 0x00008000
+000004c0  00118193  addi    gp, gp, 1
+000004c4  b5c394e3  bne     t2, t3, fail
+000004c8  ffc48383  lb     t2, -4(s1)
+000004cc  07f00e13  li      t3, 0x0000007F
+000004d0  00118193  addi    gp, gp, 1
+000004d4  b3c39ce3  bne     t2, t3, fail
+000004d8  ffd48383  lb     t2, -3(s1)
+000004dc  ff100e13  li      t3, 0xFFFFFFF1
+000004e0  00118193  addi    gp, gp, 1
+000004e4  b3c394e3  bne     t2, t3, fail
+000004e8  fff48383  lb     t2, -1(s1)
+000004ec  f8000e13  li      t3, 0xFFFFFF80
+000004f0  00118193  addi    gp, gp, 1
+000004f4  b1c39ce3  bne     t2, t3, fail
+000004f8  ffd4c383  lbu     t2, -3(s1)
+000004fc  0f100e13  li      t3, 0x000000F1
+00000500  00118193  addi    gp, gp, 1
+00000504  b1c394e3  bne     t2, t3, fail
+00000508  0004c383  lbu     t2, 0(s1)
+0000050c  08000e13  li      t3, 0x00000080
+00000510  00118193  addi    gp, gp, 1
+00000514  afc39ce3  bne     t2, t3, fail
+00000518  00248383  lb     t2, 2(s1)
+0000051c  fff00e13  li      t3, 0xFFFFFFFF
+00000520  00118193  addi    gp, gp, 1
+00000524  afc394e3  bne     t2, t3, fail
+00000528  fff00293  li      t0, -1
+0000052c  0054a223  sw      t0, 4(s1)
+00000530  123452b7  li      t0, 0x12345678
+00000534  67828293
+00000538  0054a223  sw     t0, 4(s1)
+0000053c  0044a383  lw      t2, 4(s1)
+00000540  12345e37  li      t3, 0x12345678
+00000544  678e0e13
+00000548  00118193  addi    gp, gp, 1
+0000054c  adc390e3  bne     t2, t3, fail
+00000550  fff00293  li      t0, -1
+00000554  0054a223  sw      t0, 4(s1)
+00000558  123452b7  li      t0, 0x12345678
+0000055c  67828293
+00000560  00549223  sh     t0, 4(s1)
+00000564  0044a383  lw      t2, 4(s1)
+00000568  ffff5e37  li      t3, 0xFFFF5678
+0000056c  678e0e13
+00000570  00118193  addi    gp, gp, 1
+00000574  a9c39ce3  bne     t2, t3, fail
+00000578  fff00293  li      t0, -1
+0000057c  0054a223  sw      t0, 4(s1)
+00000580  123452b7  li      t0, 0x12345678
+00000584  67828293
+00000588  00549323  sh     t0, 6(s1)
+0000058c  0044a383  lw      t2, 4(s1)
+00000590  56790e37  li      t3, 0x5678FFFF
+00000594  fffe0e13
+00000598  00118193  addi    gp, gp, 1
+0000059c  a7c398e3  bne     t2, t3, fail
+000005a0  fff00293  li      t0, -1
+000005a4  0054a223  sw      t0, 4(s1)
+000005a8  123452b7  li      t0, 0x12345678
+000005ac  67828293
+000005b0  00548223  sb     t0, 4(s1)
+000005b4  0044a383  lw      t2, 4(s1)
+000005b8  f7800e13  li      t3, 0xFFFFFF78
+000005bc  00118193  addi    gp, gp, 1
+000005c0  a5c396e3  bne     t2, t3, fail
+000005c4  fff00293  li      t0, -1
+000005c8  0054a223  sw      t0, 4(s1)
+000005cc  123452b7  li      t0, 0x12345678
+000005d0  67828293
+000005d4  005482a3  sb     t0, 5(s1)
+000005d8  0044a383  lw      t2, 4(s1)
+000005dc  ffff8e37  li      t3, 0xFFFF78FF
+000005e0  8ffe0e13
+000005e4  00118193  addi    gp, gp, 1
+000005e8  a3c392e3  bne     t2, t3, fail
+000005ec  fff00293  li      t0, -1
+000005f0  0054a223  sw      t0, 4(s1)
+000005f4  123452b7  li      t0, 0x12345678
+000005f8  67828293
+000005fc  005483a3  sb     t0, 7(s1)
+00000600  0044a383  lw      t2, 4(s1)
+00000604  79000e37  li      t3, 0x78FFFFFF
+00000608  fffe0e13
+0000060c  00118193  addi    gp, gp, 1
+00000610  9fc39ee3  bne     t2, t3, fail
+00000614  00500293  li      t0, 5
+00000618  00500313  li      t1, 5
+0000061c  00100393  li      t2, 1
+00000620  00628463  beq     t0, t1, .Lbr111
+00000624  00000393  li      t2, 0
+00000628  00100e13  li      t3, 1
+0000062c  00118193  addi    gp, gp, 1
+00000630  9dc39ee3  bne     t2, t3, fail
+00000634  00500293  li      t0, 5
+00000638  00600313  li      t1, 6
+0000063c  00100393  li      t2, 1
+00000640  00628463  beq     t0, t1, .Lbr113
+00000644  00000393  li      t2, 0
+00000648  00000e13  li      t3, 0
+0000064c  00118193  addi    gp, gp, 1
+00000650  9bc39ee3  bne     t2, t3, fail
+00000654  00600293  li      t0, 6
+00000658  00500313  li      t1, 5
+0000065c  00100393  li      t2, 1
+00000660  00628463  beq     t0, t1, .Lbr115
+00000664  00000393  li      t2, 0
+00000668  00000e13  li      t3, 0
+0000066c  00118193  addi    gp, gp, 1
+00000670  99c39ee3  bne     t2, t3, fail
+00000674  00500293  li      t0, 5
+00000678  00600313  li      t1, 6
+0000067c  00100393  li      t2, 1
+00000680  00629463  bne     t0, t1, .Lbr117
+00000684  00000393  li      t2, 0
+00000688  00100e13  li      t3, 1
+0000068c  00118193  addi    gp, gp, 1
+00000690  97c39ee3  bne     t2, t3, fail
+00000694  00600293  li      t0, 6
+00000698  00500313  li      t1, 5
+0000069c  00100393  li      t2, 1
+000006a0  00629463  bne     t0, t1, .Lbr119
+000006a4  00000393  li      t2, 0
+000006a8  00100e13  li      t3, 1
+000006ac  00118193  addi    gp, gp, 1
+000006b0  95c39ee3  bne     t2, t3, fail
+000006b4  00500293  li      t0, 5
+000006b8  00500313  li      t1, 5
+000006bc  00100393  li      t2, 1
+000006c0  00629463  bne     t0, t1, .Lbr121
+000006c4  00000393  li      t2, 0
+000006c8  00000e13  li      t3, 0
+000006cc  00118193  addi    gp, gp, 1
+000006d0  93c39ee3  bne     t2, t3, fail
+000006d4  fff00293  li      t0, -1
+000006d8  00000313  li      t1, 0
+000006dc  00100393  li      t2, 1
+000006e0  0062c463  blt     t0, t1, .Lbr123
+000006e4  00000393  li      t2, 0
+000006e8  00100e13  li      t3, 1
+000006ec  00118193  addi    gp, gp, 1
+000006f0  91c39ee3  bne     t2, t3, fail
+000006f4  00000293  li      t0, 0
+000006f8  fff00313  li      t1, -1
+000006fc  00100393  li      t2, 1
+00000700  0062c463  blt     t0, t1, .Lbr125
+00000704  00000393  li      t2, 0
+00000708  00000e13  li      t3, 0
+0000070c  00118193  addi    gp, gp, 1
+00000710  8fc39ee3  bne     t2, t3, fail
+00000714  00700293  li      t0, 7
+00000718  00700313  li      t1, 7
+0000071c  00100393  li      t2, 1
+00000720  0062c463  blt     t0, t1, .Lbr127
+00000724  00000393  li      t2, 0
+00000728  00000e13  li      t3, 0
+0000072c  00118193  addi    gp, gp, 1
+00000730  8dc39ee3  bne     t2, t3, fail
+00000734  00000293  li      t0, 0
+00000738  fff00313  li      t1, -1
+0000073c  00100393  li      t2, 1
+00000740  0062d463  bge     t0, t1, .Lbr129
+00000744  00000393  li      t2, 0
+00000748  00100e13  li      t3, 1
+0000074c  00118193  addi    gp, gp, 1
+00000750  8bc39ee3  bne     t2, t3, fail
+00000754  fff00293  li      t0, -1
+00000758  00000313  li      t1, 0
+0000075c  00100393  li      t2, 1
+00000760  0062d463  bge     t0, t1, .Lbr131
+00000764  00000393  li      t2, 0
+00000768  00000e13  li      t3, 0
+0000076c  00118193  addi    gp, gp, 1
+00000770  89c39ee3  bne     t2, t3, fail
+00000774  00700293  li      t0, 7
+00000778  00700313  li      t1, 7
+0000077c  00100393  li      t2, 1
+00000780  0062d463  bge     t0, t1, .Lbr133
+00000784  00000393  li      t2, 0
+00000788  00100e13  li      t3, 1
+0000078c  00118193  addi    gp, gp, 1
+00000790  87c39ee3  bne     t2, t3, fail
+00000794  00000293  li      t0, 0
+00000798  fff00313  li      t1, -1
+0000079c  00100393  li      t2, 1
+000007a0  0062e463  bltu     t0, t1, .Lbr135
+000007a4  00000393  li      t2, 0
+000007a8  00100e13  li      t3, 1
+000007ac  00118193  addi    gp, gp, 1
+000007b0  85c39ee3  bne     t2, t3, fail
+000007b4  fff00293  li      t0, -1
+000007b8  00000313  li      t1, 0
+000007bc  00100393  li      t2, 1
+000007c0  0062e463  bltu     t0, t1, .Lbr137
+000007c4  00000393  li      t2, 0
+000007c8  00000e13  li      t3, 0
+000007cc  00118193  addi    gp, gp, 1
+000007d0  83c39ee3  bne     t2, t3, fail
+000007d4  00700293  li      t0, 7
+000007d8  00700313  li      t1, 7
+000007dc  00100393  li      t2, 1
+000007e0  0062e463  bltu     t0, t1, .Lbr139
+000007e4  00000393  li      t2, 0
+000007e8  00000e13  li      t3, 0
+000007ec  00118193  addi    gp, gp, 1
+000007f0  81c39ee3  bne     t2, t3, fail
+000007f4  fff00293  li      t0, -1
+000007f8  00000313  li      t1, 0
+000007fc  00100393  li      t2, 1
+00000800  0062f463  bgeu     t0, t1, .Lbr141
+00000804  00000393  li      t2, 0
+00000808  00100e13  li      t3, 1
+0000080c  00118193  addi    gp, gp, 1
+00000810  ffc39e63  bne     t2, t3, fail
+00000814  00000293  li      t0, 0
+00000818  fff00313  li      t1, -1
+0000081c  00100393  li      t2, 1
+00000820  0062f463  bgeu     t0, t1, .Lbr143
+00000824  00000393  li      t2, 0
+00000828  00000e13  li      t3, 0
+0000082c  00118193  addi    gp, gp, 1
+00000830  fdc39e63  bne     t2, t3, fail
+00000834  00700293  li      t0, 7
+00000838  00700313  li      t1, 7
+0000083c  00100393  li      t2, 1
+00000840  0062f463  bgeu     t0, t1, .Lbr145
+00000844  00000393  li      t2, 0
+00000848  00100e13  li      t3, 1
+0000084c  00118193  addi    gp, gp, 1
+00000850  fbc39e63  bne     t2, t3, fail
+00000854  00000393  li      t2, 0                           # a backward branch, five times
+00000858  00500293  li      t0, 5
+0000085c  00338393  1:      addi    t2, t2, 3
+00000860  fff28293  addi    t0, t0, -1
+00000864  fe029ce3  bnez    t0, 1b
+00000868  00f00e13  li      t3, 15
+0000086c  00118193  addi    gp, gp, 1
+00000870  f9c39e63  bne     t2, t3, fail
+00000874  00100393  li      t2, 1                           # x0 ignores writes
+00000878  00538013  addi    zero, t2, 5
+0000087c  00000393  mv      t2, zero
+00000880  00000e13  li      t3, 0
+00000884  00118193  addi    gp, gp, 1
+00000888  f9c39263  bne     t2, t3, fail
+0000088c  008003ef  jal     t2, 1f                          # link value and target of jal
+00000890  00000393  2:      li      t2, 0
+00000894  00001e37  1:      la      t3, 2b
+00000898  890e0e13
+0000089c  00118193  addi    gp, gp, 1
+000008a0  f7c39663  bne     t2, t3, fail
+000008a4  000012b7  la      t0, 3f + 5                      # jalr adds, then clears bit 0
+000008a8  8b928293
+000008ac  ffc283e7  jalr    t2, -4(t0)
+000008b0  00000393  2:      li      t2, 0
+000008b4  00001e37  3:      la      t3, 2b
+000008b8  8b0e0e13
+000008bc  00118193  addi    gp, gp, 1
+000008c0  f5c39663  bne     t2, t3, fail
+000008c4  000013b7  la      t2, 3f                          # jalr with rd = rs1 jumps to the old value
+000008c8  8d438393
+000008cc  000383e7  jalr    t2, 0(t2)
+000008d0  00000393  2:      li      t2, 0
+000008d4  00001e37  3:      la      t3, 2b
+000008d8  8d0e0e13
+000008dc  00118193  addi    gp, gp, 1
+000008e0  f3c39663  bne     t2, t3, fail
+000008e4  00a00513  li      a0, 10                          # recursion on the stack: fib(10)
+000008e8  17c000ef  call    fib
+000008ec  00050393  mv      t2, a0
+000008f0  03700e13  li      t3, 55
+000008f4  00118193  addi    gp, gp, 1
+000008f8  f1c39a63  bne     t2, t3, fail
+000008fc  00010393  mv      t2, sp
+00000900  10002e37  li      t3, STACK_TOP
+00000904  00118193  addi    gp, gp, 1
+00000908  f1c39263  bne     t2, t3, fail
+0000090c  0ff0000f  fence
+00000910  00002383  lw      t2, 0(zero)                     # IMEM can be read as data
+00000914  10002e37  li      t3, 0x10002137                  # lui sp, 0x10002
+00000918  137e0e13
+0000091c  00118193  addi    gp, gp, 1
+00000920  efc39663  bne     t2, t3, fail
+00000924  40000437  li      s0, MMIO_BASE
+00000928  04000293  li      t0, 64
+0000092c  02542023  sw      t0, TRIG_ANGLE(s0)
+00000930  02442383  lw      t2, TRIG_SIN(s0)
+00000934  10000e13  li      t3, 256
+00000938  00118193  addi    gp, gp, 1
+0000093c  edc39863  bne     t2, t3, fail
+00000940  1a000293  li      t0, 0x100 + 160
+00000944  02542023  sw      t0, TRIG_ANGLE(s0)
+00000948  02442383  lw      t2, TRIG_SIN(s0)
+0000094c  f4b00e13  li      t3, -181
+00000950  00118193  addi    gp, gp, 1
+00000954  ebc39c63  bne     t2, t3, fail
+00000958  08000293  li      t0, 128
+0000095c  02542023  sw      t0, TRIG_ANGLE(s0)
+00000960  02842383  lw      t2, TRIG_COS(s0)
+00000964  f0000e13  li      t3, -256
+00000968  00118193  addi    gp, gp, 1
+0000096c  ebc39063  bne     t2, t3, fail
+00000970  0e000293  li      t0, 224
+00000974  02542023  sw      t0, TRIG_ANGLE(s0)
+00000978  02c42383  lw      t2, TRIG_SINCOS(s0)
+0000097c  00b60e37  li      t3, 0x00B5FF4B
+00000980  f4be0e13
+00000984  00118193  addi    gp, gp, 1
+00000988  e9c39263  bne     t2, t3, fail
+0000098c  ffd00293  li      t0, -3
+00000990  02542823  sw      t0, MUL_A(s0)
+00000994  03042383  lw      t2, MUL_A(s0)
+00000998  ffd00e13  li      t3, -3
+0000099c  00118193  addi    gp, gp, 1
+000009a0  e7c39663  bne     t2, t3, fail
+000009a4  800002b7  li      t0, 0x7FFFFFFF
+000009a8  fff28293
+000009ac  02542a23  sw      t0, MUL_B(s0)
+000009b0  03842383  lw      t2, MUL_LO(s0)
+000009b4  80000e37  li      t3, 0x80000003
+000009b8  003e0e13
+000009bc  00118193  addi    gp, gp, 1
+000009c0  e5c39663  bne     t2, t3, fail
+000009c4  03c42383  lw      t2, MUL_Q8(s0)
+000009c8  fe800e37  li      t3, 0xFE800000
+000009cc  00118193  addi    gp, gp, 1
+000009d0  e3c39e63  bne     t2, t3, fail
+000009d4  ffb00293  li      t0, -5
+000009d8  00542423  sw      t0, FB_X0(s0)
+000009dc  00842383  lw      t2, FB_X0(s0)
+000009e0  ffb00e13  li      t3, -5
+000009e4  00118193  addi    gp, gp, 1
+000009e8  e3c39263  bne     t2, t3, fail
+000009ec  12c00293  li      t0, 300
+000009f0  00542a23  sw      t0, FB_Y1(s0)
+000009f4  01442383  lw      t2, FB_Y1(s0)
+000009f8  12c00e13  li      t3, 300
+000009fc  00118193  addi    gp, gp, 1
+00000a00  e1c39663  bne     t2, t3, fail
+00000a04  00000293  li      t0, 0
+00000a08  00542c23  sw      t0, FB_COLOR(s0)
+00000a0c  01842383  lw      t2, FB_COLOR(s0)
+00000a10  00000e13  li      t3, 0
+00000a14  00118193  addi    gp, gp, 1
+00000a18  dfc39a63  bne     t2, t3, fail
+00000a1c  04442383  lw      t2, FRAME_COUNT(s0)             # no frame shown yet
+00000a20  00000e13  li      t3, 0
+00000a24  00118193  addi    gp, gp, 1
+00000a28  dfc39263  bne     t2, t3, fail
+00000a2c  04042283  lw      t0, CYCLE_LO(s0)                # counts instructions
+00000a30  00000013  nop
+00000a34  04042383  lw      t2, CYCLE_LO(s0)
+00000a38  405383b3  sub     t2, t2, t0
+00000a3c  00200e13  li      t3, 2
+00000a40  00118193  addi    gp, gp, 1
+00000a44  ddc39463  bne     t2, t3, fail
+00000a48  00442383  lw      t2, FB_STATUS(s0)               # size and revision
+00000a4c  0083d393  srli    t2, t2, 8
+00000a50  00018e37  li      t3, 0x018080
+00000a54  080e0e13
+00000a58  00118193  addi    gp, gp, 1
+00000a5c  dbc39863  bne     t2, t3, fail
+00000a60  dc4ff06f  j       pass
+00000a64  00200293  li      t0, 2
+00000a68  04554063  blt     a0, t0, 1f
+00000a6c  ff410113  addi    sp, sp, -12
+00000a70  00112023  sw      ra, 0(sp)
+00000a74  00812223  sw      s0, 4(sp)
+00000a78  00912423  sw      s1, 8(sp)
+00000a7c  00050413  mv      s0, a0
+00000a80  fff50513  addi    a0, a0, -1
+00000a84  fe1ff0ef  call    fib
+00000a88  00050493  mv      s1, a0
+00000a8c  ffe40513  addi    a0, s0, -2
+00000a90  fd5ff0ef  call    fib
+00000a94  00950533  add     a0, a0, s1
+00000a98  00012083  lw      ra, 0(sp)
+00000a9c  00412403  lw      s0, 4(sp)
+00000aa0  00812483  lw      s1, 8(sp)
+00000aa4  00c10113  addi    sp, sp, 12
+00000aa8  00008067  1:      ret

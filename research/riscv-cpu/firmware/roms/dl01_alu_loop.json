@@ -1,0 +1,36 @@
+{
+  "name": "dl01_alu_loop",
+  "entry": "0x00000000",
+  "instructions_used": [
+    "add",
+    "addi",
+    "and",
+    "andi",
+    "ebreak",
+    "or",
+    "ori",
+    "sll",
+    "slli",
+    "slt",
+    "slti",
+    "sltiu",
+    "sltu",
+    "sra",
+    "srai",
+    "srl",
+    "srli",
+    "sub",
+    "xor",
+    "xori"
+  ],
+  "imem": {
+    "base": "0x00000000",
+    "words": 52,
+    "sha256": "86a22c18953b6389802ffcedad93fa9555cab043e47d17fa67b66ba64f571959"
+  },
+  "dmem": {
+    "base": "0x10000000",
+    "words": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

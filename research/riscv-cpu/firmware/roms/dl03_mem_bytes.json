@@ -1,0 +1,33 @@
+{
+  "name": "dl03_mem_bytes",
+  "entry": "0x00000000",
+  "instructions_used": [
+    "add",
+    "addi",
+    "bltu",
+    "ebreak",
+    "lb",
+    "lbu",
+    "lh",
+    "lhu",
+    "lui",
+    "lw",
+    "or",
+    "sb",
+    "sh",
+    "slli",
+    "sltiu",
+    "sw",
+    "xor"
+  ],
+  "imem": {
+    "base": "0x00000000",
+    "words": 64,
+    "sha256": "3afc52d2bf264033ec871e76647487b64e185c717fbf14681b147ac73064ea23"
+  },
+  "dmem": {
+    "base": "0x10000000",
+    "words": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

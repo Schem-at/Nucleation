@@ -1,0 +1,26 @@
+{
+  "name": "dl05_prog_b",
+  "entry": "0x00000000",
+  "instructions_used": [
+    "add",
+    "addi",
+    "andi",
+    "bne",
+    "ebreak",
+    "lui",
+    "lw",
+    "slli",
+    "sub",
+    "sw"
+  ],
+  "imem": {
+    "base": "0x00000000",
+    "words": 33,
+    "sha256": "e3e58bedfb0880751276063075607627f2bafd0040fd5fc1c9f3d921af7ea839"
+  },
+  "dmem": {
+    "base": "0x10000000",
+    "words": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

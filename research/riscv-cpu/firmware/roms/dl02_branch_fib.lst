@@ -1,0 +1,133 @@
+00000000  00000493  li      s1, 0
+00000004  00500513  li      a0, 5
+00000008  ffb00593  li      a1, -5
+0000000c  00500613  li      a2, 5
+00000010  00149493  slli    s1, s1, 1
+00000014  00c50463  beq     a0, a2, .Ltaken1
+00000018  0080006f  j       .Lwrong1
+0000001c  00148493  addi    s1, s1, 1
+00000020  00149493  slli    s1, s1, 1
+00000024  00b50463  beq     a0, a1, .Lwrong2
+00000028  00148493  addi    s1, s1, 1
+0000002c  00149493  slli    s1, s1, 1
+00000030  00b51463  bne     a0, a1, .Ltaken3
+00000034  0080006f  j       .Lwrong3
+00000038  00148493  addi    s1, s1, 1
+0000003c  00149493  slli    s1, s1, 1
+00000040  00c51463  bne     a0, a2, .Lwrong4
+00000044  00148493  addi    s1, s1, 1
+00000048  00149493  slli    s1, s1, 1
+0000004c  00a5c463  blt     a1, a0, .Ltaken5
+00000050  0080006f  j       .Lwrong5
+00000054  00148493  addi    s1, s1, 1
+00000058  00149493  slli    s1, s1, 1
+0000005c  00c54463  blt     a0, a2, .Lwrong6
+00000060  00148493  addi    s1, s1, 1
+00000064  00149493  slli    s1, s1, 1
+00000068  00b54463  blt     a0, a1, .Lwrong7
+0000006c  00148493  addi    s1, s1, 1
+00000070  00149493  slli    s1, s1, 1
+00000074  00a5d463  bge     a1, a0, .Lwrong8
+00000078  00148493  addi    s1, s1, 1
+0000007c  00149493  slli    s1, s1, 1
+00000080  00c55463  bge     a0, a2, .Ltaken9
+00000084  0080006f  j       .Lwrong9
+00000088  00148493  addi    s1, s1, 1
+0000008c  00149493  slli    s1, s1, 1
+00000090  00b55463  bge     a0, a1, .Ltaken10
+00000094  0080006f  j       .Lwrong10
+00000098  00148493  addi    s1, s1, 1
+0000009c  00149493  slli    s1, s1, 1
+000000a0  00b56463  bltu     a0, a1, .Ltaken11
+000000a4  0080006f  j       .Lwrong11
+000000a8  00148493  addi    s1, s1, 1
+000000ac  00149493  slli    s1, s1, 1
+000000b0  00c56463  bltu     a0, a2, .Lwrong12
+000000b4  00148493  addi    s1, s1, 1
+000000b8  00149493  slli    s1, s1, 1
+000000bc  00a5e463  bltu     a1, a0, .Lwrong13
+000000c0  00148493  addi    s1, s1, 1
+000000c4  00149493  slli    s1, s1, 1
+000000c8  00b57463  bgeu     a0, a1, .Lwrong14
+000000cc  00148493  addi    s1, s1, 1
+000000d0  00149493  slli    s1, s1, 1
+000000d4  00c57463  bgeu     a0, a2, .Ltaken15
+000000d8  0080006f  j       .Lwrong15
+000000dc  00148493  addi    s1, s1, 1
+000000e0  00149493  slli    s1, s1, 1
+000000e4  00a5f463  bgeu     a1, a0, .Ltaken16
+000000e8  0080006f  j       .Lwrong16
+000000ec  00148493  addi    s1, s1, 1
+000000f0  40000437  li      s0, MMIO_BASE
+000000f4  00442283  lw      t0, FB_STATUS(s0)
+000000f8  0012f293  andi    t0, t0, 1
+000000fc  fe029ce3  bnez    t0, .Lgpu_wait18
+00000100  00042c23  sw      zero, FB_COLOR(s0)
+00000104  00100293  li      t0, CMD_CLEAR
+00000108  00542023  sw      t0, FB_CMD(s0)
+0000010c  00442283  lw      t0, FB_STATUS(s0)
+00000110  0012f293  andi    t0, t0, 1
+00000114  fe029ce3  bnez    t0, .Lgpu_wait19
+00000118  00100293  li      t0, 1
+0000011c  00542c23  sw      t0, FB_COLOR(s0)
+00000120  00048313  mv      t1, s1
+00000124  000113b7  li      t2, 4 + 8 * 15 | 8 << 8 | 1 << 16
+00000128  87c38393
+0000012c  00137293  1:      andi    t0, t1, 1
+00000130  00028a63  beqz    t0, 2f
+00000134  00442283  lw      t0, FB_STATUS(s0)
+00000138  0012f293  andi    t0, t0, 1
+0000013c  fe029ce3  bnez    t0, .Lgpu_wait20
+00000140  00742e23  sw      t2, FB_PLOT_PACKED(s0)
+00000144  ff838393  2:      addi    t2, t2, -8
+00000148  00135313  srli    t1, t1, 1
+0000014c  fe0310e3  bnez    t1, 1b
+00000150  00000913  li      s2, 0                           # n
+00000154  100009b7  la      s3, table
+00000158  01098993
+0000015c  00000a37  la      s4, fib
+00000160  1eca0a13
+00000164  00000a93  li      s5, 0                           # checksum
+00000168  00011b37  li      s6, 16 | 16 << 8 | 1 << 16      # dot for fib(n) = 0
+0000016c  010b0b13
+00000170  00090513  mv      a0, s2
+00000174  00197293  andi    t0, s2, 1
+00000178  00029663  bnez    t0, 1f
+0000017c  070000ef  jal     ra, fib
+00000180  0080006f  j       2f
+00000184  000a00e7  1:      jalr    ra, 0(s4)
+00000188  00a9a023  2:      sw      a0, 0(s3)
+0000018c  005a9293  slli    t0, s5, 5                       # checksum = checksum * 33 ^ fib(n)
+00000190  005a8ab3  add     s5, s5, t0
+00000194  00aacab3  xor     s5, s5, a0
+00000198  00ab0333  add     t1, s6, a0
+0000019c  00442283  lw      t0, FB_STATUS(s0)
+000001a0  0012f293  andi    t0, t0, 1
+000001a4  fe029ce3  bnez    t0, .Lgpu_wait21
+000001a8  00642e23  sw      t1, FB_PLOT_PACKED(s0)
+000001ac  7ffb0b13  addi    s6, s6, 0x7FF                   # 8 rows down is 0x800,
+000001b0  001b0b13  addi    s6, s6, 1                       # one more than an immediate holds
+000001b4  00498993  addi    s3, s3, 4
+000001b8  00190913  addi    s2, s2, 1
+000001bc  00c00293  li      t0, COUNT
+000001c0  fa5918e3  bne     s2, t0, next
+000001c4  100002b7  la      t0, checksum
+000001c8  00028293
+000001cc  0152a023  sw      s5, 0(t0)
+000001d0  0092a223  sw      s1, 4(t0)
+000001d4  00442283  lw      t0, FB_STATUS(s0)
+000001d8  0012f293  andi    t0, t0, 1
+000001dc  fe029ce3  bnez    t0, .Lgpu_wait23
+000001e0  00200293  li      t0, CMD_SWAP
+000001e4  00542023  sw      t0, FB_CMD(s0)
+000001e8  00100073  ebreak
+000001ec  00000293  li      t0, 0
+000001f0  00100313  li      t1, 1
+000001f4  00050c63  beqz    a0, 2f
+000001f8  006283b3  1:      add     t2, t0, t1
+000001fc  00030293  mv      t0, t1
+00000200  00038313  mv      t1, t2
+00000204  fff50513  addi    a0, a0, -1
+00000208  fea048e3  bgtz    a0, 1b
+0000020c  00028513  2:      mv      a0, t0
+00000210  00008067  ret

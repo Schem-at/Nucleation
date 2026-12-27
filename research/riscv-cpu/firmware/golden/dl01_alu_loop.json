@@ -1,0 +1,29 @@
+{
+ "format": "rv32ig-golden/1",
+ "name": "dl01_alu_loop",
+ "imem_sha256": "86a22c18953b6389802ffcedad93fa9555cab043e47d17fa67b66ba64f571959",
+ "dmem_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "stop": "ebreak",
+ "instructions": 52,
+ "traced": 52,
+ "pc": "000000cc",
+ "registers": "00000000 00000555 00555000 00555555 55555555 aaaaaaaa 000007ff ffffffff aaaaaaab 00000001 00000001 80000000 000007d0 00000fd5 fd555555 aaaaaaa8 aaaaaffd aafffffd aaaaaaa8 fffffffd aaaaaaa7 aaaaa2a8 55555d57 00000802 00000801 00001002 80001002 800017d2 80001807 82aac2b2 2d556d5a 87ffc2a7",
+ "dmem_after_sha256": "9f1dcbc35c350d6027f98be0f5c8b43b42ca52b7604459c0c42be3aa88913d47",
+ "dmem_changed": {},
+ "mmio": {
+  "FB_X0": "00000000",
+  "FB_Y0": "00000000",
+  "FB_X1": "00000000",
+  "FB_Y1": "00000000",
+  "FB_COLOR": "00000001",
+  "TRIG_ANGLE": "00000000",
+  "MUL_A": "00000000",
+  "MUL_B": "00000000"
+ },
+ "graphics": {},
+ "screen": {
+  "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+  "fnv1a64": "28c31cf8df2ec325"
+ },
+ "frames": []
+}
