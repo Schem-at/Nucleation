@@ -338,6 +338,12 @@ harness = false
 name = "core_engines"
 harness = false
 
+# Recording and drawing simulation movies, with output hashes.
+[[bench]]
+name = "tick_movie"
+harness = false
+required-features = ["rendering", "mc-tick"]
+
 [[example]]
 name = "wol_extract"
 required-features = ["world-segment"]

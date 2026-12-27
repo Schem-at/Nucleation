@@ -1,10 +1,13 @@
 use crate::block_entity::BlockEntity;
 use crate::block_position::BlockPosition;
 use crate::formats::anvil::{
-    chunk_slot, floor_div, floor_mod, is_mca, parse_entity_mca, write_entity_mca, ChunkData, ChunkSection,
-    EntityChunkData, McaFile, RegionReader,
+    chunk_slot, floor_div, floor_mod, is_mca, parse_entity_mca_with_limits, write_entity_mca,
+    ChunkData, ChunkSection, EntityChunkData, McaFile, RegionReader,
 };
 use crate::formats::error::Result;
+use crate::formats::limits::{
+    open_archive, parse_gzip_nbt_map, read_archive_entry, DecodeLimits,
+};
 use crate::formats::manager::{SchematicExporter, SchematicImporter};
 use crate::universal_schematic::UniversalSchematic;
 use crate::BlockState;
@@ -381,15 +384,13 @@ fn is_world_zip(data: &[u8]) -> bool {
 
 /// The first chunk in a ZIP may be hundreds of blocks away from the crop
 /// and saved by a different release. Use the world's load rules when known.
-fn read_level_metadata(reader: impl Read, schematic: &mut UniversalSchematic) -> Result<()> {
-    use crate::formats::limits::{parse_gzip_nbt_map, DecodeLimits};
+fn read_level_metadata(
+    level: &[u8],
+    limits: &DecodeLimits,
+    schematic: &mut UniversalSchematic,
+) -> Result<()> {
     use crate::nbt::NbtValue;
-    let limits = DecodeLimits::default();
-    let mut bytes = Vec::new();
-    reader
-        .take(limits.max_input_bytes as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let root = parse_gzip_nbt_map(&bytes, &limits)?;
+    let root = parse_gzip_nbt_map(level, limits)?;
     let data = root
         .get("Data")
         .and_then(NbtValue::as_compound)
@@ -426,8 +427,28 @@ fn read_level_metadata(reader: impl Read, schematic: &mut UniversalSchematic) ->
 }
 
 /// Import from a zipped Minecraft world folder.
+///
+/// The files read from the archive may inflate to the default
+/// [`DecodeLimits::max_decompressed_bytes`] in total. The archive's own size is
+/// not limited, as the caller already holds it; use
+/// [`from_world_zip_with_limits`] to limit that too.
 pub fn from_world_zip(data: &[u8]) -> Result<UniversalSchematic> {
-    from_world_zip_impl(data, None)
+    from_world_zip_impl(data, None, &DecodeLimits::default())
+}
+
+/// Import a zipped world, or the inclusive `(min_x, min_y, min_z, max_x, max_y,
+/// max_z)` box of it, within `limits`.
+///
+/// `max_decompressed_bytes` covers all files read from the archive together,
+/// and then each chunk inside them. `max_regions` counts the region files read;
+/// a box leaves out the ones it does not touch.
+pub fn from_world_zip_with_limits(
+    data: &[u8],
+    bounds: Option<(i32, i32, i32, i32, i32, i32)>,
+    limits: &DecodeLimits,
+) -> Result<UniversalSchematic> {
+    limits.check_input(data)?;
+    from_world_zip_impl(data, bounds, limits)
 }
 
 /// Import an inclusive world-coordinate box. Blocks and entity positions
@@ -443,7 +464,7 @@ pub fn from_world_zip_bounded(
     max_z: i32,
 ) -> Result<UniversalSchematic> {
     let bounds = (min_x, min_y, min_z, max_x, max_y, max_z);
-    from_world_zip_impl(data, Some(bounds))
+    from_world_zip_impl(data, Some(bounds), &DecodeLimits::default())
 }
 
 /// Index the same dimension for discovery and import. A wrapped world can
@@ -496,22 +517,31 @@ impl WorldZipIndex {
     }
 }
 
-fn from_world_zip_impl(data: &[u8], bounds: Option<WorldBounds>) -> Result<UniversalSchematic> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))?;
-    let index = WorldZipIndex::read(&mut archive)?;
+fn from_world_zip_impl(
+    data: &[u8],
+    bounds: Option<WorldBounds>,
+    limits: &DecodeLimits,
+) -> Result<UniversalSchematic> {
+    let mut archive = open_archive(std::io::Cursor::new(data), limits)?;
+    let mut index = WorldZipIndex::read(&mut archive)?;
+    for regions in [&mut index.blocks, &mut index.entities] {
+        regions.retain(|&(_, rx, rz)| region_intersects(rx, rz, bounds));
+    }
+    let regions = index.blocks.len() + index.entities.len();
+    if regions > limits.max_regions {
+        return Err(format!("region limit exceeded: {regions} > {}", limits.max_regions).into());
+    }
+    let mut remaining = limits.max_decompressed_bytes;
     let mut schematic = UniversalSchematic::new("World Import".to_string());
     schematic.metadata.source_origin = Some([0; 3]);
     if let Some(i) = index.level {
-        read_level_metadata(archive.by_index(i)?, &mut schematic)?;
+        let level = read_archive_entry(&mut archive, i, &mut remaining)?;
+        read_level_metadata(&level, limits, &mut schematic)?;
     }
     for (regions, entities) in [(index.blocks, false), (index.entities, true)] {
         for (i, rx, rz) in regions {
-            if !region_intersects(rx, rz, bounds) {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            archive.by_index(i)?.read_to_end(&mut bytes)?;
-            load_world_region(&bytes, rx, rz, entities, bounds, &mut schematic)?;
+            let bytes = read_archive_entry(&mut archive, i, &mut remaining)?;
+            load_world_region(&bytes, rx, rz, entities, bounds, limits, &mut schematic)?;
         }
     }
     Ok(schematic)
@@ -553,9 +583,14 @@ fn from_world_directory_impl(
     let mut schematic = UniversalSchematic::new("World Import".to_string());
     schematic.metadata.source_origin = Some([0; 3]);
 
+    let limits = DecodeLimits::default();
     let level = path.join("level.dat");
     if level.is_file() {
-        read_level_metadata(std::fs::File::open(level)?, &mut schematic)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(level)?
+            .take(limits.max_input_bytes as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        read_level_metadata(&bytes, &limits, &mut schematic)?;
     }
     for (dir, entities) in [(region_dir, false), (path.join("entities"), true)] {
         if !dir.is_dir() {
@@ -577,6 +612,7 @@ fn from_world_directory_impl(
                     rz,
                     entities,
                     bounds,
+                    &limits,
                     &mut schematic,
                 )?;
             }
@@ -603,12 +639,14 @@ fn load_world_region(
     rz: i32,
     entities: bool,
     bounds: Option<WorldBounds>,
+    limits: &DecodeLimits,
     schematic: &mut UniversalSchematic,
 ) -> Result<()> {
     if let Some((x0, _, z0, x1, _, z1)) = bounds {
         // Both kinds of region have the same chunk framing. A separate
         // entities/ chunk holds an Entities list and no block sections.
-        let mut reader = RegionReader::new(std::io::Cursor::new(bytes), rx, rz)?;
+        let mut reader =
+            RegionReader::new(std::io::Cursor::new(bytes), rx, rz)?.with_limits(limits);
         for (cx, cz) in reader.chunk_positions() {
             if !(x0.div_euclid(16)..=x1.div_euclid(16)).contains(&cx)
                 || !(z0.div_euclid(16)..=z1.div_euclid(16)).contains(&cz)
@@ -621,10 +659,10 @@ fn load_world_region(
             load_chunk_into_schematic(&chunk, schematic, bounds);
         }
     } else if entities {
-        if let Ok(chunks) = parse_entity_mca(bytes, rx, rz) {
+        if let Ok(chunks) = parse_entity_mca_with_limits(bytes, rx, rz, limits) {
             load_entities_into_schematic(&chunks, schematic);
         }
-    } else if let Ok(mca) = McaFile::from_bytes(bytes, rx, rz) {
+    } else if let Ok(mca) = McaFile::from_bytes_with_limits(bytes, rx, rz, limits) {
         load_mca_into_schematic(&mca, schematic, None);
     }
     Ok(())
@@ -1397,7 +1435,7 @@ mod tests {
         for (path, data) in &files {
             if path.starts_with("entities/") && path.ends_with(".mca") {
                 let (rx, rz) = parse_region_filename(path).unwrap_or((0, 0));
-                let entity_chunks = parse_entity_mca(data, rx, rz).unwrap();
+                let entity_chunks = crate::formats::anvil::parse_entity_mca(data, rx, rz).unwrap();
                 load_entities_into_schematic(&entity_chunks, &mut imported);
             }
         }

@@ -26,11 +26,28 @@ fn test_shared_set_get_block() {
 #[test]
 fn test_shared_fill_cuboid() {
     let mut s = ScriptingSchematic::new(None);
-    s.fill_cuboid((0, 0, 0), (2, 2, 2), "minecraft:stone");
+    s.fill_cuboid((0, 0, 0), (2, 2, 2), "minecraft:stone")
+        .unwrap();
     // Check that an interior block is set
     let block = s.get_block(1, 1, 1);
     assert!(block.is_some());
     assert!(block.unwrap().contains("stone"));
+}
+
+#[test]
+fn test_shared_fills_keep_block_properties() {
+    let mut s = ScriptingSchematic::new(None);
+    s.set_block(9, 0, 0, "minecraft:oak_stairs[facing=north]");
+    let placed = s.get_block(9, 0, 0);
+    s.fill_cuboid((0, 0, 0), (2, 2, 2), "minecraft:oak_stairs[facing=north]")
+        .unwrap();
+    assert_eq!(s.get_block(1, 1, 1), placed);
+    s.fill_sphere((20, 0, 0), 2.0, "minecraft:oak_stairs[facing=north]")
+        .unwrap();
+    assert_eq!(s.get_block(21, 0, 0), placed);
+    assert!(s.fill_cuboid((0, 0, 0), (2, 2, 2), "minecraft:oak_stairs[facing").is_err());
+    assert!(s.fill_sphere((0, 0, 0), 2.0, "minecraft:oak_stairs[facing").is_err());
+    assert_eq!(s.get_block(1, 1, 1), placed);
 }
 
 #[test]

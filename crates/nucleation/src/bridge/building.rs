@@ -863,12 +863,18 @@ pub mod ffi {
     pub struct Brush(pub(crate) crate::building::BrushEnum);
 
     impl Brush {
-        /// Every point becomes `block_name` (a block-state string).
+        /// Every point becomes `block_name` (a block-state string). A brush
+        /// places states only, so `{nbt}` is an `InvalidArgument`.
         pub fn solid(block_name: &DiplomatStr) -> Result<Box<Brush>, NucleationError> {
             let name =
                 std::str::from_utf8(block_name).map_err(|_| NucleationError::InvalidArgument)?;
+            let (state, nbt) = crate::UniversalSchematic::parse_block_string(name)
+                .map_err(|_| NucleationError::InvalidArgument)?;
+            if nbt.is_some() {
+                return Err(NucleationError::InvalidArgument);
+            }
             Ok(Box::new(Brush(crate::building::BrushEnum::Solid(
-                crate::building::SolidBrush::new(crate::BlockState::new(name.to_owned())),
+                crate::building::SolidBrush::new(state),
             ))))
         }
 

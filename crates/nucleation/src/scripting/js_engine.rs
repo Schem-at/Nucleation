@@ -87,13 +87,23 @@ impl JsSchematic {
         max_y: i32,
         max_z: i32,
         block: String,
-    ) {
+    ) -> rquickjs::Result<()> {
         self.inner
-            .fill_cuboid((min_x, min_y, min_z), (max_x, max_y, max_z), &block);
+            .fill_cuboid((min_x, min_y, min_z), (max_x, max_y, max_z), &block)
+            .map_err(|e| make_js_err(&e))
     }
 
-    pub fn fill_sphere(&mut self, cx: i32, cy: i32, cz: i32, radius: f64, block: String) {
-        self.inner.fill_sphere((cx, cy, cz), radius, &block);
+    pub fn fill_sphere(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        cz: i32,
+        radius: f64,
+        block: String,
+    ) -> rquickjs::Result<()> {
+        self.inner
+            .fill_sphere((cx, cy, cz), radius, &block)
+            .map_err(|e| make_js_err(&e))
     }
 
     // -- Info --

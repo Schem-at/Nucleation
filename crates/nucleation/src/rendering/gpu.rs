@@ -337,6 +337,10 @@ pub struct GpuRenderer {
     grid: std::cell::Cell<Option<super::GridConfig>>,
     gizmos: std::cell::RefCell<Vec<crate::animation::GizmoLine>>,
     chunks_gpu: Vec<ChunkGpuData>,
+    /// Which meshes the current poses scale down to a point. They cover no
+    /// pixel, and most meshes of a simulation movie are hidden this way in any
+    /// one frame, so their draws are left out.
+    collapsed: std::cell::RefCell<Vec<bool>>,
     // Headless-only (None in windowed mode)
     render_target: Option<wgpu::Texture>,
     render_target_view: Option<wgpu::TextureView>,
@@ -948,55 +952,63 @@ impl GpuRenderer {
             })
         };
 
+        // Meshes of the same block have equal atlases: upload each only once.
+        let mut atlases = std::collections::HashMap::new();
         let chunks_gpu: Vec<ChunkGpuData> = meshes
             .iter()
             .enumerate()
             .map(|(i, mesh)| {
-                let atlas_size = wgpu::Extent3d {
-                    width: mesh.atlas.width,
-                    height: mesh.atlas.height,
-                    depth_or_array_layers: 1,
-                };
-                let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(&format!("atlas_{}", i)),
-                    size: atlas_size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &atlas_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &mesh.atlas.pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * mesh.atlas.width),
-                        rows_per_image: Some(mesh.atlas.height),
-                    },
-                    atlas_size,
-                );
-                let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let texture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("tex_bg_{}", i)),
-                    layout: &texture_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&atlas_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&atlas_sampler),
-                        },
-                    ],
-                });
+                let atlas = (mesh.atlas.width, mesh.atlas.height, &mesh.atlas.pixels);
+                let texture_bg = atlases
+                    .entry(atlas)
+                    .or_insert_with(|| {
+                        let atlas_size = wgpu::Extent3d {
+                            width: mesh.atlas.width,
+                            height: mesh.atlas.height,
+                            depth_or_array_layers: 1,
+                        };
+                        let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some(&format!("atlas_{}", i)),
+                            size: atlas_size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &atlas_texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &mesh.atlas.pixels,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(4 * mesh.atlas.width),
+                                rows_per_image: Some(mesh.atlas.height),
+                            },
+                            atlas_size,
+                        );
+                        let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some(&format!("tex_bg_{}", i)),
+                            layout: &texture_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                                },
+                            ],
+                        })
+                    })
+                    .clone();
 
                 let label = format!("c{}", i);
                 ChunkGpuData {
@@ -1110,6 +1122,7 @@ impl GpuRenderer {
             grid: std::cell::Cell::new(None),
             gizmos: std::cell::RefCell::new(Vec::new()),
             chunks_gpu,
+            collapsed: std::cell::RefCell::new(Vec::new()),
             render_target,
             render_target_view,
             staging_buffer,
@@ -1252,18 +1265,23 @@ impl GpuRenderer {
         }
 
         // 2) Mesh layers
+        let collapsed = self.collapsed.borrow();
         let draw_layer = |pass: &mut wgpu::RenderPass,
                           pipeline: &wgpu::RenderPipeline,
                           uniform_bg: &wgpu::BindGroup,
-                          texture_bg: &wgpu::BindGroup,
-                          bufs: &Option<LayerBuffers>,
-                          chunk_index: usize| {
-            if let Some(b) = bufs {
-                let draw_offset = (chunk_index as u32) * self.draw_stride;
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, uniform_bg, &[]);
-                pass.set_bind_group(1, texture_bg, &[]);
-                pass.set_bind_group(2, &self.hdri_bg, &[]);
+                          layer: fn(&ChunkGpuData) -> &Option<LayerBuffers>| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, uniform_bg, &[]);
+            pass.set_bind_group(2, &self.hdri_bg, &[]);
+            for (i, chunk) in self.chunks_gpu.iter().enumerate() {
+                let Some(b) = layer(chunk) else {
+                    continue;
+                };
+                if collapsed.get(i) == Some(&true) {
+                    continue;
+                }
+                let draw_offset = (i as u32) * self.draw_stride;
+                pass.set_bind_group(1, &chunk.texture_bg, &[]);
                 pass.set_bind_group(3, &self.draw_bg, &[draw_offset]);
                 pass.set_vertex_buffer(0, b.positions.slice(..));
                 pass.set_vertex_buffer(1, b.normals.slice(..));
@@ -1274,26 +1292,8 @@ impl GpuRenderer {
             }
         };
 
-        for (i, chunk) in self.chunks_gpu.iter().enumerate() {
-            draw_layer(
-                &mut pass,
-                &self.opaque_pipeline,
-                &opaque_bg,
-                &chunk.texture_bg,
-                &chunk.opaque,
-                i,
-            );
-        }
-        for (i, chunk) in self.chunks_gpu.iter().enumerate() {
-            draw_layer(
-                &mut pass,
-                &self.cutout_pipeline,
-                &cutout_bg,
-                &chunk.texture_bg,
-                &chunk.cutout,
-                i,
-            );
-        }
+        draw_layer(&mut pass, &self.opaque_pipeline, &opaque_bg, |c| &c.opaque);
+        draw_layer(&mut pass, &self.cutout_pipeline, &cutout_bg, |c| &c.cutout);
         // Grid after the opaque/cutout depth is laid down (so blocks occlude it)
         // but before transparent geometry (so glass blends over it).
         if let Some((buf, count)) = &world_lines {
@@ -1303,16 +1303,7 @@ impl GpuRenderer {
             pass.draw(0..*count, 0..1);
         }
 
-        for (i, chunk) in self.chunks_gpu.iter().enumerate() {
-            draw_layer(
-                &mut pass,
-                &self.transparent_pipeline,
-                &transparent_bg,
-                &chunk.texture_bg,
-                &chunk.transparent,
-                i,
-            );
-        }
+        draw_layer(&mut pass, &self.transparent_pipeline, &transparent_bg, |c| &c.transparent);
     }
 
     /// Render a single frame and return RGBA pixels. Headless mode only.
@@ -1336,6 +1327,12 @@ impl GpuRenderer {
         if self.chunks_gpu.is_empty() {
             return;
         }
+        self.collapsed.replace(
+            poses
+                .iter()
+                .map(|pose| pose.scale == [0.0; 3])
+                .collect(),
+        );
         let slot = std::mem::size_of::<DrawUniforms>();
         let mut bytes = vec![0u8; self.draw_stride as usize * self.chunks_gpu.len()];
         for i in 0..self.chunks_gpu.len() {

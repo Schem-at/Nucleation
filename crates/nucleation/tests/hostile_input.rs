@@ -12,7 +12,7 @@ use nucleation::formats::limits::DecodeLimits;
 use nucleation::formats::manager::get_manager;
 use nucleation::formats::{
     anvil, classic_schematic, litematic, mcstructure, schematic, snapshot, structure_nbt,
-    structure_snbt, world,
+    structure_snbt, world, world_stream::WorldSource,
 };
 use nucleation::{BlockState, UniversalSchematic};
 
@@ -564,6 +564,185 @@ fn a_decompression_bomb_is_refused() {
         let error = error.to_string();
         assert!(error.contains("decompressed byte limit"), "{error}");
     }
+}
+
+/// A ZIP archive of `files`, each deflated.
+fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let deflated = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in files {
+        zip.start_file(name, deflated).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Make every entry's central directory record claim to hold `size` bytes.
+fn claim_size(zip: &mut [u8], size: u32) {
+    let mut records = 0;
+    for at in 0..zip.len() - 28 {
+        if zip[at..].starts_with(b"PK\x01\x02") {
+            zip[at + 24..at + 28].copy_from_slice(&size.to_le_bytes());
+            records += 1;
+        }
+    }
+    assert!(records > 0);
+}
+
+/// What the eager and the streaming reader say about a world ZIP: the first
+/// error, or how many blocks or chunks there are.
+fn read_world(zip: &[u8], limits: &DecodeLimits) -> [Result<usize, String>; 2] {
+    let eager = world::from_world_zip_with_limits(zip, None, limits);
+    let stream = WorldSource::from_zip_bytes_with_limits(zip.to_vec(), limits)
+        .and_then(|source| source.chunks()?.map(|c| c.map(|_| 1)).sum::<Result<usize, _>>());
+    [
+        eager.map(|w| w.total_blocks() as usize).map_err(|e| e.to_string()),
+        stream.map_err(|e| e.to_string()),
+    ]
+}
+
+fn refused(result: Result<usize, String>, why: &str) {
+    let error = result.expect_err(why);
+    assert!(error.contains(why), "{error}");
+}
+
+fn ordinary_world() -> Vec<u8> {
+    world::to_world_zip(&build(), None).unwrap()
+}
+
+#[test]
+fn an_ordinary_world_zip_fits_the_limits() {
+    for (read, name) in read_world(&ordinary_world(), &limits()).into_iter().zip(["eager", "stream"]) {
+        assert!(read.unwrap() > 0, "{name}");
+    }
+}
+
+/// A region of zeros deflates about a thousandfold. It must be cut off at the
+/// limit, whether or not the archive admits its size.
+#[test]
+fn a_world_zip_bomb_is_refused() {
+    let limits = limits();
+    let zeros = vec![0; limits.max_decompressed_bytes + 1];
+    let honest = zip_of(&[("world/region/r.0.0.mca".into(), zeros)]);
+    assert!(honest.len() < 64 * 1024);
+    let mut lying = honest.clone();
+    claim_size(&mut lying, 8192);
+    for bomb in [&honest, &lying] {
+        for read in read_world(bomb, &limits) {
+            refused(read, "decompressed byte limit");
+        }
+    }
+}
+
+/// Files that each fit still share one allowance.
+#[test]
+fn world_zip_files_share_the_decompression_limit() {
+    let limits = limits();
+    let third = vec![0; limits.max_decompressed_bytes / 3 + 1];
+    let files: Vec<_> = (0..3)
+        .map(|i| (format!("world/region/r.{i}.0.mca"), third.clone()))
+        .collect();
+    let zip = zip_of(&files);
+    let eager = |bounds| {
+        world::from_world_zip_with_limits(&zip, bounds, &limits)
+            .map(|w| w.total_blocks() as usize)
+            .map_err(|e| e.to_string())
+    };
+    refused(eager(None), "decompressed byte limit");
+    // A crop only pays for the regions it touches.
+    assert_eq!(eager(Some((0, 0, 0, 600, 1, 1))), Ok(0));
+
+    // The stream holds one region at a time: its blocks and entities together.
+    let half = vec![0; limits.max_decompressed_bytes / 2 + 1];
+    let pair = zip_of(&[
+        ("world/region/r.0.0.mca".into(), half.clone()),
+        ("world/entities/r.0.0.mca".into(), half),
+    ]);
+    for read in read_world(&pair, &limits) {
+        refused(read, "decompressed byte limit");
+    }
+}
+
+#[test]
+fn a_level_dat_bomb_is_refused() {
+    let limits = limits();
+    let zeros = vec![0; limits.max_decompressed_bytes + 1];
+    // Once inflated by the archive, once by the gzip stream inside it.
+    let nested = [&(zeros.len() as i32).to_be_bytes()[..], &zeros].concat();
+    let nested = gzip(&compound("", &[tag(7, "Data", &nested)]));
+    for level in [zeros, nested] {
+        let zip = zip_of(&[("world/level.dat".into(), level)]);
+        let limits = DecodeLimits {
+            max_nbt_collection_items: usize::MAX,
+            ..limits.clone()
+        };
+        let [eager, _] = read_world(&zip, &limits);
+        refused(eager, "decompressed byte limit");
+    }
+}
+
+#[test]
+fn world_zips_with_too_many_files_are_refused() {
+    let limits = DecodeLimits {
+        max_regions: 4,
+        ..limits()
+    };
+    let empty = |name: &str, n: usize| -> Vec<_> {
+        (0..n).map(|i| (name.replace('#', &i.to_string()), Vec::new())).collect()
+    };
+    let players = empty("world/playerdata/#.dat", limits.max_archive_entries() + 1);
+    for read in read_world(&zip_of(&players), &limits) {
+        refused(read, "archive entry limit");
+    }
+    let regions = zip_of(&empty("world/region/r.#.0.mca", 5));
+    let [eager, _] = read_world(&regions, &limits);
+    refused(eager, "region limit");
+}
+
+/// The functions without limits use the defaults. The archive only claims to
+/// be huge, so that the test need not write a gigabyte.
+#[test]
+fn the_plain_world_zip_readers_are_limited_too() {
+    let mut zip = zip_of(&[("world/region/r.0.0.mca".into(), vec![0; 8192])]);
+    assert!(world::from_world_zip(&zip).is_ok());
+    claim_size(&mut zip, 3 << 30);
+    let stream = WorldSource::from_zip_bytes(zip.clone()).unwrap();
+    for error in [
+        world::from_world_zip(&zip).unwrap_err(),
+        world::from_world_zip_bounded(&zip, 0, 0, 0, 1, 1, 1).unwrap_err(),
+        stream.chunks().unwrap().next().unwrap().err().unwrap(),
+    ] {
+        let error = error.to_string();
+        assert!(error.contains("decompressed byte limit"), "{error}");
+    }
+}
+
+/// An empty section is four bytes in the file and 8 KiB once read.
+#[test]
+fn a_chunk_with_impossibly_many_sections_is_refused() {
+    let chunk = |sections: i32| {
+        let mut list = vec![10];
+        list.extend(sections.to_be_bytes());
+        for i in 0..sections {
+            list.extend(tag(1, "Y", &[i as u8]));
+            list.push(0);
+        }
+        region_of(&compound("", &[tag(9, "sections", &list)]))
+    };
+    let read = |mca: Vec<u8>| {
+        let mut region = anvil::RegionReader::new(std::io::Cursor::new(mca), 0, 0).unwrap();
+        region.read_chunk(0, 0).map(|c| c.unwrap().sections.len())
+    };
+    assert_eq!(read(chunk(256)).unwrap(), 256);
+    assert!(read(chunk(257)).unwrap_err().to_string().contains("sections"));
+}
+
+/// Damage to the archive itself: names, sizes, offsets and compressed data.
+#[test]
+fn zipped_worlds_survive_damage_to_the_archive() {
+    let read = |b: &[u8]| read_world(b, &limits()).iter().any(|r| r.is_ok());
+    report(survey("world.zip", &ordinary_world(), false, 200, read));
 }
 
 /// Exporting a layered design reads its own litematic back to add the manifest.

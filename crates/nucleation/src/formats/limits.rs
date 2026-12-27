@@ -11,7 +11,7 @@ use crate::UniversalSchematic;
 use flate2::read::GzDecoder;
 use quartz_nbt::NbtCompound;
 use serde::{Deserialize, Serialize};
-use std::io::{BufReader, Error, ErrorKind, Read};
+use std::io::{BufReader, Error, ErrorKind, Read, Seek};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodeLimits {
@@ -119,6 +119,12 @@ impl DecodeLimits {
         Ok(volume)
     }
 
+    /// Files one ZIP archive may list. Saves hold several small files per player
+    /// and dimension next to each region, hence the margin over `max_regions`.
+    pub fn max_archive_entries(&self) -> usize {
+        self.max_regions.saturating_mul(16)
+    }
+
     pub fn nbt(&self) -> NbtReadLimits {
         NbtReadLimits {
             max_depth: self.max_nbt_depth,
@@ -199,6 +205,46 @@ impl<R: Read> Read for BoundedReader<R> {
         self.remaining -= read;
         Ok(read)
     }
+}
+
+/// Open an untrusted ZIP archive, refusing one that lists too many files.
+pub(crate) fn open_archive<R: Read + Seek>(
+    reader: R,
+    limits: &DecodeLimits,
+) -> Result<zip::ZipArchive<R>> {
+    let archive = zip::ZipArchive::new(reader)?;
+    if archive.len() > limits.max_archive_entries() {
+        return Err(FormatError::Parse(format!(
+            "archive entry limit exceeded: {} > {}",
+            archive.len(),
+            limits.max_archive_entries()
+        )));
+    }
+    Ok(archive)
+}
+
+/// Inflate entry `index`, taking its size out of `remaining`. Callers share one
+/// `remaining` between entries: several can point at the same compressed bytes,
+/// so a cap on each would not bound their sum.
+pub(crate) fn read_archive_entry<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    index: usize,
+    remaining: &mut usize,
+) -> Result<Vec<u8>> {
+    let entry = archive.by_index(index)?;
+    // Refuse an honest bomb before inflating it. The declared size may lie, so
+    // the reader below still counts.
+    if entry.size() > *remaining as u64 {
+        return Err(FormatError::Parse(format!(
+            "decompressed byte limit exceeded: {} needs {} bytes, {remaining} left",
+            entry.name(),
+            entry.size()
+        )));
+    }
+    let mut bytes = Vec::new();
+    BoundedReader::new(entry, *remaining).read_to_end(&mut bytes)?;
+    *remaining -= bytes.len();
+    Ok(bytes)
 }
 
 pub(crate) fn parse_gzip_nbt(data: &[u8], limits: &DecodeLimits) -> Result<NbtCompound> {

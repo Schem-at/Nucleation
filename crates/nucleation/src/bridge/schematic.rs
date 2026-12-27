@@ -2257,7 +2257,9 @@ pub mod ffi {
 
         // --- Building ---
 
-        /// Fill a cuboid with a block.
+        /// Fill a cuboid with a block string: an id with optional
+        /// `[properties]` and `{nbt}`. Errors with `InvalidArgument`, leaving
+        /// the schematic alone, if it is malformed.
         #[allow(clippy::too_many_arguments)]
         pub fn fill_cuboid(
             &mut self,
@@ -2271,11 +2273,11 @@ pub mod ffi {
         ) -> Result<(), NucleationError> {
             let name = utf8(block_name)?;
             self.0
-                .fill_cuboid_str((min_x, min_y, min_z), (max_x, max_y, max_z), name);
-            Ok(())
+                .try_fill_cuboid_str((min_x, min_y, min_z), (max_x, max_y, max_z), name)
+                .map_err(|_| NucleationError::InvalidArgument)
         }
 
-        /// Fill a sphere with a block.
+        /// Fill a sphere with a block string, as `fill_cuboid` does.
         pub fn fill_sphere(
             &mut self,
             cx: f32,
@@ -2284,16 +2286,10 @@ pub mod ffi {
             radius: f32,
             block_name: &DiplomatStr,
         ) -> Result<(), NucleationError> {
-            let name = utf8(block_name)?.to_string();
-            let block = crate::BlockState::new(name);
-            let shape = crate::building::ShapeEnum::Sphere(crate::building::Sphere::new(
-                (cx as i32, cy as i32, cz as i32),
-                radius as f64,
-            ));
-            let brush = crate::building::SolidBrush::new(block);
-            let mut tool = crate::building::BuildingTool::new(&mut self.0);
-            tool.fill(&shape, &brush);
-            Ok(())
+            let name = utf8(block_name)?;
+            self.0
+                .try_fill_sphere_str((cx as i32, cy as i32, cz as i32), radius as f64, name)
+                .map_err(|_| NucleationError::InvalidArgument)
         }
 
         /// Paste all content of `source` into this schematic shifted by `(dx, dy, dz)`.
@@ -3129,5 +3125,30 @@ mod file_convenience_alias_tests {
         // 32 checkerboard columns * 4 height = 128 + 32 bottom black = 160
         assert_eq!(kp, 160);
         assert_eq!(kernel_s.0.total_blocks(), 160);
+    }
+    /// `fillCuboid`/`fillSphere` used to store the whole string as the block id.
+    #[test]
+    fn fills_and_solid_brushes_keep_block_properties() {
+        use crate::bridge::building::ffi::{Brush, BuildingTool, Shape};
+        for block in ["minecraft:oak_stairs[facing=north]", "minecraft:redstone_wire[power=15]"] {
+            let mut s = Schematic::create(b"fills");
+            s.set_block(0, 0, 0, block.as_bytes()).unwrap();
+            s.fill_cuboid(10, 0, 0, 12, 2, 2, block.as_bytes()).unwrap();
+            s.fill_sphere(20.0, 0.0, 0.0, 2.0, block.as_bytes()).unwrap();
+            let brush = Brush::solid(block.as_bytes()).unwrap();
+            BuildingTool::fill(&mut s, &Shape::sphere(30.0, 0.0, 0.0, 2.0), &brush);
+
+            let placed = s.0.get_block(0, 0, 0).unwrap();
+            assert_eq!(placed.properties.len(), 1);
+            for x in [11, 21, 31] {
+                assert_eq!(s.0.get_block(x, 0, 0), Some(placed), "{block} at {x}");
+            }
+        }
+        let mut s = Schematic::create(b"malformed");
+        assert!(s.fill_cuboid(0, 0, 0, 1, 1, 1, b"minecraft:stone[").is_err());
+        assert!(s.fill_sphere(0.0, 0.0, 0.0, 1.0, b"minecraft:stone[").is_err());
+        assert!(Brush::solid(b"minecraft:stone[").is_err());
+        assert!(Brush::solid(b"minecraft:barrel{signal=3}").is_err());
+        assert_eq!(s.0.total_blocks(), 0);
     }
 }

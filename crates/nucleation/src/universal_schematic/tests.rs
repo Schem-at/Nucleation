@@ -84,6 +84,92 @@ fn cuboid_fast_path_normalizes_bounds_and_clears() {
     assert_eq!(schematic.default_region.get_tight_bounds(), None);
 }
 
+/// Every cell a fill writes must equal the same string placed on its own.
+#[test]
+fn fills_read_block_strings_like_single_placement() {
+    for block in [
+        "minecraft:oak_stairs[facing=north]",
+        "minecraft:redstone_wire[power=15]",
+        "oak_stairs[ half=top , facing='east' ]",
+        "minecraft:barrel[facing=up]{signal=7}",
+        "minecraft:jukebox",
+        "minecraft:stone",
+        "minecraft:air",
+    ] {
+        let mut single = UniversalSchematic::new("single".to_string());
+        single.set_block_from_string(0, 0, 0, block).unwrap();
+        let state = single.get_block(0, 0, 0).unwrap();
+        let entity = single.get_block_entity(BlockPosition { x: 0, y: 0, z: 0 });
+
+        let mut cuboid = UniversalSchematic::new("cuboid".to_string());
+        assert!(cuboid.fill_cuboid_str((2, 1, 3), (0, -1, 1), block));
+        let mut sphere = UniversalSchematic::new("sphere".to_string());
+        sphere.try_fill_sphere_str((1, 0, 2), 1.5, block).unwrap();
+
+        for (filled, cells) in [
+            (&cuboid, [(0, -1, 1), (1, 0, 2), (2, 1, 3)]),
+            (&sphere, [(1, 0, 2), (1, 1, 2), (0, 0, 1)]),
+        ] {
+            for (x, y, z) in cells {
+                assert_eq!(filled.get_block(x, y, z), Some(state), "{block}");
+                let placed = filled.get_block_entity(BlockPosition { x, y, z });
+                assert_eq!(placed.map(|e| &e.nbt), entity.map(|e| &e.nbt), "{block}");
+                assert!(placed.is_none_or(|e| e.position == (x, y, z)));
+            }
+            assert!(filled
+                .default_region
+                .get_palette()
+                .iter()
+                .all(|state| !state.name.contains(['[', '{'])));
+        }
+    }
+
+    let mut stairs = UniversalSchematic::new("stairs".to_string());
+    stairs.fill_cuboid_str((0, 0, 0), (3, 0, 0), "minecraft:oak_stairs[facing=north]");
+    let state = stairs.get_block(3, 0, 0).unwrap();
+    assert_eq!(state.name, "minecraft:oak_stairs");
+    assert_eq!(state.get_property("facing").map(|v| v.as_str()), Some("north"));
+}
+
+#[test]
+fn fills_replace_only_the_block_entities_they_cover() {
+    for sphere in [false, true] {
+        let mut schematic = UniversalSchematic::new("covered".to_string());
+        for x in [0, 5] {
+            schematic
+                .set_block_from_string(x, 0, 0, "minecraft:barrel{signal=3}")
+                .unwrap();
+        }
+        if sphere {
+            schematic
+                .try_fill_sphere_str((0, 0, 0), 1.0, "minecraft:stone")
+                .unwrap();
+        } else {
+            schematic.fill_cuboid_str((0, 0, 0), (1, 0, 0), "minecraft:stone");
+        }
+        let entity = |x| schematic.get_block_entity(BlockPosition { x, y: 0, z: 0 });
+        assert!(entity(0).is_none());
+        assert!(entity(5).is_some());
+    }
+}
+
+#[test]
+fn malformed_fills_change_nothing() {
+    let mut schematic = UniversalSchematic::new("malformed".to_string());
+    schematic.set_block_str(0, 0, 0, "minecraft:stone");
+    for block in [
+        "minecraft:oak_stairs[facing=north",
+        "minecraft:oak_stairs]facing=north[",
+        "minecraft:oak_stairs[facing]",
+        "minecraft:chest{Items:[}",
+    ] {
+        assert!(!schematic.fill_cuboid_str((0, 0, 0), (9, 9, 9), block));
+        assert!(schematic.try_fill_sphere_str((0, 0, 0), 4.0, block).is_err());
+    }
+    assert_eq!(schematic.default_region.get_dimensions(), (1, 1, 1));
+    assert_eq!(schematic.get_block(0, 0, 0).unwrap().name, "minecraft:stone");
+}
+
 #[test]
 fn named_region_block_strings_parse_and_replace_block_entities() {
     let mut schematic = UniversalSchematic::new("regions".to_string());
