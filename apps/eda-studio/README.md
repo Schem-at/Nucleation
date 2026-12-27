@@ -82,6 +82,7 @@ full legend, in the app.
 | `Del` / `⌫` | delete the instance — **confirms first** if buses die with it, with the count |
 | `⌘/Ctrl-Z` / `⇧⌘/Ctrl-Z` | undo / redo |
 | `?` | keyboard + colour legend |
+| drop files on the window | schematics join the Library; a ZIP becomes the resource pack |
 | `Esc` | cancel placing/connecting/grabbing, close an overlay, or deselect |
 | `⇧`+click | add/remove an instance from an area selection (the last click is primary) |
 | `⌘/Ctrl-C` `V` `X` `D` | copy / paste at the cursor / cut / duplicate with an offset |

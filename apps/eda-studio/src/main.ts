@@ -59,7 +59,7 @@ function toast(msg: string, kindOrOpts: "ok" | "err" | ToastOpts = "ok") {
   item.innerHTML =
     `<span class="msg">${esc(msg)}${o.fix ? `<span class="fix">${esc(o.fix)}</span>` : ""}</span>` +
     (o.at ? `<button class="go" title="fly the camera there">→ ${esc(fmtAt(o.at))}</button>` : "") +
-    `<button class="x" title="dismiss">×</button>`;
+    `<button class="x" title="dismiss" aria-label="Dismiss">×</button>`;
   const kill = () => { clearTimeout(timer); item.remove(); };
   item.querySelector(".x")!.addEventListener("click", kill);
   if (o.at) {
@@ -189,11 +189,34 @@ async function boot() {
   $("#coach-back").addEventListener("click", () => coachNext(-1));
   $("#coach-skip").addEventListener("click", coachDismiss);
 
+  // ---- focus, for the two modal cards -----------------------------------
+
+  let focusBefore: HTMLElement | null = null;
+  function holdFocus(target: HTMLElement) {
+    // Opened over another card, the way back is still the first opener.
+    focusBefore ??= document.activeElement as HTMLElement | null;
+    target.focus();
+  }
+  function returnFocus() {
+    if (focusBefore?.isConnected) focusBefore.focus();
+    focusBefore = null;
+  }
+  /** Tab stays inside `card` for as long as it is up. */
+  function trapTab(card: HTMLElement, e: KeyboardEvent) {
+    if (e.key !== "Tab") return;
+    const stops = [...card.querySelectorAll<HTMLElement>("button")];
+    const at = stops.indexOf(document.activeElement as HTMLElement);
+    e.preventDefault();
+    stops[(at + (e.shiftKey ? -1 : 1) + stops.length) % stops.length]?.focus();
+  }
+
   // ---- shortcuts overlay (press ?) --------------------------------------
 
   const shortcutsOpen = () => $("#shortcuts").classList.contains("is-open");
   function setShortcuts(on: boolean) {
+    if (on === shortcutsOpen()) return;
     $("#shortcuts").classList.toggle("is-open", on);
+    if (on) holdFocus($("#shortcuts-close")); else returnFocus();
   }
   $("#btn-help").addEventListener("click", () => setShortcuts(!shortcutsOpen()));
   $("#shortcuts-close").addEventListener("click", () => setShortcuts(false));
@@ -212,6 +235,7 @@ async function boot() {
       $("#confirm-body").textContent = body;
       $("#confirm-ok").innerHTML = `${esc(okLabel)} <kbd>↵</kbd>`;
       $("#confirm").classList.add("is-open");
+      holdFocus($("#confirm-ok"));
     });
   }
   function confirmRespond(ok: boolean) {
@@ -219,6 +243,7 @@ async function boot() {
     if (!p) return false;
     pendingConfirm = null;
     $("#confirm").classList.remove("is-open");
+    returnFocus();
     p.resolve(ok);
     return true;
   }
@@ -1516,7 +1541,11 @@ async function boot() {
 
   window.addEventListener("keydown", (e) => {
     const t = e.target as HTMLElement;
-    if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) {
+      // Esc hands the keyboard back to the canvas shortcuts.
+      if (e.key === "Escape") t.blur();
+      return;
+    }
     if (e.key === "Alt") setConnectMode(true, "alt");
     const key = e.key.toLowerCase();
     // Esc unwinds ONE layer at a time, outermost first: a modal, then an
@@ -1525,6 +1554,7 @@ async function boot() {
       if (contextMenuOpen()) { closeContextMenu(); return; }
       if (pendingConfirm) { confirmRespond(false); return; }
       if (shortcutsOpen()) { setShortcuts(false); return; }
+      if (drawerOpen()) { setDrawer(null); return; }
       if (coachOpen) { coachDismiss(); return; }
       if (mode.kind === "grabbing") {
         commitDrop("instance", mode.instance, mode.origin);
@@ -1534,7 +1564,12 @@ async function boot() {
       return;
     }
     if (pendingConfirm) {
-      if (e.key === "Enter") { e.preventDefault(); confirmRespond(true); }
+      // Enter accepts, except from the Cancel button, where it must cancel.
+      if (e.key === "Enter") {
+        e.preventDefault();
+        confirmRespond(document.activeElement !== $("#confirm-cancel"));
+      }
+      trapTab($("#confirm .card"), e);
       return;
     }
     if (e.key === "?" || (key === "/" && e.shiftKey)) {
@@ -1542,6 +1577,8 @@ async function boot() {
       setShortcuts(!shortcutsOpen());
       return;
     }
+    // Nothing behind the overlay may be rotated or deleted unseen.
+    if (shortcutsOpen()) { trapTab($("#shortcuts .card"), e); return; }
     if (key === "z" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       if (e.shiftKey) doRedo(); else doUndo();
@@ -1695,6 +1732,7 @@ async function boot() {
     for (const el of $("#cell-list").querySelectorAll<HTMLElement>("[data-place]")) {
       el.addEventListener("click", () => {
         setMode({ kind: "placing", cell: el.dataset.place! });
+        setDrawer(null); // the next click is on the ground behind it
         toast(`click the canvas ground to place ${el.dataset.place}`);
         renderPanels();
       });
@@ -2184,19 +2222,35 @@ async function boot() {
   /** The last connect gesture's outcome, for the headless verify. */
   let lastConnect: { bus: string; state: string; promoted: string[] } | null = null;
 
-  $("#cell-file").addEventListener("change", async (e) => {
-    const files = (e.target as HTMLInputElement).files ?? [];
+  /** The engine names its error variants; a person needs to know what to do. */
+  const fileProblem = (err: unknown) =>
+    /NucleationError\.(InvalidArgument|Parse|Unsupported\w*)/.test(String(err))
+      ? "this engine cannot read that file; it may be damaged or another format"
+      : String(err).replace(/^Error:\s*/, "");
+
+  async function loadCells(files: Iterable<File>) {
+    const loaded: string[] = [];
     for (const f of files) {
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
         const name = f.name.replace(/\.[^.]+$/, "");
         const info = studio.addCellFromBytes(name, bytes);
+        loaded.push(name);
         log(`cell ${name}: ${info.dims.join("×")}${info.warnings.length ? `, warnings: ${info.warnings.join("; ")}` : ""}`);
       } catch (err) {
-        toast(`${f.name}: ${err}`, "err");
+        toast(`could not add ${f.name}`, { kind: "err", fix: fileProblem(err) });
         log(`cell load failed (${f.name}): ${err}`);
       }
     }
+    if (loaded.length) {
+      toast(loaded.length === 1 ? `${loaded[0]} added to the library` : `${loaded.length} cells added to the library`,
+        { fix: "click a cell in Library, then click the ground to place it" });
+    }
+  }
+  $("#cell-file").addEventListener("change", async (e) => {
+    const input = e.target as HTMLInputElement;
+    await loadCells([...(input.files ?? [])]);
+    input.value = ""; // choosing the same file again, after editing it, must reload it
   });
 
   // ---- textured view ----------------------------------------------------
@@ -2219,12 +2273,12 @@ async function boot() {
     }
   }
 
-  $("#pack-file").addEventListener("change", async (e) => {
-    const f = (e.target as HTMLInputElement).files?.[0];
-    if (!f) return;
+  async function loadPackFile(f: File) {
     try {
-      $("#pack-status").textContent = "loading pack…";
-      studio.loadPack(new Uint8Array(await f.arrayBuffer()));
+      $("#pack-status").textContent = `loading ${f.name}…`;
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      await new Promise((r) => setTimeout(r)); // parsing blocks: let the status paint
+      studio.loadPack(bytes);
       const i = studio.packInfo!;
       $("#pack-status").textContent =
         `${i.blockstates} blockstates · ${i.models} models · ${i.textures} textures`;
@@ -2232,10 +2286,66 @@ async function boot() {
       ($("#textured") as HTMLInputElement).checked = true;
       if (await remesh()) toast("textured view on");
     } catch (err) {
-      $("#pack-status").textContent = String(err).slice(0, 200);
-      toast(`pack failed: ${err}`, "err");
+      $("#pack-status").textContent = `${f.name} was not loaded`;
+      toast(`could not load ${f.name}`, { kind: "err", fix: fileProblem(err) });
+      log(`pack load failed (${f.name}): ${err}`);
     }
+  }
+  $("#pack-file").addEventListener("change", async (e) => {
+    const input = e.target as HTMLInputElement;
+    if (input.files?.[0]) await loadPackFile(input.files[0]);
+    input.value = "";
   });
+
+  // ---- files dropped anywhere in the window -------------------------------
+
+  const CELL_FILE = /\.(schem|litematic|nbt|mcstructure|snapshot)$/i;
+  let dragDepth = 0;
+  const dragging = (depth: number) => {
+    dragDepth = Math.max(0, depth);
+    $("#drop-veil").classList.toggle("is-open", dragDepth > 0);
+  };
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
+  window.addEventListener("dragenter", (e) => { if (hasFiles(e)) { e.preventDefault(); dragging(dragDepth + 1); } });
+  window.addEventListener("dragleave", (e) => { if (hasFiles(e)) dragging(dragDepth - 1); });
+  window.addEventListener("dragover", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer!.dropEffect = "copy";
+  });
+  window.addEventListener("drop", async (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragging(0);
+    const files = [...e.dataTransfer!.files];
+    const cells = files.filter((f) => CELL_FILE.test(f.name));
+    const packs = files.filter((f) => /\.zip$/i.test(f.name));
+    const other = files.filter((f) => !cells.includes(f) && !packs.includes(f));
+    if (other.length) {
+      toast(`cannot open ${other.map((f) => f.name).join(", ")}`,
+        { kind: "err", fix: "cells: .schem .litematic .nbt .mcstructure .snapshot · resource pack: .zip" });
+    }
+    if (packs.length > 1) toast(`using ${packs[0].name}; one resource pack at a time`);
+    await loadCells(cells);
+    if (packs.length) await loadPackFile(packs[0]);
+  });
+
+  // ---- side panels, as drawers on a narrow window -------------------------
+
+  const DRAWERS = ["left", "right"] as const;
+  const drawerOpen = () => DRAWERS.some((d) => $(`#${d}`).classList.contains("is-open"));
+  function setDrawer(open: (typeof DRAWERS)[number] | null) {
+    for (const d of DRAWERS) {
+      $(`#${d}`).classList.toggle("is-open", d === open);
+      $(`#btn-${d}`).setAttribute("aria-expanded", String(d === open));
+    }
+  }
+  for (const d of DRAWERS) {
+    $(`#btn-${d}`).addEventListener("click", () =>
+      setDrawer($(`#${d}`).classList.contains("is-open") ? null : d));
+  }
+  // Back to the canvas: the panel was in the way of the click being made.
+  $("#canvas-wrap").addEventListener("pointerdown", () => setDrawer(null));
 
   $("#textured").addEventListener("change", async (e) => {
     const on = (e.target as HTMLInputElement).checked;
@@ -2803,7 +2913,25 @@ async function boot() {
   };
 }
 
-boot().catch((err) => {
-  $("#status").textContent = `engine failed: ${err}`;
+/** Controls stay inert until there is an engine for them to act on. */
+const CHROME = ["header", "#left", "#right"];
+for (const sel of CHROME) $(sel).inert = true;
+$("#boot-retry").addEventListener("click", () => location.reload());
+
+boot().then(() => {
+  for (const sel of CHROME) $(sel).inert = false;
+  $("#boot").hidden = true;
+}).catch((err) => {
   console.error(err);
+  // `status` is a badge; the whole story goes where there is room to read it.
+  $("#status").textContent = "engine failed";
+  $("#status").classList.add("is-stale");
+  $("#boot").classList.add("is-failed");
+  $("#boot-title").textContent = "The studio could not start";
+  $("#boot-body").textContent = engineStamp().served
+    ? "The engine loaded, but opening the workspace failed. Nothing was saved or changed."
+    : "The engine could not be loaded. If this is a local checkout, build it with tools/package-npm.sh, " +
+      "then run npm run sync-engine.";
+  $("#boot-detail").textContent = String(err);
+  $("#boot-retry").focus();
 });
