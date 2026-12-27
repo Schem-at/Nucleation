@@ -36,7 +36,7 @@ struct Bench<'a> {
 }
 impl<'a> Bench<'a> {
     fn new(t: &'a BuiltTile, full: bool) -> Self {
-        drc::check(t);
+        drc::check(t, t.name.starts_with("imem"));
         let mc = world(t);
         eprintln!("settled");
         let tg = TickGraph::compile(&mc).unwrap();
@@ -114,6 +114,30 @@ impl<'a> Bench<'a> {
         self.wait(self.t.latency_gt, old, want);
         self.wait(8, want, want);
     }
+    // Exercise several address changes in flight. No dead ticks are
+    // permitted between the delayed output words.
+    fn burst(&mut self, data: &[u32]) {
+        let old = self.sample();
+        let cycle = 8usize;
+        let latency = self.t.latency_gt as usize;
+        let word = |k: usize| (k * 997 + 1) % data.len();
+        for tick in 0..latency + cycle * 64 {
+            if tick % cycle == 0 && tick / cycle < 64 {
+                self.set("addr", word(tick / cycle) as u32);
+            }
+            if let Some(mc) = &mut self.mc {
+                mc.step();
+            }
+            self.jit.step();
+            let expected = if tick + 1 < latency {
+                old
+            } else {
+                data[word(((tick + 1 - latency) / cycle).min(63))]
+            };
+            assert_eq!(self.sample(), expected, "burst tick {tick}");
+        }
+    }
+
     fn store(&mut self, data: &mut [u32], a: usize, v: u32, mask: u32) {
         self.read(a, data[a]);
         self.set("wdata", v);
@@ -130,7 +154,7 @@ impl<'a> Bench<'a> {
         }
         self.wait(8, old, old);
         self.set("clk", 0);
-        self.wait(self.t.latency_gt - 4, old, data[a]);
+        self.wait(self.t.latency_gt - 6, old, data[a]);
         self.wait(8, data[a], data[a]);
     }
 }
@@ -143,6 +167,7 @@ fn reflash_same_rom() {
     for pass in 0..2 {
         flash_imem(&mut t.blocks, &data);
         let mut b = Bench::new(&t, false);
+        b.burst(&data);
         for a in [0, 1, 63, 64, 65, 0, 64, 1] {
             b.read(a, data.get(a).copied().unwrap_or(0));
         }
@@ -171,8 +196,18 @@ fn schematic_demos() {
     ] {
         let s = nucleation::formats::schematic::from_schematic(bytes).unwrap();
         assert_eq!(s.get_tight_dimensions(), t.dims);
-        for (&(x, y, z), state) in &mut t.blocks {
-            *state = s.get_block(x, y, z).unwrap().to_string();
+        t.blocks.clear();
+        let (w, h, d) = t.dims;
+        for x in 0..w {
+            for y in 0..h {
+                for z in 0..d {
+                    if let Some(block) = s.get_block(x, y, z) {
+                        if block.get_name() != "minecraft:air" {
+                            t.blocks.insert((x, y, z), block.to_string());
+                        }
+                    }
+                }
+            }
         }
         let mut b = Bench::new(&t, false);
         for (a, v) in values.into_iter().enumerate() {
@@ -195,6 +230,7 @@ fn compact_masks_and_write_inhibit() {
         let mut data = image(n);
         (if ram { flash_dmem } else { flash_imem })(&mut t.blocks, &data);
         let mut bench = Bench::new(&t, false);
+        bench.burst(&data);
         for a in [0, 1, 2, 3, 7, 0, 5, 4, 6] {
             bench.read(a, data[a]);
         }
@@ -227,6 +263,7 @@ fn partial_bank_boundaries() {
     let mut data = image(n);
     flash_dmem(&mut t.blocks, &data);
     let mut bench = Bench::new(&t, false);
+    bench.burst(&data);
     for a in [0, 1, 63, 64, 65, 129, 128, 0] {
         bench.read(a, data[a]);
     }
@@ -240,12 +277,22 @@ fn partial_bank_boundaries() {
 }
 #[test]
 fn full_banks_every_address() {
-    for ram in [true, false] {
-        let n = 2048;
+    for ram in [false, true] {
+        let n = DEFAULT_WORDS;
         let mut t = if ram { build_dmem(n) } else { build_imem(n) };
+        if !ram {
+            let blank = t.blocks.len();
+            flash_imem(&mut t.blocks, &vec![u32::MAX; n]);
+            assert_eq!(t.blocks.len(), blank + 48 * n);
+            drc::check(&t, false);
+            eprintln!("ROM blank {blank} fully populated {}", t.blocks.len());
+        }
         let mut data = image(n);
+        let start = std::time::Instant::now();
         (if ram { flash_dmem } else { flash_imem })(&mut t.blocks, &data);
+        eprintln!("reflash {:?}", start.elapsed());
         let mut bench = Bench::new(&t, true);
+        bench.burst(&data);
         for a in [0, 1, 63, 64, 65, 129, 128, 1023, 1024, 2047, 0] {
             bench.read(a, data[a]);
         }
@@ -265,5 +312,19 @@ fn full_banks_every_address() {
         for (a, &v) in data.iter().enumerate() {
             bench.read(a, v);
         }
+    }
+}
+
+#[test]
+fn teapot_fast_capacity() {
+    let mut t = build_dmem(1502);
+    let mut data = image(1502);
+    flash_dmem(&mut t.blocks, &data);
+    let mut bench = Bench::new(&t, true);
+    bench.burst(&data);
+    bench.store(&mut data, 1501, 0x7f80_0142, 15);
+    bench.store(&mut data, 1500, 0xc0de_3355, 12);
+    for a in [0, 1024, 1499, 1500, 1501, 1502, 1535, 2047] {
+        bench.read(a, data.get(a).copied().unwrap_or_default());
     }
 }

@@ -2,7 +2,7 @@
 use astra_memory::BuiltTile;
 use std::collections::VecDeque;
 
-pub fn check(t: &BuiltTile) {
+pub fn check(t: &BuiltTile, sparse_rom: bool) {
     for bus in t.inputs.values().chain(t.outputs.values()) {
         for pair in bus.windows(2) {
             let ((x, y, z), (a, b, c)) = (pair[0], pair[1]);
@@ -19,22 +19,21 @@ pub fn check(t: &BuiltTile) {
     let mut grid = vec![0u8; layer * (h + 4) as usize];
     for (&p, v) in &t.blocks {
         grid[index(p)] = match v.split('[').next().unwrap() {
-            "minecraft:stone" => SOLID,
+            "minecraft:target" | "minecraft:stone" => SOLID,
             "minecraft:glass" => GLASS,
             "minecraft:redstone_wire" => DUST,
             "minecraft:repeater"
             | "minecraft:comparator"
             | "minecraft:lever"
             | "minecraft:redstone_wall_torch"
-            | "minecraft:redstone_torch"
-            | "minecraft:waxed_copper_bulb" => 0,
+            | "minecraft:redstone_torch" => 0,
             _ => panic!("unrecognized state {v}"),
         }
     }
     let mut queue = VecDeque::new();
     for (&p, v) in &t.blocks {
         let i = index(p);
-        if grid[i] >= SOLID || v.starts_with("minecraft:waxed_copper_bulb") {
+        if grid[i] >= SOLID {
             continue;
         }
         let back = if v.contains("facing=north") {
@@ -51,14 +50,21 @@ pub fn check(t: &BuiltTile) {
         let anchor = if wall { front } else { i - layer };
         assert!(
             grid[anchor] == SOLID
-                || (grid[anchor] == GLASS && v.starts_with("minecraft:redstone_wire")),
+                || (grid[anchor] == GLASS
+                    && (v.starts_with("minecraft:redstone_wire")
+                        || v.starts_with("minecraft:repeater"))),
             "unsupported {v} at {p:?}"
         );
         if wall {
             assert_ne!(grid[i + layer], SOLID, "wall torch bleeds up at {p:?}");
             queue.push_back((back, 15));
+        } else if v.starts_with("minecraft:lever") {
+            queue.push_back((i + row, 15));
         } else if v.starts_with("minecraft:redstone_torch") && grid[i + layer] == SOLID {
             queue.push_back((i + 2 * layer, 15));
+        } else if v.starts_with("minecraft:comparator") {
+            assert_eq!(grid[front], SOLID);
+            queue.push_back((2 * front - i, 15));
         } else if v.starts_with("minecraft:repeater") {
             queue.push_back((front, 15));
         }
@@ -85,7 +91,22 @@ pub fn check(t: &BuiltTile) {
             }
         }
     }
-    if let Some(i) = grid.iter().position(|&v| v == DUST) {
+    for i in grid
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (v == DUST).then_some(i))
+    {
+        // An unpopulated ROM collector before the first booster has
+        // no source. Never excuse a run falling off the end of SS 1.
+        if sparse_rom
+            && i / layer - 2 >= 13
+            && i % layer / row - 2 >= 24
+            && [i + 1, i - 1, i - row, i + row]
+                .iter()
+                .all(|&j| !(1..=15).contains(&grid[j]))
+        {
+            continue;
+        }
         panic!(
             "unreachable dust at {:?}",
             (i % row - 2, i / layer - 2, i % layer / row - 2)
