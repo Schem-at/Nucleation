@@ -314,3 +314,61 @@ pub fn delay_line(name: &str, segments: &[u32], fold: P3) -> Result<BuiltTile, S
     t.outputs.insert("taps".into(), taps);
     Ok(t.finish(10 + segments.iter().sum::<u32>()))
 }
+
+/// Cells of a coil's rows that can hold a repeater.
+const COIL_ROW: i32 = 28;
+/// Longest wait of one repeater.
+const REPEATER_GT: u32 = 8;
+
+/// A [`delay_line`] folded into rows two blocks apart, `COIL_ROW + 4` blocks wide.
+///
+/// A segment takes whole rows, so every tap leaves at a turn: to the west or the east, whichever
+/// end its last row reaches. The pin faces east at the north-west corner. The timing is that of
+/// the straight line: `taps[0]` 10 gt after the pin, the others exact to the tick.
+pub fn delay_coil(name: &str, segments: &[u32]) -> Result<BuiltTile, String> {
+    let mut t = BuiltTile::new(name);
+    let mut taps = Vec::new();
+    let mut node: P3 = (0, 1, 0);
+    let mut out = WEST;
+    t.repeater((-1, 1, -1), EAST, 4, DELAY);
+    t.inputs.insert("in".into(), vec![(-1, 1, -1)]);
+    t.dust((0, 1, -1), DELAY);
+    t.dust(node, DELAY);
+    for k in 0..=segments.len() {
+        t.repeater(add(node, out), out, 1, DELAY);
+        taps.push(add(node, out));
+        let Some(&gt) = segments.get(k) else { break };
+        let rows = gt.div_ceil(REPEATER_GT * COIL_ROW as u32).max(1);
+        let mut path = Path::on(node, SOUTH, DELAY);
+        for row in 0..rows {
+            path = path.ahead(if row == 0 { 1 } else { 2 });
+            path = path.turn(neg(out)).ahead(COIL_ROW);
+            out = neg(out);
+            if row + 1 < rows {
+                path = path.ahead(1).turn(SOUTH);
+            }
+        }
+        path.build(&mut t, gt)
+            .map_err(|e| format!("{name} segment {k}: {e}"))?;
+        let corner = add(path.pos(), out);
+        node = add(corner, SOUTH);
+        t.dust(corner, DELAY);
+        t.dust(node, DELAY);
+    }
+    t.outputs.insert("taps".into(), taps);
+    Ok(t.finish(10 + segments.iter().sum::<u32>()))
+}
+
+/// One signal for two readers. The pin faces east, both outputs leave there, two blocks apart.
+pub fn fork() -> BuiltTile {
+    let mut t = BuiltTile::new("fork");
+    t.repeater((0, 1, 1), EAST, 1, STONE);
+    for z in 0..3 {
+        t.dust((1, 1, z), STONE);
+    }
+    t.repeater((2, 1, 0), EAST, 1, STONE);
+    t.repeater((2, 1, 2), EAST, 1, STONE);
+    t.inputs.insert("in".into(), vec![(0, 1, 1)]);
+    t.outputs.insert("out".into(), vec![(2, 1, 0), (2, 1, 2)]);
+    t.finish(4)
+}

@@ -6,6 +6,7 @@
 //! nets settle into paths they can all keep. The design-rule check and the simulation then
 //! confirm the result.
 
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
@@ -21,12 +22,18 @@ const WIRE: &str = "minecraft:white_concrete";
 const LEVEL: u32 = 2;
 const SLOPE: u32 = 5;
 const BEND: u32 = 3;
-const DISPLACE: u32 = 30;
+const DISPLACE: u32 = 20;
+/// What a displacement adds to the price of its cell.
+const AGAIN: u32 = 4;
 const RETRIES: usize = 60;
 /// States one search may visit before it gives up.
-const VISITS: usize = 4_000_000;
+const VISITS: usize = 2_000_000;
+/// The same for the first try, which knows only the straight distance to the pin.
+const QUICK: usize = 150_000;
 /// A pin whose surroundings reach at least this many cells is not walled in.
 const OPEN: usize = 3_000;
+/// How much more than the way to the start the flood looks at.
+const BEYOND: u16 = 600;
 /// Cells in a row that may be no place for a repeater. Together with the cell before and after
 /// them they still fit between two repeaters.
 const MAX_ROUGH: u8 = MAX_DUST_RUN as u8 - 3;
@@ -69,6 +76,8 @@ enum Cell {
     Live,
     Dust,
     Gate,
+    /// Powers the block above it.
+    Torch,
 }
 
 /// The part of the tile the wires may use, as a dense array.
@@ -94,6 +103,8 @@ impl Grid {
             if let Some(i) = grid.index(p) {
                 grid.cells[i] = if block.contains("redstone_wire") {
                     Cell::Dust
+                } else if block.contains("torch") {
+                    Cell::Torch
                 } else if is_signal(block) {
                     Cell::Gate
                 } else {
@@ -148,6 +159,8 @@ struct Router<'a> {
     paths: Vec<Option<Path>>,
     /// How often a wire was displaced from a cell.
     history: HashMap<P3, u32>,
+    /// [`Router::field`] of the nets that needed it.
+    fields: Vec<OnceCell<Vec<u16>>>,
     /// Overrate the rest of the way: searches over long distances stay near the straight line,
     /// and wires may get a little longer than necessary.
     hurry: bool,
@@ -186,6 +199,18 @@ pub fn connect(
     Ok(paths.into_iter().map(|p| p.1).collect())
 }
 
+/// As [`connect`], with the wires inside `region`.
+pub fn connect_within(
+    tile: &mut BuiltTile,
+    nets: &[Net],
+    keep: &[P3],
+    region: (P3, P3),
+) -> Result<Vec<u32>, String> {
+    let paths = find(tile, nets, keep, region, false)?;
+    paths.iter().try_for_each(|(p, gt)| p.build(tile, *gt))?;
+    Ok(paths.into_iter().map(|p| p.1).collect())
+}
+
 /// As [`connect`], without placing anything: the wires, which stay inside `region`, and the delay
 /// each is to be built with.
 pub fn connect_in(
@@ -204,6 +229,9 @@ fn find(
     (lo, hi): (P3, P3),
     hurry: bool,
 ) -> Result<Vec<(Path, u32)>, String> {
+    if nets.len() > 128 {
+        return Err("more than 128 nets at once".into());
+    }
     let mut r = Router {
         tile,
         grid: Grid::new(tile, lo, hi),
@@ -215,6 +243,7 @@ fn find(
         ends: keep.iter().map(|&p| (p, usize::MAX)).collect(),
         paths: vec![None; nets.len()],
         history: HashMap::default(),
+        fields: vec![OnceCell::new(); nets.len()],
         hurry,
     };
     for (i, net) in nets.iter().enumerate() {
@@ -295,7 +324,7 @@ impl Router<'_> {
             match self.grid.at(q) {
                 Cell::Empty => {}
                 Cell::Solid => return !solid_too,
-                Cell::Live | Cell::Dust | Cell::Gate => return false,
+                Cell::Live | Cell::Dust | Cell::Gate | Cell::Torch => return false,
             }
             if let Some(&(j, what)) = self.used.get(&q) {
                 if j != i && (solid_too || what == Use::Dust) {
@@ -317,9 +346,9 @@ impl Router<'_> {
                 return None;
             }
         }
-        // A torch or a repeater two below or beside the support could power it.
+        // A torch two below would power the support.
         let two = add(below, DOWN);
-        if self.grid.at(two) == Cell::Gate {
+        if self.grid.at(two) == Cell::Torch {
             return None;
         }
         out.sort_unstable();
@@ -386,16 +415,105 @@ impl Router<'_> {
         Some(seen.len())
     }
 
+    /// Whether dust in cell `p` would disturb no block of the tile, whatever net it belongs to.
+    fn fits(&self, p: P3) -> bool {
+        let quiet = |q: P3| matches!(self.grid.at(q), Cell::Empty | Cell::Solid);
+        let empty = |q: P3| self.grid.at(q) == Cell::Empty;
+        let below = add(p, DOWN);
+        empty(p)
+            && empty(below)
+            && quiet(add(p, UP))
+            && self.grid.at(add(below, DOWN)) != Cell::Torch
+            && SIDES.into_iter().all(|d| {
+                let side = add(p, d);
+                empty(side) && quiet(add(side, UP)) && quiet(add(side, DOWN))
+            })
+    }
+
+    /// What it costs to get to `goal` from every cell if there were only the tile and no bends,
+    /// subtracted from `u16::MAX`: the memory of cells that are not reached stays untouched.
+    fn field(&self, i: usize, goal: P3) -> Vec<u16> {
+        let net = &self.nets[i];
+        let near = |p: P3| {
+            [net.from, net.to]
+                .iter()
+                .any(|e| (e.0 - p.0).abs() <= 3 && (e.1 - p.1).abs() <= 3 && (e.2 - p.2).abs() <= 3)
+        };
+        let (lo, hi) = (self.lo, self.hi);
+        let mut saved = vec![0; self.grid.cells.len()];
+        let mut rings: [Vec<P3>; 8] = Default::default();
+        if let Some(k) = self.grid.index(goal) {
+            saved[k] = u16::MAX;
+            rings[0].push(goal);
+        }
+        let (mut now, mut empty) = (0u16, 0);
+        // Nothing far beyond the start is of any use.
+        let start = self.output_flow(net.from).map(|out| add(net.from, out));
+        let start = start.ok().and_then(|p| self.grid.index(p));
+        let mut end = u16::MAX - 8;
+        while empty < rings.len() && now < end {
+            if let Some(there) = start.map(|k| u16::MAX - saved[k]).filter(|&c| c <= now) {
+                end = end.min(there.saturating_add(BEYOND));
+            }
+            empty += 1;
+            while let Some(p) = rings[now as usize % 8].pop() {
+                empty = 0;
+                if self.grid.index(p).is_none_or(|k| u16::MAX - saved[k] < now) {
+                    continue;
+                }
+                for d in SIDES {
+                    for (up, by) in [((0, 0, 0), LEVEL), (UP, SLOPE), (DOWN, SLOPE)] {
+                        let q = add(add(p, d), up);
+                        let inside = (lo.0..=hi.0).contains(&q.0)
+                            && (lo.1..=hi.1).contains(&q.1)
+                            && (lo.2..=hi.2).contains(&q.2);
+                        let next = now + by as u16;
+                        let Some(k) = self.grid.index(q).filter(|_| inside) else {
+                            continue;
+                        };
+                        if u16::MAX - saved[k] <= next {
+                            continue;
+                        }
+                        let free = if near(q) {
+                            self.conflicts(i, q).is_some()
+                        } else {
+                            self.fits(q)
+                        };
+                        if free {
+                            saved[k] = u16::MAX - next;
+                            rings[next as usize % 8].push(q);
+                        }
+                    }
+                }
+            }
+            now += 1;
+        }
+        saved
+    }
+
+    /// First with the straight distance as guide, then, if that leads into too many dead ends, with
+    /// the true one.
     fn search(&self, i: usize) -> Result<Path, String> {
+        self.search_with(i, None, QUICK).or_else(|_| {
+            let net = &self.nets[i];
+            let goal = add(net.to, neg(net.flow));
+            let field = self.fields[i].get_or_init(|| self.field(i, goal));
+            self.search_with(i, Some(field), VISITS)
+        })
+    }
+
+    fn search_with(&self, i: usize, field: Option<&[u16]>, most: usize) -> Result<Path, String> {
         let net = self.nets[i];
         let out = self.output_flow(net.from)?;
         let (start, goal) = (add(net.from, out), add(net.to, neg(net.flow)));
-        let mut cache: HashMap<P3, Option<u32>> = HashMap::default();
-        let mut price = |p: P3| -> Option<u32> {
+        // The nets that would have to give way for a cell, a bit for each, and its history. A net
+        // gives way as a whole, so a wire pays for it once.
+        let mut cache: HashMap<P3, Option<(u128, u32)>> = HashMap::default();
+        let mut price = |p: P3| -> Option<(u128, u32)> {
             *cache.entry(p).or_insert_with(|| {
                 let others = self.conflicts(i, p)?;
                 let past = self.history.get(&p).copied().unwrap_or(0);
-                Some(others.len() as u32 * DISPLACE * (1 + past) + past)
+                Some((others.iter().fold(0, |m, &j| m | 1 << j), past))
             })
         };
         if price(start).is_none() || price(goal).is_none() {
@@ -413,7 +531,11 @@ impl Router<'_> {
             LEVEL * (x.abs() + z.abs()) as u32 + (SLOPE - LEVEL) * y.unsigned_abs()
         };
         let guess = |p: P3| {
-            if self.hurry {
+            if let Some(field) = field {
+                let far = self.grid.index(p).map_or(u16::MAX, |k| u16::MAX - field[k]);
+                // Bends come on top.
+                u32::from(far) * 9 / 8
+            } else if self.hurry {
                 guess(p) * 3 / 2
             } else {
                 guess(p)
@@ -424,15 +546,16 @@ impl Router<'_> {
                 "{net:?} is walled in, only {cells} cells reach the pin"
             ));
         }
-        // Cost, how the wire arrived, and how many cells in a row could not hold a repeater.
-        let mut best: HashMap<Node, (u32, Move, u8)> = HashMap::default();
-        best.insert((start, out), (0, Move::Level, 0));
+        // Cost, how the wire arrived, how many cells in a row could not hold a repeater, and the nets
+        // that gave way.
+        let mut best: HashMap<Node, (u32, Move, u8, u128)> = HashMap::default();
+        best.insert((start, out), (0, Move::Level, 0, 0));
         let mut came: HashMap<Node, (Node, Move)> = HashMap::default();
         let mut heap = BinaryHeap::from([Reverse((guess(start), 0, start, out))]);
         let mut found = false;
         let (mut visits, mut nearest) = (0, (guess(start), start));
         while let Some(Reverse((_, cost, p, dir))) = heap.pop() {
-            let (least, arrived, rough) = best[&(p, dir)];
+            let (least, arrived, rough, over) = best[&(p, dir)];
             if least < cost {
                 continue;
             }
@@ -441,7 +564,7 @@ impl Router<'_> {
                 break;
             }
             visits += 1;
-            if visits > VISITS {
+            if visits > most {
                 break;
             }
             nearest = nearest.min((guess(p), p));
@@ -455,7 +578,15 @@ impl Router<'_> {
                     let q = add(p, step);
                     let straight = d == dir && arrived == Move::Level && kind == Move::Level;
                     let rough = if straight { 0 } else { rough + 1 };
-                    if rough > MAX_ROUGH {
+                    // It takes two more cells after a slope, and one after a bend, to get to a
+                    // place for a repeater. Only the cheapest way to a cell is kept, so that way
+                    // must not end without one.
+                    let need = match (kind, d == dir) {
+                        (Move::Level, true) => 0,
+                        (Move::Level, false) => 1,
+                        _ => 2,
+                    };
+                    if rough + need > MAX_ROUGH {
                         continue;
                     }
                     // The last cell becomes a repeater, so the wire must arrive on the level.
@@ -470,18 +601,18 @@ impl Router<'_> {
                     if !inside(q) || gap.is_some_and(|g| self.grid.at(g) != Cell::Empty) {
                         continue;
                     }
-                    let Some(mut extra) = price(q) else { continue };
-                    if gap
-                        .and_then(|g| self.used.get(&g))
-                        .is_some_and(|u| u.0 != i)
-                    {
-                        extra += DISPLACE;
+                    let Some((mut met, past)) = price(q) else {
+                        continue;
+                    };
+                    if let Some(u) = gap.and_then(|g| self.used.get(&g)) {
+                        met |= if u.0 == i { 0 } else { 1 << u.0 };
                     }
+                    let extra = (met & !over).count_ones() * (DISPLACE + past) + past;
                     let slope = if kind == Move::Level { LEVEL } else { SLOPE };
                     let bend = if d == dir { 0 } else { BEND };
                     let next = cost + slope + bend + extra;
                     if best.get(&(q, d)).is_none_or(|b| next < b.0) {
-                        best.insert((q, d), (next, kind, rough));
+                        best.insert((q, d), (next, kind, rough, met | over));
                         came.insert((q, d), ((p, dir), kind));
                         heap.push(Reverse((next + guess(q), next, q, d)));
                     }
@@ -507,7 +638,7 @@ impl Router<'_> {
         let mut displaced = Vec::new();
         for &p in &cells {
             for j in self.conflicts(i, p).ok_or("path through a blocked cell")? {
-                *self.history.entry(p).or_insert(0) += 1;
+                *self.history.entry(p).or_insert(0) += AGAIN;
                 displaced.push(j);
             }
         }

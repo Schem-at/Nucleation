@@ -8,23 +8,23 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use common::{firmware_path, flash_and_run, golden, registers, rom};
+use riscv_cpu::contract::P3;
 use riscv_cpu::cpu::{build_cpu, BuiltCpu, CpuConfig};
 use riscv_cpu::gpu_link::{from_the_bottom, index::*};
-use riscv_cpu::graphics::pbm;
+use riscv_cpu::graphics::{pbm, SIZE};
 use riscv_cpu::machine::Machine;
-use riscv_cpu::BuiltTile;
+use riscv_cpu::{parts, BuiltTile};
 
-fn computer(imem_words: usize, dmem_words: usize) -> BuiltCpu {
-    let cpu = build_cpu(CpuConfig::with_gpu(imem_words, dmem_words)).unwrap();
-    cpu.report.assert_clean();
-    println!("{:?} {} blocks", cpu.tile.dims, cpu.report.blocks);
-    cpu
-}
-
-/// The computer for the teapot.
+/// The computer that is shipped, with room for the teapot.
 fn full() -> BuiltCpu {
     static CPU: OnceLock<BuiltCpu> = OnceLock::new();
-    CPU.get_or_init(|| computer(512, 256)).clone()
+    let build = || {
+        let cpu = build_cpu(CpuConfig::with_gpu(512, 256)).unwrap();
+        cpu.report.assert_clean();
+        println!("{:?} {} blocks", cpu.tile.dims, cpu.report.blocks);
+        cpu
+    };
+    CPU.get_or_init(build).clone()
 }
 
 /// Compare the wall with the emulator's picture; returns it as a file and how many pixels are lit.
@@ -47,9 +47,38 @@ fn check_screen(m: &Machine, cpu: &BuiltCpu, name: &str, frame: usize) -> (Vec<u
     (shown, lit)
 }
 
+/// The wall is at the front of the machine, and nothing but the GPU's own electronics is between it
+/// and whoever looks at it.
+#[test]
+fn the_screen_faces_outwards() {
+    let cpu = full();
+    // A quarter of the 935 × 321 × 752 blocks of the flat layout.
+    assert!(cpu.density().volume <= 935 * 321 * 752 / 4);
+    let in_front = |tile: &BuiltTile, pixels: &[P3], north: bool| {
+        let range = |c: fn(&P3) -> i32| {
+            let all = pixels.iter().map(c);
+            (all.clone().min().unwrap(), all.max().unwrap())
+        };
+        let ((x0, x1), (y0, y1), (z, _)) = (range(|p| p.0), range(|p| p.1), range(|p| p.2));
+        let seen = |p: &&P3| {
+            let there = if north { p.2 < z } else { p.2 > z };
+            there && (x0..=x1).contains(&p.0) && (y0..=y1).contains(&p.1)
+        };
+        tile.blocks.keys().filter(seen).count()
+    };
+    let own: Vec<P3> = (0..SIZE * SIZE)
+        .map(|i| astra_gpu::gpu_bulb(i % SIZE, i / SIZE))
+        .collect();
+    let gpu = parts::gpu();
+    let alone = [true, false].map(|north| in_front(&gpu, &own, north));
+    let here = in_front(&cpu.tile, &cpu.probes.pixels, true);
+    println!("{here} blocks before the wall, {alone:?} on the sides of the GPU's");
+    assert!(alone.contains(&here));
+}
+
 #[test]
 fn dl04_gpu_lines() {
-    let mut cpu = computer(128, 64);
+    let mut cpu = full();
     let m = flash_and_run(&mut cpu, "dl04_gpu_lines");
     let (_, lit) = check_screen(&m, &cpu, "dl04_gpu_lines", 0);
     println!("{lit} pixels lit, all as in the golden frame");

@@ -70,6 +70,8 @@ struct Tower {
     side: P3,
     along: P3,
     bits: Vec<i32>,
+    /// The bit at whose level its staircase starts.
+    foot: i32,
     inverted: bool,
 }
 
@@ -107,6 +109,11 @@ impl Wall {
         let mut wall = Self::new(name, bits, start, flow);
         wall.columns[0].want = Want::Repeater(1);
         wall
+    }
+
+    /// One step on: to the next column on the level, or one level up or down with it.
+    pub(crate) fn advance(self, flow: P3, up: i32) -> Self {
+        self.turn(flow).go(up, Want::Free)
     }
 
     pub fn pos(&self) -> P3 {
@@ -204,6 +211,7 @@ impl Wall {
             side,
             along: self.flow,
             bits,
+            foot: 0,
             inverted,
         });
     }
@@ -227,6 +235,26 @@ impl Wall {
     /// Force some bits to 0 while `name` is high, or low if `inverted`.
     pub fn gate(self, name: &str, side: P3, bits: Vec<i32>, inverted: bool) -> Self {
         let mut w = self.go(0, Want::Repeater(1)).go(0, Want::Gate);
+        w.tower(name, side, bits, inverted);
+        w.ahead(1)
+    }
+
+    /// Several of [`Wall::gate`] at one place, each for its own bits. Their towers stand above each
+    /// other and start at the lowest bit they serve.
+    pub fn gates(self, side: P3, inverted: bool, controls: &[(String, Range<i32>)]) -> Self {
+        let mut w = self.go(0, Want::Repeater(1)).go(0, Want::Gate);
+        for (name, bits) in controls {
+            w.tower(name, side, bits.clone().collect(), inverted);
+            w.towers.last_mut().expect("just added").foot = bits.start;
+        }
+        w.ahead(1)
+    }
+
+    /// The gate of [`Wall::pass`] (`inverted`) or [`Wall::kill`] right behind a repeater that is
+    /// already there.
+    pub fn gated(self, name: &str, side: P3, inverted: bool) -> Self {
+        let mut w = self.go(0, Want::Gate);
+        let bits = w.all();
         w.tower(name, side, bits, inverted);
         w.ahead(1)
     }
@@ -264,16 +292,17 @@ impl Wall {
     }
 
     /// Decide where the repeaters go.
-    fn place_repeaters(&mut self) -> Result<(), String> {
+    fn place_repeaters(&mut self) -> Result<(), Stuck> {
         let (mut run, mut candidate, mut i) = (0, None, 0);
         while i < self.columns.len() {
             let c = self.columns[i];
             if !matches!(c.want, Want::Free | Want::Dust) {
                 if !self.is_straight(i) {
-                    return Err(format!(
-                        "{}: {:?} at a bend or step {:?}",
-                        self.name, c.want, c.at
-                    ));
+                    return Err(Stuck {
+                        what: format!("{}: {:?} at a bend or step {:?}", self.name, c.want, c.at),
+                        wall: self.name.clone(),
+                        at: c.at,
+                    });
                 }
                 (run, candidate) = (0, None);
                 i += 1;
@@ -281,8 +310,10 @@ impl Wall {
             }
             run += 1;
             if run > MAX_DUST_RUN {
-                let at: usize = candidate.ok_or_else(|| {
-                    format!("{}: no place for a repeater before {:?}", self.name, c.at)
+                let at: usize = candidate.ok_or_else(|| Stuck {
+                    what: format!("{}: no place for a repeater before {:?}", self.name, c.at),
+                    wall: self.name.clone(),
+                    at: c.at,
                 })?;
                 self.columns[at].want = Want::Repeater(1);
                 (run, candidate) = (0, None);
@@ -314,8 +345,16 @@ impl Wall {
     }
 }
 
+/// Why walls cannot be built, and where.
+#[derive(Clone, Debug)]
+pub(crate) struct Stuck {
+    pub what: String,
+    pub wall: String,
+    pub at: P3,
+}
+
 /// All walls of a machine. They have to be known together because they cross.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Walls {
     walls: Vec<Wall>,
 }
@@ -329,6 +368,13 @@ impl Walls {
     /// tower. Returns the delay of every wall, of the part before a branch or behind a join as
     /// `WALL until BRANCH` and `WALL after JOIN`, and of the part from a tower on as `WALL after TOWER`.
     pub fn build(mut self, asm: &mut Assembly) -> Result<HashMap<String, u32>, String> {
+        let delays = self.resolve().map_err(|e| e.what)?;
+        self.place(asm)?;
+        Ok(delays)
+    }
+
+    /// Everything [`Walls::build`] does before the first block is placed.
+    pub(crate) fn resolve(&mut self) -> Result<HashMap<String, u32>, Stuck> {
         let mut index: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
         for (w, wall) in self.walls.iter().enumerate() {
             for (i, c) in wall.columns.iter().enumerate() {
@@ -340,8 +386,11 @@ impl Walls {
             for (k, &(v, i)) in here.iter().enumerate() {
                 for &(w, j) in &here[k + 1..] {
                     if overlap(&self.walls[v].levels(i), &self.walls[w].levels(j)) {
-                        self.cross((v, i), (w, j))
-                            .map_err(|e| format!("({x}, {z}): {e}"))?;
+                        self.cross((v, i), (w, j)).map_err(|e| Stuck {
+                            what: format!("({x}, {z}): {e}"),
+                            wall: self.walls[w].name.clone(),
+                            at: self.walls[w].columns[j].at,
+                        })?;
                     }
                 }
             }
@@ -370,7 +419,13 @@ impl Walls {
                 match wall.columns[i].want {
                     Want::Free | Want::Dust => wall.columns[i].want = Want::Dust,
                     // The start of a branch, read by nobody else.
-                    other => return Err(format!("{} meets {p:?} with {other:?}", wall.name)),
+                    other => {
+                        return Err(Stuck {
+                            what: format!("{} meets {p:?} with {other:?}", wall.name),
+                            wall: wall.name.clone(),
+                            at: p,
+                        })
+                    }
                 }
                 parts.push((w, i, what.clone()));
             }
@@ -399,6 +454,10 @@ impl Walls {
             };
             delays.insert(format!("{} {what}", wall.name), wall.delay(part));
         }
+        Ok(delays)
+    }
+
+    fn place(&self, asm: &mut Assembly) -> Result<(), String> {
         for wall in &self.walls {
             place_wall(asm, wall);
         }
@@ -414,7 +473,7 @@ impl Walls {
                 return Err(format!("two towers called {}", tower.name));
             }
         }
-        Ok(delays)
+        Ok(())
     }
 
     fn cross(&mut self, a: (usize, usize), b: (usize, usize)) -> Result<(), String> {
@@ -498,9 +557,9 @@ fn place_tower(t: &mut BuiltTile, tower: &Tower) -> P3 {
     };
     let inward = neg(tower.side);
     let top = *tower.bits.iter().max().expect("a tower without taps");
-    for b in 0..=top {
-        let y = 2 * b;
-        if b % 6 == 0 && b > 0 {
+    for b in tower.foot..=top {
+        let (y, rung) = (2 * b, b - tower.foot);
+        if rung % 6 == 0 && rung > 0 {
             t.repeater(cell(1, 0, y - 2), tower.side, 1, GLASS);
             for (u, v, h) in [(2, 0, -2), (2, 1, -1), (1, 1, 0), (0, 1, 0)] {
                 t.dust(cell(u, v, y + h), GLASS);
@@ -510,19 +569,20 @@ fn place_tower(t: &mut BuiltTile, tower: &Tower) -> P3 {
         }
         t.dust(cell(0, 0, y), GLASS);
         if tower.bits.contains(&b) {
-            let delay = 7 - (b / 6) as u8;
+            let delay = 7 - (rung / 6) as u8;
             let first = (delay - 1).min(4);
             t.repeater(cell(-1, 0, y), inward, first, GLASS);
             t.repeater(cell(-2, 0, y), inward, delay - first, GLASS);
         }
     }
+    let foot = 2 * tower.foot - 1;
     if tower.inverted {
-        t.set(cell(0, -3, -1), TOWER);
-        t.wall_torch(cell(0, -2, -1), tower.along, true);
-        t.repeater(cell(0, -4, -1), tower.along, 1, TOWER);
-        cell(0, -4, -1)
+        t.set(cell(0, -3, foot), TOWER);
+        t.wall_torch(cell(0, -2, foot), tower.along, true);
+        t.repeater(cell(0, -4, foot), tower.along, 1, TOWER);
+        cell(0, -4, foot)
     } else {
-        t.repeater(cell(0, -2, -1), tower.along, 1, TOWER);
-        cell(0, -2, -1)
+        t.repeater(cell(0, -2, foot), tower.along, 1, TOWER);
+        cell(0, -2, foot)
     }
 }

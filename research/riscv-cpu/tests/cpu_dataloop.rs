@@ -49,7 +49,13 @@ fn build(imem_words: usize, dmem_words: usize) -> BuiltCpu {
 /// The machine with 64 words of each memory.
 fn small() -> BuiltCpu {
     static CPU: OnceLock<BuiltCpu> = OnceLock::new();
-    CPU.get_or_init(|| build(64, 64)).clone()
+    CPU.get_or_init(|| {
+        let cpu = build(64, 64);
+        // A third of the 480 × 161 × 689 blocks of the flat layout.
+        assert!(cpu.density().volume <= 480 * 161 * 689 / 3);
+        cpu
+    })
+    .clone()
 }
 
 #[test]

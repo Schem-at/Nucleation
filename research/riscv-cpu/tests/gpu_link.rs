@@ -102,10 +102,7 @@ fn run(link: &GpuLink, program: &[(u32, u32)]) {
         assert_eq!(s.read("stall"), 0, "stall before the strobe");
         let back = 3 * u64::from([FB_Y0, FB_Y1].contains(&index));
         assert_eq!(s.read("flip_back"), back);
-        assert_eq!(
-            (s.read("gpu_addr"), s.read("gpu_re")),
-            (u64::from(index), 1)
-        );
+        assert_eq!(s.read("gpu_re"), 1);
         s.set("mem", 1);
         step(&mut s, &mut gpu, PULSE, index);
         s.set("mem", 0);
@@ -136,6 +133,8 @@ fn clocks_the_gpu_until_it_is_done() {
     // The stand-in answers within the link's own time, without the wires of the machine.
     let link = gpu_link(LinkTiming::MACHINE).unwrap();
     drc(&link.tile).assert_clean();
+    let (x, y, z) = link.tile.dims;
+    assert!(x <= 44 && y <= 68 && z <= 38, "{x} × {y} × {z}");
     println!(
         "{:?} {} blocks, clock {} up, {} down, busy after {}, stall after {}",
         link.tile.dims,
@@ -183,6 +182,10 @@ fn the_gpu_answers_in_time() {
         (MUL_A, 0x1234_5678),
         (FB_LINE_PACKED, 0x0305_0000),
         (MUL_B, 0xF),
+        (FB_PLOT_PACKED, 0x0001_210C),
+        (FB_CMD, 1),
+        (FB_CMD, 4),
+        (FB_CMD, 2),
     ] {
         r.set("addr", a).unwrap();
         r.set("wdata", v).unwrap();

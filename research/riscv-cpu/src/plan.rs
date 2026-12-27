@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use crate::clock::{ClockConfig, RELAUNCH_GT, STALL_SETUP_GT};
 use crate::contract::{check_ports, BuiltTile, BusSpec, P3};
 use crate::gpu_link::gpu;
-use crate::wall::TOWER_GT;
+use crate::lsu::LOAD_LEAD;
+use crate::wall::{INVERTED_GT, TOWER_GT};
 
 /// What Stage 2 relies on. Pin positions are read from the tile itself, so a component may move
 /// its pins or shrink without breaking the machine.
@@ -186,10 +187,11 @@ const MEMORY_HOLD: u32 = 4;
 /// A repeater latch closes when its enable falls; the data must have passed it by then.
 const LATCH_SETUP: u32 = 4;
 
-/// Delays by name, as `build_cpu` records them.
-struct Delays<'a>(&'a BTreeMap<String, u32>);
-
 type Way = Vec<(String, u32)>;
+
+/// Delays by name, as `build_cpu` records them: buses as `FROM>TO`, wires as `FROM to TO`, taps of
+/// the result as `tap TO`.
+struct Delays<'a>(&'a BTreeMap<String, u32>);
 
 impl Delays<'_> {
     fn get(&self, name: &str) -> u32 {
@@ -207,6 +209,13 @@ impl Delays<'_> {
             .collect()
     }
 
+    /// Through a bus and the part behind it, whose latency counts.
+    fn through(&self, bus: &str) -> Way {
+        let part = bus.split('>').nth(1).and_then(|to| to.split('.').next());
+        let part = part.unwrap_or_else(|| panic!("{bus} is no bus"));
+        self.way(&[bus, &format!("{part} latency")])
+    }
+
     /// The slowest of the wires whose name starts so.
     fn slowest(&self, prefix: &str) -> Way {
         let all = self.0.iter().filter(|(n, _)| n.starts_with(prefix));
@@ -216,11 +225,26 @@ impl Delays<'_> {
         vec![(name.clone(), gt)]
     }
 
+    /// From a bit of the ALU's result to the pin that reads it.
+    fn tap(&self, to: &str) -> Way {
+        let taps = self
+            .0
+            .keys()
+            .filter(|n| n.starts_with(&format!("tap {to}")));
+        let ways = taps
+            .filter(|n| !n.ends_with(" wire"))
+            .map(|n| self.way(&[n, &format!("{n} wire")]));
+        longest(ways.collect())
+    }
+
     /// From the sequencer through the strobe copies to a pin.
     fn strobe(&self, strobe: &str, copy: &str) -> Way {
         [
-            self.way(&[&format!("{strobe} to strobes.{strobe}"), "strobes"]),
-            self.slowest(&format!("{copy} to ")),
+            self.way(&[
+                &format!("seq.{strobe} to strobes.{strobe}"),
+                "strobes latency",
+            ]),
+            self.slowest(&format!("strobes.{copy}")),
         ]
         .concat()
     }
@@ -235,135 +259,220 @@ fn longest(ways: Vec<Way>) -> Way {
 }
 
 /// Every setup and hold path of the machine under `clock`.
-///
-/// A wall counts with its full length even if a path leaves it half-way.
 pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budget> {
     let d = Delays(delays);
-    let tower = || vec![("tower".to_string(), TOWER_GT)];
+    // Control pins of selectors and latches: up the tower to all bits.
+    let tower = || vec![("tower".to_string(), INVERTED_GT)];
     let hold = |what: &str, gt: u32| vec![(what.to_string(), gt)];
     let latch = || hold("latch setup", LATCH_SETUP);
 
     // From FETCH to the inputs of the ALU, with rs1 and rs2 or the immediate.
-    let instruction = [d.strobe("fetch", "fetch_ir"), tower(), d.way(&["ir"])].concat();
-    let decoded = [
-        instruction.clone(),
-        d.way(&["ir_to_decoder", "ir_to_dec", "decoder latency"]),
+    let instruction = [
+        d.strobe("fetch", "fetch_ir"),
+        tower(),
+        d.way(&["ir latency"]),
     ]
     .concat();
-    let read = |port: &str, wall: &str| {
-        let address = d.slowest(&format!("d.{port}"));
-        [decoded.clone(), address, d.way(&["regfile latency", wall])].concat()
+    let decoded = [
+        instruction.clone(),
+        d.through("ir.out>decoder.instr"),
+        d.way(&["decoder fold"]),
+    ]
+    .concat();
+    let read = |port: &str, data: &str| {
+        let address = d.slowest(&format!("decoder.{port}"));
+        [
+            decoded.clone(),
+            address,
+            d.way(&["regfile risers", "regfile latency", data]),
+        ]
+        .concat()
     };
     let immediate = [
         instruction.clone(),
-        d.way(&["ir_to_imm", "imm_gen latency", "imm_stack", "imm_to_b"]),
+        d.through("ir.out>imm_gen.instr"),
+        d.way(&["imm_gen fold"]),
     ]
     .concat();
+    let a = || d.way(&["opa latency", "opa.out>alu.a"]);
+    let b = || d.way(&["opb latency", "opb.out>alu.b"]);
     let select = [
-        d.slowest("pick_"),
-        tower(),
-        longest(
-            ["rs1", "rs2", "imm_to_b", "pc"]
-                .map(|w| d.way(&[w]))
-                .to_vec(),
-        ),
-    ]
-    .concat();
-    let chosen = [
-        decoded.clone(),
-        longest(vec![d.slowest("alu_src_"), d.slowest("is_branch to ")]),
-        d.way(&["operands"]),
-        select.clone(),
+        longest(vec![
+            [d.slowest("operands.pick_a"), tower(), a()].concat(),
+            [d.slowest("operands.pick_b"), tower(), b()].concat(),
+        ]),
+        d.way(&["alu latency"]),
     ]
     .concat();
     let operands = longest(vec![
-        read("rs1_addr", "rs1"),
-        read("rs2_addr", "rs2"),
-        immediate,
-        chosen,
+        [read("rs1_addr", "regfile.rs1_data>opa.rs1"), a()].concat(),
+        [read("rs2_addr", "regfile.rs2_data>opb.rs2"), b()].concat(),
+        [immediate.clone(), d.way(&["imm_gen.imm>opb.imm"]), b()].concat(),
+        [
+            decoded.clone(),
+            longest(vec![
+                d.slowest("decoder.alu_op"),
+                d.slowest("decoder.br_op"),
+            ]),
+        ]
+        .concat(),
     ]);
-    let opcode = longest(vec![d.slowest("d.alu_op"), d.slowest("d.br_op")]);
-    let operation = [decoded.clone(), opcode].concat();
-    let result = [longest(vec![operands, operation]), d.way(&["alu latency"])].concat();
+    let result = longest(vec![
+        [operands, d.way(&["alu latency"])].concat(),
+        [
+            decoded.clone(),
+            longest(vec![
+                d.slowest("decoder.alu_src_"),
+                d.slowest("decoder.is_branch to "),
+            ]),
+            d.way(&["operands latency"]),
+            select.clone(),
+        ]
+        .concat(),
+    ]);
     // A branch turns to PC + immediate at EXEC. The operands are there; only the choice is new. No
     // other instruction does that, and a branch neither loads nor stores.
     let target = [
         d.strobe("exec", "exec_again"),
-        d.way(&["again latency", "again to operands.again", "operands"]),
+        d.way(&[
+            "again latency",
+            "again.q to operands.again",
+            "operands latency",
+        ]),
         select,
-        d.way(&["alu latency"]),
+        d.way(&["alu.y>pc.next_pc"]),
+    ]
+    .concat();
+    let turned = [
+        d.strobe("exec", "exec_taken"),
+        hold("latch of the branch", 26),
+        d.way(&["taken.out to pc_select.br_taken"]),
+        d.way(&["pc_select latency", "pc_select.pc_src to pc.pc_src"]),
     ]
     .concat();
 
-    // From the result to the wall in front of the load aligner.
-    let address = |names: &[&str]| [d.way(&["y"]), d.way(names)].concat();
-    let sources = vec![
-        address(&["y_to_dmem", "dmem_addr", "dmem latency", "dmem_rdata"]),
-        address(&["y_to_imem", "imem_addr", "imem latency", "ir", "imem_rdata"]),
+    // From the result to the load aligner, and through it to the latch.
+    let region = [d.tap("region.a"), d.way(&["region latency"])].concat();
+    let mut sources = vec![
         [
-            d.way(&["y", "a31n"]),
-            d.slowest("a31n to "),
-            d.way(&["region"]),
-            d.slowest("sel_"),
+            d.through("alu.y>dmem.addr"),
+            d.way(&["dmem fold"]),
+            d.through("dmem.rdata>read.dmem"),
+        ]
+        .concat(),
+        [
+            d.through("alu.y>fetch.y"),
+            d.through("fetch.out>imem.addr"),
+            d.way(&["imem fold"]),
+            d.through("imem.rdata>read.imem"),
+        ]
+        .concat(),
+        [
+            region.clone(),
+            d.slowest("region.sel_"),
             tower(),
-            d.way(&["dmem_rdata"]),
+            d.way(&["read latency"]),
         ]
         .concat(),
     ];
-    let loaded = [
-        longest(sources),
-        d.way(&["read", "load latency", "wb"]),
+    let aligned = || {
+        [
+            d.through("read.out>load.data"),
+            d.through("load.out>wb.mem"),
+            latch(),
+        ]
+        .concat()
+    };
+    let steer = [
+        d.tap("load.a"),
+        hold("load aligner setup", LOAD_LEAD),
+        d.way(&["load latency"]),
+        d.through("load.out>wb.mem"),
         latch(),
     ]
     .concat();
-    let enables = [
-        d.way(&["y", "a31s"]),
-        d.slowest("a31s to "),
-        longest(vec![
-            [d.way(&["store_en"]), d.slowest("dmem_we to ")].concat(),
-            [d.way(&["store latency"]), d.slowest("mask")].concat(),
-        ]),
-    ]
-    .concat();
-    let store = longest(vec![
-        [result.clone(), enables].concat(),
-        [result.clone(), address(&["y_to_dmem", "dmem_addr"])].concat(),
+    let plain = longest(vec![
+        [result.clone(), d.through("alu.y>wb.y")].concat(),
+        [immediate, d.through("imm_gen.imm>wb.imm")].concat(),
         [
-            read("rs2_addr", "rs2"),
-            d.way(&["rs2_to_store", "store latency", "wdata"]),
+            decoded.clone(),
+            d.slowest("decoder.wb_sel"),
+            d.way(&["steer latency"]),
+            d.slowest("steer.sel_wb"),
+            tower(),
+            d.way(&["wb latency"]),
+        ]
+        .concat(),
+    ]);
+    let loaded = longest(vec![
+        [result.clone(), longest(sources.clone()), aligned()].concat(),
+        [result.clone(), steer].concat(),
+        [plain, latch()].concat(),
+    ]);
+    let store = longest(vec![
+        [
+            result.clone(),
+            region.clone(),
+            d.slowest("region.dmem_we to "),
+        ]
+        .concat(),
+        [
+            result.clone(),
+            d.tap("store.a"),
+            d.way(&["store latency"]),
+            d.slowest("store.mask"),
+        ]
+        .concat(),
+        [result.clone(), d.way(&["alu.y>dmem.addr", "dmem fold"])].concat(),
+        [
+            read("rs2_addr", "regfile.rs2_data>store.data"),
+            d.way(&["store latency", "store.out>dmem.wdata", "dmem fold"]),
         ]
         .concat(),
     ]);
 
     let at = |strobe: &str, copy: &str| sum(&d.strobe(strobe, copy));
+    let to_latch = clock.exec + clock.mem + at("mem", "mem_latch") + TOWER_GT;
+    let to_pc = clock.mem + clock.wb + at("wb", "wb_pc");
+    let fetched = [
+        d.way(&["fetch latency"]),
+        d.through("fetch.out>imem.addr"),
+        d.way(&["imem fold"]),
+        d.through("imem.rdata>ir.in"),
+        latch(),
+    ]
+    .concat();
     let mut all = vec![
         Budget {
             path: "WB to FETCH: next instruction at the instruction latch",
             needs: [
                 longest(vec![
-                    [d.strobe("wb", "wb_pc"), d.way(&["pc_unit latency", "pc"])].concat(),
-                    [d.strobe("data", "data_pc"), tower()].concat(),
+                    [
+                        d.strobe("wb", "wb_pc"),
+                        d.way(&["pc latency", "pc.pc>fetch.pc"]),
+                    ]
+                    .concat(),
+                    [d.strobe("data", "data_"), tower()].concat(),
                 ]),
-                d.way(&["pc_to_imem", "imem_addr", "imem latency", "ir"]),
-                latch(),
+                fetched,
             ]
             .concat(),
             has: clock.tail + RELAUNCH_GT + clock.fetch + at("fetch", "fetch_ir") + TOWER_GT,
         },
         Budget {
             path: "FETCH to EXEC: halt_req at the sequencer",
-            needs: [decoded.clone(), d.slowest("is_halt to ")].concat(),
+            needs: [decoded.clone(), d.slowest("decoder.is_halt to ")].concat(),
             has: clock.exec,
         },
         Budget {
             path: "FETCH to EXEC: comparison at the branch latch",
-            needs: [result.clone(), d.slowest("br_taken to "), latch()].concat(),
+            needs: [result.clone(), d.slowest("alu.br_taken to "), latch()].concat(),
             has: clock.exec + at("exec", "exec_taken"),
         },
         Budget {
-            path: "FETCH to MEM: load data at the result latch",
-            needs: [result.clone(), loaded].concat(),
-            has: clock.exec + clock.mem + at("mem", "mem_latch") + TOWER_GT,
+            path: "FETCH to MEM: result or load data at the result latch",
+            needs: loaded,
+            has: to_latch,
         },
         Budget {
             path: "FETCH to MEM: address, data and write enables at the data memory",
@@ -373,19 +482,18 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
         Budget {
             path: "EXEC to WB: branch target at the PC",
             needs: [
-                target,
-                d.way(&["y", "y_to_pc"]),
+                longest(vec![target, turned]),
                 hold("register setup", REGISTER_SETUP),
             ]
             .concat(),
-            has: clock.mem + clock.wb + at("wb", "wb_pc"),
+            has: to_pc,
         },
         Budget {
             path: "MEM to WB: result at the register file",
             needs: [
                 d.strobe("mem", "mem_latch"),
                 tower(),
-                d.way(&["wb"]),
+                d.way(&["wb latency", "wb.out>regfile.rd_data"]),
                 hold("register setup", REGISTER_SETUP),
             ]
             .concat(),
@@ -394,7 +502,7 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
         Budget {
             path: "WB to FETCH: register hold before the next instruction",
             needs: [
-                d.strobe("wb", "wb_rf"),
+                longest(vec![d.strobe("wb", "wb_rf"), d.strobe("wb", "wb_pc")]),
                 hold("register hold", REGISTER_HOLD),
             ]
             .concat(),
@@ -410,65 +518,65 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
             .concat(),
             // A new address has to come out of the registers or the PC and through the ALU.
             has: clock.wb
-                + at("wb", "wb_rf").min(at("wb", "wb_pc"))
-                + d.get("rs1").min(d.get("pc")),
+                + (at("wb", "wb_rf") + d.get("regfile.rs1_data>opa.rs1"))
+                    .min(at("wb", "wb_pc") + d.get("pc.pc>opa.pc")),
         },
     ];
     if delays.contains_key("gpu latency") {
-        let region = [
-            d.way(&["y", "a31n"]),
-            d.slowest("a31n to "),
-            d.way(&["region"]),
-        ]
-        .concat();
-        let index = [d.way(&["y"]), d.slowest("index"), d.way(&["link decodes"])];
-        let index = index.concat();
-        let enable = [region.clone(), d.slowest("mmio_we to ")].concat();
+        let index = [d.tap("link.a"), d.way(&["link decodes"])].concat();
+        let enable = [region.clone(), d.slowest("region.mmio_we to ")].concat();
         let command = longest(vec![
             [
-                read("rs2_addr", "rs2"),
-                d.way(&["rs2_to_link", "link inverts", "gpu_wdata"]),
+                read("rs2_addr", "regfile.rs2_data>link.wdata"),
+                d.way(&["link inverts", "link.gpu_wdata>gpu.wdata"]),
             ]
             .concat(),
             [
                 result.clone(),
-                d.way(&["y"]),
-                d.slowest("index"),
-                d.way(&["link inverts", "gpu_wdata"]),
+                d.tap("link.a"),
+                d.way(&["link inverts", "link.gpu_wdata>gpu.wdata"]),
             ]
             .concat(),
-            [result.clone(), index.clone(), d.slowest("gpu_addr")].concat(),
+            [result.clone(), d.tap("gpu.addr")].concat(),
             [
                 result.clone(),
                 enable.clone(),
                 d.way(&["link enables"]),
-                d.slowest("gpu_we"),
+                d.slowest("link.gpu_we"),
             ]
             .concat(),
         ]);
-        let reading = longest(vec![
-            [index, d.slowest("gpu_addr"), hold("gpu read", gpu::READ_GT)].concat(),
+        sources = vec![
             [
-                region,
-                d.slowest("sel_mmio to link"),
-                d.way(&["link decodes"]),
-                d.slowest("gpu_re"),
-                hold("gpu enable", gpu::ENABLE_GT),
+                d.tap("gpu.addr"),
+                hold("gpu read", gpu::READ_GT),
+                d.way(&["gpu.rdata>flip.in"]),
             ]
             .concat(),
-        ]);
-        let clock_pin = sum(&d.slowest("gpu_clk"));
+            [
+                region.clone(),
+                d.slowest("region.sel_mmio to link"),
+                d.way(&["link decodes"]),
+                d.slowest("link.gpu_re"),
+                hold("gpu enable", gpu::ENABLE_GT),
+                d.way(&["gpu.rdata>flip.in"]),
+            ]
+            .concat(),
+            [index, d.slowest("link.flip_back"), tower()].concat(),
+        ];
+        let clock_pin = sum(&d.slowest("link.gpu_clk"));
         all.extend([
             Budget {
                 path: "FETCH to MEM: load data of the GPU at the result latch",
                 needs: [
                     result.clone(),
-                    reading,
-                    d.way(&["gpu_rdata", "flip_back", "read", "load latency", "wb"]),
-                    latch(),
+                    longest(sources),
+                    d.way(&["flip latency"]),
+                    d.through("flip.out>read.gpu"),
+                    aligned(),
                 ]
                 .concat(),
-                has: clock.exec + clock.mem + at("mem", "mem_latch") + TOWER_GT,
+                has: to_latch,
             },
             Budget {
                 path: "FETCH to MEM: write enable at the GPU link",
@@ -487,10 +595,12 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
             Budget {
                 path: "The GPU's clock to its engine: busy",
                 needs: [
-                    d.slowest("gpu_clk"),
+                    d.slowest("link.gpu_clk"),
                     hold("gpu busy", gpu::BUSY_GT),
-                    longest(vec![d.way(&["busy0 down"]), d.way(&["busy1 down"])]),
-                    longest(vec![d.slowest("busy0 to "), d.slowest("busy1 to ")]),
+                    longest(vec![
+                        d.slowest("gpu.drawing to "),
+                        d.slowest("gpu.multiplying to "),
+                    ]),
                 ]
                 .concat(),
                 has: d.get("link waits for busy"),
@@ -500,7 +610,7 @@ pub fn budgets(clock: &ClockConfig, delays: &BTreeMap<String, u32>) -> Vec<Budge
                 needs: [
                     d.strobe("mem", "mem_link"),
                     d.way(&["link raises stall"]),
-                    d.slowest("stall0 to "),
+                    d.slowest("link.stall to "),
                     hold("stall setup", STALL_SETUP_GT),
                 ]
                 .concat(),

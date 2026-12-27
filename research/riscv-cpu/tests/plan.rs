@@ -52,14 +52,17 @@ fn an_instruction_fits_the_clock() {
         assert!(b.margin() >= spare, "{}", b.path);
     }
     // The build refuses a clock that is too fast for its wires.
-    let clock = ClockConfig::FASTEST;
+    let clock = ClockConfig {
+        exec: ClockConfig::CORE.exec - 100,
+        ..ClockConfig::CORE
+    };
     let refused = build_cpu(CpuConfig {
         clock,
         ..cpu.config
     });
     assert!(refused
         .err()
-        .is_some_and(|e| e.contains("instruction latch")));
+        .is_some_and(|e| e.contains("comparison at the branch latch")));
 }
 
 #[test]
