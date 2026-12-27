@@ -3,13 +3,26 @@
 const QUARTER = Math.PI / 2;
 /** Where the camera stands, in degrees-free radians: yaw 0 looks north, from the south side. */
 const HOME = { yaw: -Math.PI / 4, pitch: Math.atan(Math.SQRT1_2), zoom: 1, x: 0, y: 0, z: 0 };
-/** In key order: 1 to 5. The first four turn the camera and keep the zoom and place; Reset puts back everything. */
+/** In key order: 1 to 5, then 0. The first four turn the camera and keep the zoom and place; Display and Reset set everything. */
 const VIEWS = [
   { id: 'iso', label: 'Isometric', caption: 'Isometric', yaw: HOME.yaw, pitch: HOME.pitch },
   { id: 'front', label: 'Front', caption: 'Front, looking north', yaw: 0, pitch: 0 },
   { id: 'top', label: 'Top', caption: 'Top, north is up', yaw: 0, pitch: QUARTER },
   { id: 'side', label: 'Side', caption: 'Side, looking west', yaw: QUARTER, pitch: 0 },
+  { id: 'display', label: 'Display' },
   { id: 'reset', label: 'Reset', ...HOME },
+];
+const keyOf = i => VIEWS[i].id === 'reset' ? 0 : i + 1;
+/** Fewer lamps in one plane than this are indicators, not a picture. */
+const DISPLAY_FROM = 9;
+/** Each side a display can face, as an axis and a direction along it, in order of preference where two show as many lamps. */
+const SIDES = [
+  { axis: 2, way: 1, yaw: 0, pitch: 0, caption: 'Display, looking north' },
+  { axis: 2, way: -1, yaw: 2 * QUARTER, pitch: 0, caption: 'Display, looking south' },
+  { axis: 0, way: 1, yaw: QUARTER, pitch: 0, caption: 'Display, looking west' },
+  { axis: 0, way: -1, yaw: -QUARTER, pitch: 0, caption: 'Display, looking east' },
+  { axis: 1, way: 1, yaw: 0, pitch: QUARTER, caption: 'Display, looking down' },
+  { axis: 1, way: -1, yaw: 0, pitch: -QUARTER, caption: 'Display, looking up' },
 ];
 const SPEEDS = [1, 5, 10, 20, 60];
 /** Half the scrubber thumb. The activity bars line up with where its centre can go. */
@@ -56,7 +69,7 @@ const STYLE = `
   @container(max-width:620px){
     .replay-stage-canvas{height:clamp(240px,42vh,360px)}
     .replay-toolbar,.replay-transport{padding:10px 12px}.replay-toolbar small{flex-basis:100%}
-    .replay-views{flex:1;display:grid;grid-template-columns:repeat(5,1fr)}.replay-views button{padding:7px 2px;font-size:12px}.replay-views kbd{display:none}
+    .replay-views{flex:1;display:grid;grid-template-columns:repeat(3,1fr)}.replay-views button{padding:7px 2px;font-size:12px}.replay-views kbd{display:none}
     .replay-steps{flex:1 0 100%}.replay-steps button{flex:1 1 auto;padding:7px 6px}.replay-transport output{margin-left:0;margin-right:auto}
     .replay-timeline{margin:0 12px 6px}.replay-legend,.replay-stats{padding-left:12px;padding-right:12px}
     .replay-records{grid-template-columns:1fr}
@@ -65,8 +78,8 @@ const STYLE = `
 
 const MARKUP = `
   <div class="replay-toolbar"><strong>Recorded tick playback</strong><small>Minecraft 1.21.11 · not a live run</small>
-    <div class="replay-views" role="group" aria-label="Camera">${VIEWS.map((view, i) => `<button type="button" data-view="${view.id}" aria-keyshortcuts="${i + 1}" title="${view.label} view (${i + 1})"${view.id === 'reset' ? '' : ' aria-pressed="false"'}>${view.label}<kbd aria-hidden="true">${i + 1}</kbd></button>`).join('')}</div></div>
-  <div class="replay-view"><canvas class="replay-stage-canvas" tabindex="0" role="application" aria-roledescription="3D view" aria-label="Recorded block states. Arrow keys orbit, shift and arrows move, plus and minus zoom, 1 to 5 choose a view."></canvas>
+    <div class="replay-views" role="group" aria-label="Camera">${VIEWS.map((view, i) => `<button type="button" data-view="${view.id}" aria-keyshortcuts="${view.id === 'display' ? '5 D' : keyOf(i)}" title="${view.label} view (${keyOf(i)}${view.id === 'display' ? ' or D' : ''})"${view.id === 'reset' ? '' : ' aria-pressed="false"'}>${view.label}<kbd aria-hidden="true">${keyOf(i)}</kbd></button>`).join('')}</div></div>
+  <div class="replay-view"><canvas class="replay-stage-canvas" tabindex="0" role="application" aria-roledescription="3D view" aria-label="Recorded block states. Arrow keys orbit, shift and arrows move, plus and minus zoom, 1 to 5 choose a view, 0 resets it."></canvas>
     <div class="replay-hud" aria-hidden="true"><span data-hud="view"></span><span data-hud="size"></span><span data-hud="zoom"></span><span data-hud="follow" class="is-on" hidden>Following</span></div></div>
   <div class="replay-transport">
     <div class="replay-steps" role="group" aria-label="Playback">
@@ -149,12 +162,40 @@ export function mountReplay(host, capture) {
 
   // ---- camera --------------------------------------------------------------
 
+  /** The side of the build with the most lamps showing in one plane, and the box around those: worked out when first asked for. */
+  let screen = null;
+  function display() {
+    if (screen) return screen;
+    const { blocks } = frames[0], solid = new Set(), planes = new Map();
+    for (const b of blocks) if (palette(b[3])) solid.add(cell(b));
+    for (const b of blocks) {
+      if (!/redstone_lamp|copper_bulb/.test(b[3])) continue;
+      SIDES.forEach(({ axis, way }, side) => {
+        const beside = b.slice(0, 3); beside[axis] += way;
+        if (solid.has(cell(beside))) return;
+        const key = `${side} ${b[axis]}`, plane = planes.get(key) || { side, lamps: 0, low: b.slice(0, 3), high: b.slice(0, 3) };
+        plane.lamps++; planes.set(key, plane);
+        for (let a = 0; a < 3; a++) { plane.low[a] = Math.min(plane.low[a], b[a]); plane.high[a] = Math.max(plane.high[a], b[a]); }
+      });
+    }
+    const best = [...planes.values()].sort((p, q) => q.lamps - p.lamps || p.side - q.side)[0];
+    // Without a wall of lamps, the south side of it all.
+    screen = best?.lamps >= DISPLAY_FROM ? { ...SIDES[best.side], low: best.low, high: best.high } : { ...SIDES[0], caption: VIEWS[1].caption, low, high };
+    return screen;
+  }
+  /** Where to stand for the display to fill the stage, however large the rest of the build is. */
+  function squared() {
+    const { axis, yaw, pitch, low: from, high: to } = display(), { width, height } = stage.getBoundingClientRect();
+    const across = axis === 0 ? 2 : 0, along = axis === 1 ? 2 : 1, fits = size => Math.min((width - 48) / size(across), (height - 64) / size(along));
+    const [x, y, z] = from.map((v, a) => (v + to[a]) / 2 - center[a]);
+    return { yaw, pitch, zoom: fits(a => to[a] - from[a] + 1) / fits(a => 2 * half[a]), x, y, z };
+  }
   function look(id) {
-    const target = VIEWS.find(v => v.id === id);
+    const target = id === 'display' ? squared() : VIEWS.find(v => v.id === id);
     view = id === 'reset' ? 'iso' : id;
     // The short way round, however many turns the pointer has made.
     const turns = Math.round((camera.yaw - target.yaw) / (4 * QUARTER));
-    if (id === 'reset') setFollowing(false);
+    if (id === 'reset' || id === 'display') setFollowing(false);
     const { yaw, pitch, label, caption, id: _, ...rest } = target;
     head({ ...rest, yaw: yaw + turns * 4 * QUARTER, pitch });
     markView();
@@ -276,7 +317,7 @@ export function mountReplay(host, capture) {
       }
     }
     painted = { blocks, faces, place };
-    $('[data-hud=view]').textContent = VIEWS.find(v => v.id === view)?.caption || 'Free view';
+    $('[data-hud=view]').textContent = (view === 'display' ? display() : VIEWS.find(v => v.id === view))?.caption || 'Free view';
     $('[data-hud=zoom]').textContent = `${camera.zoom.toFixed(1)}× zoom`;
   }
   /** The block on screen at a point: the last one painted there. */
@@ -427,7 +468,7 @@ export function mountReplay(host, capture) {
     const { target } = event;
     if (target.closest('textarea, select, input:not([type=range])') || !section.checkVisibility()) return;
     if (target !== document.body && !target.closest('dialog, body').contains(section)) return;
-    const preset = VIEWS[event.key - 1];
+    const preset = event.key === '0' ? VIEWS.at(-1) : /^[1-5]$/.test(event.key) ? VIEWS[event.key - 1] : /^d$/i.test(event.key) && VIEWS[4];
     const action = preset ? () => look(preset.id)
       : { ',': actions.prev, '.': actions.next, '<': () => changeSpeed(-1), '>': () => changeSpeed(1), f: actions.follow, F: actions.follow,
         // Space already presses a focused button.

@@ -91,9 +91,10 @@ annotated map remain available as context.
   Review tags expose missing controls, inventory omissions and possible cutoffs;
   appearance alone does not establish a working mechanism.
 - **Captured run** replays a retained capture with `replay.js`; it does not run
-  the simulation engine. Keys `1` to `5` pick the isometric, front, top, side
-  and reset views, `Space` plays, `,` and `.` step one game tick, `<` and `>`
-  change the speed, and the timeline shows how much changed on each tick. The
+  the simulation engine. Keys `1` to `4` pick the isometric, front, top and side
+  views, `5` or `D` squares up on the display (the side with the most lamps or
+  copper bulbs showing in one plane) and `0` resets the camera. `Space` plays,
+  `,` and `.` step one game tick, `<` and `>` change the speed, and the timeline shows how much changed on each tick. The
   camera fits every tick of the run, so a machine that travels stays in the
   picture; `F` follows whatever is changing, up close. Shift-drag (or
   `Shift` + arrows) moves along a long track or a wide display.
