@@ -11,8 +11,14 @@ const kit = `
   const prop = (s, k) => (s.match(new RegExp("[[,]" + k + "=([^,\\\\]]+)")) || [])[1];
   const read = p => nuc.sim.read({ pos: p }).state;
   const tick = () => nuc.sim.step_until({ max_ticks: 0 }).tick;
-  // One tick at a time, so the Studio shows every stroke.
-  const step = n => { let s; for (let i = 0; i < n; i++) s = nuc.sim.step({ ticks: 1 }); return s; };
+  // One tick at a time, so the Studio shows every stroke. Long flights take a few at a time to
+  // finish within the five seconds an action may run.
+  const step = n => {
+    const by = Math.ceil(n / 120);
+    let s;
+    for (let left = n; left > 0; left -= by) s = nuc.sim.step({ ticks: Math.min(by, left) });
+    return s;
+  };
 
   // Opening a panel pastes the machine, which fires every observer. Load it at rest instead.
   const seat = () => { nuc.sim.load({ settle_ticks: 0, settle: "quiet" }); step(1); };
@@ -41,7 +47,7 @@ const kit = `
         }
     return cells;
   };
-  const rest = () => { let n = 0; while (!step(1).quiescent && ++n < 1100); return n < 1100; };
+  const rest = () => { let n = 0; while (!nuc.sim.step({ ticks: 5 }).quiescent && ++n < 220); return n < 220; };
   // Docked where a station touches the machine's outer observer.
   const dock = () => name(read([0,2,0])) === "observer" ? "west"
     : !open && name(read([nose-1,1,0])) === "observer" ? "east" : null;

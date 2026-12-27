@@ -40,7 +40,11 @@ const lanes = [0,1,2,3,4].map(z => nuc.slime.place_module({
 return nuc.slime.test_flight({trigger:lanes[0].trigger, then:lanes.slice(1).map(m => m.trigger)});
 ```
 
-Start all lanes in the same tick, or they shear apart. If a machine is already built and too heavy, `nuc.slime.optimize_adhesion({trigger, then})` looks for the slime and honey swaps, flies each one, and returns the best as `ir`. It changes nothing until you pass that to `from_layers`.
+Start all lanes in the same tick, or they shear apart. If a machine is already built and too heavy, `nuc.slime.optimize_adhesion({trigger, then})` looks for the slime and honey swaps, flies each one, and returns the best as `ir`. It changes nothing until you pass that to `from_layers`. It also colours a hull that is all slime.
+
+## Send it back
+
+`nuc.slime.solve_docks({direction:"east", distance:12})` finds the docks and triggers of any machine that flies both ways. Place `blocks` with `nuc.schematic.set_blocks`, then pass `round_trip` to `test_flight`. The whole path from a jammed hull to a film, and how to split it between agents, is under "Rescue a jammed hull" in the reference.
 
 ## Work in this order
 
@@ -77,3 +81,5 @@ A stop at a dock is reported as `stalled` with `immovable_anchor`. That is the d
 - `skill://slimestone/recipes/repair.js` finds an obstacle, an overload and lanes that stick together, and removes them.
 
 For a live view, run `services/mcp/examples/panels/flying-machine.js` through `exec`. It adds a Studio panel with one to five lanes, a shuttle between two stations or an open sky to cruise in, single steps, a slime and honey swap in flight, and a push inspector.
+
+`services/mcp/examples/panels/flagship-cruiser.js` adds a panel for the 72-block flagship, whose docks send it back by themselves. It launches, shuttles, steps, and shows every adhesion island and push load. A panel button cannot write files, so "Render flight GIF" shows the arguments to pass to `slime.render_flight`.

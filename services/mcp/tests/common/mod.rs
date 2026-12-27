@@ -67,10 +67,11 @@ pub struct Call {
     pub check: fn(&Value) -> bool,
 }
 
-pub const WORKSPACES: [(&str, &str); 9] = [
+pub const WORKSPACES: [(&str, &str); 10] = [
     ("land", "schematic"),
     ("other", "schematic"),
     ("lamp", "schematic"),
+    ("flyer", "schematic"),
     ("board", "hdl"),
     ("bus", "hdl"),
     ("source", "hdl"),
@@ -149,7 +150,7 @@ pub fn story(tmp: &Path) -> Vec<Call> {
     add("land", "collab.reserve", json!({"name":"rail","agent":"rail","min":[100,0,0],"max":[101,1,1]}), |v| v.is_object());
     add("land", "collab.post_note", json!({"body":"ready","topic":"status","author":"tester","meta":{"a":1}}), |v| v["body"] == "ready");
     add("land", "collab.list_notes", json!({"topic":"status","limit":5}), |v| v["count"] == 1);
-    add("land", "collab.workspaces", json!({}), |v| v["count"] == 9);
+    add("land", "collab.workspaces", json!({}), |v| v["count"] == 10);
     add("other", "collab.lineage", json!({}), |v| v["dependsOn"].as_array().unwrap().len() == 1);
     add("land", "collab.merge", json!({"source_workspace":"other","expected_revision":999_999,"dry_run":true}), |_| true);
 
@@ -193,6 +194,17 @@ pub fn story(tmp: &Path) -> Vec<Call> {
     add("lamp", "ui.build", json!({"id":"tower","action":"draw","values":{"n":3}}), |v| v["blocks"] == 3);
     add("lamp", "ui.simulate", json!({"id":"tower","action":"flip"}), |v| v["outputs"]["n"] == 1);
     add("lamp", "ui.remove", json!({"id":"tower"}), |v| v.is_object());
+
+    // A flying machine: drawn, weighed, flown and docked.
+    let launch = json!({"kind":"update","pos":[-1,1,0]});
+    add("flyer", "slime.from_layers", json!({"view":"front","layers":[["<O >S S S","S S <S >O"]],"origin":[0,0,0],"require_movable":true}), |v| v["placed"] == 8);
+    add("flyer", "slime.inspect", json!({"view":"front"}), |v| v["blocks"] == 8);
+    add("flyer", "slime.push_preview", json!({"pos":[1,1,0]}), |v| v["max_load"] == 4);
+    add("flyer", "slime.optimize_adhesion", json!({"trigger":launch,"ticks":60}), |v| v["after"]["verdict"] == "flying");
+    add("flyer", "slime.test_flight", json!({"trigger":launch,"ticks":60}), |v| v["displacement"] == json!([6, 0, 0]));
+    add("flyer", "slime.diagnose", json!({"trigger":launch,"ticks":60}), |v| v["healthy"] == true);
+    add("flyer", "slime.solve_docks", json!({"direction":"east","distance":6,"min":[0,0,0],"max":[3,1,0]}), |v| v["blocks"].as_array().unwrap().len() == 2);
+    add("flyer", "slime.place_module", json!({"module":"docking_station","origin":[0,0,10],"distance":6}), |v| v["blocked"] == 0);
 
     // HDL: wires, tiles and generators.
     add("board", "hdl.add_input", json!({"name":"a","pos":[0,1,0]}), |v| v["name"] == "a");
@@ -272,7 +284,7 @@ pub fn story(tmp: &Path) -> Vec<Call> {
 }
 
 /// Operations that need a resource pack or a GPU, which a test machine may not have.
-pub const NEEDS_PACK: [&str; 3] = ["export.mesh", "export.render", "render.screenshot"];
+pub const NEEDS_PACK: [&str; 4] = ["export.mesh", "export.render", "render.screenshot", "slime.render_flight"];
 
 /// What a JSON Schema says is wrong with `v`: enough of the language for our own schemas, plus
 /// one stricter rule, that an object with named properties has no others.

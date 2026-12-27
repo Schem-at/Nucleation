@@ -463,7 +463,7 @@ async fn the_toolset_and_skill_are_discoverable() {
     let s = McpServer::new(ServerConfig { exposure: ExposureMode::Flat, ..Default::default() });
     let tools = request(&s, "tools/list", json!({})).await.result.unwrap();
     let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-    for op in ["inspect", "from_layers", "push_preview", "optimize_adhesion", "place_module", "test_flight", "diagnose", "render_flight"] {
+    for op in ["inspect", "from_layers", "push_preview", "optimize_adhesion", "solve_docks", "place_module", "test_flight", "diagnose", "render_flight"] {
         assert!(names.iter().any(|n| n.contains("slime") && n.ends_with(op)), "{op}: {names:?}");
     }
     let s = server().await;
@@ -700,6 +700,7 @@ async fn broken_flight_arguments_are_errors_not_crashes() {
     survives("slime.test_flight", flight_args(json!({"trajectory":true}))).await;
     survives("slime.diagnose", flight_args(json!({"settle":"placement"}))).await;
     survives("slime.optimize_adhesion", flight_args(json!({}))).await;
+    survives("slime.solve_docks", json!({"direction":"east","distance":5,"min":[-9,-9,-9],"max":[9,9,9]})).await;
 }
 
 #[cfg(feature = "render")]
