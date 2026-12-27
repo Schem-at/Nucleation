@@ -500,6 +500,7 @@ fn block_entity_id(state: &str) -> Option<&'static str> {
             "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
             "sculk_sensor" => "minecraft:sculk_sensor",
             "calibrated_sculk_sensor" => "minecraft:calibrated_sculk_sensor",
+            name if name.ends_with("shulker_box") => "minecraft:shulker_box",
             _ => return None,
         },
     )

@@ -32,5 +32,6 @@ mod projectiles;
 mod redstone_deep;
 pub mod run;
 pub mod scan;
+mod slimestone;
 pub mod spec;
 pub mod state;

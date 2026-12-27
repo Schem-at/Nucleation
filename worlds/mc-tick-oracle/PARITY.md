@@ -6,11 +6,11 @@ shows the same with the first differing tick of each plot.
 
 | Engine | Matches | Known differences | New differences | Not run |
 |---|--:|--:|--:|--:|
-| interpreted | 387 | 30 | 0 | 1 |
-| compiled | 66 | 1 | 0 | 351 |
-| jit | 48 | 0 | 0 | 370 |
+| interpreted | 434 | 34 | 0 | 1 |
+| compiled | 144 | 8 | 0 | 317 |
+| jit | 69 | 0 | 0 | 400 |
 
-Of 418 plots. The JIT does not report dust strengths, so dust is left out of its column.
+Of 469 plots. The JIT does not report dust strengths, so dust is left out of its column.
 In the tables, ✓ matches on every tick; ▲ differs as listed in
 `known-divergences.json`, ✕ in a new way, each with the first tick that differs and how
 many do; – was not run.
@@ -19,11 +19,11 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `dust_decay` | ✓ | – | ✓ |  |
+| `dust_decay` | ✓ | ✓ | ✓ |  |
 | `dust_diode_glass` | ✓ | ✓ | ✓ |  |
 | `dust_diode_glowstone` | ✓ | ✓ | ✓ |  |
 | `dust_diode_top_slab` | ✓ | ✓ | ✓ |  |
-| `dust_dot_cross` | ✓ | – | – |  |
+| `dust_dot_cross` | ✓ | ✓ | – |  |
 | `dust_four_way_a` | ✓ | – | – |  |
 | `dust_four_way_b` | ✓ | – | – |  |
 | `dust_locational_a` | ✓ | – | – |  |
@@ -32,54 +32,54 @@ many do; – was not run.
 | `dust_locational_ns_b` | ✓ | – | – |  |
 | `dust_race_ew` | ✓ | – | – |  |
 | `dust_race_ns` | ✓ | – | – |  |
-| `dust_redirect` | ✓ | – | – |  |
-| `dust_step_cut` | ✓ | – | – |  |
-| `dust_strong_power` | ✓ | – | ✓ |  |
-| `dust_weak_power` | ✓ | – | ✓ |  |
+| `dust_redirect` | ✓ | ✓ | – |  |
+| `dust_step_cut` | ✓ | ✓ | – |  |
+| `dust_strong_power` | ✓ | ✓ | ✓ |  |
+| `dust_weak_power` | ✓ | ✓ | ✓ |  |
 | `rs_target_redirects_dust` | ✓ | ✓ | – |  |
-| `rs_transparent_redstone_blocks` | ✓ | ✓ | – |  |
+| `rs_transparent_redstone_blocks` | ✓ | ✓ | ✓ |  |
 
 ## Repeaters & comparators
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `bookshelf_last_slot` | ✓ | – | – |  |
+| `bookshelf_last_slot` | ✓ | ✓ | – |  |
 | `cauldron_other` | ✓ | ✓ | – |  |
 | `cauldron_water` | ✓ | ✓ | – |  |
-| `comparator_click_mode` | ▲ 5 (10/27) | – | – | mc-tick's Comparator has no on_used: a right click must toggle compare/subtract and re-read the output (ComparatorBlock.useWithoutItem) |
-| `comparator_clock` | ✓ | – | ✓ |  |
-| `comparator_compare` | ✓ | – | – |  |
-| `comparator_fader` | ✓ | – | ✓ |  |
+| `comparator_click_mode` | ▲ 5 (10/27) | ▲ 5 (10/27) | – | mc-tick's Comparator has no on_used: a right click must toggle compare/subtract and re-read the output (ComparatorBlock.useWithoutItem) |
+| `comparator_clock` | ✓ | ✓ | ✓ |  |
+| `comparator_compare` | ✓ | ✓ | – |  |
+| `comparator_fader` | ✓ | ✓ | ✓ |  |
 | `comparator_pulses` | ✓ | ✓ | – |  |
 | `comparator_reads_blocks` | ✓ | ✓ | – |  |
 | `comparator_reads_containers` | ✓ | ✓ | – |  |
 | `comparator_reads_frame` | ✓ | – | – |  |
-| `comparator_reads_lectern` | ✓ | – | – |  |
-| `comparator_subtract` | ✓ | – | – |  |
-| `comparator_through_block` | ✓ | – | – |  |
+| `comparator_reads_lectern` | ✓ | ✓ | – |  |
+| `comparator_subtract` | ✓ | ✓ | – |  |
+| `comparator_through_block` | ✓ | ✓ | – |  |
 | `composter_ladder` | ✓ | ✓ | – |  |
-| `crafter_disabled_slots` | ✓ | – | – |  |
-| `cud_chest_insert` | ✓ | – | – |  |
-| `cud_hopper_passes_item` | ✓ | – | – |  |
-| `cud_observer_latch` | ▲ 36 (13/49) | – | – | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it |
-| `cud_piston_moves_composter` | ▲ 33 (12/45) | – | – | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it; here the block arrives by piston |
-| `cud_subtract_side` | ✓ | – | – |  |
-| `cud_through_block` | ✓ | – | – |  |
+| `crafter_disabled_slots` | ✓ | ✓ | – |  |
+| `cud_chest_insert` | ✓ | ✓ | – |  |
+| `cud_hopper_passes_item` | ✓ | ✓ | – |  |
+| `cud_observer_latch` | ▲ 36 (13/49) | ▲ 36 (13/49) | – | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it |
+| `cud_piston_moves_composter` | ▲ 33 (12/45) | ▲ 33 (12/45) | – | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it; here the block arrives by piston |
+| `cud_subtract_side` | ✓ | ✓ | – |  |
+| `cud_through_block` | ✓ | ✓ | – |  |
 | `hex_compare_subtract_table` | ✓ | ✓ | – |  |
-| `hex_fill_thresholds` | ✓ | – | – |  |
-| `hex_inverter` | ✓ | – | – |  |
+| `hex_fill_thresholds` | ✓ | ✓ | – |  |
+| `hex_inverter` | ✓ | ✓ | – |  |
 | `jukebox_discs` | ✓ | – | – |  |
 | `lectern_pages` | ✓ | ✓ | – |  |
 | `repeater_delays` | ✓ | ✓ | ✓ |  |
 | `repeater_lock` | ✓ | ✓ | ✓ |  |
 | `repeater_priority` | ✓ | ✓ | – |  |
 | `repeater_pulse_extend` | ✓ | ✓ | – |  |
-| `repeater_tie` | ✓ | – | – |  |
+| `repeater_tie` | ✓ | ✓ | – |  |
 | `rs_comp_cake_bites` | ✓ | ✓ | – |  |
-| `rs_comp_decorated_pot` | ✓ | – | – |  |
+| `rs_comp_decorated_pot` | ✓ | ✓ | – |  |
 | `rs_comp_respawn_anchor` | ✓ | ✓ | – |  |
 | `rs_comp_subtract_container` | ✓ | ✓ | – |  |
-| `rs_copper_bulb_comparator_lit` | ✓ | – | ✓ |  |
+| `rs_copper_bulb_comparator_lit` | ✓ | ✓ | ✓ |  |
 | `rs_lectern_comparator_page_levels` | ✓ | ✓ | – |  |
 | `rs_repeater_1_2_3_4_race` | ✓ | ✓ | ✓ |  |
 | `rs_repeater_lock_midpulse` | ✓ | ✓ | ✓ |  |
@@ -91,15 +91,15 @@ many do; – was not run.
 |---|---|---|---|---|
 | `rs_torch_repeater_clock_gated` | ✓ | ✓ | ✓ |  |
 | `torch_and_gate` | ✓ | ✓ | ✓ |  |
-| `torch_burnout` | ✓ | – | ✓ |  |
-| `torch_inverter` | ✓ | – | ✓ |  |
+| `torch_burnout` | ✓ | ✓ | ✓ |  |
+| `torch_inverter` | ✓ | ✓ | ✓ |  |
 | `torch_rs_nor_latch_dual` | ✓ | ✓ | ✓ |  |
-| `torch_short_circuit` | ✓ | – | ✓ |  |
-| `torch_strong_up` | ✓ | – | ✓ |  |
-| `torch_tie` | ✓ | – | – |  |
+| `torch_short_circuit` | ✓ | ✓ | ✓ |  |
+| `torch_strong_up` | ✓ | ✓ | ✓ |  |
+| `torch_tie` | ✓ | ✓ | – |  |
 | `torch_tower` | ✓ | ✓ | ✓ |  |
 | `torch_vertical_tower_up_down` | ✓ | ✓ | ✓ |  |
-| `torch_wall_vs_floor_power` | ✓ | – | ✓ |  |
+| `torch_wall_vs_floor_power` | ✓ | ✓ | ✓ |  |
 | `torch_xor_gate` | ✓ | ✓ | ✓ |  |
 
 ## Observers
@@ -107,44 +107,58 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `instant_bubble_column` | ✓ | – | – |  |
-| `instant_rail_wire` | ✓ | ✓ | – |  |
+| `instant_rail_wire` | ✓ | ✓ | ✓ |  |
 | `observer_chain` | ✓ | ✓ | ✓ |  |
-| `observer_clock` | ✓ | – | – |  |
-| `observer_diode` | ✓ | – | ✓ |  |
-| `observer_dust` | ✓ | – | ✓ |  |
-| `observer_edges` | ✓ | – | ✓ |  |
-| `observer_fence` | ✓ | – | – |  |
+| `observer_clock` | ✓ | ✓ | – |  |
+| `observer_diode` | ✓ | ✓ | ✓ |  |
+| `observer_dust` | ✓ | ✓ | ✓ |  |
+| `observer_edges` | ✓ | ✓ | ✓ |  |
+| `observer_fence` | ✓ | ✓ | – |  |
 | `observer_moved` | ✓ | – | – |  |
-| `observer_placed` | ✓ | – | – |  |
-| `observer_water` | ✓ | – | – |  |
+| `observer_placed` | ✓ | ✓ | – |  |
+| `observer_water` | ✓ | ✓ | – |  |
 | `rs_obs_composter_fill` | ✓ | – | – |  |
-| `rs_obs_copper_bulb_states` | ✓ | – | – |  |
-| `rs_obs_crafter_pulse` | ✓ | – | – |  |
-| `rs_obs_noteblock_instrument` | ✓ | – | – |  |
+| `rs_obs_copper_bulb_states` | ✓ | ✓ | – |  |
+| `rs_obs_crafter_pulse` | ✓ | ✓ | – |  |
+| `rs_obs_noteblock_instrument` | ✓ | ✓ | – |  |
 | `rs_obs_redstone_ore_lamp` | ✓ | ✓ | – |  |
-| `rs_observer_rail_shape_flip` | ✓ | – | – |  |
+| `rs_observer_rail_shape_flip` | ✓ | ✓ | – |  |
 | `wall_pillar_instant_wire` | ✓ | – | – |  |
-| `wall_side_connect_observer` | ✓ | – | – |  |
+| `wall_side_connect_observer` | ✓ | ✓ | – |  |
 
 ## Pistons
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `flyer_dock_counts_arrival` | ✓ | – | – |  |
+| `flyer_convoy` | ✓ | – | – |  |
+| `flyer_dock_counts_arrival` | ✓ | ✓ | – |  |
 | `flyer_docks_at_barrels` | ✓ | – | – |  |
+| `flyer_dual_lane_return` | ✓ | – | – |  |
+| `flyer_glazed_corridor` | ✓ | – | – |  |
+| `flyer_head_on` | ✓ | – | – |  |
 | `flyer_honey` | ✓ | – | – |  |
 | `flyer_honey_cargo` | ▲ 5 (86/91) | – | – | mc-tick runs PistonMovingBlockEntity.moveStuckEntities only for carts (and lit TNT): an item on moving honey must be carried 0.5 a tick, where mc-tick lets it slide off |
+| `flyer_lanes_out_of_step` | ✓ | – | – |  |
 | `flyer_long` | ✓ | – | – |  |
+| `flyer_mows_torches` | ✓ | – | – |  |
+| `flyer_note_block_starter` | ✓ | – | – |  |
+| `flyer_push_limit` | ✓ | – | – |  |
+| `flyer_roadblock_restart` | ✓ | – | – |  |
 | `flyer_slime` | ✓ | – | – |  |
-| `instant_dust_uncut` | ✓ | – | – |  |
+| `flyer_three_lanes_in_step` | ✓ | – | – |  |
+| `flyer_through_water` | ✓ | – | – |  |
+| `flyer_train_jams` | ✓ | – | – |  |
+| `instant_dust_uncut` | ✓ | – | ✓ |  |
+| `instant_inverter_chain` | ✓ | – | ✓ |  |
 | `instant_repeater_falling_edge` | ✓ | – | – |  |
+| `instant_repeater_long_line` | ✓ | – | ✓ |  |
 | `lever_on_piston` | ▲ 5 (30/35) | – | – | mc-tick never re-checks a lever's support: LeverBlock.updateShape must drop it when the face behind stops being sturdy, as the side of an extending piston does |
 | `piston_breaks` | ✓ | – | – |  |
 | `piston_broken_in_half` | ✓ | – | – |  |
 | `piston_bud` | ✓ | – | – |  |
 | `piston_bud_chain` | ✓ | – | – |  |
 | `piston_bud_release` | ✓ | – | – |  |
-| `piston_carries_power` | ✓ | – | – |  |
+| `piston_carries_power` | ✓ | – | ✓ |  |
 | `piston_double_extender` | ✓ | – | – |  |
 | `piston_immovable` | ✓ | – | – |  |
 | `piston_into_water` | ✓ | – | – |  |
@@ -165,10 +179,14 @@ many do; – was not run.
 | `rs_piston_honey_slime_stack` | ✓ | – | – |  |
 | `rs_piston_qc_diagonal_bud` | ✓ | – | – |  |
 | `rs_qc_piston_diagonal` | ✓ | – | – |  |
-| `rs_zero_tick_chain` | ✓ | – | – |  |
+| `rs_zero_tick_chain` | ✓ | ✓ | – |  |
 | `sand_on_piston` | ✓ | – | – |  |
+| `shuttle_honey_docks_south` | ✓ | – | – |  |
+| `shuttle_slime_docks` | ✓ | – | – |  |
 | `slime_carries_power` | ✓ | – | – |  |
 | `slime_overload` | ✓ | – | – |  |
+| `zero_tick_fan_out` | ✓ | ✓ | – |  |
+| `zero_tick_who_hears` | ✓ | ✓ | – |  |
 
 ## Containers & items
 
@@ -186,7 +204,7 @@ many do; – was not run.
 | `hopper_lock` | ✓ | – | – |  |
 | `hopper_pickup` | ✓ | – | – |  |
 | `hopper_tie` | ✓ | – | – |  |
-| `hopper_timer` | ✓ | – | – |  |
+| `hopper_timer` | ✓ | ✓ | – |  |
 | `rng_composter_odds` | ✓ | – | – |  |
 | `rng_dispenser_compass` | ✓ | – | – |  |
 | `rng_dispenser_down_shaft` | ▲ 47 (14/61) | – | – | merge_neighbours keeps the ticking stack when both counts are equal; ItemEntity.tryToMerge keeps the other one, so the merged stack must lie where the newer item was. Every throw before that is bit-exact |
@@ -195,39 +213,51 @@ many do; – was not run.
 | `rng_dropper_lanes_reversed` | ✓ | – | – |  |
 | `rng_dropper_nine_slots` | ✓ | – | – |  |
 | `rng_dropper_up_fountain` | ✓ | – | – |  |
+| `rng_hopper_under_cart` | ▲ 14 (47/61) | – | – | mc-tick draws nothing here: HopperBlockEntity.getEntityContainer takes one nextInt(number of carts) from the level random each time an enabled hopper looks for a container minecart above it, even with a single empty cart. One draw a tick, replayed through Java's generator, gives vanilla's slot picks, and none gives mc-tick's |
 | `rng_piston_break_draws` | ▲ 16 (45/61) | – | – | pop_item takes five draws from the level random; Block.popResource takes three, for the position. The throw comes from the item entity's own unseeded random. The piston's sound draw is missing as well (see rng_piston_sound_draw) |
 | `rng_piston_sound_draw` | ▲ 12 (49/61) | – | – | mc-tick draws nothing for a piston's sound; vanilla takes one nextFloat from the level random for its pitch on each stroke, which moves every later draw |
 | `rng_seeded_dispenser_item_vel` | ✓ | – | – |  |
 | `rng_seeded_dropper_slots` | ✓ | – | – |  |
-| `rs_chiseled_bookshelf_hopper_slots` | ✓ | – | – |  |
+| `rs_chiseled_bookshelf_hopper_slots` | ✓ | ✓ | – |  |
 | `rs_crafter_bucket_retention` | ✓ | – | – |  |
 | `rs_crafter_disabled_slot_order` | ✓ | – | – |  |
-| `rs_double_chest_comparator` | ✓ | – | – |  |
+| `rs_double_chest_comparator` | ✓ | ✓ | – |  |
 | `rs_hopper_push_vs_pull_order` | ✓ | – | – |  |
 | `rs_jukebox_hopper_insert_extract` | ✓ | – | – |  |
 | `rs_qc_dispenser_bud` | ✓ | – | – |  |
+| `shulker_break_mid_unload` | ✓ | – | – |  |
+| `shulker_cart_unloader` | ✓ | – | – |  |
 | `shulker_dispense_blocked` | ✓ | – | – |  |
 | `shulker_dispense_facing` | ✓ | – | – |  |
-| `shulker_pack_and_ship` | ✓ | – | – |  |
+| `shulker_every_face_open` | ✓ | – | – |  |
+| `shulker_feed_and_drain` | ✓ | ▲ 6 (105/111) | – | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
+| `shulker_loader_threshold` | ✓ | ▲ 23 (58/81) | – | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
+| `shulker_pack_and_ship` | ✓ | ▲ 10 (69/141) | – | compiled engine only: a dust saved with arms its neighbours do not justify is straightened by RedStoneWireBlock.updateShape at the first change beside it, but the compiled dust keeps its saved arms whenever it writes a new power. Power and timing are right, and the interpreted engine is exact |
 | `shulker_piston_break` | ✓ | – | – |  |
 | `shulker_refuses_shulker` | ▲ 8 (71/79) | – | – | mc-tick lets a hopper and a dropper put a shulker box into a shulker box; ShulkerBoxBlockEntity.canPlaceItemThroughFace refuses any item that does not fit inside container items |
-| `shulker_sticky_piston_leaves_it` | ✓ | – | – |  |
+| `shulker_sticky_piston_leaves_it` | ✓ | ✓ | – |  |
 | `shulker_two_colours_seeded` | ✓ | – | – |  |
+| `sorter_cart_and_hopper_speeds` | ✓ | – | – |  |
+| `sorter_double_speed_merge` | ▲ 5 (8/121) | – | – | mc-tick decides which hoppers are worth ticking before the block entity pass (hot_tickers in sim/phases.rs): one with nothing in or beside it is skipped even if a hopper ticked earlier in the same pass fills its neighbour, so it takes the item one tick late |
+| `sorter_full_slice_overflows` | ✓ | – | – |  |
+| `sorter_tiled_slices` | ✓ | – | – |  |
 
 ## Inputs, outputs & physics
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `bell_powered_edges` | ✓ | – | – |  |
+| `bell_powered_edges` | ✓ | ✓ | ✓ |  |
 | `bulb_counter` | ✓ | ✓ | ✓ |  |
-| `bulb_short_pulses` | ✓ | – | – |  |
+| `bulb_moved_onto_power` | ✓ | ✓ | – |  |
+| `bulb_observer_ripple` | ✓ | ✓ | ✓ |  |
+| `bulb_short_pulses` | ✓ | ✓ | – |  |
 | `buttons` | ✓ | ✓ | ✓ |  |
-| `copper_bulb` | ✓ | – | ✓ |  |
+| `copper_bulb` | ✓ | ✓ | ✓ |  |
 | `gravel_fall` | ✓ | – | – |  |
-| `lamp_off_delay` | ✓ | – | ✓ |  |
+| `lamp_off_delay` | ✓ | ✓ | ✓ |  |
 | `lava_flow` | ✓ | – | – |  |
 | `leaves_distance_wire` | ✓ | ✓ | – |  |
-| `note_block` | ✓ | – | – |  |
+| `note_block` | ✓ | ✓ | – |  |
 | `openables` | ✓ | – | – |  |
 | `plates_items` | ✓ | – | – |  |
 | `plates_step` | ✓ | – | – |  |
@@ -237,15 +267,15 @@ many do; – was not run.
 | `powered_rails` | ✓ | – | – |  |
 | `sand_column` | ✓ | – | – |  |
 | `sand_fall` | ✓ | – | – |  |
-| `sand_landings` | ✓ | – | – |  |
+| `sand_landings` | ✓ | ✓ | – |  |
 | `sand_pushed` | ✓ | – | – |  |
 | `scaffolding_collapse` | ✓ | – | – |  |
-| `scaffolding_distance_signal` | ✓ | – | – |  |
+| `scaffolding_distance_signal` | ✓ | ✓ | – |  |
 | `scaffolding_reach` | ✓ | – | – |  |
-| `target_block` | ✓ | – | – |  |
+| `target_block` | ✓ | ✓ | – |  |
 | `target_pushed_while_lit` | ▲ 13 (38/51) | – | – | mc-tick has no TargetBlock.onPlace: a target that arrives with power and no pending tick must reset to 0 at once; mc-tick leaves it lit for good |
 | `tripwire_item` | ✓ | – | – |  |
-| `water_breaks_dust` | ✓ | – | – |  |
+| `water_breaks_dust` | ✓ | ✓ | – |  |
 | `water_drain` | ✓ | – | – |  |
 | `water_flow` | ✓ | – | – |  |
 | `water_flush` | ✓ | ✓ | – |  |
@@ -255,21 +285,23 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `adder_2bit` | ✓ | ✓ | ✓ |  |
-| `comp_1tick_monostable` | ✓ | – | – |  |
+| `bulb_ring_drum` | ✓ | ✓ | – |  |
+| `bulb_tape_shift_register` | ✓ | ✓ | – |  |
+| `comp_1tick_monostable` | ✓ | ✓ | ✓ |  |
 | `comp_3bit_copper_bulb_counter` | ✓ | ✓ | ✓ |  |
 | `comp_4bit_repeater_shift_reg` | ✓ | ✓ | ✓ |  |
-| `comp_analog_subtractor` | ✓ | – | – |  |
+| `comp_analog_subtractor` | ✓ | ✓ | – |  |
 | `comp_dropper_item_elevator` | ✓ | – | – |  |
 | `comp_etho_clock_4_item` | ✓ | – | – |  |
-| `comp_minecart_call_station` | ✓ | – | – |  |
+| `comp_minecart_call_station` | ✓ | – | ✓ |  |
 | `comp_priority_encoder_4bit` | ✓ | ✓ | ✓ |  |
 | `hex_bus_gates` | ✓ | ✓ | ✓ |  |
 | `hex_decay_ring` | ✓ | ✓ | – |  |
 | `hex_one_hot_digit` | ✓ | ✓ | – |  |
 | `hex_peak_hold_ring` | ✓ | ✓ | – |  |
 | `hex_thermometer_decoder` | ✓ | ✓ | – |  |
-| `piston_door_2x2` | ✓ | – | – |  |
-| `piston_flip_flop` | ✓ | – | – |  |
+| `piston_door_2x2` | ✓ | ✓ | – |  |
+| `piston_flip_flop` | ✓ | – | ✓ |  |
 | `rising_edge` | ✓ | ✓ | ✓ |  |
 | `rs_nor_latch` | ✓ | ✓ | ✓ |  |
 
@@ -285,6 +317,9 @@ many do; – was not run.
 | `cart_pushed` | ✓ | – | – |  |
 | `chest_cart_comparator` | ✓ | – | – |  |
 | `chest_cart_unload` | ✓ | – | – |  |
+| `elevator_lifts_rail_and_cart` | ✓ | – | – |  |
+| `flyer_cart_start` | ✓ | – | – |  |
+| `flyer_honey_carries_cart` | ✓ | – | – |  |
 | `hopper_cart_lock` | ✓ | – | – |  |
 | `hopper_fills_cart` | ✓ | – | – |  |
 | `mc_cart_activator_hopper_lock` | ✓ | – | – |  |
@@ -367,43 +402,45 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `arrow_cobweb_slow` | ✓ | – | – |  |
-| `arrow_gravity_arc` | ✓ | – | – |  |
+| `arrow_gravity_arc` | ✓ | ✓ | – |  |
 | `arrow_piston_retract_drop` | ✓ | – | – |  |
 | `arrow_target_center_vs_edge` | ✓ | ✓ | – |  |
 | `arrow_tripwire_trigger` | ✓ | – | – |  |
 | `arrow_water_drag` | ✓ | – | – |  |
-| `arrow_wooden_button_hold` | ✓ | – | – |  |
+| `arrow_wooden_button_hold` | ✓ | ✓ | – |  |
 | `arrow_wooden_pressure_plate` | ✓ | – | – |  |
-| `breeze_deflect_arrow_aim` | ✓ | – | – |  |
+| `breeze_deflect_arrow_aim` | ✓ | ✓ | – |  |
 | `breeze_deflect_arrow_no_owner` | ✓ | – | – |  |
 | `breeze_deflect_wind_charge` | ✓ | – | – |  |
 | `breeze_wind_charge_wide_radius` | ✓ | ✓ | – |  |
-| `dispenser_shoots_wind_charge` | ✓ | – | – |  |
+| `dispenser_shoots_wind_charge` | ✓ | ✓ | ✓ |  |
+| `flyer_arrow_start` | ✓ | – | – |  |
 | `phys_arrow_double_tripwire` | ✓ | – | – |  |
 | `phys_arrow_open_vs_closed_door` | ✓ | – | – |  |
 | `phys_arrow_slime_vs_honey` | ✓ | – | – |  |
 | `phys_arrow_target_center_vs_corner` | ✓ | ✓ | – |  |
 | `phys_arrow_vertical_drop_plate` | ✓ | – | – |  |
 | `phys_arrow_waterlogged_slab` | ✓ | – | – |  |
-| `phys_breeze_multi_arrow_deflect` | ✓ | – | – |  |
+| `phys_breeze_multi_arrow_deflect` | ✓ | ✓ | – |  |
 | `phys_wind_charge_candle_extinguish` | ✓ | – | – |  |
 | `phys_wind_charge_chain_openables` | ✓ | – | – |  |
 | `phys_wind_charge_oak_vs_iron_doors` | ✓ | – | – |  |
 | `rng_dispenser_wind_charges` | ✓ | – | – |  |
 | `rng_wind_burst_draws` | ▲ 36 (49/85) | ▲ 36 (49/85) | – | mc-tick skips the shuffle of the blocks a burst hit: ServerExplosion.interactWithBlocks runs Util.shuffle with the level random, one nextInt for each block but one. Replaying Java's generator with a shuffle of 61 positions per burst gives vanilla's slot picks, and without it mc-tick's. Any explosion that breaks or triggers blocks does the same |
+| `shuttle_wind_charge_call` | ✓ | – | – |  |
 | `wind_charge_bell_ring` | ✓ | ✓ | – |  |
 | `wind_charge_burst_radius` | ✓ | ✓ | – |  |
-| `wind_charge_copper_bulb` | ✓ | – | – |  |
-| `wind_charge_lever_toggle` | ✓ | – | – |  |
-| `wind_charge_stone_button` | ✓ | – | – |  |
+| `wind_charge_copper_bulb` | ✓ | ✓ | – |  |
+| `wind_charge_lever_toggle` | ✓ | ✓ | – |  |
+| `wind_charge_stone_button` | ✓ | ✓ | – |  |
 | `wind_charge_trapdoor_door_gate` | ✓ | – | – |  |
-| `wind_charge_wood_button` | ✓ | – | – |  |
+| `wind_charge_wood_button` | ✓ | ✓ | – |  |
 
 ## Items, Mobs & Bodies
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `boat_pressure_plate` | ✓ | – | – |  |
+| `boat_pressure_plate` | ✓ | – | ✓ |  |
 | `boat_water_buoyancy` | ✓ | – | – |  |
 | `honey_carries_items` | ▲ 15 (36/51) | – | – | two gaps: moveStuckEntities is not applied to items, so honey does not carry them; and an item resting on a block a piston takes away falls at once, where vanilla leaves it until its next every-fourth-tick look |
 | `honey_carries_stands` | ▲ 15 (36/51) | – | – | two gaps: moveStuckEntities is not applied to armor stands, so honey does not carry them; and an armor stand whose floor a piston takes away hangs in the air instead of falling |
@@ -427,10 +464,11 @@ many do; – was not run.
 | `phys_boat_ice_piston_launch` | ✓ | – | – |  |
 | `phys_item_ice_corner_turn` | ✓ | – | – |  |
 | `phys_item_magma_vs_soul_column` | ✓ | – | – |  |
-| `phys_stand_stacked_drop` | ✓ | – | – |  |
+| `phys_stand_stacked_drop` | ✓ | – | ✓ |  |
 | `slime_lift_items` | ▲ 17 (44/61) | – | – | an item riding honey or stone pushed upward sinks into the block in mc-tick instead of being raised with it and set down on top; the slime launch beside it is exact |
+| `stand_between_slime_and_honey` | ▲ 6 (36/61) | – | – | mc-tick only displaces an armor stand that a moving slime block hits; PistonMovingBlockEntity.moveCollidedEntities also sets its velocity to 1 along the push, which carries it half a block further on the next tick |
 | `stand_plate_piston_push` | ✓ | – | – |  |
-| `stand_trapdoor_drop` | ✓ | – | – |  |
+| `stand_trapdoor_drop` | ✓ | – | ✓ |  |
 
 ## Fluids & Falling Blocks
 
@@ -441,10 +479,10 @@ many do; – was not run.
 | `fall_anvil_lands_and_breaks` | ✓ | – | – |  |
 | `fall_concrete_powder_midair_water` | ✓ | – | – |  |
 | `fall_red_sand_on_scaffolding` | ✓ | – | – |  |
-| `fall_sand_onto_slab_vs_torch` | ✓ | – | – |  |
+| `fall_sand_onto_slab_vs_torch` | ✓ | ✓ | – |  |
 | `fall_sand_piston_timing` | ✓ | – | – |  |
 | `fall_sand_slime_bounce` | ✓ | – | – |  |
-| `fluid_bubble_soul_vs_magma` | ✓ | – | – |  |
+| `fluid_bubble_soul_vs_magma` | ✓ | – | ✓ |  |
 | `fluid_lava_cobblestone_gen` | ✓ | – | – |  |
 | `fluid_lava_obsidian_gen` | ✓ | – | – |  |
 | `fluid_lava_stone_gen` | ✓ | – | – |  |
@@ -461,7 +499,7 @@ many do; – was not run.
 | `phys_fluid_water_cauldron_trough` | ✓ | – | – |  |
 | `phys_lava_water_all_three` | ✓ | – | – |  |
 | `phys_waterlogged_slab_containment` | ✓ | ✓ | – |  |
-| `waterlogged_chest_works` | ▲ 15 (46/61) | – | – | mc-tick's waterlogged chest does not schedule its water when a neighbour changes (ChestBlock.updateShape), so nothing flows out of it |
+| `waterlogged_chest_works` | ▲ 15 (46/61) | ▲ 15 (46/61) | – | mc-tick's waterlogged chest does not schedule its water when a neighbour changes (ChestBlock.updateShape), so nothing flows out of it |
 | `waterlogged_leaves_hold_water` | ✓ | – | – |  |
 | `waterlogged_piston_strips` | ✓ | – | – |  |
 | `waterlogged_rail_washed_off` | ▲ 13 (98/111) | – | – | mc-tick's waterlogged rail does not schedule its water when a neighbour changes (BaseRailBlock.updateShape), so nothing flows until the rail breaks |
@@ -471,39 +509,52 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `door_feed_tape_ring` | ✓ | – | – |  |
+| `door_flush_sidestep_sand` | ✓ | – | – |  |
+| `door_slime_floor_takes_piston` | ✓ | – | – |  |
+| `door_slime_honey_curtain` | ✓ | – | – |  |
+| `elevator_call_stations` | ✓ | – | – |  |
+| `elevator_honey_deck_rider` | ▲ 8 (153/171) | – | – | an armor stand on a deck that a piston moves up or down is not woken: after each stroke it stays 0.010 above the honey, and when the deck sinks it hangs in the air instead of falling after it (as in honey_carries_stands) |
+| `elevator_slime_up_and_down` | ✓ | – | – |  |
+| `elevator_two_lanes_down` | ✓ | – | – |  |
 | `mach_abba_switch` | ✓ | ✓ | ✓ |  |
 | `mach_analog_memory_cell` | ✓ | ✓ | ✓ |  |
-| `mach_auto_crafter_iron_block` | ✓ | – | – |  |
+| `mach_auto_crafter_iron_block` | ✓ | ✓ | – |  |
 | `mach_cobble_generator_pusher` | ✓ | – | – |  |
 | `mach_comparator_pulse_extender` | ✓ | ✓ | ✓ |  |
 | `mach_copper_bulb_4bit_counter` | ✓ | ✓ | ✓ |  |
-| `mach_dropper_hopper_tff` | ✓ | – | – |  |
-| `mach_dual_edge_detector` | ✓ | ✓ | – |  |
+| `mach_dropper_hopper_tff` | ✓ | – | ✓ |  |
+| `mach_dual_edge_detector` | ✓ | ✓ | ✓ |  |
 | `mach_falling_edge_detector` | ✓ | ✓ | ✓ |  |
-| `mach_hopper_minecart_unloader` | ✓ | – | – |  |
+| `mach_hopper_minecart_unloader` | ✓ | – | ✓ |  |
 | `mach_impulsesv_item_sorter` | ✓ | – | – |  |
 | `mach_jeb_door_2x2` | ✓ | – | – |  |
 | `mach_observer_instant_tower` | ✓ | ✓ | ✓ |  |
-| `mach_shulker_unloader_comparator` | ✓ | – | – |  |
+| `mach_shulker_unloader_comparator` | ✓ | ✓ | ✓ |  |
 | `mach_two_way_flyer_return` | ✓ | – | – |  |
 | `mach_vertical_double_extender` | ✓ | ✓ | – |  |
 | `phys_mach_comparator_sub_clock` | ✓ | ✓ | ✓ |  |
 | `phys_mach_redstone_mux_4to1` | ✓ | ✓ | ✓ |  |
 | `phys_mach_triple_extender_horiz` | ✓ | ✓ | – |  |
+| `shuttle_lever_stations` | ✓ | – | – |  |
 
 ## TNT & Explosions
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `rng_tnt_block_rays` | ▲ 84 (13/97) | – | – | mc-tick skips the nextDouble PrimedTnt draws for the angle of its hop, and the hop itself (see tnt_prime_hop_seeded), so all 1352 ray rolls are off. The same blast from a TNT cart, which draws nothing first, is exact |
+| `flyer_delivers_tnt` | ✓ | – | – |  |
+| `rng_tnt_block_rays` | ✓ | – | – |  |
 | `rng_tnt_cart_rays_glass` | ✓ | – | – |  |
 | `rng_tnt_cart_rays_layers` | ✓ | – | – |  |
 | `rng_tnt_cart_rays_mixed` | ✓ | – | – |  |
 | `tnt_chain_random_fuse` | ▲ 107 (19/126) | – | – | mc-tick destroys TNT caught in a blast; TntBlock.wasExploded must light it instead, with a fuse of nextInt(fuse / 4) + fuse / 8 (10 to 29 ticks) |
+| `tnt_dispensed_into_water` | ▲ 44 (91/141) | – | – | mc-tick's dispenser throws TNT out as an item; DispenseItemBehavior for TNT spawns a PrimedTnt in the cell in front, with the constructor's hop and an 80-tick fuse |
 | `tnt_fall_into_pit` | ✓ | – | – |  |
-| `tnt_fuse_and_obsidian_shield` | ✓ | – | – |  |
+| `tnt_fuse_and_obsidian_shield` | ✓ | ✓ | ✓ |  |
 | `tnt_ignites_sculk_freq15` | ✓ | – | – |  |
 | `tnt_minecart_activator_rail` | ✓ | – | – |  |
-| `tnt_prime_hop_seeded` | ▲ 5 (79/91) | – | – | mc-tick lights TNT at rest; the PrimedTnt constructor gives it velocity (-sin a * 0.02, 0.2, -cos a * 0.02) with a = nextDouble() * 2 pi from the level random |
+| `tnt_prime_hop_seeded` | ✓ | – | – |  |
+| `tnt_pushed_onto_power` | ✓ | – | – |  |
+| `tnt_slime_catapult` | ▲ 31 (5/91) | – | – | on the first tick of the stroke lit TNT falls one step of gravity (0.04) into the slime block that has just started to move, where vanilla still rests it on that block; the launch is right and stays 0.04 low until the TNT lands |
 | `tnt_water_absorbs_blast` | ✓ | – | – |  |
 | `tnt_water_flow_push` | ✓ | – | – |  |
