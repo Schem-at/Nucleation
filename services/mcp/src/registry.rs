@@ -47,7 +47,7 @@ impl OpSpec {
             && match self.name {
                 "sim.read" | "sim.read_bus" | "sim.trace_net" | "sim.machine_graph"
                 | "sim.eval_settled" | "sim.test_cycles" => true,
-                "ui.simulate" | "render.screenshot" | "collab.post_note"
+                "ui.simulate" | "render.screenshot" | "collab.post_note" | "slime.test_flight"
                 | "hdl.register_generator" | "hdl.remove_generator" => false,
                 _ => !matches!(self.domain, "sim" | "export"),
             }
@@ -339,6 +339,7 @@ impl OpRegistry {
                 || op_name.starts_with("ui.")
                 || op_name.starts_with("terrain.")
                 || op_name.starts_with("collab.")
+                || op_name.starts_with("slime.")
                 || op_name == "building.scatter"
                 || op_name == "building.facade"
                 || op_name == "building.extrude_path"

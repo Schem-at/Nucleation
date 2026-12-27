@@ -9,6 +9,7 @@ pub mod live;
 pub mod schematic;
 pub mod sdf;
 pub mod sim;
+pub mod slime;
 pub mod voxelize;
 
 use crate::registry::OpRegistry;
@@ -18,6 +19,7 @@ pub fn build_registry() -> OpRegistry {
     let mut reg = OpRegistry::new();
     hdl::register(&mut reg);
     sim::register(&mut reg);
+    slime::register(&mut reg);
     schematic::register(&mut reg);
     building::register(&mut reg);
     sdf::register(&mut reg);
