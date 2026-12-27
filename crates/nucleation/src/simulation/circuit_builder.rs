@@ -5,22 +5,43 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use nucleation::simulation::circuit_builder::CircuitBuilder;
+//! ```
+//! use nucleation::definition_region::DefinitionRegion;
 //! use nucleation::simulation::typed_executor::{IoType, LayoutFunction, SortStrategy};
+//! use nucleation::simulation::{CircuitBuilder, SimulationOptions};
 //!
-//! let executor = CircuitBuilder::new(schematic)
-//!     .with_input("a", IoType::UnsignedInt { bits: 8 }, region_a)?
-//!     .with_input("b", IoType::UnsignedInt { bits: 8 }, region_b)?
-//!     .with_output("sum", IoType::UnsignedInt { bits: 9 }, region_sum)?
+//! // `schematic` holds eight parallel wires along X, one per bit.
+//! # use nucleation::UniversalSchematic;
+//! # let mut schematic = UniversalSchematic::new("wires".into());
+//! # for z in (0..16).step_by(2) {
+//! #     for x in 0..3 {
+//! #         schematic.set_block_str(x, 0, z, "minecraft:stone");
+//! #         schematic.set_block_str(x, 1, z, "minecraft:redstone_wire[power=0,east=side,west=side,north=none,south=none]");
+//! #     }
+//! # }
+//! let ends = |x| {
+//!     let mut region = DefinitionRegion::new();
+//!     for bit in 0..8 {
+//!         region.add_point(x, 1, bit * 2);
+//!     }
+//!     region
+//! };
+//! let byte = IoType::UnsignedInt { bits: 8 };
+//!
+//! let executor = CircuitBuilder::new(schematic.clone())
+//!     .with_input("a", byte.clone(), LayoutFunction::OneToOne, ends(0))?
+//!     .with_output("out", byte.clone(), LayoutFunction::OneToOne, ends(2))?
 //!     .with_options(SimulationOptions::default())
-//!     .validate()?
-//!     .build()?;
+//!     .build_validated()?;
+//! assert_eq!(executor.input_names(), ["a"]);
 //!
-//! // With custom sort strategy:
+//! // With a custom sort strategy, and the layout inferred from the region's size:
 //! let executor = CircuitBuilder::new(schematic)
-//!     .with_input_sorted("a", IoType::UnsignedInt { bits: 8 }, region_a, SortStrategy::YDescXZ)?
+//!     .with_input_auto_sorted("a", byte.clone(), ends(0), SortStrategy::YDescXZ)?
+//!     .with_output_auto("out", byte, ends(2))?
 //!     .build()?;
+//! # assert_eq!(executor.output_names(), ["out"]);
+//! # Ok::<(), String>(())
 //! ```
 
 use crate::definition_region::DefinitionRegion;

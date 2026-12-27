@@ -11,10 +11,19 @@ impl UniversalSchematic {
     /// * `spacing` - Spacing between instances (0 = touching)
     ///
     /// # Example
-    /// ```ignore
-    /// // Create a 1-bit adder, then stack it 3 times along X axis for 4-bit adder
-    /// let single_bit = create_1bit_adder();
-    /// let four_bit = single_bit.stack(3, 'x', 0)?;
+    /// ```
+    /// use nucleation::UniversalSchematic;
+    ///
+    /// let mut one_bit = UniversalSchematic::new("bit".into());
+    /// one_bit.set_block_str(0, 0, 0, "minecraft:stone");
+    /// one_bit.set_block_str(1, 0, 0, "minecraft:redstone_lamp");
+    ///
+    /// // 3 more copies along X: 4 bits side by side.
+    /// let four_bit = one_bit.stack(3, 'x', 0)?;
+    ///
+    /// assert_eq!(four_bit.total_blocks(), 8);
+    /// assert_eq!(four_bit.get_block(7, 0, 0).unwrap().name, "minecraft:redstone_lamp");
+    /// # Ok::<(), String>(())
     /// ```
     pub fn stack(&self, count: usize, axis: char, spacing: i32) -> Result<Self, String> {
         if count == 0 {
