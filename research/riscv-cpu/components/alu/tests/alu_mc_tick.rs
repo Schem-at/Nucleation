@@ -15,17 +15,17 @@ fn board() -> &'static BuiltTile {
 #[test]
 fn physical_contract() {
     let tile = board();
-    assert_eq!(tile.dims, (106, 65, 524));
-    assert_eq!(tile.blocks.len(), 269584);
-    assert_eq!(tile.latency_gt, 256);
+    assert_eq!(tile.dims, (148, 97, 182));
+    assert_eq!(tile.blocks.len(), 145308);
+    assert_eq!(tile.latency_gt, 114);
     for (map, key, n, x, y0, z) in [
-        (&tile.inputs, "a", 32, 56, 1, 0),
-        (&tile.inputs, "b", 32, 60, 1, 0),
-        (&tile.inputs, "op", 4, 28, 1, 0),
+        (&tile.inputs, "a", 32, 52, 1, 0),
+        (&tile.inputs, "b", 32, 72, 1, 0),
+        (&tile.inputs, "op", 4, 96, 1, 0),
         (&tile.inputs, "br_op", 3, 0, 59, 0),
-        (&tile.outputs, "y", 32, 36, 1, 523),
-        (&tile.outputs, "br_taken", 1, 8, 63, 523),
-        (&tile.outputs, "zero", 1, 40, 63, 523),
+        (&tile.outputs, "y", 32, 92, 1, 181),
+        (&tile.outputs, "br_taken", 1, 8, 63, 181),
+        (&tile.outputs, "zero", 1, 88, 63, 181),
     ] {
         assert_eq!(
             map[key],
@@ -50,6 +50,8 @@ fn physical_contract() {
             | "minecraft:comparator"
             | "minecraft:lever" => below,
             "minecraft:redstone_wall_torch" if s.contains("facing=south") => (x, y, z - 1),
+            "minecraft:redstone_wall_torch" if s.contains("facing=east") => (x - 1, y, z),
+            "minecraft:redstone_wall_torch" if s.contains("facing=west") => (x + 1, y, z),
             _ => panic!("unexpected {s} at {x},{y},{z}"),
         };
         assert_eq!(tile.blocks[&support], "minecraft:light_blue_concrete");
@@ -209,7 +211,10 @@ fn physical_alu() {
     // Exercise the ordinary scheduler as well as mc-tick's compiled tick
     // engine on the first full-width transitions.
     sim.set_compiled_tick_suppressed(true);
-    for (idx, v) in vectors().into_iter().enumerate() {
+    // Check for late transitions first, then drive the same vectors in
+    // reverse order at the minimum documented period, without idle ticks.
+    let cases = vectors();
+    for (idx, &v) in cases.iter().chain(cases.iter().rev()).enumerate() {
         if idx == 4 {
             sim.set_compiled_tick_suppressed(false);
         }
@@ -223,12 +228,13 @@ fn physical_alu() {
         }
         // The first two full propagations are MAX + 1 and 0 - 1.
         let carry = match idx {
-            1 => Some([Pos::new(64, 1, 134), Pos::new(64, 63, 146)]),
-            2 => Some([Pos::new(44, 1, 61), Pos::new(44, 63, 73)]),
+            1 => Some([Pos::new(60, 1, 47), Pos::new(60, 63, 59)]),
+            2 => Some([Pos::new(40, 1, 42), Pos::new(40, 63, 54)]),
             _ => None,
         };
         let mut rise = [None; 2];
-        for gt in 1..=tile.latency_gt + 16 {
+        let guard = if idx < cases.len() { 16 } else { 0 };
+        for gt in 1..=tile.latency_gt + guard {
             assert!(matches!(sim.run(1), mc_tick::StopReason::Completed));
             jit.step();
             if let Some(probes) = carry {
@@ -256,7 +262,7 @@ fn physical_alu() {
         }
         if carry.is_some() {
             eprintln!("vector {idx} CCA buffer rising edges {rise:?}");
-            let start = if idx == 1 { 70 } else { 46 };
+            let start = 36;
             assert_eq!(rise, [Some(start), Some(start + 16)]);
         }
 
