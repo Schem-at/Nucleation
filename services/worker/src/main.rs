@@ -44,6 +44,7 @@ fn main() {
         .ok()
         .filter(|s| !s.is_empty());
     let mut max_regions: usize = env_number("NUCLEATION_MAX_REGIONS", 0);
+    let mut max_history_frames: usize = env_number("NUCLEATION_MAX_HISTORY_FRAMES", 0);
     let mut drain_timeout_secs: u64 = env_number("NUCLEATION_DRAIN_TIMEOUT_SECS", 15);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,6 +72,10 @@ fn main() {
                 max_regions = parse_number("--max-regions", &args[i + 1]);
                 i += 2;
             }
+            "--max-history-frames" if i + 1 < args.len() => {
+                max_history_frames = parse_number("--max-history-frames", &args[i + 1]);
+                i += 2;
+            }
             "--drain-timeout" if i + 1 < args.len() => {
                 drain_timeout_secs = parse_number("--drain-timeout", &args[i + 1]);
                 i += 2;
@@ -84,6 +89,7 @@ fn main() {
                      \x20 -m, --metrics-bind <addr|off>   HTTP health/Prometheus port [NUCLEATION_METRICS_BIND=0.0.0.0:9090]\n\
                      \x20 -t, --token <secret>            Shared bearer token [NUCLEATION_WORKER_TOKEN]\n\
                      \x20     --max-regions <N>           Capacity cap, 0=unlimited [NUCLEATION_MAX_REGIONS=0]\n\
+                     \x20     --max-history-frames <N>    Recorded ticks per region, 0=engine limit (4096) [NUCLEATION_MAX_HISTORY_FRAMES=0]\n\
                      \x20     --drain-timeout <secs>      Graceful SIGTERM drain seconds [NUCLEATION_DRAIN_TIMEOUT_SECS=15]",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -103,7 +109,7 @@ fn main() {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let state = WorkerState::new(token.clone(), max_regions);
+    let state = WorkerState::new(token.clone(), max_regions, max_history_frames);
 
     if !metrics_bind.eq_ignore_ascii_case("off") && !metrics_bind.eq_ignore_ascii_case("none") {
         if let Err(e) = http::spawn_metrics_server(metrics_bind.clone(), Arc::clone(&state)) {
@@ -222,7 +228,7 @@ mod tests {
     fn roundtrip_ping_create_step_checkpoint_and_destroy() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = WorkerState::new(Some("secret123".into()), 0);
+        let state = WorkerState::new(Some("secret123".into()), 0, 0);
         let st_bg = Arc::clone(&state);
         thread::spawn(move || {
             let _ = server::serve(listener, st_bg);
@@ -282,7 +288,7 @@ mod tests {
     fn hostile_requests_get_errors_and_the_worker_survives() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = WorkerState::new(Some("secret123".into()), 0);
+        let state = WorkerState::new(Some("secret123".into()), 0, 0);
         let st_bg = Arc::clone(&state);
         thread::spawn(move || {
             let _ = server::serve(listener, st_bg);
@@ -333,7 +339,7 @@ mod tests {
         let http_addr = http_listener.local_addr().unwrap();
         drop(http_listener);
 
-        let state = WorkerState::new(None, 1);
+        let state = WorkerState::new(None, 1, 0);
         http::spawn_metrics_server(http_addr.to_string(), Arc::clone(&state)).unwrap();
         let st_bg = Arc::clone(&state);
         thread::spawn(move || {
@@ -369,6 +375,100 @@ mod tests {
         state.begin_drain();
         assert!(http_get(http_addr, "/healthz").starts_with("HTTP/1.1 200 OK"));
         assert!(http_get(http_addr, "/readyz").starts_with("HTTP/1.1 503"));
+        state.shutdown();
+    }
+
+    fn wait_for_no_regions(state: &WorkerState, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while state.region_count() > 0 {
+            if Instant::now() > deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        true
+    }
+
+    #[test]
+    fn a_client_whose_heartbeats_stop_loses_its_regions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = WorkerState::new(None, 0, 0);
+        let st_bg = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = server::serve(listener, st_bg);
+        });
+        let mut keepalive = Writer::with_capacity(4);
+        keepalive.write_u32(100);
+
+        // Silent past the limit (1 s in tests), but it never promised heartbeats.
+        let mut old = TcpStream::connect(addr).unwrap();
+        assert_eq!(rpc(&mut old, protocol::OP_CREATE, 0, &tiny_region_payload()).0, protocol::STATUS_OK);
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        assert_eq!(rpc(&mut s, protocol::OP_CREATE, 0, &tiny_region_payload()).0, protocol::STATUS_OK);
+        for _ in 0..8 {
+            let (st, body) = rpc(&mut s, protocol::OP_KEEPALIVE, 0, keepalive.as_bytes());
+            assert_eq!((st, body.len()), (protocol::STATUS_OK, 0));
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(state.region_count(), 2);
+
+        // `s` stays open, as it would if the machine behind it had vanished.
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(state.region_count(), 1);
+        assert_eq!(rpc(&mut old, protocol::OP_PING, 0, &[]).0, protocol::STATUS_OK);
+        drop((s, old));
+        assert!(wait_for_no_regions(&state, Duration::from_secs(5)));
+        state.shutdown();
+    }
+
+    #[test]
+    fn keepalive_needs_authentication() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = WorkerState::new(Some("secret123".into()), 0, 0);
+        let st_bg = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = server::serve(listener, st_bg);
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        // Or an anonymous client could replace the login deadline with weeks.
+        let body = u32::MAX.to_le_bytes();
+        assert_eq!(rpc(&mut s, protocol::OP_KEEPALIVE, 0, &body).0, protocol::STATUS_ERR);
+        state.shutdown();
+    }
+
+    #[test]
+    fn history_is_capped_whatever_the_client_asks_for() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = WorkerState::new(None, 0, 5);
+        let st_bg = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = server::serve(listener, st_bg);
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        let (_, payload) = rpc(&mut s, protocol::OP_CREATE, 0, &tiny_region_payload());
+        let handle = Reader::new(&payload).read_i64().unwrap() as u64;
+        for requested in [4096, 0] {
+            let mut w = Writer::with_capacity(32);
+            w.write_bool(true);
+            w.write_i32(requested);
+            assert_eq!(
+                rpc(&mut s, protocol::OP_SET_HISTORY_RECORDING, handle, w.as_bytes()).0,
+                protocol::STATUS_OK
+            );
+            w.clear();
+            w.write_i64(40);
+            w.write_bool(false);
+            w.write_bool(true);
+            w.write_bool(false);
+            assert_eq!(rpc(&mut s, protocol::OP_STEP_INTO_BUFFER, handle, w.as_bytes()).0, protocol::STATUS_OK);
+            let (_, info) = rpc(&mut s, protocol::OP_GET_HISTORY_INFO, handle, &[]);
+            // A length-prefixed slice: recording, frames, ...
+            assert_eq!(i64::from_le_bytes(info[12..20].try_into().unwrap()), 5, "asked for {requested}");
+        }
         state.shutdown();
     }
 }

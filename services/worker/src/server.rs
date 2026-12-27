@@ -23,6 +23,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// See [`WorkerState::silence_limit`].
+const MIN_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// What mc-tick-jni records when no length is given.
+const DEFAULT_HISTORY_FRAMES: usize = 512;
+
 pub struct WorkerState {
     next_id: AtomicU64,
     total_steps: AtomicU64,
@@ -33,13 +38,14 @@ pub struct WorkerState {
     evolve_snaps: Mutex<HashMap<u64, Arc<EvolveSnapshot>>>,
     token: Option<String>,
     max_regions: usize,
+    max_history_frames: usize,
     draining: AtomicBool,
     shutdown: AtomicBool,
     started_at: Instant,
 }
 
 impl WorkerState {
-    pub fn new(token: Option<String>, max_regions: usize) -> Arc<Self> {
+    pub fn new(token: Option<String>, max_regions: usize, max_history_frames: usize) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             total_steps: AtomicU64::new(0),
@@ -50,10 +56,27 @@ impl WorkerState {
             evolve_snaps: Mutex::new(HashMap::new()),
             token,
             max_regions,
+            max_history_frames,
             draining: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             started_at: Instant::now(),
         })
+    }
+
+    /// How long a client that sends heartbeats may be silent: three of them,
+    /// and never so short that a hiccup on either side costs it its regions.
+    fn silence_limit(interval: Duration) -> Duration {
+        interval.saturating_mul(3).max(MIN_SILENCE)
+    }
+
+    /// Ticks of history to keep when a client asks for `requested`; 0 is the
+    /// engine's default.
+    fn history_capacity(&self, requested: usize) -> usize {
+        match (requested, self.max_history_frames) {
+            (_, 0) => requested,
+            (0, max) => DEFAULT_HISTORY_FRAMES.min(max),
+            (_, max) => requested.min(max),
+        }
     }
 
     pub fn begin_drain(&self) {
@@ -316,6 +339,13 @@ fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Wor
             }
 
             let mut r = Reader::new(&req_buf);
+            if opcode == protocol::OP_KEEPALIVE {
+                let interval = Duration::from_millis(r.read_u32()?.into());
+                let _ = reader
+                    .get_ref()
+                    .set_read_timeout(Some(WorkerState::silence_limit(interval)));
+                return Ok(());
+            }
             dispatch(
                 opcode,
                 handle,
@@ -1037,7 +1067,7 @@ fn dispatch(
                 .get_region(handle)?
                 .lock()
                 .unwrap()
-                .set_history_recording(enabled, cap);
+                .set_history_recording(enabled, state.history_capacity(cap));
             Ok(())
         }
         protocol::OP_CLEAR_HISTORY => {

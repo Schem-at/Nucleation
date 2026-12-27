@@ -29,6 +29,16 @@ test {
     testLogging {
         showStandardStreams = true
     }
+    // The *EngineTest classes need the engine: `cargo build -p mc-tick-jni`, then
+    // NUCLEATION_JNI_LIB=<path to the library> ./gradlew test. Without it, they are skipped.
+    def nativeLib = System.getenv('NUCLEATION_JNI_LIB')
+    if (nativeLib) {
+        inputs.file(nativeLib)
+        systemProperty 'nucleation.native.path', nativeLib
+    }
+    // Log4j opens logs/latest.log in the working directory.
+    workingDir = layout.buildDirectory.dir('test-run').get().asFile
+    doFirst { workingDir.mkdirs() }
 }
 
 jar {

@@ -353,3 +353,223 @@ return { cells, inputs: { d }, outputs: { q } };
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Two servers on one workfolder, as when an agent runs next to the daemon.
+#[test]
+fn servers_sharing_a_workfolder_do_not_overwrite_each_other() {
+    use nucleation_mcp::session::{SessionManager, WorkspaceKind};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nucleation-shared-state-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let open = || SessionManager::new_with_state_dir(Some(tmp.clone()));
+    let create = |s: &SessionManager, id: &str| {
+        s.create(id, WorkspaceKind::Schematic, false, None, None).unwrap();
+    };
+    let place = |s: &SessionManager, id: &str, state: &str| {
+        s.with_ws_mut(id, |ws| {
+            ws.schematic.set_block(0, 0, 0, &nucleation::BlockState::new(state.to_string()));
+            Ok(())
+        })
+        .unwrap();
+        s.persist_state().unwrap();
+    };
+
+    let (first, second) = (open(), open());
+    create(&first, "one");
+    place(&first, "one", "minecraft:stone");
+    create(&second, "two");
+    place(&second, "two", "minecraft:dirt");
+    // `first` has never heard of "two", and saving again must not remove it.
+    place(&first, "one", "minecraft:glass");
+
+    let restored = open();
+    for (id, block) in [("one", "minecraft:glass"), ("two", "minecraft:dirt")] {
+        let found = restored
+            .with_ws(id, |ws| Ok(ws.schematic.get_block(0, 0, 0).map(|b| b.name.to_string())))
+            .unwrap();
+        assert_eq!(found.as_deref(), Some(block), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `nucleation-mcp update` with a `curl` that serves a release from disk.
+#[cfg(unix)]
+mod update {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    const TAG: &str = "v99.0.0";
+
+    struct Fixture {
+        dir: PathBuf,
+        addr: String,
+    }
+
+    impl Fixture {
+        /// A workfolder with a running daemon.
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nucleation-update-test-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            for sub in ["fake", "bundle", "work"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            let fake = dir.join("fake");
+            write_script(
+                &fake.join("curl"),
+                &format!(
+                    "out=\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=\"$2\"; shift; done\n\
+                     case \"$1\" in\n\
+                     */releases/latest) cat '{0}/release.json' ;;\n\
+                     https://example.invalid/bundle) cp '{0}/bundle.tar.gz' \"$out\" ;;\n\
+                     *) exit 22 ;;\nesac",
+                    fake.display()
+                ),
+            );
+            let port = StdTcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let f = Self { dir, addr: format!("127.0.0.1:{port}") };
+            let (ok, text) = f.run(&["daemon", "start", "--addr", &f.addr]);
+            assert!(ok, "{text}");
+            f
+        }
+
+        fn run(&self, args: &[&str]) -> (bool, String) {
+            let path = std::env::var("PATH").unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_nucleation-mcp"))
+                .args(args)
+                .arg("--work-dir")
+                .arg(self.dir.join("work"))
+                .env("PATH", format!("{}:{path}", self.dir.join("fake").display()))
+                .output()
+                .unwrap();
+            let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned());
+            (out.status.success(), text.join("\n"))
+        }
+
+        fn update(&self) -> (bool, String) {
+            self.run(&["update"])
+        }
+
+        fn release(&self, assets: Value) {
+            let release = serde_json::json!({
+                "tag_name": TAG,
+                "html_url": "https://example.invalid/",
+                "assets": assets
+            });
+            std::fs::write(self.dir.join("fake/release.json"), release.to_string()).unwrap();
+        }
+
+        /// Publishes a release whose `nucleation-mcp` is this shell script.
+        fn release_bundle(&self, script: &str) {
+            let arch = std::env::consts::ARCH;
+            let os = std::env::consts::OS;
+            self.release(serde_json::json!([{
+                "name": format!("nucleation-mcp-{os}-{arch}.tar.gz"),
+                "browser_download_url": "https://example.invalid/bundle"
+            }]));
+            write_script(&self.dir.join("bundle/nucleation-mcp"), script);
+            let ok = Command::new("tar")
+                .arg("-czf")
+                .arg(self.dir.join("fake/bundle.tar.gz"))
+                .arg("-C")
+                .arg(self.dir.join("bundle"))
+                .arg(".")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+
+        fn pid(&self) -> u64 {
+            let (status, body) = http_request_local(&self.addr, "GET", "/health")
+                .unwrap_or_else(|e| panic!("the daemon is not running: {e}"));
+            assert_eq!(status, 200);
+            serde_json::from_str::<Value>(&body).unwrap()["pid"].as_u64().unwrap()
+        }
+
+        fn installed(&self, file: &str) -> Option<String> {
+            std::fs::read_to_string(self.dir.join("work").join(file)).ok()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.run(&["daemon", "stop"]);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn working() -> String {
+        format!("exec '{}' \"$@\"", env!("CARGO_BIN_EXE_nucleation-mcp"))
+    }
+
+    #[test]
+    fn a_failed_download_does_not_touch_the_daemon() {
+        let f = Fixture::new();
+        let pid = f.pid();
+        f.release_bundle("exit 0");
+        std::fs::remove_file(f.dir.join("fake/bundle.tar.gz")).unwrap();
+        let (ok, text) = f.update();
+        assert!(!ok && text.contains("download failed"), "{text}");
+        assert_eq!(f.pid(), pid);
+
+        std::fs::write(f.dir.join("fake/bundle.tar.gz"), "not an archive").unwrap();
+        let (ok, text) = f.update();
+        assert!(!ok, "{text}");
+        assert_eq!(f.pid(), pid);
+    }
+
+    #[test]
+    fn a_failed_installation_restarts_the_daemon() {
+        let f = Fixture::new();
+        f.release_bundle(&working());
+        // In the way of the directory.
+        std::fs::write(f.dir.join("work/bin"), "").unwrap();
+        let (ok, text) = f.update();
+        assert!(!ok && text.contains("create bin dir"), "{text}");
+        f.pid();
+        assert_eq!(f.installed("version.txt"), None);
+    }
+
+    #[test]
+    fn a_failed_installer_script_restarts_the_daemon() {
+        let f = Fixture::new();
+        f.release(serde_json::json!([]));
+        std::fs::write(f.dir.join("work/install.sh"), "exit 1").unwrap();
+        let (ok, text) = f.update();
+        assert!(!ok && text.contains("install.sh exited"), "{text}");
+        f.pid();
+        assert_eq!(f.installed("version.txt"), None);
+    }
+
+    #[test]
+    fn a_version_that_does_not_start_is_rolled_back() {
+        let f = Fixture::new();
+        f.release_bundle(&working());
+        let (ok, text) = f.update();
+        assert!(ok, "{text}");
+        let good = f.installed("bin/nucleation-mcp");
+        assert_eq!(f.installed("version.txt").as_deref(), Some("v99.0.0\n"));
+        std::fs::write(f.dir.join("work/version.txt"), "v98\n").unwrap();
+
+        f.release_bundle("exit 3");
+        let (ok, text) = f.update();
+        assert!(!ok && text.contains("previous version is running again"), "{text}");
+        f.pid();
+        assert_eq!(f.installed("bin/nucleation-mcp"), good);
+        assert_eq!(f.installed("version.txt").as_deref(), Some("v98\n"));
+    }
+}

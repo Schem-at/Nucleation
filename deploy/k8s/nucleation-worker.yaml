@@ -4,6 +4,12 @@
 # (`nucleation-worker:25595`), so kube-proxy naturally spreads regions across pods
 # while keeping each region sticky to its assigned pod.
 #
+# No image is published, so build one and put it where the cluster can pull it:
+#   docker build -f deploy/docker/Dockerfile.worker -t <registry>/nucleation-worker:0.24.0 .
+#   docker push <registry>/nucleation-worker:0.24.0
+# Then set `image:` below to that name. The name given works as it is only on a cluster
+# that has the image already, e.g. after `kind load docker-image nucleation-worker:0.24.0`.
+#
 # Usage:
 #   kubectl apply -f deploy/k8s/nucleation-worker.yaml
 #   # In Minecraft: /nuc worker connect nucleation-worker.<namespace>.svc.cluster.local:25595 <token>
@@ -43,7 +49,7 @@ spec:
         runAsGroup: 10001
       containers:
         - name: worker
-          image: ghcr.io/schem-at/nucleation-worker:0.23.0
+          image: nucleation-worker:0.24.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: rpc

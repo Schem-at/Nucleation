@@ -1,9 +1,12 @@
 package io.schemat.nucleation.tick;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.logging.Level;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -29,6 +32,8 @@ public final class PlotSquaredHook {
     private static volatile boolean available = false;
     private static volatile Object plotApiInstance = null;
 
+    private static Method apiGetPlotAreas;      // PlotAPI.getPlotAreas(String)
+    private static Method areaGetRegion;        // PlotArea.getRegion() -> CuboidRegion
     private static Method locAtMethod;          // com.plotsquared.core.location.Location.at(String, int, int, int)
     private static Method locGetPlotAbs;        // Location.getPlotAbs()
     private static Method locGetOwnedPlotAbs;   // Location.getOwnedPlotAbs()
@@ -56,6 +61,9 @@ public final class PlotSquaredHook {
         try {
             Class<?> apiClass = Class.forName("com.plotsquared.core.PlotAPI");
             Object api = apiClass.getDeclaredConstructor().newInstance();
+
+            apiGetPlotAreas = apiClass.getMethod("getPlotAreas", String.class);
+            areaGetRegion = Class.forName("com.plotsquared.core.plot.PlotArea").getMethod("getRegion");
 
             Class<?> locClass = Class.forName("com.plotsquared.core.location.Location");
             locAtMethod = locClass.getMethod("at", String.class, int.class, int.class, int.class);
@@ -86,7 +94,7 @@ public final class PlotSquaredHook {
             plugin.getLogger().info("Detected PlotSquared — enabled plot-bound enforcement, auto-plot bind, and /plot clear auto-unbind.");
         } catch (Throwable t) {
             available = false;
-            plugin.getLogger().warning("PlotSquared detected but hook failed (" + t.getMessage() + "); continuing without PlotSquared integration.");
+            plugin.getLogger().warning("PlotSquared detected but hook failed (" + t.getMessage() + "); plot bounds are NOT enforced.");
         }
     }
 
@@ -140,40 +148,65 @@ public final class PlotSquaredHook {
         if (player.hasPermission(NucleationPermissions.ADMIN) || player.hasPermission(NucleationPermissions.BYPASS_PLOT)) {
             return null;
         }
-        try {
-            // If this isn't a PlotSquared plot area, allow normal permission-gated usage
-            int midX = (box.minX() + box.maxX()) / 2;
-            int midY = (box.minY() + box.maxY()) / 2;
-            int midZ = (box.minZ() + box.maxZ()) / 2;
-            Object midLoc = locAtMethod.invoke(null, world.getName(), midX, midY, midZ);
-            if (!Boolean.TRUE.equals(locIsPlotArea.invoke(midLoc))) {
-                return null;
-            }
+        return checkPlots(player, world, box, cfg).refusal();
+    }
 
-            // Every corner + center must lie inside a plot owned/trusted/added by this player!
-            int[][] samplePts = {
-                    {box.minX(), midY, box.minZ()},
-                    {box.maxX(), midY, box.minZ()},
-                    {box.minX(), midY, box.maxZ()},
-                    {box.maxX(), midY, box.maxZ()},
-                    {midX, midY, midZ},
-            };
-            UUID uuid = player.getUniqueId();
-            for (int[] pt : samplePts) {
-                Object psLoc = locAtMethod.invoke(null, world.getName(), pt[0], pt[1], pt[2]);
-                Object plot = locGetPlotAbs.invoke(psLoc);
-                if (plot == null) {
-                    return "Region extends onto a PlotSquared road or unclaimed area (selection must stay inside your plot).";
-                }
-                if (!canPlayerUsePlot(plot, uuid, cfg.plotAllowMembers)) {
-                    Object id = plotGetId.invoke(plot);
-                    return "You are not an owner or trusted member of PlotSquared plot " + id + ".";
-                }
-            }
-            return null;
-        } catch (Throwable t) {
-            return null;
+    /** Checks every column of {@code box}. If PlotSquared cannot answer, the player is refused. */
+    private static PlotCoverage.Result checkPlots(Player player, World world, IntBox box, SpigotConfig cfg) {
+        int y = (int) (((long) box.minY() + box.maxY()) / 2);
+        UUID uuid = player.getUniqueId();
+        try {
+            return PlotCoverage.check(
+                    new PlotCoverage.Rect(box.minX(), box.minZ(), box.maxX(), box.maxZ()),
+                    new PlotCoverage.Lookup() {
+                        @Override
+                        public Collection<PlotCoverage.Rect> areas() throws Exception {
+                            List<PlotCoverage.Rect> areas = new ArrayList<>();
+                            for (Object area : (Collection<?>) apiGetPlotAreas.invoke(plotApiInstance, world.getName())) {
+                                areas.add(columnsOf(areaGetRegion.invoke(area)));
+                            }
+                            return areas;
+                        }
+
+                        @Override
+                        public PlotCoverage.Plot plotAt(int x, int z) throws Exception {
+                            Object plot = locGetPlotAbs.invoke(locAtMethod.invoke(null, world.getName(), x, y, z));
+                            if (plot == null) {
+                                return null;
+                            }
+                            if (!canPlayerUsePlot(plot, uuid, cfg.plotAllowMembers)) {
+                                return new PlotCoverage.Plot("You are not an owner or trusted member of PlotSquared plot "
+                                        + plotGetId.invoke(plot) + ".", List.of());
+                            }
+                            List<PlotCoverage.Rect> regions = new ArrayList<>();
+                            for (Object region : (Collection<?>) plotGetRegions.invoke(plot)) {
+                                regions.add(columnsOf(region));
+                            }
+                            return new PlotCoverage.Plot(null, regions);
+                        }
+                    });
+        } catch (Exception | LinkageError e) {
+            Bukkit.getLogger().log(Level.WARNING, "[Nucleation] Could not check PlotSquared plots", e);
+            return new PlotCoverage.Result("Could not check the PlotSquared plots here; see the server log.", true);
         }
+    }
+
+    /** The X and Z extent of a WorldEdit CuboidRegion. */
+    private static PlotCoverage.Rect columnsOf(Object region) throws ReflectiveOperationException {
+        Object min = region.getClass().getMethod("getMinimumPoint").invoke(region);
+        Object max = region.getClass().getMethod("getMaximumPoint").invoke(region);
+        return new PlotCoverage.Rect(coordinate(min, 'x'), coordinate(min, 'z'), coordinate(max, 'x'), coordinate(max, 'z'));
+    }
+
+    /** Reads {@code x()}, {@code y()} or {@code z()} of a BlockVector3, by its older name if need be. */
+    private static int coordinate(Object vector, char axis) throws ReflectiveOperationException {
+        Method m;
+        try {
+            m = vector.getClass().getMethod(String.valueOf(axis));
+        } catch (NoSuchMethodException e) {
+            m = vector.getClass().getMethod("getBlock" + Character.toUpperCase(axis));
+        }
+        return (Integer) m.invoke(vector);
     }
 
     /**
@@ -187,12 +220,19 @@ public final class PlotSquaredHook {
         }
         World w = region.getWorld();
         if (w == null) return null;
-        String plotErr = checkBoxAccess(player, w, region.getBox(), cfg);
-        if (plotErr != null) {
-            return plotErr;
+        IntBox box = region.getBox();
+        boolean onlyPlots;
+        if (available && cfg != null && cfg.plotSquaredEnabled && cfg.plotEnforceBounds) {
+            PlotCoverage.Result plots = checkPlots(player, w, box, cfg);
+            if (plots.refusal() != null) {
+                return plots.refusal();
+            }
+            onlyPlots = plots.onlyPlots();
+        } else {
+            onlyPlots = isInPlotWorld(w, box.minX(), box.minY(), box.minZ());
         }
-        // Outside PlotSquared worlds: if region has an explicit owner, enforce owner match
-        if (!isInPlotWorld(w, region.getBox().minX(), region.getBox().minY(), region.getBox().minZ())) {
+        // Where plots do not decide: if region has an explicit owner, enforce owner match
+        if (!onlyPlots) {
             UUID owner = region.getOwnerUuid();
             if (owner != null && !owner.equals(player.getUniqueId())) {
                 return "Region '" + region.getName() + "' is owned by another player.";
@@ -231,12 +271,12 @@ public final class PlotSquaredHook {
             for (Object reg : regions) {
                 Object minPt = reg.getClass().getMethod("getMinimumPoint").invoke(reg);
                 Object maxPt = reg.getClass().getMethod("getMaximumPoint").invoke(reg);
-                int rMinX = (Integer) minPt.getClass().getMethod("x").invoke(minPt);
-                int rMinY = (Integer) minPt.getClass().getMethod("y").invoke(minPt);
-                int rMinZ = (Integer) minPt.getClass().getMethod("z").invoke(minPt);
-                int rMaxX = (Integer) maxPt.getClass().getMethod("x").invoke(maxPt);
-                int rMaxY = (Integer) maxPt.getClass().getMethod("y").invoke(maxPt);
-                int rMaxZ = (Integer) maxPt.getClass().getMethod("z").invoke(maxPt);
+                int rMinX = coordinate(minPt, 'x');
+                int rMinY = coordinate(minPt, 'y');
+                int rMinZ = coordinate(minPt, 'z');
+                int rMaxX = coordinate(maxPt, 'x');
+                int rMaxY = coordinate(maxPt, 'y');
+                int rMaxZ = coordinate(maxPt, 'z');
                 minX = Math.min(minX, rMinX);
                 minY = Math.min(minY, rMinY);
                 minZ = Math.min(minZ, rMinZ);

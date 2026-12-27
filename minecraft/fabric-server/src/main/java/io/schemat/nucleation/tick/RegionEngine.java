@@ -94,6 +94,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.lighting.LightEngine;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.ComparatorBlock;
 import net.minecraft.world.level.block.CopperBulbBlock;
@@ -293,6 +294,13 @@ public final class RegionEngine {
     private static final int FOLLOW_STEP = 16;
     private volatile boolean hasCheckpoint = false;
     private volatile long checkpointTick = -1L;
+    /** What Auto-Follow has taken over since the checkpoint. Guarded by {@link #nativeLock}. */
+    private final FollowCheckpoint<BlockState> followCheckpoint = new FollowCheckpoint<>();
+    /** Largest extent the engine has simulated; it grows with Auto-Follow and never shrinks. */
+    private BoundingBox simulatedExtent;
+    /** Requested and granted length of the current or last recording, in ticks. */
+    private volatile int historyRequested = DEFAULT_HISTORY_CAPACITY;
+    private volatile int historyCapacity = DEFAULT_HISTORY_CAPACITY;
     private volatile boolean cachedHistoryRecording = false;
     private volatile long cachedHistoryFrames = 0L;
     private volatile long cachedHistoryCursor = -1L;
@@ -330,7 +338,11 @@ public final class RegionEngine {
     private final Map<BlockPos, Long> mirroredMovingPistons = new HashMap<>();
     private boolean recordingBlockEvents = false;
     private volatile boolean hasOwnedEntities = false;
+    /** Marks the puppets that show the entities of an SNBT-managed region. */
+    private static final String MIRROR_TAG = "nucleation_mirror";
     private String sourceSnbtPath = null;
+    private int snbtDataVersion = 0;
+    private SavedEntities finalEntities = null;
     private volatile boolean hasPlayerSensitiveBlocks = false;
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
@@ -461,6 +473,7 @@ public final class RegionEngine {
         this.name = name;
         this.dimension = level.dimension();
         this.box = box;
+        this.simulatedExtent = box;
         this.haloBox = box.inflatedBy(2);
         this.originX = box.minX();
         this.originY = box.minY();
@@ -517,6 +530,14 @@ public final class RegionEngine {
 
     public boolean isSnbtManaged() {
         return sourceSnbtPath != null;
+    }
+
+    /**
+     * The entities an {@link #isSnbtManaged SNBT-managed} region had when it was unbound, for
+     * {@link #restoreSnbtManaged}. Null for other regions, and if a remote worker was lost.
+     */
+    SavedEntities getFinalEntities() {
+        return finalEntities;
     }
 
     /**
@@ -581,10 +602,7 @@ public final class RegionEngine {
 
         // Silently clear existing blocks (clearing container contents first so vanilla
         // preRemoveSideEffects never drops phantom ItemEntities!) and non-player entities.
-        AABB clearBox = new AABB(ox - 1, oy - 1, oz - 1, ox + sx + 1, oy + sy + 1, oz + sz + 1);
-        for (Entity existing : level.getEntities((Entity) null, clearBox, e -> !(e instanceof ServerPlayer))) {
-            existing.discard();
-        }
+        discardEntities(level, box);
         int silentFlags = Block.UPDATE_CLIENTS
                 | Block.UPDATE_KNOWN_SHAPE
                 | Block.UPDATE_SUPPRESS_DROPS
@@ -612,14 +630,13 @@ public final class RegionEngine {
         } finally {
             NucleationRegionManager.endFlush();
         }
-        for (Entity stray : level.getEntities((Entity) null, clearBox, e -> !(e instanceof ServerPlayer))) {
-            stray.discard();
-        }
+        discardEntities(level, box);
         level.getBlockTicks().clearArea(box);
         level.clearBlockEvents(box);
 
         RegionEngine engine = new RegionEngine(name, level, box, backend, handle, null);
         engine.sourceSnbtPath = snbtPath;
+        engine.snbtDataVersion = (int) meta[4];
 
         // Flush all initial blocks, comparators, and container inventories to ServerLevel.
         engine.nativeLock.lock();
@@ -637,7 +654,36 @@ public final class RegionEngine {
         engine.deferredHaloFollowup.clear();
         engine.pendingContainerSyncs.clear();
 
-        // Spawn 1:1 visual mirror entities in topological order (vehicles before riders).
+        engine.spawnMirrorEntities(level);
+        return engine;
+    }
+
+    private static void discardEntities(ServerLevel level, BoundingBox box) {
+        AABB area = new AABB(box.minX() - 1, box.minY() - 1, box.minZ() - 1,
+                box.maxX() + 2, box.maxY() + 2, box.maxZ() + 2);
+        for (Entity e : level.getEntities((Entity) null, area, e -> !(e instanceof ServerPlayer))) {
+            e.discard();
+        }
+    }
+
+    /**
+     * Continues an SNBT-managed region where it was unbound: blocks, containers and pending ticks
+     * from the world, entities from {@code saved}. Loading the {@code .snbt} again would put the
+     * contraption back to how it was first pasted.
+     */
+    static RegionEngine restoreSnbtManaged(
+            String name, ServerLevel level, BoundingBox box, String snbtPath, SavedEntities saved,
+            RegionBackend backend
+    ) {
+        RegionEngine engine = bind(name, level, box, backend, saved);
+        engine.sourceSnbtPath = snbtPath;
+        engine.snbtDataVersion = saved.dataVersion();
+        engine.spawnMirrorEntities(level);
+        return engine;
+    }
+
+    /** Spawns 1:1 visual mirror entities in topological order (vehicles before riders). */
+    private void spawnMirrorEntities(ServerLevel level) {
         String[] specs = backend.nativeFetchEntitySpecs(handle);
         if (specs != null && specs.length > 0) {
             Map<Integer, Entity> spawnedByNativeId = new HashMap<>(specs.length * 2);
@@ -674,10 +720,11 @@ public final class RegionEngine {
                     if (ent == null) {
                         continue;
                     }
-                    ent.setPos(ox + lx, oy + ly, oz + lz);
+                    ent.setPos(originX + lx, originY + ly, originZ + lz);
                     ent.setYRot(yaw);
                     ent.setNoGravity(true);
                     ent.setSilent(true);
+                    ent.addTag(MIRROR_TAG);
                     if (ent instanceof Mob mob) {
                         mob.setNoAi(true);
                         if (isBaby) {
@@ -686,9 +733,9 @@ public final class RegionEngine {
                     }
                     level.addFreshEntity(ent);
                     spawnedByNativeId.put(nid, ent);
-                    engine.nativeEntityToUuid.put(nid, ent.getUUID());
-                    engine.ownedEntityUuids.add(ent.getUUID());
-                    engine.hasOwnedEntities = true;
+                    nativeEntityToUuid.put(nid, ent.getUUID());
+                    ownedEntityUuids.add(ent.getUUID());
+                    hasOwnedEntities = true;
                     if (vehicleId >= 0) {
                         Entity veh = spawnedByNativeId.get(vehicleId);
                         if (veh != null) {
@@ -702,7 +749,6 @@ public final class RegionEngine {
                 }
             }
         }
-        return engine;
     }
 
     public static RegionEngine bind(String name, ServerLevel level, BoundingBox box) {
@@ -727,7 +773,12 @@ public final class RegionEngine {
     }
 
     public static RegionEngine bind(String name, ServerLevel level, BoundingBox box, RegionBackend backend) {
+        return bind(name, level, box, backend, null);
+    }
 
+    /** @param saved entities to use instead of those in the world, or null */
+    private static RegionEngine bind(
+            String name, ServerLevel level, BoundingBox box, RegionBackend backend, SavedEntities saved) {
         int ox = box.minX();
         int oy = box.minY();
         int oz = box.minZ();
@@ -897,7 +948,10 @@ public final class RegionEngine {
         }
 
         int dataVersion = SharedConstants.getCurrentVersion().dataVersion().version();
-        int[] originSizeDv = new int[]{ox, oy, oz, sx, sy, sz, dataVersion};
+        // An SNBT-managed region keeps the physics of its file: that version's, at the origin.
+        int[] originSizeDv = saved != null
+                ? new int[]{0, 0, 0, sx, sy, sz, saved.dataVersion()}
+                : new int[]{ox, oy, oz, sx, sy, sz, dataVersion};
         long handle = backend.nativeCreate(
                 originSizeDv,
                 palette.toArray(String[]::new),
@@ -916,7 +970,18 @@ public final class RegionEngine {
         boolean foundOwnedEntities = false;
         Map<Integer, UUID> trackedEntities = new LinkedHashMap<>();
         Set<UUID> ownedUuids = new HashSet<>();
-        for (Entity ent : level.getEntities((Entity) null, aabb, e -> !(e instanceof ServerPlayer))) {
+        if (saved != null) {
+            // What the world holds are the previous mirrors and the items handed back on unbinding.
+            discardEntities(level, box);
+            saved.addTo(backend, handle, ox, oy, oz, skipped -> NucleationTickMod.LOGGER.warn(
+                    "[nucleation-tick] Could not restore an entity of region '{}': {}", name, skipped));
+        }
+        for (Entity ent : level.getEntities((Entity) null, aabb, e -> saved == null && !(e instanceof ServerPlayer))) {
+            if (ent.removeTag(MIRROR_TAG)) {
+                // Left by an SNBT-managed region that never shut down properly. It is real from here on.
+                ent.setNoGravity(false);
+                ent.setSilent(false);
+            }
             if (ent instanceof AbstractArrow || ent instanceof AbstractWindCharge || ent instanceof Breeze) {
                 foundOwnedEntities = true;
             }
@@ -1826,6 +1891,9 @@ public final class RegionEngine {
             long saved = backend.nativeSaveCheckpoint(handle);
             this.hasCheckpoint = saved >= 0;
             this.checkpointTick = saved;
+            if (hasCheckpoint) {
+                followCheckpoint.saved(simBounds());
+            }
             shaderOverlay.triggerEditRipple();
             return saved;
         } finally {
@@ -1842,13 +1910,20 @@ public final class RegionEngine {
             if (handle == 0) {
                 throw new IllegalStateException("Region is closed.");
             }
+            if (!hasCheckpoint) {
+                throw new IllegalStateException("There is no checkpoint to go back to.");
+            }
             pendingInteriorEdits.clear();
             pendingHaloEdits.clear();
             deferredHaloFollowup.clear();
             activeWarp = false;
             queuedBgTicks = 0;
             clearWarpBossBar();
-            restored = backend.nativeRestoreCheckpoint(handle);
+            if (followCheckpoint.hasMoved(simBounds())) {
+                restored = rewindMovedRegionLocked(level);
+            } else {
+                restored = backend.nativeRestoreCheckpoint(handle);
+            }
             overflowBlockDeltas = null;
             overflowCursor = 0;
             overflowCount = 0;
@@ -1863,17 +1938,125 @@ public final class RegionEngine {
         return restored;
     }
 
-    public void setHistoryRecording(boolean enabled, int capacity) {
+    private FollowCheckpoint.Bounds simBounds() {
+        return new FollowCheckpoint.Bounds(simMinX, simMinY, simMinZ, simMaxX, simMaxY, simMaxZ);
+    }
+
+    /** Restores a checkpoint that Auto-Follow has moved away from, without harming the world. */
+    private long rewindMovedRegionLocked(ServerLevel level) {
+        // Blocks still on their way to the world would otherwise land outside the region.
+        pendingRemoteTicks.set(0L);
+        pendingRemoteUses.clear();
+        if (overflowCursor < overflowCount) {
+            flushOverflowBlockDeltas(level, Long.MAX_VALUE);
+        }
+        forceSync(level);
+        BoundingBox oldBox = this.box;
+        FollowCheckpoint.Restored restored;
+        NucleationRegionManager.beginFlush();
+        try {
+            restored = followCheckpoint.restore(backend, handle, simBounds(), new LevelHost(level));
+        } catch (IllegalStateException e) {
+            hasCheckpoint = false;
+            checkpointTick = -1L;
+            throw e;
+        } finally {
+            NucleationRegionManager.endFlush();
+        }
+        applyBoundsLocked(level, oldBox, restored.bounds());
+        restartHistoryLocked();
+        return restored.tick();
+    }
+
+    /**
+     * Forgets recorded ticks, and keeps recording if it was on. Needed whenever the region has
+     * moved: stepping back past the move would delete the terrain it has taken over since.
+     */
+    private void restartHistoryLocked() {
+        if (!cachedHistoryRecording && cachedHistoryFrames <= 0L) {
+            return;
+        }
+        backend.nativeClearHistory(handle);
+        if (cachedHistoryRecording) {
+            applyHistoryRecordingLocked(true, historyRequested);
+        }
+        refreshCachedHistoryInfoLocked();
+    }
+
+    private void applyHistoryRecordingLocked(boolean enabled, int capacity) {
+        NucleationConfig cfg = NucleationConfig.get();
+        historyRequested = capacity;
+        historyCapacity = HistoryLimits.capacity(
+                capacity, simulatedExtent.getXSpan(), simulatedExtent.getYSpan(), simulatedExtent.getZSpan(),
+                cfg.historyMaxFrames, cfg.historyMaxMemoryMb);
+        backend.nativeSetHistoryRecording(handle, enabled, historyCapacity);
+    }
+
+    /** The most ticks the current recording holds, after the limits in the config. */
+    public int getHistoryCapacity() {
+        return historyCapacity;
+    }
+
+    /** The world around this region, in its local coordinates. Never notifies the region. */
+    private final class LevelHost implements FollowCheckpoint.Host<BlockState> {
+        private final ServerLevel level;
+
+        LevelHost(ServerLevel level) {
+            this.level = level;
+        }
+
+        private BlockPos at(int x, int y, int z) {
+            return new BlockPos(originX + x, originY + y, originZ + z);
+        }
+
+        @Override
+        public BlockState get(int x, int y, int z) {
+            return level.getBlockState(at(x, y, z));
+        }
+
+        @Override
+        public void set(int x, int y, int z, BlockState state) {
+            BlockPos pos = at(x, y, z);
+            if (level.getBlockEntity(pos) instanceof Clearable container) {
+                container.clearContent(); // Or its items would drop.
+            }
+            level.setBlock(pos, state, FLUSH_FLAGS);
+        }
+
+        @Override
+        public BlockState air() {
+            return Blocks.AIR.defaultBlockState();
+        }
+
+        @Override
+        public boolean isReplaceable(BlockState state) {
+            return state.isAir() || state.getBlock() instanceof LiquidBlock;
+        }
+
+        @Override
+        public String describe(BlockState state) {
+            return BlockStateParser.serialize(state);
+        }
+
+        @Override
+        public void forEachBlock(FollowCheckpoint.Bounds b, FollowCheckpoint.Visitor<BlockState> visitor) {
+            forEachHostBlock(level, b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ(), visitor);
+        }
+    }
+
+    /** Returns the ticks that will be kept, which the limits in the config may reduce. */
+    public int setHistoryRecording(boolean enabled, int capacity) {
         yieldRequested.set(true);
         nativeLock.lock();
         try {
             yieldRequested.set(false);
             if (handle == 0) {
-                return;
+                return 0;
             }
             flushPendingEditsLocked();
-            backend.nativeSetHistoryRecording(handle, enabled, capacity);
+            applyHistoryRecordingLocked(enabled, capacity);
             refreshCachedHistoryInfoLocked();
+            return historyCapacity;
         } finally {
             nativeLock.unlock();
         }
@@ -3579,9 +3762,6 @@ public final class RegionEngine {
             for (int cx = (newBox.minX() - 2) >> 4; cx <= (newBox.maxX() + 2) >> 4; cx++) {
                 for (int cz = (newBox.minZ() - 2) >> 4; cz <= (newBox.maxZ() + 2) >> 4; cz++) {
                     level.getChunk(cx, cz);
-                    if (keepLoaded) {
-                        level.setChunkForced(cx, cz, true);
-                    }
                 }
             }
 
@@ -3610,35 +3790,56 @@ public final class RegionEngine {
                 ingestHostStripLocked(level, Math.max(newMinX, oldMinX), oldMaxY + 1, Math.max(newMinZ, oldMinZ), Math.min(newMaxX, oldMaxX), newMaxY, Math.min(newMaxZ, oldMaxZ));
             }
 
-            this.simMinX = newMinX;
-            this.simMinY = newMinY;
-            this.simMinZ = newMinZ;
-            this.simMaxX = newMaxX;
-            this.simMaxY = newMaxY;
-            this.simMaxZ = newMaxZ;
-            this.box = newBox;
-            this.haloBox = newBox.inflatedBy(2);
-            this.shaderOverlay.updateBox(newBox, level);
-            this.pinnedHudOverlay.updateBox(newBox, level);
-            this.mapSyncer.updateBox(level, newBox);
-            NucleationClientSync.markDirty();
+            applyBoundsLocked(level, oldBox, new FollowCheckpoint.Bounds(
+                    newMinX, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ));
+            restartHistoryLocked();
+        } finally {
+            nativeLock.unlock();
+        }
+    }
 
-            // Release force-loaded chunks strictly outside the new bounds when sliding.
-            if (keepLoaded) {
-                int newMinCx = (newBox.minX() - 2) >> 4;
-                int newMaxCx = (newBox.maxX() + 2) >> 4;
-                int newMinCz = (newBox.minZ() - 2) >> 4;
-                int newMaxCz = (newBox.maxZ() + 2) >> 4;
-                for (int cx = (oldBox.minX() - 2) >> 4; cx <= (oldBox.maxX() + 2) >> 4; cx++) {
-                    for (int cz = (oldBox.minZ() - 2) >> 4; cz <= (oldBox.maxZ() + 2) >> 4; cz++) {
-                        if (cx < newMinCx || cx > newMaxCx || cz < newMinCz || cz > newMaxCz) {
-                            level.setChunkForced(cx, cz, false);
-                        }
+    /** Moves everything on this side to new bounds; the engine already has them. */
+    private void applyBoundsLocked(ServerLevel level, BoundingBox oldBox, FollowCheckpoint.Bounds now) {
+        this.simMinX = now.minX();
+        this.simMinY = now.minY();
+        this.simMinZ = now.minZ();
+        this.simMaxX = now.maxX();
+        this.simMaxY = now.maxY();
+        this.simMaxZ = now.maxZ();
+        BoundingBox newBox = new BoundingBox(
+                originX + now.minX(), originY + now.minY(), originZ + now.minZ(),
+                originX + now.maxX(), originY + now.maxY(), originZ + now.maxZ());
+        this.box = newBox;
+        this.haloBox = newBox.inflatedBy(2);
+        this.simulatedExtent = new BoundingBox(
+                Math.min(simulatedExtent.minX(), newBox.minX()),
+                Math.min(simulatedExtent.minY(), newBox.minY()),
+                Math.min(simulatedExtent.minZ(), newBox.minZ()),
+                Math.max(simulatedExtent.maxX(), newBox.maxX()),
+                Math.max(simulatedExtent.maxY(), newBox.maxY()),
+                Math.max(simulatedExtent.maxZ(), newBox.maxZ()));
+        this.shaderOverlay.updateBox(newBox, level);
+        this.pinnedHudOverlay.updateBox(newBox, level);
+        this.mapSyncer.updateBox(level, newBox);
+        NucleationClientSync.markDirty();
+
+        if (keepLoaded) {
+            int newMinCx = (newBox.minX() - 2) >> 4;
+            int newMaxCx = (newBox.maxX() + 2) >> 4;
+            int newMinCz = (newBox.minZ() - 2) >> 4;
+            int newMaxCz = (newBox.maxZ() + 2) >> 4;
+            for (int cx = newMinCx; cx <= newMaxCx; cx++) {
+                for (int cz = newMinCz; cz <= newMaxCz; cz++) {
+                    level.setChunkForced(cx, cz, true);
+                }
+            }
+            for (int cx = (oldBox.minX() - 2) >> 4; cx <= (oldBox.maxX() + 2) >> 4; cx++) {
+                for (int cz = (oldBox.minZ() - 2) >> 4; cz <= (oldBox.maxZ() + 2) >> 4; cz++) {
+                    if (cx < newMinCx || cx > newMaxCx || cz < newMinCz || cz > newMaxCz) {
+                        level.setChunkForced(cx, cz, false);
                     }
                 }
             }
-        } finally {
-            nativeLock.unlock();
         }
     }
 
@@ -3647,6 +3848,24 @@ public final class RegionEngine {
             ServerLevel level,
             int minLx, int minLy, int minLz,
             int maxLx, int maxLy, int maxLz
+    ) {
+        forEachHostBlock(level, minLx, minLy, minLz, maxLx, maxLy, maxLz, (lx, ly, lz, st) -> {
+            if (!followCheckpoint.annexed(lx, ly, lz, st, st.getBlock() instanceof LiquidBlock) && hasCheckpoint) {
+                hasCheckpoint = false;
+                checkpointTick = -1L;
+                NucleationTickMod.LOGGER.warn("[nucleation-tick] Region '{}' has moved across so much terrain "
+                        + "that its checkpoint can no longer be restored.", name);
+            }
+            backend.nativeIngestHostBlockQuiet(handle, lx, ly, lz, BlockStateParser.serialize(st));
+        });
+    }
+
+    /** Visits every block of a box in local coordinates that is not air, skipping empty sections. */
+    private void forEachHostBlock(
+            ServerLevel level,
+            int minLx, int minLy, int minLz,
+            int maxLx, int maxLy, int maxLz,
+            FollowCheckpoint.Visitor<BlockState> visitor
     ) {
         if (minLx > maxLx || minLy > maxLy || minLz > maxLz) {
             return;
@@ -3685,13 +3904,7 @@ public final class RegionEngine {
                             for (int wx = cMinX; wx <= cMaxX; wx++) {
                                 BlockState st = sec.getBlockState(wx & 15, secLy, secLz);
                                 if (!st.isAir()) {
-                                    backend.nativeIngestHostBlockQuiet(
-                                            handle,
-                                            wx - originX,
-                                            wy - originY,
-                                            wz - originZ,
-                                            BlockStateParser.serialize(st)
-                                    );
+                                    visitor.visit(wx - originX, wy - originY, wz - originZ, st);
                                 }
                             }
                         }
@@ -4053,6 +4266,15 @@ public final class RegionEngine {
             } catch (RuntimeException e) {
                 NucleationTickMod.LOGGER.warn(
                         "[nucleation-tick] Could not hand back items from '{}': {}", name, e.getMessage());
+            }
+            if (hasFinalFrame && isSnbtManaged()) {
+                try {
+                    withNativeLock(() -> finalEntities = SavedEntities.takeFrom(
+                            backend, handle, snbtDataVersion, originX, originY, originZ, simBounds()));
+                } catch (RuntimeException e) {
+                    NucleationTickMod.LOGGER.warn(
+                            "[nucleation-tick] Could not save the entities of '{}': {}", name, e.getMessage());
+                }
             }
             spawnHandedOffItems(level, remainingItems[0]);
             ownedEntityUuids.clear();

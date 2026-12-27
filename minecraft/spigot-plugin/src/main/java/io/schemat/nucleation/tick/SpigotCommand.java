@@ -785,11 +785,11 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 s.sendMessage(ChatColor.YELLOW + "[Nucleation] Cleared recorded tick history on '" + n + "'.");
             }
             case "on" -> {
-                r.setHistoryRecording(true, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
+                int kept = r.setHistoryRecording(true, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
                 long[] info = r.getHistoryInfo();
                 s.sendMessage(ChatColor.GOLD + String.format(Locale.ROOT,
                         "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
-                        n, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]));
+                        n, kept, info[3]));
             }
             case "off" -> {
                 r.setHistoryRecording(false, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
@@ -800,12 +800,12 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             }
             default -> {
                 boolean next = !r.isHistoryRecording();
-                r.setHistoryRecording(next, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
+                int kept = r.setHistoryRecording(next, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
                 long[] info = r.getHistoryInfo();
                 if (next) {
                     s.sendMessage(ChatColor.GOLD + String.format(Locale.ROOT,
                             "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
-                            n, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]));
+                            n, kept, info[3]));
                 } else {
                     s.sendMessage(ChatColor.YELLOW + String.format(Locale.ROOT,
                             "[Nucleation] Stopped recording on '%s' (%d frame(s) retained for scrubbing; /nuc record clear to free).",

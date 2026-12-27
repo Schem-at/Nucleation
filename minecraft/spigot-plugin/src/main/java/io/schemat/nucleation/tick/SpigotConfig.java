@@ -10,6 +10,8 @@ public final class SpigotConfig {
     public final int defaultFlushBudgetMs;
     public final String defaultVisualMode;
     public final String defaultShaderStyle;
+    public final int historyMaxFrames;
+    public final int historyMaxMemoryMb;
     public final boolean packEnabled;
     public final int packPort;
     public final String packPublicHost;
@@ -38,6 +40,8 @@ public final class SpigotConfig {
         this.defaultFlushBudgetMs = Math.max(0, cfg.getInt("default-flush-budget-ms", 12));
         this.defaultVisualMode = cfg.getString("default-visual-mode", "all");
         this.defaultShaderStyle = cfg.getString("default-shader-style", "frame");
+        this.historyMaxFrames = Math.max(0, cfg.getInt("history.max-frames", HistoryLimits.DEFAULT_MAX_FRAMES));
+        this.historyMaxMemoryMb = Math.max(0, cfg.getInt("history.max-memory-mb", HistoryLimits.DEFAULT_MAX_MEMORY_MB));
         this.packEnabled = cfg.getBoolean("shader-pack.enabled", true);
         this.packPort = cfg.getInt("shader-pack.port", 0);
         this.packPublicHost = cfg.getString("shader-pack.public-host", "");

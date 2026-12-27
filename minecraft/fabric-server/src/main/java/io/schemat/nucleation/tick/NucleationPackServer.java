@@ -107,14 +107,12 @@ public final class NucleationPackServer {
         }
         NucleationConfig cfg = NucleationConfig.get();
         String enabledProp = System.getProperty("nucleation.pack.enabled");
-        boolean enabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.packEnabled;
-        if (!enabled) {
+        boolean packEnabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.packEnabled;
+        boolean apiEnabled = LiveBridgeApi.isEnabled(cfg);
+        if (!packEnabled && !apiEnabled) {
             return;
         }
         try {
-            packBytes = buildResourcePackZip();
-            packSha1 = sha1Hex(packBytes);
-
             int mcPort = mcServer.getPort();
             int autoPort = mcPort > 1024 ? (mcPort - 1) : 25596;
             int cfgPort = cfg.packPort > 0 ? cfg.packPort : autoPort;
@@ -128,67 +126,84 @@ public final class NucleationPackServer {
                     ? new InetSocketAddress(packPort)
                     : new InetSocketAddress(InetAddress.getByName(bindIp), packPort);
 
-            String publicHost = System.getProperty("nucleation.pack.host");
-            if (publicHost == null || publicHost.isBlank()) {
-                publicHost = cfg.packPublicHost;
-            }
-            if (publicHost == null || publicHost.isBlank()) {
-                publicHost = "0.0.0.0".equals(bindIp) ? "127.0.0.1" : bindIp;
-            }
-            String path = "/nucleation-shader-" + packSha1.substring(0, 12) + ".zip";
-            String explicitUrl = System.getProperty("nucleation.pack.url");
-            if (explicitUrl == null || explicitUrl.isBlank()) {
-                explicitUrl = cfg.packUrl;
-            }
-            packUrl = (explicitUrl != null && !explicitUrl.isBlank())
-                    ? explicitUrl
-                    : "http://" + publicHost + ":" + packPort + path;
-
             HttpServer http = HttpServer.create(bindAddr, 0);
-            final byte[] bytes = packBytes;
-            http.createContext(path, exchange -> {
-                if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())
-                        && !"HEAD".equalsIgnoreCase(exchange.getRequestMethod())) {
-                    exchange.sendResponseHeaders(405, -1);
-                    exchange.close();
-                    return;
-                }
-                exchange.getResponseHeaders().set("Content-Type", "application/zip");
-                exchange.getResponseHeaders().set("Cache-Control", "public, max-age=86400, immutable");
-                if ("HEAD".equalsIgnoreCase(exchange.getRequestMethod())) {
-                    exchange.sendResponseHeaders(200, -1);
-                    exchange.close();
-                    return;
-                }
-                exchange.sendResponseHeaders(200, bytes.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(bytes);
-                }
-            });
+            // From here on the port is taken, and stop() gives it back.
+            server = http;
+            if (packEnabled) {
+                addPack(http, cfg, bindIp);
+            }
             LiveBridgeApi.register(http, mcServer, cfg);
             // Virtual threads: a few slow downloads must not block the API or other players.
             executor = Executors.newVirtualThreadPerTaskExecutor();
             http.setExecutor(executor);
             http.start();
-            server = http;
             NucleationTickMod.LOGGER.info(
-                    "[nucleation-tick] Shader resource pack server listening on {}:{} ({}, {} bytes)",
-                    bindIp, packPort, packUrl, bytes.length
+                    "[nucleation-tick] HTTP server listening on {}:{} (shader pack {}, API {})",
+                    bindIp, packPort,
+                    packEnabled ? packUrl + ", " + packBytes.length + " bytes" : "off",
+                    apiEnabled ? "on" : "off"
             );
         } catch (Exception e) {
             NucleationTickMod.LOGGER.warn(
-                    "[nucleation-tick] Could not start shader resource pack server: {}", e.getMessage());
+                    "[nucleation-tick] Could not start the shader pack and API HTTP server: {}", e.getMessage());
             stop();
         }
+    }
+
+    private static void addPack(HttpServer http, NucleationConfig cfg, String bindIp) throws Exception {
+        final byte[] bytes = buildResourcePackZip();
+        packBytes = bytes;
+        packSha1 = sha1Hex(bytes);
+
+        String publicHost = System.getProperty("nucleation.pack.host");
+        if (publicHost == null || publicHost.isBlank()) {
+            publicHost = cfg.packPublicHost;
+        }
+        if (publicHost == null || publicHost.isBlank()) {
+            publicHost = "0.0.0.0".equals(bindIp) ? "127.0.0.1" : bindIp;
+        }
+        String path = "/nucleation-shader-" + packSha1.substring(0, 12) + ".zip";
+        String explicitUrl = System.getProperty("nucleation.pack.url");
+        if (explicitUrl == null || explicitUrl.isBlank()) {
+            explicitUrl = cfg.packUrl;
+        }
+        packUrl = (explicitUrl != null && !explicitUrl.isBlank())
+                ? explicitUrl
+                : "http://" + publicHost + ":" + packPort + path;
+
+        http.createContext(path, exchange -> {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())
+                    && !"HEAD".equalsIgnoreCase(exchange.getRequestMethod())) {
+                exchange.sendResponseHeaders(405, -1);
+                exchange.close();
+                return;
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/zip");
+            exchange.getResponseHeaders().set("Cache-Control", "public, max-age=86400, immutable");
+            if ("HEAD".equalsIgnoreCase(exchange.getRequestMethod())) {
+                exchange.sendResponseHeaders(200, -1);
+                exchange.close();
+                return;
+            }
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
     }
 
     public static synchronized void stop() {
         if (server != null) {
             server.stop(0);
             server = null;
+        }
+        if (executor != null) {
             executor.shutdownNow();
             executor = null;
         }
+        packBytes = null;
+        packSha1 = null;
+        packUrl = null;
         PACK_LOADED_PLAYERS.clear();
     }
 

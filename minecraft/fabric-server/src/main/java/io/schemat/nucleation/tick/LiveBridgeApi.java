@@ -44,10 +44,13 @@ final class LiveBridgeApi {
 
     private LiveBridgeApi() {}
 
-    static void register(HttpServer http, MinecraftServer mcServer, NucleationConfig cfg) {
+    static boolean isEnabled(NucleationConfig cfg) {
         String enabledProp = System.getProperty("nucleation.api.enabled");
-        boolean enabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.apiEnabled;
-        if (!enabled) {
+        return enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.apiEnabled;
+    }
+
+    static void register(HttpServer http, MinecraftServer mcServer, NucleationConfig cfg) {
+        if (!isEnabled(cfg)) {
             return;
         }
         String tokenProp = System.getProperty("nucleation.api.token");

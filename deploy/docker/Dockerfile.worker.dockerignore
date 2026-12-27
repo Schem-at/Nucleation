@@ -1,0 +1,10 @@
+# Only what the image is built from, without what a checkout leaves in there.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!services
+!tools
+**/target
+**/node_modules
+**/dist

@@ -16,6 +16,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.logging.Logger;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -25,7 +26,8 @@ import org.bukkit.entity.Player;
 /**
  * Self-contained server-side vanilla resource-pack generator &amp; HTTP server
  * delivering the shared MC 26.3 OIT GLSL containment-field shader, 3D breakpoint
- * reticles, and MC 1.21.4–1.21.11 compatibility overlay on Spigot/Paper.
+ * reticles, and MC 1.21.4–1.21.11 compatibility overlay on Spigot/Paper. The same HTTP
+ * server carries {@link SpigotLiveBridgeApi}.
  */
 public final class SpigotPackServer {
     public static final int MAGIC_PREFIX = NucleationShaderSource.MAGIC_PREFIX;
@@ -101,81 +103,95 @@ public final class SpigotPackServer {
     }
 
     public static synchronized void start(NucleationSpigotPlugin plugin, SpigotConfig cfg) {
+        start(plugin, cfg, Bukkit.getIp(), Bukkit.getPort(), plugin.getLogger());
+    }
+
+    /** Starts the HTTP server that the shader pack and the live bridge API share, if either is on. */
+    static synchronized void start(
+            NucleationSpigotPlugin plugin, SpigotConfig cfg, String bindIp, int mcPort, Logger log) {
         if (server != null) {
             return;
         }
         String enabledProp = System.getProperty("nucleation.pack.enabled");
-        boolean enabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.packEnabled;
-        if (!enabled) {
+        boolean packEnabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.packEnabled;
+        boolean apiEnabled = SpigotLiveBridgeApi.isEnabled(cfg);
+        if (!packEnabled && !apiEnabled) {
             return;
         }
         try {
-            packBytes = buildResourcePackZip();
-            packSha1Bytes = sha1Bytes(packBytes);
-            packSha1Hex = toHex(packSha1Bytes);
-
-            int mcPort = Bukkit.getPort();
             int autoPort = mcPort > 1024 ? (mcPort - 1) : 25596;
             int cfgPort = cfg.packPort > 0 ? cfg.packPort : autoPort;
             int packPort = Integer.getInteger("nucleation.pack.port", cfgPort);
 
-            String bindIp = Bukkit.getIp();
             if (bindIp == null || bindIp.isBlank()) {
                 bindIp = "0.0.0.0";
             }
             InetSocketAddress bindAddr = "0.0.0.0".equals(bindIp)
                     ? new InetSocketAddress(packPort)
                     : new InetSocketAddress(InetAddress.getByName(bindIp), packPort);
-
-            String publicHost = System.getProperty("nucleation.pack.host");
-            if (publicHost == null || publicHost.isBlank()) {
-                publicHost = cfg.packPublicHost;
-            }
-            if (publicHost == null || publicHost.isBlank()) {
-                publicHost = "0.0.0.0".equals(bindIp) ? "127.0.0.1" : bindIp;
-            }
-            String path = "/nucleation-shader-" + packSha1Hex.substring(0, 12) + ".zip";
-            String explicitUrl = System.getProperty("nucleation.pack.url");
-            if (explicitUrl == null || explicitUrl.isBlank()) {
-                explicitUrl = cfg.packUrl;
-            }
-            packUrl = (explicitUrl != null && !explicitUrl.isBlank())
-                    ? explicitUrl
-                    : "http://" + publicHost + ":" + packPort + path;
-
             HttpServer srv = HttpServer.create(bindAddr, 16);
-            srv.createContext("/", exchange -> {
-                try {
-                    String method = exchange.getRequestMethod();
-                    if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
-                        exchange.sendResponseHeaders(405, -1);
-                        return;
-                    }
-                    exchange.getResponseHeaders().set("Content-Type", "application/zip");
-                    exchange.getResponseHeaders().set("Cache-Control", "public, max-age=86400");
-                    if ("HEAD".equalsIgnoreCase(method)) {
-                        exchange.sendResponseHeaders(200, -1);
-                    } else {
-                        exchange.sendResponseHeaders(200, packBytes.length);
-                        try (OutputStream os = exchange.getResponseBody()) {
-                            os.write(packBytes);
-                        }
-                    }
-                } finally {
-                    exchange.close();
-                }
-            });
-            SpigotLiveBridgeApi.register(srv, plugin, cfg);
+            // From here on the port is taken, and stop() gives it back.
+            server = srv;
+            if (packEnabled) {
+                addPack(srv, cfg, bindIp, packPort);
+            }
+            SpigotLiveBridgeApi.register(srv, plugin, cfg, log);
             // Virtual threads: a few slow downloads must not block the API or other players.
             executor = Executors.newVirtualThreadPerTaskExecutor();
             srv.setExecutor(executor);
             srv.start();
-            server = srv;
-            plugin.getLogger().info("Shader resource pack server listening on "
-                    + bindIp + ":" + packPort + " (" + packUrl + ", " + packBytes.length + " bytes)");
+            log.info("HTTP server listening on " + bindIp + ":" + packPort
+                    + " (shader pack " + (packEnabled ? packUrl + ", " + packBytes.length + " bytes" : "off")
+                    + ", API " + (apiEnabled ? "on" : "off") + ")");
         } catch (Exception e) {
-            plugin.getLogger().warning("Shader pack HTTP server disabled (" + e.getMessage() + ")");
+            stop();
+            log.warning("Shader pack and API HTTP server disabled (" + e.getMessage() + ")");
         }
+    }
+
+    private static void addPack(HttpServer srv, SpigotConfig cfg, String bindIp, int packPort) throws Exception {
+        byte[] bytes = buildResourcePackZip();
+        packBytes = bytes;
+        packSha1Bytes = sha1Bytes(bytes);
+        packSha1Hex = toHex(packSha1Bytes);
+
+        String publicHost = System.getProperty("nucleation.pack.host");
+        if (publicHost == null || publicHost.isBlank()) {
+            publicHost = cfg.packPublicHost;
+        }
+        if (publicHost == null || publicHost.isBlank()) {
+            publicHost = "0.0.0.0".equals(bindIp) ? "127.0.0.1" : bindIp;
+        }
+        String path = "/nucleation-shader-" + packSha1Hex.substring(0, 12) + ".zip";
+        String explicitUrl = System.getProperty("nucleation.pack.url");
+        if (explicitUrl == null || explicitUrl.isBlank()) {
+            explicitUrl = cfg.packUrl;
+        }
+        packUrl = (explicitUrl != null && !explicitUrl.isBlank())
+                ? explicitUrl
+                : "http://" + publicHost + ":" + packPort + path;
+
+        srv.createContext("/", exchange -> {
+            try {
+                String method = exchange.getRequestMethod();
+                if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(405, -1);
+                    return;
+                }
+                exchange.getResponseHeaders().set("Content-Type", "application/zip");
+                exchange.getResponseHeaders().set("Cache-Control", "public, max-age=86400");
+                if ("HEAD".equalsIgnoreCase(method)) {
+                    exchange.sendResponseHeaders(200, -1);
+                } else {
+                    exchange.sendResponseHeaders(200, bytes.length);
+                    try (OutputStream os = exchange.getResponseBody()) {
+                        os.write(bytes);
+                    }
+                }
+            } finally {
+                exchange.close();
+            }
+        });
     }
 
     public static synchronized void stop() {
@@ -183,9 +199,16 @@ public final class SpigotPackServer {
         if (server != null) {
             server.stop(0);
             server = null;
+        }
+        if (executor != null) {
             executor.shutdownNow();
             executor = null;
         }
+        // Or a reload that turns the pack off would leave the old one in place.
+        packBytes = null;
+        packSha1Bytes = null;
+        packSha1Hex = null;
+        packUrl = null;
     }
 
     public static void pushToPlayer(Player player) {
