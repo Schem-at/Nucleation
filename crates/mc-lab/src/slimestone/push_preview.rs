@@ -369,7 +369,7 @@ fn piston_at(blocks: &BlockMap, at: Cell) -> Result<(Dir, bool, bool), Slimeston
 }
 
 /// The grid as it stands just before the piston's retraction moves anything.
-fn before_pull(grid: &Grid, piston: Pos, facing: Dir, extended: bool) -> Option<Grid> {
+pub(crate) fn before_pull(grid: &Grid, piston: Pos, facing: Dir, extended: bool) -> Option<Grid> {
     let mut after = grid.clone();
     if !extended {
         let walk = walk_push(grid, piston, facing, MAX_PUSH_DEPTH);
