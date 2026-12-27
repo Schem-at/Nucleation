@@ -4,6 +4,8 @@ In the Studio Playground choose **Bus UI** or **Orbit UI**, keep **New schematic
 
 The [Revolve workshop](revolve.js) runs through MCP `exec` or in a new Playground schematic. Pick an engine bell, stage adapter or command module. Change the dimensions, tilt the axis and compare the block counts with and without smooth fitting. The result is capped at both ends. The workshop uses a simplified profile for each example.
 
+The [flagship cruiser](flagship-cruiser.js) and [flagship elevator](flagship-elevator.js) are two slimestone machines to fly from a panel. Both list their adhesion islands and push loads and film a flight with one click. The elevator has a call button for each of its three floors and shows which door bulbs are lit. [flying-machine.js](flying-machine.js) is a smaller engine to experiment with.
+
 ## Author a panel
 
 A panel is data plus named server-side actions. Place this in the Playground in a workspace containing a circuit.
@@ -44,7 +46,7 @@ Use the same arguments with `nuc.ui.*` in JS, `run` or `batch` in MCP, or the fl
 | `define({id,title,description?,controls?,presets?,actions,outputs?})` | Create or replace one panel. Returns its ID and version. |
 | `list({})` | Return `panels` including versions, public form data and optional `last_build`. Omits action source. |
 | `get({id})` | Return the editable definition with source. Pass it back to define after editing. |
-| `simulate({id,action,values?,version?})` | Execute a simulation action. Returns `outputs` and `tick`. |
+| `simulate({id,action,values?,version?})` | Execute a simulation action. Returns `outputs`, `tick` and, if it filmed, `film`. |
 | `build({id,action,values?,version?})` | Execute a build action. Returns `outputs`, `blocks`, `object` and the new `version`. |
 | `remove({id})` | Detach the form. Keep generated geometry. Use `scene.remove` to remove the object separately. |
 
@@ -68,6 +70,7 @@ Outputs have `id`, `label`, optional `color` and a `kind` of `value` (text, numb
 
 ## Execution and ownership
 
-- **Simulation** uses the selected workspace's live mc-tick instance. It loads automatically if absent or dirty. Actions may call `nuc.sim.load`, `step`, `step_until`, `poke`, `set_bus`, `read`, `read_bus`, `watch` and `wave`. Tick arguments are limited to 10,000 per call. Simulation steps do not push schematic history. If a later statement fails, previous live steps still took place.
+- **Simulation** uses the selected workspace's live mc-tick instance. It loads automatically if absent or dirty. Actions may call `nuc.sim.load`, `step`, `step_until`, `poke`, `set_bus`, `read`, `read_bus`, `watch` and `wave`, and `nuc.slime.render_flight` once. Tick arguments are limited to 10,000 per call. Simulation steps do not push schematic history. If a later statement fails, previous live steps still took place.
+- **Filming** is the only way a panel writes a file. `nuc.slime.render_flight` in an action checks the path and returns it in full; the film is drawn after the action returns, and `ui.simulate` answers with its details under `film`. Files go into `exports/renders` in the server's workfolder, or `nucleation-renders` in the system's temporary folder for a server without one. Give a file name or a relative path. `..`, links and absolute paths outside those two folders are refused.
 - **Build** requires a schematic workspace. Each execution starts from an empty local schematic with `nuc.schematic.set_blocks`, `nuc.schematic.fill` and `nuc.building.shape`. Keep shape dimensions and local coordinates within ±64. Use `scene.update` to position the generated object. Successful builds publish up to 500,000 non-air cells as a single undoable scene object named `ui-<id>`. All build buttons on that panel share it. Rebuilding preserves its transform and visibility, restores uncovered base cells, and respects reserved volumes. A failed build leaves the original scene intact.
-- **Execution limits** use the code-js feature, a 32 MiB QuickJS heap and a five-second JS interrupt deadline. Native calls can take additional time. Callbacks cannot import files, export data, edit another workspace or register other panels. Studio renders declarative controls and text with React. It never evaluates callback source in the browser. Only run actions from trusted workspace authors.
+- **Execution limits** use the code-js feature, a 32 MiB QuickJS heap and a five-second JS interrupt deadline. Native calls can take additional time. Callbacks cannot import files, export data other than a film, edit another workspace or register other panels. Studio renders declarative controls and text with React. It never evaluates callback source in the browser. Only run actions from trusted workspace authors.

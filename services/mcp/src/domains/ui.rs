@@ -7,8 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
+
+/// The one operation an action may call that writes a file, and only where `sandboxed` allows it.
+const FILM: &str = "slime.render_flight";
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -335,6 +339,7 @@ fn capabilities(reg: &OpRegistry, mode: Mode) -> OpRegistry {
                     | "sim.read_bus"
                     | "sim.watch"
                     | "sim.wave"
+                    | FILM
             ),
         };
         if !permit {
@@ -387,6 +392,128 @@ fn capabilities(reg: &OpRegistry, mode: Mode) -> OpRegistry {
     allowed
 }
 
+/// Where a panel may write: a folder of its own in the session's exports, or in the temporary files.
+fn render_dirs(s: &SessionManager) -> Vec<PathBuf> {
+    let session = s.state_dir().map(|dir| match dir.parent() {
+        Some(work) if dir.ends_with("state") => work.join("exports"),
+        _ => dir.to_path_buf(),
+    });
+    let temp = std::env::temp_dir().join("nucleation-renders");
+    session
+        .map(|dir| dir.join("renders"))
+        .into_iter()
+        .chain([temp])
+        .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
+        .collect()
+}
+
+/// The render folder and file that `raw` names. A plain or relative path lands in the first folder.
+fn sandboxed(dirs: &[PathBuf], raw: &str) -> Result<(PathBuf, PathBuf), String> {
+    let refused = || {
+        let dirs: Vec<_> = dirs.iter().map(|d| d.display().to_string()).collect();
+        format!("a panel may not write to {raw:?}: give a file name, or a path inside {}", dirs.join(" or "))
+    };
+    let path = Path::new(raw);
+    let (root, inner) = if path.is_absolute() {
+        // The system may spell the same folder in two ways, such as /var and /private/var.
+        dirs.iter()
+            .find_map(|dir| {
+                let inside = |base: &Path| path.strip_prefix(base).ok().map(Path::to_path_buf);
+                let inner = inside(dir).or_else(|| inside(&dir.canonicalize().ok()?))?;
+                Some((dir, inner))
+            })
+            .ok_or_else(refused)?
+    } else {
+        (dirs.first().ok_or_else(refused)?, path.to_path_buf())
+    };
+    let mut target = root.clone();
+    for part in inner.components() {
+        match part {
+            Component::CurDir => {}
+            // A backslash or colon means something else on another system.
+            Component::Normal(name)
+                if name.to_str().is_some_and(|n| !n.contains(|c: char| c.is_control() || "\\:".contains(c))) =>
+            {
+                target.push(name)
+            }
+            _ => return Err(refused()),
+        }
+    }
+    if &target == root {
+        return Err(refused());
+    }
+    unlinked(root, &target)?;
+    Ok((root.clone(), target))
+}
+
+/// Refuse a link anywhere from `root` down: it could lead out again.
+fn unlinked(root: &Path, target: &Path) -> Result<(), String> {
+    for at in target.ancestors().take_while(|p| p.starts_with(root)) {
+        let Ok(found) = at.symlink_metadata() else { continue };
+        if found.is_symlink() {
+            return Err(format!("a panel may not write through the link {}", at.display()));
+        }
+        if found.is_dir() == (at == target) {
+            return Err(format!("a panel cannot write {}: {} is in the way", target.display(), at.display()));
+        }
+    }
+    Ok(())
+}
+
+/// What an action asked to have filmed.
+struct Film {
+    args: Value,
+    root: PathBuf,
+    target: PathBuf,
+}
+
+impl Film {
+    /// Draw next to the target and move it there when done. The move replaces whatever is at the
+    /// target instead of writing through it, and an old film survives a failed new one.
+    fn draw(mut self, reg: &OpRegistry, s: &SessionManager, ws: &str) -> Result<Value, String> {
+        let ext = self.target.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        let draft = self.root.join(format!(".{}.{ext}", uuid::Uuid::new_v4().simple()));
+        self.args["path"] = json!(draft);
+        let done = reg.invoke(s, ws, FILM, &self.args, false).and_then(|mut made| {
+            let name = self.target.display().to_string();
+            let folder = self.target.parent().unwrap_or(&self.root);
+            std::fs::create_dir_all(folder).map_err(|e| format!("mkdir {}: {e}", folder.display()))?;
+            unlinked(&self.root, &self.target)?;
+            std::fs::rename(&draft, &self.target).map_err(|e| format!("write {name}: {e}"))?;
+            made["path"] = json!(name);
+            Ok(made)
+        });
+        if done.is_err() {
+            let _ = std::fs::remove_file(&draft);
+        }
+        done
+    }
+}
+
+type FilmRequest = Arc<parking_lot::Mutex<Option<Film>>>;
+
+/// `reg` for one run of an action. Filming in it checks the path and leaves the drawing for
+/// later: it takes longer than a script may run, and nobody could edit in the meantime.
+fn with_film_request(reg: &OpRegistry) -> (OpRegistry, FilmRequest) {
+    let (mut reg, request) = (reg.clone(), FilmRequest::default());
+    if let Some(mut op) = reg.get(FILM).cloned() {
+        let slot = request.clone();
+        op.handler = Arc::new(move |s, _, args| {
+            let raw = args["path"].as_str().ok_or("missing `path`, for example flight.gif")?;
+            let (root, target) = sandboxed(&render_dirs(s), raw)?;
+            let mut slot = slot.lock();
+            if slot.is_some() {
+                return Err("an action can film one flight".into());
+            }
+            let path = json!({"path":target});
+            *slot = Some(Film { args: args.clone(), root, target });
+            Ok(path)
+        });
+        reg.register(op);
+    }
+    (reg, request)
+}
+
 fn execute(
     reg: &OpRegistry,
     mode: Mode,
@@ -394,7 +521,7 @@ fn execute(
     ws: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let _guard = s.edit_lock.lock();
+    let guard = s.edit_lock.lock();
     let req: Request = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
     let panel = get(s, ws, &req.id)?;
     if req.version.as_ref().is_some_and(|v| v != &panel.version) {
@@ -415,10 +542,15 @@ fn execute(
         if s.with_ws(ws, |w| Ok(w.sim_dirty || w.sim.is_none()))? {
             reg.invoke(s, ws, "sim.load", &json!({}), false)?;
         }
-        let out = code_exec::run_js_exec(reg, s, ws, &code, true, 5000, None)?;
-        return Ok(
-            json!({"outputs":panel.readouts(&out["return"])?,"tick":out["workspace"]["sim"]["tick"]}),
-        );
+        let (scripted, request) = with_film_request(reg);
+        let out = code_exec::run_js_exec(&scripted, s, ws, &code, true, 5000, None)?;
+        let mut result = json!({"outputs":panel.readouts(&out["return"])?,"tick":out["workspace"]["sim"]["tick"]});
+        drop(guard);
+        let film = request.lock().take();
+        if let Some(film) = film {
+            result["film"] = film.draw(reg, s, ws)?;
+        }
+        return Ok(result);
     }
     if s.with_ws(ws, |w| Ok(w.kind != WorkspaceKind::Schematic))? {
         return Err("build panels require a schematic workspace".into());
@@ -504,12 +636,12 @@ pub(super) fn register(reg: &mut OpRegistry) {
         manage,
     );
     for (name,mode,summary) in [
-        ("ui.simulate",Mode::Simulation,"Run a panel action on the live simulator with nuc.sim. Loads automatically when needed. Live steps cannot be undone."),
+        ("ui.simulate",Mode::Simulation,"Run a panel action on the live simulator with nuc.sim. Loads automatically when needed. Live steps cannot be undone. An action may also film one flight of the build with nuc.slime.render_flight, into the session's render folder."),
         ("ui.build",Mode::Build,"Regenerate one undoable scene object using nuc.building.shape, nuc.schematic.fill and set_blocks in an empty local layer."),
     ]{
         let allowed=capabilities(reg,mode);
         reg.register(OpSpec{name,domain:"ui",summary,tags:&["panel","studio"],mutates:mode==Mode::Build,long_running:true,
-            args_schema:schema::<Request>(),ts_sig:"(args: {id:string;action:string;values?:Record<string,any>;version?:string}): {outputs:Record<string,any>;tick?:number;blocks?:number;object?:string;version?:string}",
+            args_schema:schema::<Request>(),ts_sig:"(args: {id:string;action:string;values?:Record<string,any>;version?:string}): {outputs:Record<string,any>;tick?:number;film?:{path:string;frames:number;bytes:number;[k:string]:any};blocks?:number;object?:string;version?:string}",
             handler:Arc::new(move|s,w,a|execute(&allowed,mode,s,w,a))});
     }
 }

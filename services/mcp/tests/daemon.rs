@@ -1,6 +1,7 @@
 //! Integration tests for fixed WorkFolder persistence, `/api/daemon`,
 //! `POST`/`DELETE /api/workspaces`, graceful `POST /api/daemon/shutdown`,
 //! and the `nucleation-mcp daemon` CLI (`start`, `status`, `windows`, `config`, `stop`).
+#![cfg(feature = "http")]
 
 use std::net::TcpListener as StdTcpListener;
 use std::process::Command;

@@ -193,7 +193,7 @@ pub fn register(reg: &mut OpRegistry) {
             #[cfg(not(feature = "mesh"))]
             {
                 let _ = (sessions, ws_id, args);
-                return Err("export.mesh requires building nucleation-mcp with feature `mesh`".into());
+                Err("export.mesh requires building nucleation-mcp with feature `mesh`".into())
             }
             #[cfg(feature = "mesh")]
             {
@@ -276,7 +276,7 @@ pub fn register(reg: &mut OpRegistry) {
             #[cfg(not(feature = "render"))]
             {
                 let _ = (sessions, ws_id, args);
-                return Err("export.render requires building nucleation-mcp with feature `render`".into());
+                Err("export.render requires building nucleation-mcp with feature `render`".into())
             }
             #[cfg(feature = "render")]
             {
@@ -371,7 +371,7 @@ pub fn register(reg: &mut OpRegistry) {
             #[cfg(not(feature = "render"))]
             {
                 let _ = (sessions, ws_id, args);
-                return Err("render.screenshot requires building nucleation-mcp with feature `render`".into());
+                Err("render.screenshot requires building nucleation-mcp with feature `render`".into())
             }
             #[cfg(feature = "render")]
             {

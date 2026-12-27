@@ -3,7 +3,9 @@
 
 mod common;
 
-use common::{request, tool, TempDir};
+#[cfg(feature = "render")]
+use common::TempDir;
+use common::{request, tool};
 use nucleation_mcp::{protocol::ExposureMode, McpServer, ServerConfig};
 use serde_json::{json, Value};
 

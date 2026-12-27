@@ -5,10 +5,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 use common::{request, TempDir};
-use nucleation_mcp::{
-    transport::http::{serve_listener, HttpOptions},
-    McpServer,
-};
+use nucleation_mcp::McpServer;
+#[cfg(feature = "http")]
+use nucleation_mcp::transport::http::{serve_listener, HttpOptions};
 use serde_json::{json, Value};
 
 /// The error code and id a message must be answered with, or `None` for no answer at all.
@@ -78,6 +77,7 @@ fn stdio_answers_every_malformed_line_and_keeps_going() {
     assert!(child.wait().unwrap().success());
 }
 
+#[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread")]
 async fn http_answers_every_malformed_body() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -102,6 +102,7 @@ async fn http_answers_every_malformed_body() {
     .unwrap();
 }
 
+#[cfg(feature = "http")]
 fn post(addr: &str, body: &[u8]) -> (u16, String) {
     use std::io::Read;
     let mut stream = std::net::TcpStream::connect(addr).unwrap();

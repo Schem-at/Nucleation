@@ -125,6 +125,26 @@ Pass the arguments on with `nuc.collab.post_note({topic:"docks", author:"docks",
 
 `render_flight` flies the same flight as `test_flight` with the same arguments and draws it. `yaw`, `pitch` and `zoom` set the camera. `camera` keyframes change them at given ticks, and values in between are interpolated. A key keeps what it leaves out. `pan` moves the view in blocks. `speed:2` plays twice as fast. At most 2000 ticks, and less for a wide machine, because every block needs a mesh in every place it visits: a plain engine can be filmed for 660 ticks, five lanes for 300.
 
+### From a panel button
+
+A `simulation` action may call `nuc.slime.render_flight` once. The flagship panels do, behind **Render flight GIF**:
+
+```js
+const { path } = nuc.slime.render_flight({ path: params.film, ticks: 130, trigger });
+return { status: "filmed", film: path };
+```
+
+- The call checks the path and returns it in full. The film is drawn after the action has returned, from the workspace's build and not from the live simulation. `ui.simulate` answers when it is finished, with the details under `film`, or with the error.
+- A panel writes only into the render folder: `exports/renders` in the server's workfolder, or `nucleation-renders` in the system's temporary folder for a server without one. Give a file name or a relative path. `..`, links and absolute paths outside those two folders are refused.
+- A film of the same name is replaced.
+
+Called directly, `slime.render_flight` writes to any path the server can.
+
+| Panel | What it films |
+| --- | --- |
+| `flagship-cruiser.js` | The launch from the home pier. "Ticks to film" sets how much of it |
+| `flagship-elevator.js` | A ride from the ground floor up to floor 1 or 2 |
+
 ## Live flights
 
 A live machine may cruise as far as it likes: the simulated world grows with it. `sim.poke` `set_block` takes any block, also one that was not in the build.

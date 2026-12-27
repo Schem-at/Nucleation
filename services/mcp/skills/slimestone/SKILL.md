@@ -82,4 +82,8 @@ A stop at a dock is reported as `stalled` with `immovable_anchor`. That is the d
 
 For a live view, run `services/mcp/examples/panels/flying-machine.js` through `exec`. It adds a Studio panel with one to five lanes, a shuttle between two stations or an open sky to cruise in, single steps, a slime and honey swap in flight, and a push inspector.
 
-`services/mcp/examples/panels/flagship-cruiser.js` adds a panel for the 72-block flagship, whose docks send it back by themselves. It launches, shuttles, steps, and shows every adhesion island and push load. A panel button cannot write files, so "Render flight GIF" shows the arguments to pass to `slime.render_flight`.
+`services/mcp/examples/panels/flagship-cruiser.js` adds a panel for the 72-block flagship, whose docks send it back by themselves. It launches, shuttles, steps, and shows every adhesion island and push load.
+
+`services/mcp/examples/panels/flagship-elevator.js` draws the three-floor flagship elevator and adds a panel with a call button for each floor, a readout of the bulbs at the doors, and the same islands and push loads for its 15-block car.
+
+On both, **Render flight GIF** films a flight with one click. Set `const film = "name.gif"` at the top of either script to film straight away. The files go into the render folder; see "Filming" in the reference.
