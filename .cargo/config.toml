@@ -36,6 +36,10 @@ ct = "test -p nucleation --features bridge-full,routing,hdl,meshing"
 #   cargo gen-schems  — rebuild benchmarks/schematics from source
 schem-bench = "run --release -q -p nucleation --features schem-bench --bin schem-bench --"
 gen-schems = "run --release -q -p nucleation --features schem-bench,hdl --example gen_benchmark_schematics --"
+#   cargo oracle-list — the redstone plots recorded from real Minecraft
+#   cargo oracle-run  — mc-tick against those recordings; `--only piston`, `--engine jit`
+oracle-list = "run --release -q -p mc-test --features jit --bin oracle-world -- list"
+oracle-run = "run --release -q -p mc-test --features jit --bin oracle-world -- run"
 
 # NOTE ON LINKERS (measured, 2026-08-09): no alternative linker is configured
 # on purpose. Xcode's default on this machine is ld-prime (ld-1167.4.1), which

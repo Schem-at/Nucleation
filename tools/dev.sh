@@ -7,7 +7,12 @@
 #   tools/dev.sh pre-land-tests                  — canonical root tests + python smoke
 #   tools/dev.sh pre-land              minutes   — run before you hand work over
 #   tools/dev.sh full                  the merge gate — everything, exhaustive
-#   tools/dev.sh doctor                build-environment health (tools/doctor.sh)
+#
+#   tools/dev.sh oracle [filter]       mc-tick against recorded Minecraft, per plot
+#   tools/dev.sh oracle list           the plots there are
+#   tools/dev.sh oracle vanilla [...]  replay in real Minecraft (needs Java 25)
+#   tools/dev.sh bench [...]           Criterion baselines (tools/bench.sh)
+#   tools/dev.sh doctor [--quiet]      what is missing or slow, and how to fix it
 #
 # WHY THIS EXISTS
 # The repo can be built with many feature combinations (default / simulation /
@@ -185,6 +190,10 @@ tier_studio_wasm() {
 
   step "studio: build + headless verify" bash -c \
     'cd apps/eda-studio && { [ -d node_modules ] || npm ci; }; npm run build && npm run verify' || true
+
+  # After the two steps above: they provide the wasm core and TypeScript.
+  step "npm veneers: behaviour + typings" env NUCLEATION_NPM_DIR=dist/npm-eda \
+    node --test bindings/npm/tests/types.test.mjs bindings/npm/tests/veneer.test.mjs || true
 }
 
 # ------------------------------------------------------- tier: pre-land-tests
@@ -269,6 +278,20 @@ tier_full() {
     python3 tools/prepush.py || true
 }
 
+# -------------------------------------------------------------------- oracle
+# The world's plots through mc-tick, held to what Minecraft did on every tick.
+# Exit 1 on a new divergence. `vanilla` makes a fresh recording to compare with.
+oracle() {
+  case "${1:-}" in
+    list)      cargo oracle-list ;;
+    vanilla)   shift; python3 tools/oracle-world/run_oracle.py "$@" ;;
+    "" | -*)   cargo oracle-run "$@" ;;
+    *)         local only="$1"; shift; cargo oracle-run --only "$only" "$@" ;;
+  esac
+}
+
+usage() { sed -n '4,15p' "$0" | sed 's/^# \{0,1\}//'; }
+
 TIER="${1:-fast}"
 shift || true
 case "$TIER" in
@@ -278,7 +301,10 @@ case "$TIER" in
   pre-land-tests) tier_pre_land_tests ;;
   pre-land)       tier_pre_land ;;
   full)           tier_full ;;
-  doctor)         exec ./tools/doctor.sh ;;
-  *) echo "usage: tools/dev.sh {fast [crate]|workspace [core|apps|all]|studio-wasm|pre-land-tests|pre-land|full|doctor}" >&2; exit 2 ;;
+  oracle)         oracle "$@"; exit ;;
+  bench)          exec ./tools/bench.sh "$@" ;;
+  doctor)         exec ./tools/doctor.sh "$@" ;;
+  help | -h | --help) usage; exit 0 ;;
+  *) { echo "tools/dev.sh: no tier or shortcut named '$TIER'"; echo; usage; } >&2; exit 2 ;;
 esac
 summary
