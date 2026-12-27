@@ -1327,8 +1327,8 @@ impl CompiledGraph {
                 st.prepare(self.num_coords, self.num_vals);
                 let last_x = (x0 + (len - 1) as i32) as f32 + 0.5;
                 let mut xs = [last_x; 8];
-                for k in 0..len {
-                    xs[k] = (x0 + k as i32) as f32 + 0.5;
+                for (k, x) in xs[..len].iter_mut().enumerate() {
+                    *x = (x0 + k as i32) as f32 + 0.5;
                 }
                 st.coords[0] = [xs, [y; 8], [z; 8]];
                 self.run_f32_x8(&mut st.coords, &mut st.vals, len, guard);
@@ -1372,10 +1372,10 @@ impl CompiledGraph {
         GRAPH_TAG_SCRATCH.with(|cell| {
             let mut run = |st: &mut GraphScratch<TaggedSample>| {
                 st.prepare(self.num_coords, self.num_vals);
-                for k in 0..len {
+                for (k, out) in primary_out[..len].iter_mut().enumerate() {
                     st.coords[0] = [(x0 + k as i32) as f32 + 0.5, y, z];
                     self.run_tagged(&mut st.coords, &mut st.vals);
-                    primary_out[k] = st.vals[self.roots[0] as usize];
+                    *out = st.vals[self.roots[0] as usize];
                     let base = k * aux_len;
                     for (a_idx, &reg) in self.roots.iter().skip(1).enumerate() {
                         aux_out[base + a_idx] = st.vals[reg as usize].distance;
@@ -1440,10 +1440,10 @@ impl CompiledGraph {
         GRAPH_TAG_SCRATCH.with(|cell| {
             let mut run = |st: &mut GraphScratch<TaggedSample>| {
                 st.prepare(self.num_coords, self.num_vals);
-                for k in 0..len {
+                for (k, out) in primary_out[..len].iter_mut().enumerate() {
                     st.coords[0] = [x, (y0 + k as i32) as f32 + 0.5, z];
                     self.run_tagged(&mut st.coords, &mut st.vals);
-                    primary_out[k] = st.vals[self.roots[0] as usize];
+                    *out = st.vals[self.roots[0] as usize];
                     let base = k * aux_len;
                     for (a_idx, &reg) in self.roots.iter().skip(1).enumerate() {
                         aux_out[base + a_idx] = st.vals[reg as usize].distance;
@@ -2563,18 +2563,18 @@ fn eval_coord_f32_x8(
             let mut p = coords[*src as usize];
             match axis {
                 Axis::X => {
-                    for i in 0..8 {
-                        p[0][i] = p[0][i].abs();
+                    for v in &mut p[0] {
+                        *v = v.abs();
                     }
                 }
                 Axis::Y => {
-                    for i in 0..8 {
-                        p[1][i] = p[1][i].abs();
+                    for v in &mut p[1] {
+                        *v = v.abs();
                     }
                 }
                 Axis::Z => {
-                    for i in 0..8 {
-                        p[2][i] = p[2][i].abs();
+                    for v in &mut p[2] {
+                        *v = v.abs();
                     }
                 }
             }

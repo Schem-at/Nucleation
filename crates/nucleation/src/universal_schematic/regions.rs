@@ -264,7 +264,7 @@ impl UniversalSchematic {
 
     pub(super) fn sorted_named_regions(source: &UniversalSchematic) -> Vec<&Region> {
         let mut regions: Vec<_> = source.other_regions.iter().collect();
-        regions.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        regions.sort_unstable_by_key(|(left, _)| *left);
         regions.into_iter().map(|(_, region)| region).collect()
     }
 

@@ -210,11 +210,8 @@ fn main() {
     }
 
     // Print success message to stderr (so it doesn't interfere with stdout)
-    if config.output_file.is_some() {
-        eprintln!(
-            "✅ Schematic created successfully: {}",
-            config.output_file.as_ref().unwrap()
-        );
+    if let Some(output_file) = &config.output_file {
+        eprintln!("✅ Schematic created successfully: {output_file}");
     } else {
         eprintln!("✅ Schematic written to stdout");
     }

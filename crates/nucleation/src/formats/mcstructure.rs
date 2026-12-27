@@ -347,16 +347,10 @@ pub fn to_mcstructure(schematic: &UniversalSchematic) -> Result<Vec<u8>> {
     let mut root = NbtMap::new();
     root.insert("format_version".to_string(), NbtValue::Int(1));
 
-    let mut size_list = Vec::new();
-    size_list.push(NbtValue::Int(width));
-    size_list.push(NbtValue::Int(height));
-    size_list.push(NbtValue::Int(length));
+    let size_list = [width, height, length].map(NbtValue::Int).to_vec();
     root.insert("size".to_string(), NbtValue::List(size_list));
 
-    let mut origin_list = Vec::new();
-    origin_list.push(NbtValue::Int(0));
-    origin_list.push(NbtValue::Int(0));
-    origin_list.push(NbtValue::Int(0));
+    let origin_list = vec![NbtValue::Int(0); 3];
     root.insert(
         "structure_world_origin".to_string(),
         NbtValue::List(origin_list),

@@ -381,7 +381,7 @@ mod tests {
             world.get(&(2, 64, 0)).map(String::as_str),
             Some("minecraft:stone")
         );
-        assert!(world.get(&(1, 64, 0)).is_none(), "air must not be written");
+        assert!(!world.contains_key(&(1, 64, 0)), "air must not be written");
         cleanup(&dir);
     }
 

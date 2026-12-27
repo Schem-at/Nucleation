@@ -216,8 +216,8 @@ fn extract_balanced_substring(s: &str, open: char, close: char) -> Option<&str> 
             }
             c if c == close => {
                 depth -= 1;
-                if depth == 0 && start.is_some() {
-                    return Some(&s[start.unwrap()..=i]);
+                if let (0, Some(start)) = (depth, start) {
+                    return Some(&s[start..=i]);
                 }
             }
             _ => {}

@@ -6,10 +6,10 @@
 //!   * (1) TILE_ENTITY `banner` pattern-code -> id + colour-name conversion.
 //!   * (2) ENTITY `arrow` Potion/effects/Color fold into the nested `item` tag.
 //!   * (3) DATA_COMPONENTS structure walker (recurse every nested typed field of
-//!         the new components map).
+//!     the new components map).
 //!   * (4) PARTICLE structure walker (map-form item/block_state recursion).
 //!   * (5) ITEM_STACK `tag` -> `components` squash
-//!         ([`super::super::components::convert_item`]) + ITEM_STACK walker.
+//!     ([`super::super::components::convert_item`]) + ITEM_STACK walker.
 //!   * (6) ENTITY `area_effect_cloud` Color/effects/Potion -> potion_contents.
 //!
 //! Skipped (non-schematic): the V0 HOTBAR air-slot cleanup. The PARTICLE *string

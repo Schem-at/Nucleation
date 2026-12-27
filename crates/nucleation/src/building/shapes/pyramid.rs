@@ -39,6 +39,7 @@ impl Pyramid {
     }
 
     /// Build a local coordinate frame: axis = up, u = right, v = forward
+    #[allow(clippy::type_complexity)]
     fn local_frame(&self) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) {
         let up = self.normalized_axis();
         // Pick a non-parallel vector for cross product

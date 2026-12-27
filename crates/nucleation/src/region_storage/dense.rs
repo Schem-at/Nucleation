@@ -120,7 +120,7 @@ impl Dense {
         let l = self.layer as usize;
         let y0 = (bbox.min.1 - self.bounds.min.1) as usize;
         let y1 = (bbox.max.1 - self.bounds.min.1) as usize;
-        let half = (y1 - y0 + 1) / 2;
+        let half = (y1 - y0).div_ceil(2);
         for k in 0..half {
             let a = (y0 + k) * l;
             let b = (y1 - k) * l;
@@ -135,7 +135,7 @@ impl Dense {
         let layer = self.layer as usize;
         let z0 = (bbox.min.2 - self.bounds.min.2) as usize;
         let z1 = (bbox.max.2 - self.bounds.min.2) as usize;
-        let half = (z1 - z0 + 1) / 2;
+        let half = (z1 - z0).div_ceil(2);
         if half == 0 {
             return;
         }

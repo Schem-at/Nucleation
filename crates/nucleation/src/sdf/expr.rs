@@ -1607,7 +1607,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(&Tok::In)?;
         let start = match self.bump() {
-            Tok::Num(v) if v == 0.0 => 0u32,
+            Tok::Num(0.0) => 0u32,
             t => return Err(format!("loop range must start at 0 (0..N), got {t:?}")),
         };
         self.expect(&Tok::DotDot)?;

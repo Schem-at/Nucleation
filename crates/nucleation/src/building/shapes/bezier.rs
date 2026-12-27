@@ -5,6 +5,7 @@ pub struct BezierCurve {
     pub control_points: Vec<(f64, f64, f64)>,
     pub thickness: f64,
     pub resolution: u32,
+    #[allow(clippy::type_complexity)]
     segments: Vec<((f64, f64, f64), (f64, f64, f64))>,
     segment_lengths: Vec<f64>,
     total_length: f64,

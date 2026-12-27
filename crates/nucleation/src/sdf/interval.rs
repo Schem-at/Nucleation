@@ -77,6 +77,7 @@ impl Interval {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, o: Self) -> Self {
         if !self.is_finite() || !o.is_finite() {
             return Self::ENTIRE;
@@ -89,6 +90,7 @@ impl Interval {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, o: Self) -> Self {
         if !self.is_finite() || !o.is_finite() {
             return Self::ENTIRE;
@@ -100,11 +102,13 @@ impl Interval {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn neg(self) -> Self {
         Self::new(-self.hi, -self.lo)
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, o: Self) -> Self {
         if !self.is_finite() || !o.is_finite() {
             return Self::ENTIRE;
@@ -128,6 +132,7 @@ impl Interval {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn div(self, o: Self) -> Self {
         if !self.is_finite() || !o.is_finite() || o.contains_zero() {
             return Self::ENTIRE;

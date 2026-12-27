@@ -1451,7 +1451,7 @@ impl Field {
 
     /// Radial/polar repetition around the Y axis (`count >= 2` sectors).
     pub fn repeat_polar(&self, count: u32) -> Result<Self, FieldError> {
-        if count < 2 || count > 1024 {
+        if !(2..=1024).contains(&count) {
             return Err(FieldError::InvalidArgument(
                 "repeat_polar count must be in 2..=1024".into(),
             ));
@@ -2868,7 +2868,7 @@ fn decode_node(wn: WireNode, idx: usize, decoded: &[Field]) -> Result<Field, Fie
                 ));
             }
             let mut resolved = Vec::with_capacity(inputs.len());
-            for (name, id) in input_names.iter().zip(inputs.into_iter()) {
+            for (name, id) in input_names.iter().zip(inputs) {
                 resolved.push((name.as_str(), get(id)?));
             }
             Field::expr_with(&source, &resolved, bounds, distance_kind)

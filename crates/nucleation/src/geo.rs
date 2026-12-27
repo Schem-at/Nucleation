@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(s.get_block(0, 5, 1).unwrap().name, "minecraft:grass_block");
         assert!(
             s.get_block(0, 3, 0)
-                .map_or(true, |b| b.name == "minecraft:air"),
+                .is_none_or(|b| b.name == "minecraft:air"),
             "nothing solid above the column top"
         );
     }

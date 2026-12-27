@@ -50,19 +50,17 @@ pub fn register(reg: &mut RegistryBuilder) {
         Box::new(|data, _from, _to| {
             data.rename_key("fuse", "Fuse");
 
-            if let Some(block_state) = data.take("block_state") {
-                if let crate::nbt::NbtValue::Compound(bs) = block_state {
-                    let name = bs.get_string("Name");
-                    let is_default_name = name == Some("minecraft:tnt") || name == Some("TNT");
-                    let is_default = is_default_name && bs.get("Properties").is_none();
-                    if !is_default {
-                        report_loss(
-                            VERSION,
-                            LossKind::UnsupportedInTarget,
-                            Severity::Loss,
-                            "minecraft:tnt block_state cannot be represented before 3683; dropped",
-                        );
-                    }
+            if let Some(crate::nbt::NbtValue::Compound(bs)) = data.take("block_state") {
+                let name = bs.get_string("Name");
+                let is_default_name = name == Some("minecraft:tnt") || name == Some("TNT");
+                let is_default = is_default_name && bs.get("Properties").is_none();
+                if !is_default {
+                    report_loss(
+                        VERSION,
+                        LossKind::UnsupportedInTarget,
+                        Severity::Loss,
+                        "minecraft:tnt block_state cannot be represented before 3683; dropped",
+                    );
                 }
             }
         }),

@@ -274,13 +274,13 @@ fn audit_one(path: &Path) -> Option<Record> {
 
     // 6-connectivity components.
     let mut comps6 = components(&set, false);
-    comps6.sort_by(|a, b| b.len().cmp(&a.len()));
+    comps6.sort_by_key(|c| std::cmp::Reverse(c.len()));
     let comp6_sizes: Vec<u64> = comps6.iter().take(5).map(|c| c.len() as u64).collect();
     let comp6_count = comps6.len();
 
     // 26-connectivity components.
     let mut comps26 = components(&set, true);
-    comps26.sort_by(|a, b| b.len().cmp(&a.len()));
+    comps26.sort_by_key(|c| std::cmp::Reverse(c.len()));
     let comp26_top: Vec<u64> = comps26.iter().take(5).map(|c| c.len() as u64).collect();
     let comp26_count = comps26.len();
 
@@ -424,7 +424,7 @@ fn main() {
         .filter_map(|p| {
             let r = audit_one(p);
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % 500 == 0 {
+            if n.is_multiple_of(500) {
                 eprintln!("  .. {n} processed");
             }
             r

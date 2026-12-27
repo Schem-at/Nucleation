@@ -1606,11 +1606,9 @@ fn unconvert_tile_entity(item: &mut ReverseItemStack, tile: &mut NbtMap) -> bool
         let id = correct_namespace(tile.get_string("id").unwrap_or(""));
         if id == "minecraft:decorated_pot" {
             // single item back to tile.item
-            if let Some(first) = container.into_iter().next() {
-                if let NbtValue::Compound(mut wrapped) = first {
-                    if let Some(it) = wrapped.take("item") {
-                        tile.set_generic("item", it);
-                    }
+            if let Some(NbtValue::Compound(mut wrapped)) = container.into_iter().next() {
+                if let Some(it) = wrapped.take("item") {
+                    tile.set_generic("item", it);
                 }
             }
         } else {

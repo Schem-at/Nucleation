@@ -8,18 +8,18 @@
 //!   * `hoverEvent` -> `hover_event`, then by action:
 //!       - `show_text`   : `contents` -> `value`
 //!       - `show_item`   : a bare-string `contents` -> `id`; otherwise the
-//!                         `contents` map is dissolved, hoisting `id`/`count`/
-//!                         `components` up to the event
+//!         `contents` map is dissolved, hoisting `id`/`count`/
+//!         `components` up to the event
 //!       - `show_entity` : the `contents` map is dissolved, mapping
-//!                         `id`->`uuid`, `type`->`id`, `name`->`name`
+//!         `id`->`uuid`, `type`->`id`, `name`->`name`
 //!   * `clickEvent` -> `click_event`, then by action:
 //!       - `open_url`     : drop the event unless the value is an http(s) URL,
-//!                          else `value` -> `url`
+//!         else `value` -> `url`
 //!       - `open_file`    : `value` -> `path`
 //!       - `run_command` / `suggest_command` : drop the event unless the value is
-//!                          a valid command/chat string, else `value` -> `command`
+//!         a valid command/chat string, else `value` -> `command`
 //!       - `change_page`  : parse the value as an int (drop the event if it is
-//!                          not), then store `page = max(1, value)`
+//!         not), then store `page = max(1, value)`
 //!
 //! The walker descends `extra` / `separator` and routes the (now flattened)
 //! `hover_event` sub-reads through TEXT_COMPONENT / ITEM_STACK / ENTITY_NAME.

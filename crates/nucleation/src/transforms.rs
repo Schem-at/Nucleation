@@ -32,6 +32,7 @@ impl Direction {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_str(&self) -> &'static str {
         match self {
             Direction::North => "north",

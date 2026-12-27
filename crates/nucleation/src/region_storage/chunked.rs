@@ -112,7 +112,7 @@ impl Chunk {
         }
         if max_val <= 15 {
             if let Ok(mut nibs) = try_alloc_nibbles(0) {
-                for (i, pair) in cells.chunks_exact(2).enumerate() {
+                for (i, pair) in cells.as_chunks::<2>().0.iter().enumerate() {
                     nibs[i] = (pair[0] as u8) | ((pair[1] as u8) << 4);
                 }
                 return Chunk::Nibbles(nibs.into());
@@ -172,10 +172,10 @@ impl Chunk {
                         out += 2;
                     }
                 } else {
-                    for i in 0..len {
+                    for (i, cell) in buf[..len].iter_mut().enumerate() {
                         let idx = base + i;
                         let b = nibs[idx >> 1];
-                        buf[i] = if (idx & 1) == 0 {
+                        *cell = if (idx & 1) == 0 {
                             (b & 0x0f) as u32
                         } else {
                             (b >> 4) as u32
@@ -289,7 +289,7 @@ impl Chunk {
                 let nibs = Arc::make_mut(nibs);
                 if (start & 1) == 0 && (seg.len() & 1) == 0 {
                     let base = start >> 1;
-                    for (i, pair) in seg.chunks_exact(2).enumerate() {
+                    for (i, pair) in seg.as_chunks::<2>().0.iter().enumerate() {
                         nibs[base + i] = (pair[0] as u8) | ((pair[1] as u8) << 4);
                     }
                 } else {

@@ -510,6 +510,7 @@ impl DefinitionRegion {
     ///
     /// Unlike `from_positions()` which takes individual points and merges them,
     /// this takes pre-defined bounding boxes directly.
+    #[allow(clippy::type_complexity)]
     pub fn from_bounding_boxes(boxes: Vec<((i32, i32, i32), (i32, i32, i32))>) -> Self {
         let mut region = Self::new();
         for (min, max) in boxes {
@@ -527,6 +528,7 @@ impl DefinitionRegion {
     ///
     /// Returns None if index is out of bounds.
     /// The returned tuple is ((min_x, min_y, min_z), (max_x, max_y, max_z))
+    #[allow(clippy::type_complexity)]
     pub fn get_box(&self, index: usize) -> Option<((i32, i32, i32), (i32, i32, i32))> {
         self.boxes.get(index).map(|bbox| (bbox.min, bbox.max))
     }
@@ -535,6 +537,7 @@ impl DefinitionRegion {
     ///
     /// Returns a Vec of ((min_x, min_y, min_z), (max_x, max_y, max_z)) tuples.
     /// Useful for rendering each box separately.
+    #[allow(clippy::type_complexity)]
     pub fn get_boxes(&self) -> Vec<((i32, i32, i32), (i32, i32, i32))> {
         self.boxes.iter().map(|bbox| (bbox.min, bbox.max)).collect()
     }

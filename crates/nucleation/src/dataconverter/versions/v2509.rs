@@ -3,6 +3,7 @@
 //! Zombie-pigman -> zombified-piglin renames:
 //!   * ITEM_NAME `zombie_pigman_spawn_egg` -> `zombified_piglin_spawn_egg`.
 //!   * ENTITY id + ENTITY_NAME `zombie_pigman` -> `zombified_piglin`.
+//!
 //! (V2509.java:13-23). The commented-out `registerMob` is intentionally omitted.
 //!
 //! VERSION = MCVersions.V20W08A (2507) + 2 = 2509.

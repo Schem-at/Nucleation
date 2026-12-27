@@ -527,7 +527,9 @@ pub mod io {
                 let len = budget.collection_len(read_i32(r, endian)?)?;
                 let raw = read_array_bytes(r, len, 4)?;
                 Ok(NbtValue::IntArray(
-                    raw.chunks_exact(4)
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|c| {
                             let b = [c[0], c[1], c[2], c[3]];
                             match endian {
@@ -543,7 +545,9 @@ pub mod io {
                 let len = budget.collection_len(read_i32(r, endian)?)?;
                 let raw = read_array_bytes(r, len, 8)?;
                 Ok(NbtValue::LongArray(
-                    raw.chunks_exact(8)
+                    raw.as_chunks::<8>()
+                        .0
+                        .iter()
                         .map(|c| {
                             let b = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
                             match endian {

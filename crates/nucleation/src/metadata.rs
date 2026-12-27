@@ -210,6 +210,7 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: Option<String>,
         author: Option<String>,

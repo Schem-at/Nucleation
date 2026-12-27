@@ -5,6 +5,7 @@
 //!   * `body_armor_item` -> `equipment.body`, `saddle` -> `equipment.saddle`.
 //!   * `ArmorItems` list (0..4) -> feet/legs/chest/head.
 //!   * `HandItems` list (0..2) -> mainhand/offhand.
+//!
 //! Each source item is only kept if it actually has an `id` (empty `{}` slots are
 //! dropped). The legacy fields are removed, and `equipment` is only written when
 //! non-empty.

@@ -2501,6 +2501,7 @@ impl Region {
     }
 
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub(crate) fn chunked_grid_info(&self) -> Option<((i32, i32, i32), (usize, usize, usize))> {
         self.storage.chunked_grid_info()
     }

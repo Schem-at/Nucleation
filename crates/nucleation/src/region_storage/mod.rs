@@ -306,6 +306,7 @@ impl Storage {
     }
 
     /// If backed by 16³ chunks, returns `(origin, (nx, ny, nz))`.
+    #[allow(clippy::type_complexity)]
     pub fn chunked_grid_info(&self) -> Option<((i32, i32, i32), (usize, usize, usize))> {
         match self {
             Storage::Chunked(c) => Some((c.origin(), c.dims())),

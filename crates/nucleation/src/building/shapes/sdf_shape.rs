@@ -167,8 +167,8 @@ impl Shape for SdfShape {
                                 for z in bz..=bz1 {
                                     let fz = z as f32 + 0.5;
                                     self.compiled.eval_row_x_f32(bx, row_len, fy, fz, true, &mut row);
-                                    for k in 0..row_len {
-                                        if row[k] <= 0.0 {
+                                    for (k, &distance) in row[..row_len].iter().enumerate() {
+                                        if distance <= 0.0 {
                                             f(bx + k as i32, y, z);
                                         }
                                     }

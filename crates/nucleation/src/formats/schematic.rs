@@ -38,6 +38,7 @@ impl SchematicVersion {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(version: &str) -> Option<SchematicVersion> {
         match version {
             "v2" => Some(SchematicVersion::V2),
@@ -185,7 +186,7 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
     blocks_container.insert("BlockEntities", NbtTag::List(NbtList::new()));
 
     // Entities are stored at root (Schematic) level in v3 per Sponge spec.
-    let entities = convert_entities_v3(&compact_region);
+    let entities = convert_entities_v3(compact_region);
 
     // Add the Blocks container to schematic data
     schematic_data.insert("Blocks", NbtTag::Compound(blocks_container));
@@ -232,13 +233,13 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
     let data_version = schematic.metadata.mc_version;
     super::gzip_nbt(&root, compression, |path, w| {
         if path == ["Schematic", "Blocks", "Data"] {
-            stream_sponge_block_data(w, &compact_region, Some(&palette_mapping), max_mapped_id)?;
+            stream_sponge_block_data(w, compact_region, Some(&palette_mapping), max_mapped_id)?;
             return Ok(true);
         }
         if path != ["Schematic", "Blocks", "BlockEntities"] {
             return Ok(false);
         }
-        write_block_entities(w, &compact_region, |w, be, pos| {
+        write_block_entities(w, compact_region, |w, be, pos| {
             nbt_stream::write_block_entity_v3(w, be, pos, data_version)
         })?;
         Ok(true)
@@ -297,7 +298,7 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
     schematic_data.insert("BlockData", NbtTag::ByteArray(Vec::new()));
 
     // Block entities are streamed into this list by `gzip_nbt` below.
-    let entities = convert_entities_v2(&compact_region);
+    let entities = convert_entities_v2(compact_region);
 
     schematic_data.insert("BlockEntities", NbtTag::List(NbtList::new()));
     schematic_data.insert("Entities", NbtTag::List(entities));
@@ -342,27 +343,27 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
     let max_v2_id = compact_region.palette.len().saturating_sub(1) as i32;
     super::gzip_nbt(&root, compression, |path, w| {
         if path == ["Schematic", "BlockData"] {
-            stream_sponge_block_data(w, &compact_region, None, max_v2_id)?;
+            stream_sponge_block_data(w, compact_region, None, max_v2_id)?;
             return Ok(true);
         }
         if path != ["Schematic", "BlockEntities"] {
             return Ok(false);
         }
-        write_block_entities(w, &compact_region, nbt_stream::write_block_entity_v2)?;
+        write_block_entities(w, compact_region, nbt_stream::write_block_entity_v2)?;
         Ok(true)
     })
 }
 
 // Palette conversion for v3 (creates clean sequential indices)
 #[cfg(test)]
-fn convert_palette(palette: &Vec<BlockState>) -> (NbtCompound, i32) {
+fn convert_palette(palette: &[BlockState]) -> (NbtCompound, i32) {
     let (nbt_palette, _, _) = convert_palette_with_mapping(palette);
     let max_id = nbt_palette.len() as i32 - 1;
     (nbt_palette, max_id)
 }
 
 // Helper function that returns palette, index mapping, and max assigned palette id.
-fn convert_palette_with_mapping(palette: &Vec<BlockState>) -> (NbtCompound, Vec<i32>, i32) {
+fn convert_palette_with_mapping(palette: &[BlockState]) -> (NbtCompound, Vec<i32>, i32) {
     let mut nbt_palette = NbtCompound::new();
     let mut seen: FxHashMap<String, i32> =
         FxHashMap::with_capacity_and_hasher(palette.len() + 1, Default::default());
@@ -418,7 +419,7 @@ fn convert_palette_with_mapping(palette: &Vec<BlockState>) -> (NbtCompound, Vec<
 }
 
 // Palette conversion for v2 (legacy behavior with air at index 0)
-fn convert_palette_v2(palette: &Vec<BlockState>) -> (NbtCompound, i32) {
+fn convert_palette_v2(palette: &[BlockState]) -> (NbtCompound, i32) {
     let mut nbt_palette = NbtCompound::new();
     let mut max_id = 0;
 

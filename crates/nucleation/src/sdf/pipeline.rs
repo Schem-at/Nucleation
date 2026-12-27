@@ -1101,6 +1101,7 @@ impl CompiledPipeline {
                                 );
                             }
 
+                            #[allow(clippy::needless_range_loop)]
                             for k in 0..row_len {
                                 let x = sub_x0 + k as i32;
                                 let lx = (x - chunk_x0) as usize;
@@ -1313,7 +1314,7 @@ impl CompiledPipeline {
             bz0,
             bz1,
             known_interior_exposed,
-            col_depth.as_deref_mut(),
+            col_depth,
             &mut cells,
             &mut y_cache,
             &mut dynamic_blocks,

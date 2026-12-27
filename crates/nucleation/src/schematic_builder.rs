@@ -36,6 +36,7 @@ use std::collections::HashMap;
 
 /// Palette entry - either a block or a sub-schematic
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PaletteEntry {
     /// A single block (block string)
     Block(String),

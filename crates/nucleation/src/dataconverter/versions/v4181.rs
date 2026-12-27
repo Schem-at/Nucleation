@@ -8,6 +8,7 @@
 //!   * `CookTime`      -> `cooking_time_spent`
 //!   * `CookTimeTotal` -> `cooking_total_time`
 //!   * `BurnTime`      -> `lit_time_remaining`
+//!
 //! then duplicate the (renamed) `lit_time_remaining` value into `lit_total_time`,
 //! preserving the original tag type (Java's `getGeneric`/`setGeneric`).
 //!
@@ -40,6 +41,7 @@ fn convert_furnace(data: &mut NbtMap) {
 ///   * `lit_time_remaining`  -> `BurnTime`
 ///   * `cooking_total_time`  -> `CookTimeTotal`
 ///   * `cooking_time_spent`  -> `CookTime`
+///
 /// Each modern field maps uniquely back to its old name, so no loss is reported.
 fn revert_furnace(data: &mut NbtMap) {
     if let Some(lit_total_time) = data.get("lit_total_time") {
