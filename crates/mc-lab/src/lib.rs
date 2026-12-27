@@ -26,6 +26,7 @@ pub mod mass_fuzz;
 pub mod runner;
 pub mod scenario;
 pub mod simd_batch;
+pub mod slimestone;
 pub mod structural;
 pub mod sweep;
 
