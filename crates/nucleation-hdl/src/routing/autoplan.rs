@@ -24,10 +24,143 @@
 
 #![warn(missing_docs)]
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::time::Instant;
+use std::time::Duration;
+
+/// Default wall-clock time budget for [`AutoBoardPlanner::solve`] (`30` seconds).
+/// Prevents pathological boards from hanging indefinitely while leaving ample
+/// headroom for complex multi-macro boards. Override with
+/// [`AutoBoardPlanner::with_time_budget`] or disable via
+/// [`AutoBoardPlanner::without_time_budget`].
+pub const DEFAULT_TIME_BUDGET: Duration = Duration::from_secs(30);
+
+/// WASM-safe monotonic clock wrapper (avoids panicking on `Instant::now()` under
+/// `wasm32-unknown-unknown` where OS monotonic time is unavailable).
+#[derive(Clone, Copy)]
+struct SolveClock {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl SolveClock {
+    fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u128 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_millis()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
+    fn deadline(&self, budget: Option<Duration>) -> SolveDeadline {
+        let Some(limit) = budget else {
+            return SolveDeadline::none();
+        };
+        if limit.is_zero() {
+            return SolveDeadline::immediate(limit);
+        }
+        SolveDeadline {
+            budget: Some(limit),
+            immediate_timeout: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            start: Some(self.start),
+        }
+    }
+}
+
+/// Optional solve deadline checked at candidate boundaries and inner search loops.
+#[derive(Clone, Copy, Default)]
+struct SolveDeadline {
+    budget: Option<Duration>,
+    immediate_timeout: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    start: Option<std::time::Instant>,
+}
+
+impl SolveDeadline {
+    const fn none() -> Self {
+        Self {
+            budget: None,
+            immediate_timeout: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            start: None,
+        }
+    }
+
+    const fn immediate(budget: Duration) -> Self {
+        Self {
+            budget: Some(budget),
+            immediate_timeout: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            start: None,
+        }
+    }
+
+    #[inline]
+    fn is_expired(&self) -> bool {
+        if self.immediate_timeout {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(start), Some(budget)) = (self.start, self.budget) {
+            return start.elapsed() >= budget;
+        }
+        false
+    }
+
+    fn check(&self, phase: &str) -> Result<(), HdlError> {
+        if self.is_expired() {
+            let ms = self.budget.map_or(0, |b| b.as_millis());
+            return Err(err(format!(
+                "AutoBoardPlanner timed out after {ms} ms during {phase}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    static ACTIVE_DEADLINE: Cell<SolveDeadline> = const { Cell::new(SolveDeadline::none()) };
+}
+
+struct DeadlineGuard {
+    prev: SolveDeadline,
+}
+
+impl DeadlineGuard {
+    fn enter(deadline: SolveDeadline) -> Self {
+        let prev = ACTIVE_DEADLINE.with(|c| c.replace(deadline));
+        Self { prev }
+    }
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        ACTIVE_DEADLINE.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+fn active_deadline_expired() -> bool {
+    ACTIVE_DEADLINE.with(|c| c.get().is_expired())
+}
+
+#[inline]
+fn check_active_deadline(phase: &str) -> Result<(), HdlError> {
+    ACTIVE_DEADLINE.with(|c| c.get().check(phase))
+}
 
 use crate::{
     hardware::Point,
@@ -515,12 +648,19 @@ pub struct PlannedBoard {
 }
 
 /// Reusable 3D macro auto-floorplanner and multi-bus channel router.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AutoBoardPlanner {
     datapath_search: bool,
     objective: PlanObjective,
+    time_budget: Option<Duration>,
     macros: Vec<MacroSpec>,
     buses: Vec<BusNetSpec>,
+}
+
+impl Default for AutoBoardPlanner {
+    fn default() -> Self {
+        Self::new(PlanObjective::default())
+    }
 }
 
 impl AutoBoardPlanner {
@@ -534,6 +674,8 @@ impl AutoBoardPlanner {
         let mut control = Self::new(self.objective);
         compute.datapath_search = self.datapath_search;
         control.datapath_search = self.datapath_search;
+        compute.time_budget = self.time_budget;
+        control.time_budget = self.time_budget;
         let mut owner = BTreeMap::new();
         for m in self.macros {
             let primary = is_compute(&m);
@@ -557,14 +699,34 @@ impl AutoBoardPlanner {
     }
 
 
-    /// Create a new [`AutoBoardPlanner`] with the given [`PlanObjective`].
+    /// Create a new [`AutoBoardPlanner`] with the given [`PlanObjective`] and
+    /// [`DEFAULT_TIME_BUDGET`].
     pub fn new(objective: PlanObjective) -> Self {
         Self {
             objective,
             datapath_search: false,
+            time_budget: Some(DEFAULT_TIME_BUDGET),
             macros: Vec::new(),
             buses: Vec::new(),
         }
+    }
+
+    /// Set a custom wall-clock time budget for [`Self::solve`] / [`Self::solve_with_limits`].
+    /// Passing [`Duration::ZERO`] triggers a deterministic immediate timeout error.
+    pub fn with_time_budget(mut self, budget: Duration) -> Self {
+        self.time_budget = Some(budget);
+        self
+    }
+
+    /// Disable the solve time budget (run all candidate topologies to completion).
+    pub fn without_time_budget(mut self) -> Self {
+        self.time_budget = None;
+        self
+    }
+
+    /// Currently configured solve time budget, if any.
+    pub fn time_budget(&self) -> Option<Duration> {
+        self.time_budget
     }
 
     /// Explore tighter routing corridors and pin-aligned column placements.
@@ -610,10 +772,13 @@ impl AutoBoardPlanner {
 
     /// Enforce physical envelope and timing requirements independently of scoring.
     pub fn solve_with_limits(&self, limits: PlanLimits) -> Result<PlannedBoard, HdlError> {
-        let t0 = Instant::now();
+        let clock = SolveClock::now();
+        let deadline = clock.deadline(self.time_budget);
+        let _deadline_guard = DeadlineGuard::enter(deadline);
         if self.macros.is_empty() {
             return Err(err("AutoBoardPlanner::solve: no macros registered"));
         }
+        deadline.check("initialization")?;
 
         // 1. Validate unique macro names and prepare tiles (mirror + auto-label unlabeled legacy tiles).
         let mut prepared = Vec::with_capacity(self.macros.len());
@@ -731,13 +896,16 @@ impl AutoBoardPlanner {
         let mut failure_reasons: Vec<String> = Vec::new();
 
         for (kind, padding, align, reserve) in topologies {
+            deadline.check("candidate topology search")?;
             let mut label = kind.name().to_owned();
             if reserve { label.push_str("-return"); }
             if padding != 100 { label.push_str(&format!("-{padding}")); }
             if align { label.push_str("-aligned"); }
             let placement_plan = build_candidate_placement(kind, &prepared, &self.buses, padding, align, reserve);
+            deadline.check("candidate placement")?;
             match synthesize_candidate(&placement_plan, &prepared, &name_to_idx, &self.buses) {
                 Ok(mut cand) => {
+                    deadline.check("candidate synthesis")?;
                     cand.summary.topology = label.clone();
                     if std::env::var_os("AUTOPLAN_DEBUG").is_some() && !cand.drc_issues.is_empty() {
                         eprintln!(
@@ -761,6 +929,7 @@ impl AutoBoardPlanner {
                     evaluated.push(cand);
                 }
                 Err(e) => {
+                    deadline.check("candidate synthesis")?;
                     if std::env::var_os("AUTOPLAN_DEBUG").is_some() {
                         eprintln!("AutoBoardPlanner: candidate {} failed: {e}", kind.name());
                     }
@@ -804,7 +973,7 @@ impl AutoBoardPlanner {
         // 3. Select the best legal (0-DRC) candidate according to `self.objective`.
         let best_idx = select_best_candidate(&evaluated, self.objective, self.datapath_search)?;
         let winner = evaluated.swap_remove(best_idx);
-        let solve_ms = t0.elapsed().as_millis();
+        let solve_ms = clock.elapsed_ms();
 
         let report = AutoPlanReport {
             candidates_tried: summaries.len(),
@@ -6334,6 +6503,7 @@ fn synthesize_candidate(
     // (`bp.or_trunk_tap.is_some()`) so their host horizontal trunk dust cells already exist!
     for pass in [false, true] {
         for (bp_idx, bp) in bus_plans.iter().enumerate() {
+            check_active_deadline("channel bus routing")?;
             if bp.or_trunk_tap.is_some() != pass {
                 continue;
             }
@@ -6982,6 +7152,9 @@ fn synthesize_candidate(
                     &spine_base_rays,
                 )
                 .or_else(|| {
+                    if active_deadline_expired() {
+                        return None;
+                    }
                     bidir_bfs_2d_vctl(
                         &router.tile,
                         ep_s2,
@@ -6994,8 +7167,9 @@ fn synthesize_candidate(
                         e_app2,
                         &spine_base_rays,
                     )
-                })
-                .ok_or_else(|| err(format!("vfan {spine_name}: basement leg2 {ep_s2:?} -> {e_app2:?} failed")))?;
+                });
+                check_active_deadline("vertical fanout basement routing")?;
+                let leg2 = leg2.ok_or_else(|| err(format!("vfan {spine_name}: basement leg2 {ep_s2:?} -> {e_app2:?} failed")))?;
                 let mut raw2 = vec![ep_f.exit, ep_s1];
                 raw2.extend(leg2);
                 raw2.push(e_app1);
@@ -7694,6 +7868,9 @@ fn synthesize_candidate(
                     &rays,
                 )
                 .or_else(|| {
+                    if active_deadline_expired() {
+                        return None;
+                    }
                     bidir_bfs_2d_vctl(
                         &router.tile,
                         ep1_s2,
@@ -7706,8 +7883,9 @@ fn synthesize_candidate(
                         e2_in2,
                         &rays,
                     )
-                })
-                .ok_or_else(|| {
+                });
+                check_active_deadline("vertical control basement routing")?;
+                let leg2 = leg2.ok_or_else(|| {
                     let reach_count = |seed: Point| -> usize {
                         let mut vis = std::collections::HashSet::new();
                         let mut q = std::collections::VecDeque::new();
@@ -7850,6 +8028,7 @@ fn synthesize_candidate(
         .cells
         .len()
         .saturating_sub(post_channel_blocks);
+    check_active_deadline("crosstalk DRC")?;
     let drc_issues = check_crosstalk(&router.tile);
     let blocks = router.planner.total_blocks(&router.tile);
     let volume = router.planner.bounding_volume(&router.tile);
@@ -10597,7 +10776,7 @@ fn astar_2d_vctl_weighted(
             break;
         }
         expansions += 1;
-        if expansions > 250_000 {
+        if expansions > 250_000 || (expansions & 0xFFF == 0 && active_deadline_expired()) {
             return None;
         }
         for (di, &(dx, dz)) in DIRS.iter().enumerate() {
@@ -10712,7 +10891,7 @@ fn astar_2d_vctl_fast(
             break;
         }
         expansions += 1;
-        if expansions > 150_000 {
+        if expansions > 150_000 || (expansions & 0xFFF == 0 && active_deadline_expired()) {
             if std::env::var_os("AUTOPLAN_DEBUG").is_some() {
                 eprintln!("  [fast_astar] hit expansion cap {expansions} for {start:?} -> {goal:?}");
             }
@@ -10828,6 +11007,9 @@ fn bidir_bfs_2d_vctl(
             q_b.pop_front().unwrap()
         };
         steps += 1;
+        if steps & 0xFFF == 0 && active_deadline_expired() {
+            return None;
+        }
         for &(dx, dz) in &DIRS {
             let nx = cur.0 + dx;
             let nz = cur.1 + dz;
@@ -11205,6 +11387,7 @@ fn route_vctl_2d_or_basement(
     let mut y_b = base_y_b - (slot % 2) * 3;
 
     let (tx1, tz1, tx2, tz2) = loop {
+        check_active_deadline("vertical control basement plane search")?;
         let (t1x, t1z) = find_reachable_tower_site(
             &router.tile,
             p2,

@@ -55,6 +55,24 @@ impl TimingBudget {
         self.nets.insert(timing.name.clone(), timing);
     }
 
+    /// Record a timing entry and return any previous entry with the same name
+    /// so transactional routing helpers can roll back on failure.
+    pub(super) fn record_prev(&mut self, timing: NetTiming) -> Option<NetTiming> {
+        self.nets.insert(timing.name.clone(), timing)
+    }
+
+    /// Restore a previously recorded timing entry (or remove it when `prev` is `None`).
+    pub(super) fn restore(&mut self, name: &str, prev: Option<NetTiming>) {
+        match prev {
+            Some(t) => {
+                self.nets.insert(name.to_owned(), t);
+            }
+            None => {
+                self.nets.remove(name);
+            }
+        }
+    }
+
     /// Add incremental delay and repeater count to an already-recorded net (for example
     /// after delay equalization). Returns `true` if the net existed and was updated.
     pub fn add_equalization(&mut self, name: &str, added_repeaters: usize, added_gt: u32) -> bool {

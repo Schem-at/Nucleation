@@ -24,7 +24,7 @@ pub mod vertical;
 
 pub use autoplan::{
     AutoBoardPlanner, AutoPlanReport, BusNetSpec, BusRouteMode, CandidateSummary, MacroSpec,
-    PlanLimits, PlanObjective, PlannedBoard,
+    PlanLimits, PlanObjective, PlannedBoard, DEFAULT_TIME_BUDGET,
 };
 
 pub use board::{
