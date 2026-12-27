@@ -13,14 +13,17 @@ use serde_json::{json, Value};
 use crate::domains::{parse_p3, parse_p3_list, tick_arg, MAX_SIM_TICKS};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{
-    LiveSimState, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT,
+    LiveSimState, SessionManager, WorkspaceEvent, WorkspaceKind, INLINE_PATCH_LIMIT,
 };
+use mc_tick::{Pos, StateId};
+use nucleation::tick::TickSettleMode;
 
 fn load_sim_into_workspace(
     sessions: &SessionManager,
     ws_id: &str,
     settle_ticks: u64,
     generated_board: bool,
+    settle: TickSettleMode,
 ) -> Result<Value, String> {
     // Flattening an imported schematic to block states discards inventories
     // and saved comparator strengths. Keep the original structure for mc-tick.
@@ -62,11 +65,11 @@ fn load_sim_into_workspace(
             (lo, nucleation_hdl::verify::simulate(&build, settle_ticks)?.sim)
         }
         Source::Schematic(schematic) => {
-            use nucleation::tick::{from_schematic_cropped, TickSettleMode};
+            use nucleation::tick::from_schematic_cropped;
             let extra = nucleation_hdl::verify::extra_states();
             let states: Vec<_> = extra.iter().map(String::as_str).collect();
             let (mut sim, origin) =
-                from_schematic_cropped(&schematic, TickSettleMode::Placement, &states)
+                from_schematic_cropped(&schematic, settle, &states)
                     .map_err(|e| e.to_string())?;
             sim.run_until_quiescent(settle_ticks);
             ((origin.x, origin.y, origin.z), sim)
@@ -95,6 +98,56 @@ fn load_sim_into_workspace(
             "watches": watches
         }))
     })
+}
+
+/// How a build enters the world: `placement` or `quiet`.
+pub(super) fn settle_arg(args: &Value, default: TickSettleMode) -> Result<TickSettleMode, String> {
+    match args["settle"].as_str() {
+        None => Ok(default),
+        Some("placement") => Ok(TickSettleMode::Placement),
+        Some("quiet") => Ok(TickSettleMode::Quiet),
+        Some(other) => Err(format!("`settle` must be quiet or placement, got {other:?}")),
+    }
+}
+
+/// The id of `descriptor`, giving it a behaviour first if the simulation was loaded without it.
+///
+/// Behaviours are looked up by state id in a table built at load time. A state interned later has
+/// no row there, and the first neighbour update to reach such a block reads past the end.
+fn live_state(s: &mut LiveSimState, kind: WorkspaceKind, descriptor: &str) -> Result<StateId, String> {
+    let descriptor = match s.sim.registry().get(descriptor) {
+        Some(_) => descriptor.to_string(),
+        None => super::slime::full_state(descriptor)?,
+    };
+    let known = s.sim.registry().len();
+    let id = s
+        .sim
+        .registry_mut()
+        .intern(&descriptor)
+        .map_err(|e| format!("invalid block state {descriptor:?}: {e}"))?;
+    if s.sim.registry().len() > known {
+        // The states it turns into need a row as well: a piston extends.
+        mc_tick::intern_companions(s.sim.registry_mut());
+        // Dust updates in an order that depends on where the build stands. Boards are loaded at
+        // the origin, schematics where they were authored.
+        let origin = match kind {
+            WorkspaceKind::Hdl => Pos::new(0, 0, 0),
+            WorkspaceKind::Schematic => Pos::new(s.offset.0, s.offset.1, s.offset.2),
+        };
+        let mut table = std::mem::take(s.sim.behaviours_mut());
+        mc_tick::register_all_at(s.sim.registry_mut(), &mut table, origin);
+        *s.sim.behaviours_mut() = table;
+        let ((solid, friction, height, web), (water, bubbles), lava, (rails, conductors)) =
+            mc_tick::vanilla::environment_tables(s.sim.registry());
+        s.sim.set_physics_tables(solid, friction, height, web);
+        s.sim.set_fluid_tables(water, bubbles);
+        s.sim.set_lava_table(lava);
+        s.sim.set_rail_tables(rails, conductors);
+    }
+    if id != StateId::AIR && !s.sim.behaviours().is_registered(id) {
+        return Err(format!("the simulator has no behaviour for {descriptor}"));
+    }
+    Ok(id)
 }
 
 mod sequence;
@@ -158,13 +211,15 @@ pub fn register(reg: &mut OpRegistry) {
             "type": "object",
             "properties": {
                 "generated_board": { "type":"boolean", "default":false, "description":"Use the HDL verifier for entity-free generated schematics up to 64M padded cells and 1.5M blocks." },
-                "settle_ticks": { "type": "integer", "default": 200, "minimum": 0 }
+                "settle_ticks": { "type": "integer", "default": 200, "minimum": 0 },
+                "settle": { "type": "string", "enum": ["placement", "quiet"], "default": "placement", "description": "placement runs the updates of pasting the build, which fires every observer once. quiet starts it at rest, which is what a flying machine needs. Boards always use placement." }
             }
         }),
-        ts_sig: "(args?: { settle_ticks?: number; generated_board?: boolean }): { loaded: boolean; blocks: number; quiescent: boolean; tick: number }",
+        ts_sig: "(args?: { settle_ticks?: number; settle?: 'placement'|'quiet'; generated_board?: boolean }): { loaded: boolean; blocks: number; quiescent: boolean; tick: number }",
         handler: Arc::new(|sessions, ws_id, args| {
-            let settle = tick_arg(args, "settle_ticks", 200)?;
-            load_sim_into_workspace(sessions, ws_id, settle, args["generated_board"].as_bool().unwrap_or(false))
+            let ticks = tick_arg(args, "settle_ticks", 200)?;
+            let settle = settle_arg(args, TickSettleMode::Placement)?;
+            load_sim_into_workspace(sessions, ws_id, ticks, args["generated_board"].as_bool().unwrap_or(false), settle)
         }),
     });
 
@@ -425,11 +480,7 @@ pub fn register(reg: &mut OpRegistry) {
                             .get("state")
                             .and_then(Value::as_str)
                             .ok_or("action='set_block' requires `state`")?;
-                        let sid = s
-                            .sim
-                            .registry_mut()
-                            .intern(st)
-                            .map_err(|e| format!("invalid block state {st:?}: {e}"))?;
+                        let sid = live_state(s, ws.kind, st)?;
                         s.sim.place_block(p, sid);
                         #[cfg(feature = "redstone-jit")]
                         {

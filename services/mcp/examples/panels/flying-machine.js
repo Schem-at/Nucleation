@@ -1,40 +1,50 @@
 // Run with exec in a schematic workspace. Re-running updates the panel in place.
-// A slimestone engine shuttles between two stations along +x. Panel actions reach only
-// nuc.sim.*, so the inspector repeats the push search of slime.push_preview in JavaScript.
+// A slimestone cruiser flies along +x: one to five engines side by side, slime next to honey,
+// between two stations or out into the open. Panel actions reach only nuc.sim.*, so the
+// inspector repeats the push search of slime.push_preview in JavaScript.
 
 // Shared by every simulation action.
 const kit = `
   const DIR = { east: [1,0,0], west: [-1,0,0], up: [0,1,0], down: [0,-1,0], south: [0,0,1], north: [0,0,-1] };
   const add = (p, d, k = 1) => [p[0] + d[0]*k, p[1] + d[1]*k, p[2] + d[2]*k];
-  const neg = d => [-d[0], -d[1], -d[2]];
   const name = s => s.replace("minecraft:", "").split("[")[0];
   const prop = (s, k) => (s.match(new RegExp("[[,]" + k + "=([^,\\\\]]+)")) || [])[1];
   const read = p => nuc.sim.read({ pos: p }).state;
-  // Read the track from the world: the sliders may have moved since the last build.
-  let nose = 4;
-  while (nose < 40 && name(read([nose,1,1])) !== "hopper") nose++;
-  const LEVERS = { west: [-3,1,0], east: [nose + 2,1,1] };
-  const ENDS = { west: [-1,1,0], east: [nose,1,1] };
+  const tick = () => nuc.sim.step_until({ max_ticks: 0 }).tick;
+  // One tick at a time, so the Studio shows every stroke.
+  const step = n => { let s; for (let i = 0; i < n; i++) s = nuc.sim.step({ ticks: 1 }); return s; };
 
-  // Every live block around the track, by position.
+  // Opening a panel pastes the machine, which fires every observer. Load it at rest instead.
+  const seat = () => { nuc.sim.load({ settle_ticks: 0, settle: "quiet" }); step(1); };
+  if (tick() === 0) seat();
+
+  // Read the track from the world: the sliders may have moved since the last build.
+  let lanes = 0;
+  while (name(read([-3,2,lanes])) === "lever") lanes++;
+  let nose = 4;
+  while (nose <= 100 && name(read([nose,1,0])) !== "hopper") nose++;
+  const open = nose > 100;
+  // The front of the hull. A cruiser makes one block in ten ticks, so it cannot be further.
+  const front = () => {
+    let x = Math.min(open ? Infinity : nose, 5 + Math.ceil(tick() / 10));
+    while (x > 0 && name(read([x,2,0])) === "air") x--;
+    return x;
+  };
+  // Every live block around the machine, by position.
   const scan = () => {
-    const cells = new Map();
-    for (let x = -1; x <= nose; x++)
-      for (let y = 0; y <= 12; y++)
-        for (let z = -1; z <= 2; z++) {
+    const cells = new Map(), to = front() + 3;
+    for (let x = to - 9; x <= to; x++)
+      for (let y = 0; y <= 13; y++)
+        for (let z = -1; z <= lanes; z++) {
           const s = read([x,y,z]);
           if (name(s) !== "air") cells.set([x,y,z].join(), s);
         }
     return cells;
   };
-  const step = n => { let s; for (let i = 0; i < n; i++) s = nuc.sim.step({ ticks: 1 }); return s; };
-  const rest = () => { let n = 0; while (!step(1).quiescent && ++n < 400); return n < 400; };
-  // Docked where the end block touches the engine's outer observer.
-  const dock = () => {
-    if (name(read(add(ENDS.west, DIR.east))) === "observer") return "west";
-    if (name(read(add(ENDS.east, DIR.west))) === "observer") return "east";
-    return null;
-  };
+  const rest = () => { let n = 0; while (!step(1).quiescent && ++n < 1100); return n < 1100; };
+  // Docked where a station touches the machine's outer observer.
+  const dock = () => name(read([0,2,0])) === "observer" ? "west"
+    : !open && name(read([nose-1,1,0])) === "observer" ? "east" : null;
 
   // How a block answers a push: air, fixed, breaks, glazed, slime, honey or plain.
   const FIXED = /^(obsidian|crying_obsidian|bedrock|barrier|hopper|piston_head|moving_piston|respawn_anchor|reinforced_deepslate|dispenser|dropper|chest|trapped_chest|ender_chest|barrel|furnace|jukebox|spawner|beacon|lodestone|enchanting_table)$/;
@@ -50,7 +60,7 @@ const kit = `
   const glue = k => k === "slime" || k === "honey";
   const sticks = (a, b) => (glue(a) || glue(b)) && !(glue(a) && glue(b) && a !== b);
 
-  // What a piston at base moves when it pushes. Mirrors slime.push_preview.
+  // The whole structure a piston at base would push, and the first thing in its way.
   const push = (cells, base, d) => {
     const at = p => kind(cells.get(p.join())), key = p => p.join();
     const seen = new Set(), queue = [], home = key(base);
@@ -85,73 +95,67 @@ const kit = `
     }
     return { limit: rows.join("; "), load: heaviest, clear };
   };
-  // The engine's own glue. The station caps lie outside the track and never move.
+  // The machine's own glue, not what stands beside the track.
   const hull = cells => [...cells].map(([k, s]) => [k.split(",").map(Number), kind(s)])
-    .filter(([p, k]) => glue(k) && p[0] >= 0 && p[0] < nose);
+    .filter(([p, k]) => glue(k) && p[0] >= 0 && (open || p[0] < nose));
   const report = note => {
     const cells = scan(), at = dock(), body = hull(cells);
     return { ...inspect(cells), status: note || (at ? "docked at the " + at + " station" : "in flight"),
-      x: body.length ? Math.min(...body.map(([p]) => p[0])) : 0, glue: [...new Set(body.map(([, k]) => k))].join(" and ") };
+      x: body.length ? Math.min(...body.map(([p]) => p[0])) : 0,
+      glue: [...new Set(body.filter(([p]) => p[2] === 0).map(([, k]) => k))].join(" and ") };
   };
-  // Loading counts as pasting the machine: both observers fire at once and leave the engine
-  // half a cycle out of step. Let that pass, then put it back the way it was built.
-  const seat = () => {
-    if (nuc.sim.step_until({ max_ticks: 0 }).tick > 0) return;
-    nuc.sim.load({ settle_ticks: 0 });
-    const built = scan();
-    rest();
-    const now = scan(), set = (key, state) => nuc.sim.poke({ pos: key.split(",").map(Number), action: "set_block", state });
-    const moved = [...new Set([...built.keys(), ...now.keys()])].filter(k => built.get(k) !== now.get(k));
-    for (const key of moved) if (now.has(key)) set(key, "minecraft:air");
-    for (const key of moved) if (built.has(key)) set(key, built.get(key));
-    rest();
-  };
+  // Every lane has its own lever. Thrown in the same tick, the lanes stay side by side.
   const send = from => {
-    nuc.sim.poke({ pos: LEVERS[from], action: "use" });
+    for (let z = 0; z < lanes; z++)
+      nuc.sim.poke({ pos: from === "west" ? [-3,2,z] : [nose+2,1,z], action: "use" });
     step(params.run);
   };
-  seat();
 `;
 
 const panel = {
   id: "flyer",
-  title: "Flying machine",
-  description: "A two-way slimestone engine between two stations. Launch it, step through a cycle, or add cargo until the 12-block push limit stops it.",
+  title: "Slimestone cruiser",
+  description: "Two-way engines side by side, slime next to honey so that every lane keeps its own 12-block push limit. Shuttle between two stations, or take the far one away and cruise.",
   controls: [
-    { id: "travel", label: "Travel in blocks", kind: "range", min: 2, max: 24, default: 10 },
-    { id: "cargo", label: "Cargo blocks", kind: "range", min: 0, max: 10, default: 2, color: "#dd8014" },
-    { id: "sticky", label: "Built with", kind: "select", default: "slime", options: [
+    { id: "lanes", label: "Lanes", kind: "range", min: 1, max: 5, default: 3 },
+    { id: "cargo", label: "Mast blocks per lane", kind: "range", min: 0, max: 10, default: 2, color: "#dd8014" },
+    { id: "sticky", label: "First lane", kind: "select", default: "slime", options: [
       { label: "Slime", value: "slime" }, { label: "Honey", value: "honey" },
     ] },
-    { id: "run", label: "Ticks after launch", kind: "range", min: 1, max: 300, default: 40 },
+    { id: "open", label: "Open sky, no far station", kind: "toggle", default: false },
+    { id: "travel", label: "Travel in blocks", kind: "range", min: 2, max: 96, default: 12 },
+    { id: "run", label: "Ticks after launch", kind: "range", min: 1, max: 1000, default: 40 },
   ],
   presets: [
-    { label: "Light shuttle", values: { travel: 10, cargo: 0 } },
-    { label: "At the limit", values: { travel: 10, cargo: 8 } },
-    { label: "One block too many", values: { travel: 10, cargo: 9 } },
+    { label: "Light shuttle", values: { lanes: 1, cargo: 0, open: false, travel: 12, run: 140 } },
+    { label: "Five-lane cruiser, 70 blocks", values: { lanes: 5, cargo: 4, open: true, run: 700 } },
+    { label: "At the limit", values: { lanes: 3, cargo: 8, open: false, travel: 12 } },
+    { label: "One block too many", values: { lanes: 3, cargo: 9, open: false, travel: 12 } },
   ],
   actions: [
     { id: "rebuild", label: "Build", mode: "build", code: `
-      const K = params.sticky + "_block", blocks = [], nose = 4 + params.travel;
+      const blocks = [], nose = 4 + params.travel;
       const put = (x, y, z, state) => blocks.push({ pos: [x, y, z], state });
-      // The caps differ so that both kinds are in the simulation from the start. Swap needs
-      // that: a live simulation cannot step a block state it did not load with.
-      const station = (x, z, dir, cap) => {
-        put(x, 1, z, "hopper[enabled=true,facing=down]");
-        put(x + dir, 1, z, "stone");
-        put(x + dir, 2, z, cap);
-        put(x + 2*dir, 1, z, "lever[face=wall,facing=" + (dir > 0 ? "east" : "west") + ",powered=false]");
+      // A hopper stops the machine, and its lever changes the hopper for the observer to see.
+      const station = (x, y, z, dir) => {
+        put(x, y, z, "hopper[enabled=true,facing=down]");
+        put(x + dir, y, z, "stone");
+        put(x + 2*dir, y, z, "lever[face=wall,facing=" + (dir > 0 ? "east" : "west") + ",powered=false]");
       };
-      // <O >S K K over K K <S >O: each observer touches the back of the piston it powers.
-      put(0, 1, 0, "observer[facing=west,powered=false]");
-      put(1, 1, 0, "sticky_piston[extended=false,facing=east]");
-      put(2, 1, 0, K); put(3, 1, 0, K);
-      put(0, 1, 1, K); put(1, 1, 1, K);
-      put(2, 1, 1, "sticky_piston[extended=false,facing=west]");
-      put(3, 1, 1, "observer[facing=east,powered=false]");
-      for (let i = 0; i < params.cargo; i++) put(3, 2 + i, 0, K);
-      station(-1, 0, -1, "slime_block");
-      station(nose, 1, 1, "honey_block");
+      for (let z = 0; z < params.lanes; z++) {
+        // Neighbours differ, and slime and honey do not stick to each other.
+        const K = ((params.sticky === "slime") === (z % 2 === 0) ? "slime" : "honey") + "_block";
+        // The two_way_engine of slime.place_module: <O >S K K over K K <S >O.
+        put(0, 2, z, "observer[facing=west,powered=false]");
+        put(1, 2, z, "sticky_piston[extended=false,facing=east]");
+        put(2, 2, z, K); put(3, 2, z, K);
+        put(0, 1, z, K); put(1, 1, z, K);
+        put(2, 1, z, "sticky_piston[extended=false,facing=west]");
+        put(3, 1, z, "observer[facing=east,powered=false]");
+        for (let i = 0; i < params.cargo; i++) put(3, 3 + i, z, K);
+        station(-1, 2, z, -1);
+        if (!params.open) station(nose, 1, z, 1);
+      }
       nuc.schematic.set_blocks({ blocks });
       return { status: "built, ready to launch", glue: params.sticky };
     ` },
@@ -165,7 +169,8 @@ const panel = {
     { id: "step2", label: "Step 2 gt", mode: "simulation", code: kit + `step(2); return report();` },
     { id: "cycle", label: "Cycle (10 gt)", mode: "simulation", code: kit + `step(10); return report();` },
     { id: "reverse", label: "Reverse", mode: "simulation", code: kit + `
-      // Only a docked engine can turn round, so let a flying one arrive first.
+      if (open && dock() !== "west") return report("no station ahead to turn round at, use Reset");
+      // Only a docked machine can turn round, so let a flying one arrive first.
       rest();
       const at = dock();
       if (!at) return report("stopped between stations, use Reset");
@@ -177,20 +182,16 @@ const panel = {
       let cells = scan();
       for (let i = 0; i < 12 && [...cells.values()].some(s => name(s) === "moving_piston"); i++) { step(1); cells = scan(); }
       for (const [pos, k] of hull(cells))
-        nuc.sim.poke({ pos, action: "set_block", state: k === "slime" ? "minecraft:honey_block" : "minecraft:slime_block" });
+        nuc.sim.poke({ pos, action: "set_block", state: k === "slime" ? "honey_block" : "slime_block" });
       return report();
     ` },
     { id: "inspect", label: "Inspect push limits", mode: "simulation", code: kit + `return report();` },
-    { id: "reset", label: "Reset", mode: "simulation", code: kit + `
-      nuc.sim.load({ settle_ticks: 0 });
-      seat();
-      return report("back at the start");
-    ` },
+    { id: "reset", label: "Reset", mode: "simulation", code: kit + `seat(); return report("back at the start");` },
   ],
   outputs: [
     { id: "status", kind: "value", label: "Status" },
     { id: "x", kind: "value", label: "Position x" },
-    { id: "glue", kind: "value", label: "Glue" },
+    { id: "glue", kind: "value", label: "First lane" },
     { id: "load", kind: "value", label: "Heaviest push of 12", color: "#dd8014" },
     { id: "clear", kind: "flag", label: "Every push possible", color: "#2fa84f" },
     { id: "limit", kind: "value", label: "Pistons" },

@@ -17,6 +17,8 @@ path = "src/main.rs"
 nucleation = { path = "../../crates/nucleation", features = ["mc-tick", "routing", "hdl", "voxelize"] }
 nucleation-hdl = { path = "../../crates/nucleation-hdl", features = ["mc-tick"] }
 mc-tick = { path = "../../crates/mc-tick" }
+# Only `slimestone` is used, which needs none of the compiler features.
+mc-lab = { path = "../../crates/mc-lab", default-features = false }
 mc-tick-jit = { path = "../../crates/mc-tick-jit", optional = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
