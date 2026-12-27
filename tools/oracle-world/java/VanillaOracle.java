@@ -50,6 +50,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.animal.chicken.Chicken;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
@@ -270,6 +271,7 @@ public final class VanillaOracle {
         }
         long started = System.nanoTime();
         loadChunks(server, level, plots);
+        holdHens(level);
         System.out.printf("ORACLE chunks ready after %d ms%n", (System.nanoTime() - started) / 1_000_000);
 
         // The save claims to be at rest. Hold it to that before touching anything.
@@ -320,6 +322,7 @@ public final class VanillaOracle {
         for (Plot plot : seeded) {
             level.getRandom().setSeed(plot.seed);
             alignEntityIds(level, entitiesIn(level, plot));
+            releaseHens(level, plot);
             if (viaDatapack) {
                 command(server, "function oracle:" + plot.id + "/start");
             }
@@ -347,6 +350,7 @@ public final class VanillaOracle {
             long end = 0;
             for (Plot plot : unseeded) {
                 plot.entities = entitiesIn(level, plot);
+                releaseHens(level, plot);
                 end = Math.max(end, plot.setup + plot.horizon);
                 if (viaDatapack) {
                     command(server, "function oracle:" + plot.id + "/start");
@@ -386,6 +390,30 @@ public final class VanillaOracle {
         player(level);
         while (Math.floorMod(level.getNextEntityId() + 1 - count, 4) != 0) {
             // Every call takes one id.
+        }
+    }
+
+    /** The laying time each hen was saved with, until its plot starts. */
+    private static final Map<Chicken, Integer> HENS = new IdentityHashMap<>();
+
+    /**
+     * Stop the clock of every hen not yet held. It runs from the moment a hen is
+     * loaded, so she would lay while her plot waits for its turn. A loaded hen
+     * counts her own ticks from zero, which tells what the save said.
+     */
+    private static void holdHens(ServerLevel level) {
+        for (Entity entity : level.getAllEntities()) {
+            if (entity instanceof Chicken hen && !HENS.containsKey(hen)) {
+                HENS.put(hen, hen.eggTime + hen.tickCount);
+                hen.eggTime = Integer.MAX_VALUE;
+            }
+        }
+    }
+
+    /** Give a plot's hens back their time as it starts. */
+    private static void releaseHens(ServerLevel level, Plot plot) {
+        for (Chicken hen : level.getEntitiesOfClass(Chicken.class, plot.box)) {
+            hen.eggTime = HENS.get(hen);
         }
     }
 
@@ -429,6 +457,7 @@ public final class VanillaOracle {
                 return;
             }
             tick(server);
+            holdHens(level);
             // The server's own loop does this in its spare time between ticks,
             // which a hand-driven loop does not have.
             while (level.getChunkSource().pollTask()) {

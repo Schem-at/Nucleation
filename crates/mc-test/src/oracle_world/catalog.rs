@@ -34,6 +34,7 @@ pub fn all() -> Vec<Draft> {
     plots.extend(super::advanced_mechanics::all());
     plots.extend(super::slimestone::all());
     plots.extend(super::cruiser::all());
+    plots.extend(super::elevator::all());
     plots
 }
 

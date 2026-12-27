@@ -302,6 +302,33 @@ fn a_moved_plot_still_means_the_same_thing() {
     assert_eq!(compare(&run(old), &run(new)).first, None);
 }
 
+/// The floor does not end where a plot's box does. Water that thinks so runs
+/// for the edge.
+#[test]
+fn a_plot_stands_on_ground_wider_than_its_box() {
+    let scan = committed();
+    let find = |id: &str| scan.plots.iter().find(|p| p.spec.id == id).expect("there");
+    let plot = find("waterlogged_chest_works");
+    let [width, _, depth] = plot.spec.size();
+    let (alone, grounded) = (
+        plot.structure().expect("parses"),
+        plot.grounded_structure().expect("parses"),
+    );
+    assert_eq!(grounded.size, alone.size);
+    let around: Vec<_> = grounded.blocks[alone.blocks.len()..]
+        .iter()
+        .map(|(at, _)| (at.x, at.y, at.z))
+        .collect();
+    let inside = |x, z| (0..width).contains(&x) && (0..depth).contains(&z);
+    assert!(around.iter().all(|&(x, y, z)| y == 0 && !inside(x, z)));
+    // As far as water looks for a drop, from any cell of the box.
+    for x in -5..width + 5 {
+        for z in -5..depth + 5 {
+            assert!(inside(x, z) || around.contains(&(x, 0, z)), "{x},{z}");
+        }
+    }
+}
+
 #[test]
 fn a_missed_expectation_is_reported_not_swallowed() {
     let mut scan = committed();

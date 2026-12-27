@@ -520,8 +520,8 @@ fn bodies_and_mobs() -> Vec<Draft> {
             [5, 4, 5],
         )
         .doc(
-            "An adult chicken confined inside a glass-covered hopper sits quietly through the \
-             40-tick rest window (EggLayTime 60) and then lays an egg directly into the hopper.",
+            "An adult chicken confined inside a glass-covered hopper lays an egg directly into \
+             the hopper on tick 60, when its saved EggLayTime of 60 runs out.",
         )
         .tags(&["entities", "mob", "hopper"])
         .as_authored()
@@ -537,6 +537,7 @@ fn bodies_and_mobs() -> Vec<Draft> {
             r#"{id:"minecraft:chicken",NoAI:1b,NoGravity:0b,OnGround:1b,Health:4.0f,Age:0,IsChickenJockey:0b,EggLayTime:60,Motion:[0.0d,-0.0784000015258789d,0.0d]}"#,
         )
         .click([0, 1, 2], &[2])
+        .check(r#"{"tick":58,"expect":"items","region":[[2,1,2],[2,1,2]],"items":{}}"#)
         .check(r#"{"tick":79,"expect":"items","region":[[2,1,2],[2,1,2]],"items":{"minecraft:egg":1}}"#)
         .watch_fields(&["blocks", "inventories", "bodies"])
         .horizon(80),

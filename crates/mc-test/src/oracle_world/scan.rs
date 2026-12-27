@@ -6,12 +6,16 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use mc_tick::Structure;
+use mc_tick::{Pos, Structure};
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
 use super::anvil::{list, state_nbt, AnvilWorld};
 use super::book::books_in;
 use super::spec::{self, for_each_cell, sub, PlotSpec};
+use crate::eval::GROUND;
+
+/// What the ground around a plot is laid with; any inert full block would do.
+const GROUND_BLOCK: &str = "minecraft:smooth_stone";
 
 /// Everything a world's chests declare.
 #[derive(Debug)]
@@ -36,6 +40,8 @@ pub struct Plot {
     pub book: String,
     /// Non-air states by plot-relative cell.
     blocks: BTreeMap<[i32; 3], String>,
+    /// The cells around the box, level with its floor, that have a block.
+    ground: Vec<[i32; 3]>,
 }
 
 impl Plot {
@@ -61,6 +67,23 @@ impl Plot {
     /// The plot as mc-tick reads structures. `Err` names what it refuses.
     pub fn structure(&self) -> Result<Structure, String> {
         Structure::parse(&snbt(&NbtTag::Compound(self.template.clone()))).map_err(|e| e.to_string())
+    }
+
+    /// [`Self::structure`] on the ground it stands on. The world goes on past a
+    /// plot's box, and water looks for a drop up to five blocks away: without
+    /// this it would find one at the edge of the box, where the world has none.
+    ///
+    /// Only the floor is laid, as plain stone. What stands on it out there, a
+    /// chest or the next plot, is no part of this one.
+    pub fn grounded_structure(&self) -> Result<Structure, String> {
+        let mut structure = self.structure()?;
+        let stone = structure.palette.len();
+        structure.palette.push(GROUND_BLOCK.to_string());
+        let ground = self.ground.iter();
+        structure
+            .blocks
+            .extend(ground.map(|&[x, y, z]| (Pos::new(x, y, z), stone)));
+        Ok(structure)
     }
 
     /// The plot's structure template encoded as uncompressed Java NBT bytes,
@@ -111,11 +134,13 @@ pub fn scan_world(world: &AnvilWorld) -> Result<Scan, String> {
                             blocks.insert(sub(pos, spec.origin()), state.to_string());
                         }
                     });
+                    let ground = ground(world, &spec);
                     out.plots.push(Plot {
                         spec,
                         template,
                         book: text,
                         blocks,
+                        ground,
                     });
                 }
             },
@@ -126,6 +151,24 @@ pub fn scan_world(world: &AnvilWorld) -> Result<Scan, String> {
     }
     out.plots.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
     Ok(out)
+}
+
+/// The cells level with the plot's floor and within [`GROUND`] of its box that
+/// hold a block.
+fn ground(world: &AnvilWorld, spec: &PlotSpec) -> Vec<[i32; 3]> {
+    let [low, high] = spec.region;
+    let around = [
+        [low[0] - GROUND, low[1], low[2] - GROUND],
+        [high[0] + GROUND, low[1], high[2] + GROUND],
+    ];
+    let mut cells = Vec::new();
+    for_each_cell(around, |pos| {
+        let inside = [0, 2].iter().all(|&i| (low[i]..=high[i]).contains(&pos[i]));
+        if !inside && world.block(pos) != "minecraft:air" {
+            cells.push(sub(pos, spec.origin()));
+        }
+    });
+    cells
 }
 
 fn lift(world: &AnvilWorld, spec: &PlotSpec, data_version: i32) -> NbtCompound {
