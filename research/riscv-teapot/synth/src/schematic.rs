@@ -16,7 +16,9 @@ use crate::cells::{
     synth_routed_cpu_datapath_board, BULB_OFF, BULB_ON, COMP_WEST, OBS_NORTH,
 };
 use crate::display::{back_pixel_pos, emit_full_128x128_display, front_pixel_pos};
-use crate::rtl::{build_sin_lut_q8, DMEM_WORDS, FB_HEIGHT, FB_PIXELS, FB_WIDTH, IMEM_WORDS};
+use crate::rtl::{
+    build_sin_lut_q8, FB_HEIGHT, FB_PIXELS, FB_WIDTH, SCHEM_DMEM_WORDS, SCHEM_IMEM_WORDS,
+};
 
 pub const SCHEM_WIDTH: i32 = 128;
 pub const SCHEM_HEIGHT: i32 = 128;
@@ -146,7 +148,7 @@ pub fn build_riscv_teapot_schematic(
     // Every single bit cell has a waxed_copper_bulb + direct adjacent comparator on top-slab!
     // ------------------------------------------------------------------------
     let mut imem_blocks = 0usize;
-    for w in 0..IMEM_WORDS {
+    for w in 0..SCHEM_IMEM_WORDS {
         let word = imem.get(w).copied().unwrap_or(0);
         for b in 0..32usize {
             let (x, y, z) = imem_bit_pos(w, b);
@@ -166,7 +168,7 @@ pub fn build_riscv_teapot_schematic(
     // Every single bit cell has a waxed_copper_bulb + direct adjacent comparator on top-slab!
     // ------------------------------------------------------------------------
     let mut dmem_blocks = 0usize;
-    for w in 0..DMEM_WORDS {
+    for w in 0..SCHEM_DMEM_WORDS {
         let word = dmem.get(w).copied().unwrap_or(0);
         for b in 0..32usize {
             let (x, y, z) = dmem_bit_pos(w, b);
@@ -446,14 +448,14 @@ pub fn flash_program(schem: &mut UniversalSchematic, imem: &[u32], dmem: &[u32])
     let on = BlockState::from_block_string(BULB_ON).unwrap();
     let off = BlockState::from_block_string(BULB_OFF).unwrap();
 
-    for w in 0..IMEM_WORDS {
+    for w in 0..SCHEM_IMEM_WORDS {
         let word = imem.get(w).copied().unwrap_or(0);
         for b in 0..32usize {
             let (x, y, z) = imem_bit_pos(w, b);
             schem.set_block(x, y, z, if ((word >> b) & 1) != 0 { &on } else { &off });
         }
     }
-    for w in 0..DMEM_WORDS {
+    for w in 0..SCHEM_DMEM_WORDS {
         let word = dmem.get(w).copied().unwrap_or(0);
         for b in 0..32usize {
             let (x, y, z) = dmem_bit_pos(w, b);
@@ -464,7 +466,7 @@ pub fn flash_program(schem: &mut UniversalSchematic, imem: &[u32], dmem: &[u32])
 
 /// Read back `count` 32-bit words from the IMEM copper-bulb lattice of a schematic.
 pub fn read_imem(schem: &UniversalSchematic, count: usize) -> Vec<u32> {
-    let n = count.min(IMEM_WORDS);
+    let n = count.min(SCHEM_IMEM_WORDS);
     let mut out = vec![0u32; n];
     for (w, slot) in out.iter_mut().enumerate() {
         let mut word = 0u32;
@@ -484,7 +486,7 @@ pub fn read_imem(schem: &UniversalSchematic, count: usize) -> Vec<u32> {
 
 /// Read back `count` 32-bit words from the DMEM copper-bulb lattice of a schematic.
 pub fn read_dmem(schem: &UniversalSchematic, count: usize) -> Vec<u32> {
-    let n = count.min(DMEM_WORDS);
+    let n = count.min(SCHEM_DMEM_WORDS);
     let mut out = vec![0u32; n];
     for (w, slot) in out.iter_mut().enumerate() {
         let mut word = 0u32;
@@ -541,7 +543,7 @@ pub fn export_flash_map_json(path: &Path) -> Result<(), String> {
   "size": [{SCHEM_WIDTH}, {SCHEM_HEIGHT}, {SCHEM_DEPTH}],
   "banks": {{
     "imem": {{
-      "words": {IMEM_WORDS},
+      "words": {SCHEM_IMEM_WORDS},
       "fill": "0x00000000",
       "origin": [0, 0, 0],
       "word_axes": [
@@ -560,7 +562,7 @@ pub fn export_flash_map_json(path: &Path) -> Result<(), String> {
       ]
     }},
     "dmem": {{
-      "words": {DMEM_WORDS},
+      "words": {SCHEM_DMEM_WORDS},
       "fill": "0x00000000",
       "origin": [0, 64, 0],
       "word_axes": [

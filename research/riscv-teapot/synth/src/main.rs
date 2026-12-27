@@ -1,22 +1,34 @@
-//! RV32I-G "Teapot-1" v1.1 Hardware Synthesizer & End-to-End Firmware Verification Runner.
+//! RV32I-G "Teapot-1" v1.2 Hardware Synthesizer & End-to-End Firmware Verification Runner.
 //!
-//! Builds the ultra-dense `128 × 128 × 47` monolithic schematic (`riscv_teapot_v1.schem`),
-//! exports its `nucleation-flash-map/1` JSON flash map (`riscv_teapot_v1.map.json`),
-//! flashes the REAL `firmware/roms/teapot.{imem,dmem}.bin` Utah Teapot ROM onto the same
-//! schematic to produce `riscv_teapot_flashed_teapot.schem` with a live rendered 3D Utah Teapot
-//! frame on the 128×128 `waxed_copper_bulb` wall (ready for 3D Minecraft showcase renders!),
-//! and verifies `selftest`, `teapot`, `life`, 0 support-validity DRC, 0 AutoBoardPlanner DRC,
-//! and physical `mc-tick` + `mc-tick-jit` execution.
+//! Builds:
+//! 1. The ultra-dense `128 × 128 × 47` monolithic schematic (`riscv_teapot_v1.schem`) +
+//!    its `nucleation-flash-map/1` JSON flash map (`riscv_teapot_v1.map.json`).
+//! 2. `riscv_teapot_flashed_teapot.schem` with the REAL Round-3 hidden-line
+//!    `firmware/roms/teapot.{imem,dmem}.bin` flashed and frame 3 rendered onto the
+//!    128×128 `waxed_copper_bulb` front display wall.
+//! 3. `riscv_teapot_live_core.schem` — the 100% wired, 100% real `mc-tick`-executable &
+//!    `mc-tick-jit`-compilable Redstone RV32I-G Live Core (pre-flashed with Program A).
+//!
+//! Verifies all four Round-3 ROMs (`selftest`, `life`, `bouncing_cube`, hidden-line `teapot`),
+//! 0 support-validity DRC, 0 AutoBoardPlanner DRC, and physical `mc-tick` + `mc-tick-jit` execution.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
+use mc_tick::Pos;
 use mc_tick_jit::TickGraph;
 use riscv_teapot_synth::cells::{build_copper_bulb_bit_cell, synth_routed_cpu_datapath_board};
 use riscv_teapot_synth::display::{
     build_testable_display_patch, pulse_display_patch_pixel, read_display_patch_pixel,
 };
-use riscv_teapot_synth::rtl::{load_words_le, TeapotCpu, DMEM_WORDS, FB_HEIGHT, FB_WIDTH, IMEM_WORDS};
+use riscv_teapot_synth::live_core::{
+    build_live_redstone_core, load_schematic_into_mc_tick, read_live_display_from_mc_tick,
+    read_live_halt_lamp, read_live_reg_x1, LIVE_RUN_LEVER,
+};
+use riscv_teapot_synth::rtl::{
+    enc, load_words_le, TeapotCpu, FB_HEIGHT, FB_WIDTH, REG_FB_PLOT_PACKED, SCHEM_DMEM_WORDS,
+    SCHEM_IMEM_WORDS,
+};
 use riscv_teapot_synth::schematic::{
     build_riscv_teapot_schematic, check_schematic_support_validity, export_flash_map_json,
     export_schem, flash_program, load_schem, read_dmem, read_framebuffer, read_imem,
@@ -33,8 +45,24 @@ fn load_firmware_rom(name: &str) -> Result<(Vec<u32>, Vec<u32>), Box<dyn std::er
     Ok((imem, dmem))
 }
 
+fn live_core_demo_program_a() -> Vec<u32> {
+    let pack = |px: u32, py: u32| ((py << 8) | px) as i32;
+    vec![
+        enc::addi(1, 0, pack(0, 0)),
+        enc::sw(1, 10, REG_FB_PLOT_PACKED as i32),
+        enc::xori(1, 1, pack(1, 1)),
+        enc::sw(1, 10, REG_FB_PLOT_PACKED as i32),
+        enc::addi(1, 0, pack(2, 2)),
+        enc::sw(1, 10, REG_FB_PLOT_PACKED as i32),
+        enc::xori(1, 1, pack(1, 1)),
+        enc::sw(1, 10, REG_FB_PLOT_PACKED as i32),
+        enc::ebreak(),
+        enc::sw(1, 10, REG_FB_PLOT_PACKED as i32),
+    ]
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== RV32I-G \"Teapot-1\" v1.1 Hardware Synthesis & End-to-End Firmware Verification ===");
+    println!("=== RV32I-G \"Teapot-1\" v1.2 Hardware Synthesis & End-to-End Firmware Verification ===");
 
     let synth_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
@@ -94,12 +122,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (st_imem, st_dmem) = load_firmware_rom("selftest")?;
     flash_program(&mut schem, &st_imem, &st_dmem);
     let mut st_cpu = TeapotCpu::new();
-    st_cpu.load_imem(&read_imem(&schem, IMEM_WORDS));
-    st_cpu.load_dmem(&read_dmem(&schem, DMEM_WORDS));
+    st_cpu.load_imem(&read_imem(&schem, SCHEM_IMEM_WORDS));
+    st_cpu.load_dmem(&read_dmem(&schem, SCHEM_DMEM_WORDS));
     st_cpu.run(50_000);
     assert!(st_cpu.halted && st_cpu.dmem[0] == 0);
     println!(
-        "[FW]    selftest.bin: PASS (dmem[0]=0, {} instrs, CPI={:.2}, checkmark={} lit px)",
+        "[FW]    selftest.bin:      PASS (dmem[0]=0, {} instrs, CPI={:.2}, checkmark={} lit px)",
         st_cpu.instr_retired,
         st_cpu.cpi(),
         st_cpu.front_lit_count()
@@ -109,27 +137,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (life_imem, life_dmem) = load_firmware_rom("life")?;
     flash_program(&mut schem, &life_imem, &life_dmem);
     let mut life_cpu = TeapotCpu::new();
-    life_cpu.load_imem(&read_imem(&schem, IMEM_WORDS));
-    life_cpu.load_dmem(&read_dmem(&schem, DMEM_WORDS));
+    life_cpu.load_imem(&read_imem(&schem, SCHEM_IMEM_WORDS));
+    life_cpu.load_dmem(&read_dmem(&schem, SCHEM_DMEM_WORDS));
     life_cpu.run_until_frame(241, 10_000_000);
     let life_steady0 = life_cpu.front_buf.clone();
     life_cpu.run_until_frame(271, 5_000_000);
     assert_eq!(life_steady0, life_cpu.front_buf, "life steady period-30 mismatch");
     println!(
-        "[FW]    life.bin:     PASS (271 gens, ~{} instr/gen, CPI={:.2}, steady period-30 exact, steady0={} lit px)",
+        "[FW]    life.bin:          PASS (271 gens, ~{} instr/gen, CPI={:.2}, steady period-30 exact, steady0={} lit px)",
         life_cpu.instr_retired / 271,
         life_cpu.cpi(),
         life_steady0.iter().filter(|&&b| b).count()
     );
 
-    // 5. Flash REAL `teapot` ROM onto the SAME schematic, execute rotating Utah Teapot frames,
-    //    render iconic 3/4 view (frame 3) onto the 128x128 copper-bulb wall, and export
-    //    `riscv_teapot_flashed_teapot.schem` for 3D Minecraft showcase rendering!
+    // 5. Flash & execute REAL `bouncing_cube` ROM on the same schematic!
+    let (bc_imem, bc_dmem) = load_firmware_rom("bouncing_cube")?;
+    flash_program(&mut schem, &bc_imem, &bc_dmem);
+    let mut bc_cpu = TeapotCpu::new();
+    bc_cpu.load_imem(&read_imem(&schem, SCHEM_IMEM_WORDS));
+    bc_cpu.load_dmem(&read_dmem(&schem, SCHEM_DMEM_WORDS));
+    bc_cpu.run_until_frame(1, 500_000);
+    let bc_frame0 = bc_cpu.front_buf.clone();
+    bc_cpu.run_until_frame(65, 5_000_000);
+    assert_eq!(bc_frame0, bc_cpu.front_buf, "bouncing_cube 64-frame periodicity mismatch");
+    println!(
+        "[FW]    bouncing_cube.bin: PASS (65 frames, ~{} instr/frame, CPI={:.2}, 64-frame exact loop, frame0={} lit px)",
+        bc_cpu.instr_retired / 65,
+        bc_cpu.cpi(),
+        bc_frame0.iter().filter(|&&b| b).count()
+    );
+
+    // 6. Flash REAL Round-3 hidden-line `teapot` ROM onto the SAME schematic, execute rotating
+    //    Utah Teapot frames, render iconic 3/4 view (frame 3) onto the 128x128 copper-bulb wall,
+    //    and export `riscv_teapot_flashed_teapot.schem` for 3D Minecraft showcase rendering!
     let (tp_imem, tp_dmem) = load_firmware_rom("teapot")?;
     flash_program(&mut schem, &tp_imem, &tp_dmem);
     let mut tp_cpu = TeapotCpu::new();
-    tp_cpu.load_imem(&read_imem(&schem, IMEM_WORDS));
-    tp_cpu.load_dmem(&read_dmem(&schem, DMEM_WORDS));
+    tp_cpu.load_imem(&read_imem(&schem, SCHEM_IMEM_WORDS));
+    tp_cpu.load_dmem(&read_dmem(&schem, SCHEM_DMEM_WORDS));
     tp_cpu.run_until_frame(4, 2_000_000);
     let showcase_front = tp_cpu.front_buf.clone();
     tp_cpu.run_until_frame(5, 2_000_000);
@@ -143,7 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(read_dmem(&reloaded, tp_dmem.len()), tp_dmem);
     assert_eq!(read_framebuffer(&reloaded), showcase_front);
     println!(
-        "[FW]    teapot.bin:   PASS (~{} instr/frame, CPI={:.2}, frame4={} / {} lit px) -> {} ({} KB)",
+        "[FW]    teapot.bin:        PASS (~{} instr/frame, CPI={:.2}, hidden-line frame3={} / {} lit px) -> {} ({} KB)",
         tp_cpu.instr_retired / 5,
         tp_cpu.cpi(),
         showcase_front.iter().filter(|&&b| b).count(),
@@ -152,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         flashed_bytes / 1024
     );
 
-    // 6. Verify physical 1x1 waxed_copper_bulb display wall in mc-tick + mc-tick-jit on teapot pixels!
+    // 7. Verify physical 1x1 waxed_copper_bulb display wall in mc-tick + mc-tick-jit on teapot pixels!
     let _bit_cell = build_copper_bulb_bit_cell(true);
     let mut disp_sim = build_testable_display_patch(32, 32)?;
     let tg = TickGraph::compile(&disp_sim).map_err(|e| format!("mc-tick-jit compile: {e:?}"))?;
@@ -185,6 +230,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pulsed,
         sim_ms,
         tg.stats().total_gates
+    );
+
+    // 8. Build, verify in pure mc-tick + mc-tick-jit, and export `riscv_teapot_live_core.schem`!
+    let t_live = Instant::now();
+    let live_schem = build_live_redstone_core(&live_core_demo_program_a());
+    let live_support = check_schematic_support_validity(&live_schem);
+    assert!(
+        live_support.is_empty(),
+        "live core has {} floating redstone components!",
+        live_support.len()
+    );
+    let live_dims = live_schem.get_dimensions();
+    let live_blocks = live_schem
+        .iter_blocks()
+        .filter(|(_, bs)| bs.name != "minecraft:air")
+        .count();
+    let live_path = synth_dir.join("riscv_teapot_live_core.schem");
+    let live_bytes = export_schem(&live_schem, &live_path)?;
+    let mut live_sim = load_schematic_into_mc_tick(&live_schem, 80)?;
+    let live_tg =
+        TickGraph::compile(&live_sim).map_err(|e| format!("live core mc-tick-jit: {e:?}"))?;
+    live_sim.use_block(Pos::new(LIVE_RUN_LEVER.0, LIVE_RUN_LEVER.1, LIVE_RUN_LEVER.2));
+    live_sim.run(750);
+    assert!(read_live_halt_lamp(&live_sim));
+    assert_eq!(read_live_reg_x1(&live_sim), 0b1111);
+    assert_eq!(
+        read_live_display_from_mc_tick(&live_sim),
+        [
+            [true, false, false, false],
+            [false, true, false, false],
+            [false, false, true, false],
+            [false, false, false, true],
+        ]
+    );
+    println!(
+        "[LIVE]  Built {} ({} KB) in {:.1}ms: dims={}x{}x{}, non_air_blocks={}, 0 support DRC, mc-tick-jit total_gates={}, pure mc-tick Program A PASS (HALT=1, x1=0b1111, main diagonal lit!)",
+        live_path.display(),
+        live_bytes / 1024,
+        t_live.elapsed().as_secs_f64() * 1000.0,
+        live_dims.0,
+        live_dims.1,
+        live_dims.2,
+        live_blocks,
+        live_tg.stats().total_gates,
     );
     Ok(())
 }

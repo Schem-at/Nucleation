@@ -7,4 +7,5 @@ pub mod rtl;
 
 pub mod cells;
 pub mod display;
+pub mod live_core;
 pub mod schematic;
