@@ -4,6 +4,48 @@ use mc_tick_jit::{NativeTickGraph as JitSim, TickGraph};
 use nucleation_hdl::{pla::Build, verify::simulate};
 use std::collections::BTreeMap;
 
+// Full screen tests temporarily retain both simulation worlds and Cranelift
+// compilation data. Keep them from competing for memory on the same host.
+static FULL_SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn check_face(t: &BuiltTile, w: i32, h: i32) {
+    let (x0, y0, z0) = bulb(0, 0);
+    let mut count = 0;
+    for (&(x, y, z), state) in &t.blocks {
+        if state.starts_with("minecraft:waxed_copper_bulb[") {
+            count += 1;
+            assert_eq!(z, z0);
+            assert!((x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y));
+        } else {
+            assert!(z < z0, "obstruction at {x},{y},{z}");
+        }
+    }
+    assert_eq!(count, w * h);
+    for y in 0..h {
+        for x in 0..w {
+            assert_eq!(bulb(x, y), (x0 + x, y0 + y, z0));
+            assert_eq!(gpu_bulb(x, y), bulb(x, y));
+            let mut p = (x0 + x, y0 + y, z0 - 1);
+            let end = (2 * x, 8 + 2 * y, 9 - 8 * (x % 2));
+            for _ in 0..210 {
+                if p == end {
+                    break;
+                }
+                match t.blocks[&p].as_str() {
+                    "minecraft:observer[facing=north,powered=false]" => p.2 -= 1,
+                    "minecraft:observer[facing=east,powered=false]" => p.0 += 1,
+                    "minecraft:observer[facing=west,powered=false]" => p.0 -= 1,
+                    "minecraft:observer[facing=up,powered=false]" => p.1 += 1,
+                    "minecraft:observer[facing=down,powered=false]" => p.1 -= 1,
+                    other => panic!("broken observer path at {p:?} ({other})"),
+                }
+            }
+            assert_eq!(p, end);
+            assert!(t.blocks[&p].starts_with("minecraft:repeater["));
+        }
+    }
+}
+
 fn check_placement(t: &BuiltTile) {
     for pins in t.inputs.values().chain(t.outputs.values()) {
         for pair in pins.windows(2) {
@@ -110,11 +152,14 @@ impl Rig {
 }
 #[test]
 fn panel() {
+    let _guard = FULL_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
     let (w, h) = (128, 128);
-    let mut r = Rig::new(build_display(w, h));
+    let t = build_display(w, h);
+    check_face(&t, w, h);
+    let mut r = Rig::new(t);
     for j in 0..h {
         for i in 0..w {
-            assert_eq!(r.read(bulb(i, j)), (false, false));
+            assert_eq!(r.read(bulb(i, j)), (false, false), "startup {i} {j}");
         }
     }
     let mut expected = vec![false; (w * h) as usize];
@@ -150,20 +195,31 @@ fn panel() {
             r.drive("clear_strobe", 1);
             r.run(512);
             r.drive("clear_strobe", 0);
+            r.run(512);
         } else {
             let p = bulb(x, y);
             let old = expected[(y * w + x) as usize];
             expected[(y * w + x) as usize] = c != 0;
             r.drive("plot_strobe", 1);
             let delay = pixel_latency_gt(x, y) as u64;
-            r.run(delay - 1);
+            if delay > 512 {
+                r.run(512);
+                r.drive("plot_strobe", 0);
+                r.run(delay - 513);
+            } else {
+                r.run(delay - 1);
+            }
             assert_eq!(r.read(p), (old, old), "early {x} {y} {delay}");
             r.run(1);
             assert_eq!(r.read(p), (c != 0, c != 0), "late {x} {y} {delay}");
-            r.run(512 - delay);
-            r.drive("plot_strobe", 0);
+            if delay <= 512 {
+                r.run(512 - delay);
+                r.drive("plot_strobe", 0);
+                r.run(512);
+            } else {
+                r.run(1024 - delay);
+            }
         }
-        r.run(512);
         for j in 0..h {
             for i in 0..w {
                 let v = expected[(j * w + i) as usize];
@@ -237,6 +293,7 @@ fn math() {
     let pins = t.outputs.clone();
     let mut r = Rig::new(t);
     for (a, b) in [(256i16, 512i16), (-384, 640), (-1025, -5), (32767, -32768)] {
+        r.drive("angle", 32);
         r.drive("mul_a", a as u16 as u32);
         r.drive("mul_b", b as u16 as u32);
         r.drive("start", 1);
@@ -247,7 +304,9 @@ fn math() {
         for _ in 0..23 {
             r.clock();
         }
-        r.sample(&[&pins["product"]]);
+        r.sample(&[&pins["product"], &pins["sin"], &pins["cos"]]);
+        assert_eq!(r.word(&pins["sin"]), 181);
+        assert_eq!(r.word(&pins["cos"]), 181);
         assert_eq!(
             r.word(&pins["product"]) as i16,
             ((a as i32 * b as i32) >> 8) as i16
@@ -316,20 +375,34 @@ fn bres() {
 }
 #[test]
 fn small_panel() {
-    let mut r = Rig::new(build_display(5, 4));
+    let t = build_display(8, 8);
+    check_face(&t, 8, 8);
+    let mut r = Rig::new(t);
     for value in [1, 0] {
         r.drive("color", value);
-        for n in 0..20 {
-            r.drive("px", n % 5);
-            r.drive("py", n / 5);
-            r.run(512);
-            r.drive("plot_strobe", 1);
-            r.run(512);
-            r.drive("plot_strobe", 0);
-            r.run(512);
-            for p in 0..20 {
-                let on = (p <= n) == (value == 1);
-                assert_eq!(r.read(bulb((p % 5) as i32, (p / 5) as i32)), (on, on));
+        for n in 0..64 {
+            r.drive("px", n % 8);
+            r.drive("py", n / 8);
+            let delay = pixel_latency_gt((n % 8) as i32, (n / 8) as i32) as u64;
+            // Sample every game tick, including address changes, to catch
+            // a neighbor briefly lighting and turning off before release.
+            for tick in 1..=1536 {
+                if tick == 513 {
+                    r.drive("plot_strobe", 1);
+                }
+                if tick == 1025 {
+                    r.drive("plot_strobe", 0);
+                }
+                r.run(1);
+                for p in 0..64 {
+                    let updated = p < n || p == n && tick >= 512 + delay;
+                    let on = updated == (value == 1);
+                    assert_eq!(
+                        r.read(bulb((p % 8) as i32, (p / 8) as i32)),
+                        (on, on),
+                        "write {n}, tick {tick}, pixel {p}"
+                    );
+                }
             }
         }
     }
@@ -360,10 +433,22 @@ impl Rig {
 }
 #[test]
 fn mmio() {
+    let _guard = FULL_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
     let t = build_gpu_mmio_128x128();
-    assert!(t.blocks.len() < 1_200_000);
+    check_face(&t, 128, 128);
+    // Account for the new front separately so extra observers cannot
+    // conceal a regression in the backing electronics.
+    let fan = t
+        .blocks
+        .iter()
+        .filter(|((_, _, z), s)| *z > 10 && s.starts_with("minecraft:observer["))
+        .count();
+    assert_eq!(fan, 128 * 128 * (65 + 64));
+    assert!(t.blocks.len() - fan < 1_170_000);
+    assert!(t.blocks.len() < 3_284_000);
     let (w, h, d) = t.dims;
-    assert!(w < 350 && h < 280 && d < 260);
+    assert!(w < 350 && h < 280 && d <= 317);
+
     let pins = t.outputs.clone();
     let mut r = Rig::new(t);
     let read = |r: &mut Rig, a| {
@@ -383,9 +468,14 @@ fn mmio() {
         for j in 1..=count + usize::from(a != 0 || v != 1) {
             assert_eq!(read(r, 1), status | 1, "command {a}:{v:x} cycle {j}");
             assert_eq!(r.word(&pins["busy"]), 1);
+            assert_eq!(r.word(&pins["drawing"]), 1);
+            assert_eq!(r.word(&pins["multiplying"]), 0);
         }
         assert_eq!(read(r, 1), status, "command {a}:{v:x} termination");
         assert_eq!(r.word(&pins["busy"]), 0);
+        assert_eq!(r.word(&pins["drawing"]), 0);
+        // The command has retired. Allow the last change to reach the face.
+        r.run(DISPLAY_DRAIN_GT);
     };
     // Command fill uses current FB_COLOR. Exercise both polarities.
     for color in [1, 0] {
@@ -520,6 +610,8 @@ fn mmio() {
                 u32::from(j != cycles),
                 "{a} * {b} cycle {j}"
             );
+            assert_eq!(r.word(&pins["multiplying"]), u32::from(j != cycles));
+            assert_eq!(r.word(&pins["drawing"]), 0);
             if j == cycles {
                 assert_eq!(w, prod as u32);
             }
@@ -544,6 +636,7 @@ fn mmio() {
 // result bits are patched into the simulator between bus operations.
 #[test]
 fn dl04_bus_trace() {
+    let _guard = FULL_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
     let t = build_gpu_mmio_128x128();
     let pins = t.outputs.clone();
     let mut r = Rig::new(t);
@@ -603,4 +696,67 @@ fn dl04_bus_trace() {
     r.bus(0, Some(2));
     assert_eq!(read(&mut r, 17), 1);
     r.check_wall(&on);
+}
+
+/// Extended panel qualification. Use the two-phase MMIO cadence at the
+/// display pins. Each new pixel must still be dark one tick before its
+/// own deadline. Check the entire frame after every column.
+#[test]
+#[ignore = "long sweep of all 16384 XY addresses in both engines"]
+fn all_addresses() {
+    let _guard = FULL_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Rig::new(build_display_128x128());
+    let mut expected = vec![false; 128 * 128];
+    r.drive("color", 1);
+    r.run(512);
+    for x in 0..128 {
+        r.drive("px", x);
+        let mut time = 0;
+        let mut pending = std::collections::VecDeque::new();
+        // Use Gray code to change only one Y decoder rail per request.
+        for n in 0..128 {
+            let y = n ^ (n >> 1);
+            r.drive("py", y);
+            for strobe in [1, 0] {
+                let end = time + HALF_GT;
+                while let Some(&(when, pos, on)) = pending.front() {
+                    if when > end {
+                        break;
+                    }
+                    r.run(when - time);
+                    time = when;
+                    assert_eq!(
+                        r.read(pos),
+                        (on, on),
+                        "column {x}, tick {time}, bulb {pos:?}"
+                    );
+                    pending.pop_front();
+                }
+                r.run(end - time);
+                time = end;
+                r.drive("plot_strobe", strobe);
+                if strobe == 1 {
+                    let pos = bulb(x as i32, y as i32);
+                    let when = time + u64::from(pixel_latency_gt(x as i32, y as i32));
+                    pending.push_back((when - 1, pos, false));
+                    pending.push_back((when, pos, true));
+                }
+            }
+            expected[(y * 128 + x) as usize] = true;
+        }
+        for (when, pos, on) in pending {
+            r.run(when - time);
+            time = when;
+            assert_eq!(
+                r.read(pos),
+                (on, on),
+                "column {x}, tick {time}, bulb {pos:?}"
+            );
+        }
+        r.run(512);
+        r.check_wall(&expected);
+        if x % 8 == 7 {
+            eprintln!("verified {} columns", x + 1);
+        }
+    }
 }

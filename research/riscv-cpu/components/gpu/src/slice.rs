@@ -552,16 +552,20 @@ impl Board {
     pub fn blank(&mut self, d: usize, s: usize, name: &str, trim: i32) {
         let n = 64 - self.m(d).leading_zeros() as i32;
         self.spread(s, n);
-        self.finish_bus(d, s, name, trim);
+        self.finish_bus(d, s, name, trim, 6);
     }
     // Compensate one repeater per seven glass steps and the fixed route
     // difference between parallel outputs. The tests sample both sides.
-    pub fn finish_bus(&mut self, d: usize, s: usize, name: &str, trim: i32) {
+    pub fn finish_bus(&mut self, d: usize, s: usize, name: &str, trim: i32, stages: i32) {
         self.sub(s, d);
         let z = self.z(d);
         for b in bits(self.m(d)) {
             let mut delay = trim - (b - 1).max(0) / 7;
             for j in 1..=6 {
+                if j > stages {
+                    self.t.wire((x(d), y(b), z + j));
+                    continue;
+                }
                 let extra = delay.clamp(0, 3);
                 delay -= extra;
                 self.t.floor(

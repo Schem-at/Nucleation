@@ -15,9 +15,7 @@ impl Board {
         self.copy(j, i + 8);
         self.copy(h, a);
         self.xor(j, a, b);
-        self.spread(h, 10);
-        self.spread(i + 8, 10);
-        self.spread(j, 10);
+
         let x = 4 * i as i32;
         let base = self.z(i) + 2;
         // Two opposed 32-row banks share one set of six address rails.
@@ -81,17 +79,25 @@ impl Board {
         self.resume(i, 0, base + 63);
         for l in [s, c, i - 1, i - 2] {
             self.resume(l, 511 << 7, base + 63);
-            self.shift(l, -7);
-            self.extend(l, 1023)
         }
+        // Join mutually exclusive banks before descending to the bus.
+        // This halves the number of long, nine-bit staircases.
         self.mov(i - 1, s);
         self.mov(i - 2, c);
+        for l in [s, c] {
+            self.shift(l, -7);
+            self.extend(l, 1023);
+        }
+        self.stretch(h, self.z(c));
+        self.spread(h, 10);
         self.copy(s, a);
         self.copy(c, b);
         self.choose(h, c, s, i + 7);
         self.choose(h, a, b, i + 7);
         self.free(h);
-        for (v, sign) in [(c, i + 8), (a, j)] {
+        // Keep each sign as a single wire until its local negation bank.
+        for (v, sign, b, h) in [(c, i + 8, i + 1, i), (a, j, i + 6, i + 7)] {
+            self.spread(sign, 10);
             self.copy(v, b);
             self.spread(b, 10);
             self.shift(b, 1);
@@ -114,5 +120,5 @@ pub fn build_rom() -> BuiltTile {
     s.copy(11, 8);
     s.blank(4, 3, "sin", 4);
     s.blank(7, 8, "cos", 5);
-    s.t.finish("gpu_rom", 76)
+    s.t.finish("gpu_rom", 72)
 }

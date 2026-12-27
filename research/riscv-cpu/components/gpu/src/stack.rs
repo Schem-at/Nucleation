@@ -3,6 +3,25 @@ pub const TURN: i32 = 255;
 pub const X: i32 = 218;
 pub const Z: i32 = -240;
 impl Board {
+    // A 19-block climb in three repeater delays. Restore at the top of
+    // each alternating glass staircase. Four stages fit the deck spacing.
+    fn express(&mut self, x: i32, y: i32, z: i32, d: i32) {
+        for dy in 1..=10 {
+            self.t.wire((x + d * (1 - dy % 2), y + dy, z));
+        }
+        self.t
+            .rep((x + 2 * d, y + 10, z), if d > 0 { "west" } else { "east" });
+        self.t.put((x + 3 * d, y + 10, z), ROCK);
+        for dy in 11..=19 {
+            self.t.wire((x + d * (4 - dy % 2), y + dy, z));
+        }
+        self.t
+            .rep((x + 2 * d, y + 19, z), if d > 0 { "east" } else { "west" });
+        self.t
+            .rep((x + d, y + 19, z), if d > 0 { "east" } else { "west" });
+        self.t.put((x, y + 19, z), ROCK);
+    }
+
     pub fn lower(&mut self) -> (Board, Board) {
         let mut mid = Board::new();
         let mut top = Board::new();
@@ -22,12 +41,23 @@ impl Board {
             for b in bits(m) {
                 let wide = matches!(i, 39 | 51);
                 let z = TURN + if wide { 4 + b } else { 2 + 2 * b };
-                let d = if wide && b % 2 != 0 { -1 } else { 1 };
+                let d = if wide && b % 2 != 0 || matches!(i, 2 | 30 | 32) {
+                    -1
+                } else {
+                    1
+                };
                 self.along(i, b, self.z(i), z - 1);
                 self.t.put((x, b * 2, z), ROCK);
                 self.t
                     .rep((x + d, b * 2, z), if d > 0 { "west" } else { "east" });
                 for h in 0..=if third { 160 } else { 76 } {
+                    let start = if i == 27 { 28 } else { 0 };
+                    if matches!(i, 2 | 3 | 27 | 32 | 33) && h > start && h <= start + 76 {
+                        if (h - start - 1) % 19 == 0 {
+                            self.express(x + 2 * d, h - 1 + b * 2, z, d);
+                        }
+                        continue;
+                    }
                     self.t.put(
                         (x + 2 * d, h + b * 2, z),
                         if h % 2 == 0 {

@@ -114,7 +114,10 @@ impl Board {
             self.mov(d, 38);
             self.free(en)
         }
-        self.finish_bus(38, 30, "rdata", 4);
+        // Keep the outer bus at its CPU docking position after shortening
+        // the ROM. The approach introduces one delay, leaving five stages.
+        self.stretch(38, 286);
+        self.finish_bus(38, 30, "rdata", 4, 5);
         self.free(38);
         self.free(30);
         self.free(1);

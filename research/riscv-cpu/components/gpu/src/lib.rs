@@ -128,5 +128,12 @@ fn integrated() -> BuiltTile {
     for (brd, h) in [(a, 0), (b, 76), (c, 160)] {
         stack::mount(&mut t, brd, h)
     }
-    t.finish("combined", 248)
+    // Last two repeaters before the transverse busy OR. Preserve the
+    // existing CPU attachment positions as well as exposing named taps.
+    for (name, z) in [("drawing", -240), ("multiplying", -24)] {
+        let p = (-78, 168, z);
+        assert!(t.blocks[&p].starts_with("minecraft:repeater"));
+        t.outputs.insert(name.into(), vec![p]);
+    }
+    t.finish("combined", HALF_GT as u32)
 }

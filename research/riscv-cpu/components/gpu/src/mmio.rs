@@ -1,6 +1,10 @@
 use super::*;
 /// Drive address/data on the low phase, sample at the next falling edge.
-pub const HALF_GT: u64 = 248;
+pub const HALF_GT: u64 = 200;
+
+/// Conservative time for the last observer pulse after a drawing poll returns idle.
+/// This only matters when inspecting the wall. MMIO can continue immediately.
+pub const DISPLAY_DRAIN_GT: u64 = 320;
 
 pub fn gpu_bulb(x: i32, y: i32) -> Point {
     bulb(x, y)

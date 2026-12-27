@@ -3,9 +3,13 @@ const SUB: &str = "minecraft:comparator[facing=north,mode=subtract,powered=false
 const SLOW: &str = "minecraft:repeater[delay=4,facing=north,locked=false,powered=false]";
 const BASE: i32 = 8;
 const BANK: i32 = 8;
-const FRONT: i32 = -3;
+const CENTRE: i32 = 63;
+const FAN: i32 = BANK + 2;
+const FRONT: i32 = FAN + 64 + 2;
+
+/// The screen faces south. The logical origin is the lower left in builder XY.
 pub fn bulb(x: i32, y: i32) -> Point {
-    (2 * x, BASE + 2 * y - 1, FRONT)
+    (CENTRE + x, BASE - 1 + CENTRE + y, FRONT)
 }
 pub fn build_display_128x128() -> BuiltTile {
     build_display(128, 128)
@@ -35,56 +39,97 @@ impl BuiltTile {
             self.rep((x, y, z), "north")
         }
     }
+    // Visit the perimeter of one square per depth, working from the outside
+    // in. Before a bend, positions along that axis are c+i. After it, they
+    // are 2i. At a corner the X bend precedes the Y bend in the same plane.
+    // Every step watches the next observer, regardless of its orientation.
+    fn fan_out(&mut self, i: i32, j: i32, z: i32) {
+        // The ordered structure update fires every observer on placement.
+        // Increasing-coordinate runs of even positive length change the
+        // pulse parity. Equal positive displacements form a single run.
+        let phase = |n: i32| n > CENTRE && (n - CENTRE) % 2 == 0;
+        let lit = (phase(i) ^ phase(j)) || (i == j && i > CENTRE);
+        self.put(
+            bulb(i, j),
+            format!("minecraft:waxed_copper_bulb[lit={lit},powered=false]"),
+        );
+        let (mut x, mut y, _) = bulb(i, j);
+        for depth in (z + 2..FRONT).rev() {
+            if depth == FAN + (i - CENTRE).abs() {
+                while x != 2 * i {
+                    let dx = (2 * i - x).signum();
+                    self.put(
+                        (x, y, depth),
+                        if dx > 0 {
+                            "minecraft:observer[facing=east,powered=false]"
+                        } else {
+                            "minecraft:observer[facing=west,powered=false]"
+                        },
+                    );
+                    x += dx;
+                }
+            }
+            if depth == FAN + (j - CENTRE).abs() {
+                let target = BASE + 2 * j - 1;
+                while y != target {
+                    let dy = (target - y).signum();
+                    self.put(
+                        (x, y, depth),
+                        if dy > 0 {
+                            "minecraft:observer[facing=up,powered=false]"
+                        } else {
+                            "minecraft:observer[facing=down,powered=false]"
+                        },
+                    );
+                    y += dy;
+                }
+            }
+            self.put(
+                (x, y, depth),
+                "minecraft:observer[facing=north,powered=false]",
+            );
+        }
+        assert_eq!((x, y), (2 * i, BASE + 2 * j - 1));
+        self.put((x, y, z + 1), "minecraft:observer[facing=up,powered=false]");
+    }
     fn pixel(&mut self, i: i32, j: i32) {
         let x = 2 * i;
         let y = BASE + 2 * j;
-        let z = BANK * (i % 2);
-        self.put(
-            bulb(i, j),
-            "minecraft:waxed_copper_bulb[lit=false,powered=false]",
-        );
-        for t in FRONT + 1..z - 1 {
-            self.put(
-                (x, y - 1, t),
-                "minecraft:observer[facing=south,powered=false]",
-            )
-        }
-        self.put(
-            (x, y - 1, z - 1),
-            "minecraft:observer[facing=up,powered=false]",
-        );
-        self.rep((x, y, z - 1), "south");
+        let z = BANK * (1 - i % 2);
+        self.fan_out(i, j, z);
+        // Watch the buffered data, never the lock transitions themselves.
+        self.rep((x, y, z + 1), "north");
         self.floor(
             (x, y, z),
-            "minecraft:repeater[delay=1,facing=south,locked=true,powered=false]",
+            "minecraft:repeater[delay=1,facing=north,locked=true,powered=false]",
         );
         if j % 2 == 0 {
-            self.rep((x, y, z + 1), "south");
+            self.rep((x, y, z - 1), "north");
         } else {
             self.put(
-                (x, y, z + 1),
-                "minecraft:redstone_wall_torch[facing=north,lit=false]",
+                (x, y, z - 1),
+                "minecraft:redstone_wall_torch[facing=south,lit=false]",
             );
         }
         self.floor(
             (x + 1, y, z),
             "minecraft:repeater[delay=1,facing=east,locked=false,powered=true]",
         );
+        let toward_row = if z == 0 { 1 } else { -1 };
         for dz in 0..=2 {
-            self.wire((x + 2, y, z + if z == 0 { dz } else { -dz }))
+            self.wire((x + 2, y, z + dz * toward_row));
         }
-        if z == 0 {
-            self.rep((x + 2, y, 3), "south")
-        } else {
-            self.rep((x + 2, y, 5), "north")
-        }
+        self.rep(
+            (x + 2, y, z + 3 * toward_row),
+            if z == 0 { "south" } else { "north" },
+        );
         self.wire((x + 3, y, z));
         if z == 0 {
-            self.tap(x + 3, y, -1, false)
+            self.tap(x + 3, y, z - 1, false);
         } else if j % 2 == 0 {
-            self.rep((x + 3, y, z + 1), "south")
+            self.rep((x + 3, y, z + 1), "south");
         } else {
-            self.inv((x + 3, y, z + 1), "north")
+            self.inv((x + 3, y, z + 1), "north");
         }
     }
     fn rows(&mut self, w: i32, h: i32) {
@@ -224,7 +269,7 @@ impl BuiltTile {
             self.rep((x, 0, -16), "north");
             self.put((x, 0, -15), ROCK);
             self.inv((x, 0, -14), "south");
-            let end = if i % 2 == 1 { 10 } else { -2 };
+            let end = if i % 2 == 0 { 10 } else { -2 };
             for t in -13..end {
                 if t == end - 1 || t % 10 == 4 || t == -5 {
                     self.rep((x, 0, t), "north")
@@ -233,8 +278,8 @@ impl BuiltTile {
                 }
             }
             self.tower(x, 0, end, h);
-            self.tower(x - 3, 4, BANK * (i % 2) + 2, h);
-            self.rep((x - 3, 4, BANK * (i % 2) + 3), "south");
+            self.tower(x - 3, 4, BANK * (1 - i % 2) - 2, h);
+            self.rep((x - 3, 4, BANK * (1 - i % 2) - 3), "north");
         }
         // Open rows only when both the direct and delayed clear agree.
         for x in -18..=-15 {
@@ -278,7 +323,7 @@ impl BuiltTile {
         for t in -12..=12 {
             if t == -8 && !fill_color {
                 self.floor((-6, 4, t), SUB)
-            } else if matches!(t, -9 | -8 | -4 | 6) {
+            } else if matches!(t, -9 | -8 | 0 | 6) {
                 self.rep((-6, 4, t), "north")
             } else {
                 self.wire((-6, 4, t))
@@ -287,9 +332,9 @@ impl BuiltTile {
         for k in 0..2.min(w) {
             for x in -5..=2 * w {
                 if (x - 2 * k).rem_euclid(12) == 10 {
-                    self.rep((x, 4, BANK * k + 4), "west")
+                    self.rep((x, 4, BANK * (1 - k) - 4), "west")
                 } else {
-                    self.wire((x, 4, BANK * k + 4))
+                    self.wire((x, 4, BANK * (1 - k) - 4))
                 }
             }
         }
@@ -334,5 +379,5 @@ pub fn pixel_latency_gt(x: i32, y: i32) -> u32 {
     let boosts = (-9..=2 * x + 2)
         .filter(|&i| (i - 1).rem_euclid(12) == 0)
         .count() as i32;
-    (2 * (17 + 8 * bank + y + boosts)) as u32
+    (2 * (6 + BANK * bank + y + boosts + FRONT + (x - CENTRE).abs() + (y - CENTRE).abs())) as u32
 }
