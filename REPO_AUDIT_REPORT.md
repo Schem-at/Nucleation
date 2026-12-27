@@ -1,6 +1,6 @@
 # Repository audit, December 2026
 
-Covers the branch `chore/repo-health-clippy-ci-tests`, which starts from `af65dbcf`, and the fixes merged since then, up to `e9ab319a` (27 December 2026). Each commit message describes its own changes; this file collects what is still open, what was fixed, what changed for users, and what was measured.
+Covers the branch `chore/repo-health-clippy-ci-tests`, which starts from `af65dbcf`, and the fixes merged since then, up to `152a4787` (27 December 2026). [Rounds 3 and 4](#rounds-3-and-4) has the latest test results. Each commit message describes its own changes; this file collects what is still open, what was fixed, what changed for users, and what was measured.
 
 **Every bug the first version of this report listed as open in our own code is fixed**, apart from the releases; see [Fixed since the first report](#fixed-since-the-first-report). What is left is under [Still open](#still-open).
 
@@ -12,9 +12,9 @@ Covers the branch `chore/repo-health-clippy-ci-tests`, which starts from `af65db
 
 | Where | Problem |
 |---|---|
-| `mc-tick` | 31 of the 418 oracle plots differ from Minecraft 26.2 in a known way. `worlds/mc-tick-oracle/known-divergences.json` gives the reason for each. |
+| `mc-tick` | 2 of the 471 oracle plots differ from Minecraft 26.2 in a known way. `worlds/mc-tick-oracle/known-divergences.json` gives the reasons, but is out of date: 6 plots now do better than it says. |
 | `insign` 0.1.1 | The crate itself still hangs, panics or overflows on some sign text. `compile_signs` refuses such text first; other users of the crate are exposed. |
-| `nucleation test` | Exits with 0 when a file carries no test, and only prints "unported". CI checks the counts for the oracle showcase; other scripts need to do the same. |
+| `nucleation test` | Exits with 0 when a file carries no test, and only prints "unported". CI checks the counts for the oracle showcase and the flagship schematics; other scripts need to do the same. |
 
 ### Lint and CI
 
@@ -22,6 +22,7 @@ CI fails on any clippy warning in the CLI, MCP server, worker, `mc-tick`, `mc-ti
 - `nucleation` itself has at least two warnings left with default features: `should_implement_trait` (`sort_strategy.rs:223`) and `single_match` (`insign_ext.rs:470`). They stop the check before it reaches the integration tests and examples. CI does not check this crate.
 - `mc-tick` has at least one warning when built without `live-wire-plans` (`wire.rs:837`). The CI gate builds it with that feature.
 - The `tick_graph_bench` example of `mc-tick-jit` has two warnings with the `gpu` feature.
+- `nucleation-cli --no-default-features --all-targets` has two dead-code warnings in test builds: `gpu_yaw` and `gpu_zoom` in `tui/voxel.rs`. CI lints that build without `--all-targets`, which is clean.
 - `tools/dev.sh workspace core` lints `mc-tick` without failing, so only the workflow enforces it. Its comment about older lints is out of date.
 
 ### Not reviewed or not tested
@@ -31,6 +32,30 @@ CI fails on any clippy warning in the CLI, MCP server, worker, `mc-tick`, `mc-ti
 - The Windows installer, and the Kubernetes manifest on a cluster. No worker image is published; the manifest says how to build one.
 - On GitHub: the release workflow since its repair, the clippy, showcase and circuit-count checks added to `dev-tiers.yml` with this update (they pass locally), and the weekly live-Minecraft oracle, which has not run yet.
 - The libFuzzer targets in CI, which only compiles them.
+
+## Rounds 3 and 4
+
+Measured on `152a4787` plus the changes on `flight-r4/cli-test-ignore-media-ci` (aarch64 macOS, 27 December 2026).
+
+**Fixed: `nucleation test <dir>` read every file as a schematic.** Renders saved beside a build made the next run fail. A scan now picks up only the extensions of the registered schematic formats, and `.test.json` descriptors. In `research/slimestone-cruiser` that removes nine false "broken" rows. Tests: `render_and_port.rs`, `a_scan_skips_the_files_saved_beside_a_schematic` and `renders_saved_among_the_schematics_do_not_break_the_next_run`.
+
+**Added: `tools/dev.sh smoke`**, which CI runs as the `riscv-firmware` job and a step of `workspace-apps`. It runs the RISC-V firmware tests and the tests inside the two flagship slimestone schematics. **Both fail on this branch**, because Round 3 merged changes that do not fit together:
+
+| Failing on this branch | Cause | Fix, not yet merged here |
+|---|---|---|
+| Firmware tests: 9 of 26 jobs | The schematic shrank from 128×128×130 to 128×128×47 and its memory from 4,096 to 1,024 words (`02848cd7`); the firmware's flash map and register names did not follow | `4df38c39`: all jobs pass on that branch, but the RTL comparisons are skipped until the register names agree |
+| Flagship schematics: 5 of 8 cases, and `the_files_in_research_are_this_build` in both `mc-lab` flagship suites | `17aa11e8` made dust straighten as in Minecraft; the files were saved before that. The machines still work | `3edf3ee0`: its rebuilt files pass all 8 cases with this branch's CLI |
+| CLI unit test `the_cruiser_and_the_teapot_fill_the_preview` | It expects the old depth of 130 | `f07ea5bd` expects 47; not run here |
+
+**Results**
+
+| Check | Result |
+|---|---|
+| `cargo test -p nucleation-cli` | 169 passed, 1 failed (the unit test above), 4 ignored |
+| The same with `--no-default-features` | 155 passed, 1 failed (the same one), 4 ignored |
+| Clippy on the CLI, `-D warnings` | clean with default features and all targets, and without default features |
+| Gradle `build` in `minecraft/`, JDK 25, with the native engine | passes: 77 tests in `common` (35), `fabric-server` (17) and `spigot-plugin` (25); `fabric-client` has none |
+| `tools/dev.sh oracle` | 469 of 471 plots exact, 2 known differences |
 
 ## Is it free of panics?
 
@@ -140,6 +165,7 @@ The three tests in `hostile_input.rs` that were ignored until the fixes landed n
 
 ## Behaviour changes
 
+- `nucleation test <dir>` ignores files without a schematic's extension, and world saves (`.zip`, `.mca`), which cannot carry a test. Name such a file directly to read it anyway.
 - Some BLIF and custom-hardware designs that used to compile now return an error, because the result was wrong.
 - The plugin HTTP API needs a token when it is behind a reverse proxy.
 - MCP `load_session` no longer overwrites open workspaces unless told to.

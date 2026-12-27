@@ -137,6 +137,80 @@ fn port_filters_oracle_plots_and_defaults_to_litematic() {
     assert!(!dir.path().join("x").exists());
 }
 
+/// The path and status of every row, in order.
+fn rows(doc: &Value) -> Vec<(&str, &str)> {
+    let files = doc["files"].as_array().unwrap();
+    files
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["status"].as_str().unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_scan_skips_the_files_saved_beside_a_schematic() {
+    let dir = TempDir::new("scan-media");
+    oracle_world(&dir);
+    let port = ["port", "world", "--out", "builds", "--format", "schem"];
+    run(&dir, &port).exits(0);
+    let beside = |name: &str| dir.path().join("builds/dust").join(name);
+    for (name, bytes) in [
+        ("dust_line.gif", &b"GIF89a"[..]),
+        ("dust_line.png", b"\x89PNG\r\n\x1a\n"),
+        ("dust_line.PNG.bak", b"\x89PNG\r\n\x1a\n"),
+        ("dust_line.mp4", b"\0\0\0\x18ftypmp42"),
+        ("dust_line.slime", b"engine"),
+        ("dust_line.json", b"{}"),
+        ("README.md", b"# Dust"),
+        ("pack.zip", b"PK\x03\x04"),
+        ("LICENSE", b"MIT"),
+    ] {
+        std::fs::write(beside(name), bytes).unwrap();
+    }
+    let expected = [
+        ("builds/dust/dust_line.schem", "ran"),
+        ("builds/torches/lamp_switch.schem", "ran"),
+    ];
+    let scan = ["test", "builds", "--json"];
+    let doc = run(&dir, &scan).exits(0).json();
+    assert_eq!(rows(&doc), expected, "{doc}");
+    assert_eq!(doc["summary"]["pass"], 2, "{doc}");
+
+    // The descriptor a schematic was made from is not a second row.
+    let descriptor = r#"{"name":"d","checks":[{"tick":1,"expect":"quiescent"}]}"#;
+    std::fs::write(beside("dust_line.test.json"), descriptor).unwrap();
+    let doc = run(&dir, &scan).exits(0).json();
+    assert_eq!(rows(&doc), expected, "{doc}");
+
+    // Extensions are matched in any case, and a damaged schematic still fails.
+    std::fs::write(beside("damaged.SCHEM"), b"GIF89a").unwrap();
+    let doc = run(&dir, &scan).exits(1).json();
+    assert_eq!(rows(&doc)[0], ("builds/dust/damaged.SCHEM", "broken"));
+    assert_eq!(doc["summary"]["broken"], 1, "{doc}");
+
+    // A file named directly is read whatever it is called.
+    std::fs::copy(beside("dust_line.schem"), beside("renamed.bin")).unwrap();
+    run(&dir, &["test", "builds/dust/renamed.bin"]).exits(0);
+    run(&dir, &["test", "builds/dust/dust_line.gif"]).exits(1);
+}
+
+#[test]
+fn a_descriptor_nothing_embeds_is_not_dropped_from_a_scan() {
+    let dir = TempDir::new("scan-descriptor");
+    let scene = [
+        "scene",
+        "--set",
+        "0,0,0=minecraft:stone",
+        "-o",
+        "lamp.schem",
+    ];
+    run(&dir, &scene).exits(0);
+    let case = r#"{"name":"lamp","checks":[{"tick":1,"expect":"quiescent"}]}"#;
+    std::fs::write(dir.path().join("lamp.test.json"), case).unwrap();
+    let doc = run(&dir, &["test", ".", "--json"]).exits(1).json();
+    assert_eq!(doc["summary"]["unported"], 1, "{doc}");
+    assert_eq!(doc["summary"]["broken"], 1, "{doc}");
+}
+
 #[cfg(feature = "render")]
 mod render {
     use super::*;
@@ -221,6 +295,38 @@ mod render {
             assert!(picture.pixels().any(|p| p != first), "{path} is blank");
         }
         assert_eq!(files(&dir.path().join("shots")), ["bad.png", "good.png"]);
+    }
+
+    #[test]
+    fn renders_saved_among_the_schematics_do_not_break_the_next_run() {
+        let dir = TempDir::new("render-beside");
+        oracle_world(&dir);
+        let port = ["port", "world", "--out", "builds", "--format", "schem"];
+        run(&dir, &port).exits(0);
+        for format in ["gif", "png"] {
+            let args = [
+                "builds/dust",
+                "--render",
+                "builds/dust",
+                "--render-format",
+                format,
+                "--width",
+                "96",
+                "--height",
+                "64",
+            ];
+            if test(&dir, 0, &args).is_none() {
+                return;
+            }
+        }
+        assert_eq!(
+            files(&dir.path().join("builds/dust")),
+            ["dust_line.gif", "dust_line.png", "dust_line.schem"]
+        );
+        let doc = run(&dir, &["test", "builds/dust", "--json"])
+            .exits(0)
+            .json();
+        assert_eq!(rows(&doc), [("builds/dust/dust_line.schem", "ran")]);
     }
 
     #[test]

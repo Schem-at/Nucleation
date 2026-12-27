@@ -18,6 +18,20 @@ use nucleation::UniversalSchematic;
 use self::render::{render_oracle_plot, render_test_case, RenderFlags, TestRenderOptions};
 use crate::usage_and_exit;
 
+/// The extensions a directory scan picks up: every one the `FormatManager`
+/// has a schematic format for (a unit test holds the two together). World
+/// saves (`.zip`, `.mca`) are left out: they cannot carry a test, and a `.zip`
+/// is as likely a resource pack. A file named directly may be called anything.
+const SCHEMATIC_EXTENSIONS: [&str; 7] = [
+    "litematic",
+    "schem",
+    "schematic",
+    "mcstructure",
+    "nbt",
+    "snbt",
+    "nusn",
+];
+
 pub(crate) struct Options {
     pub(crate) filter: String,
     pub(crate) specs: Option<PathBuf>,
@@ -174,8 +188,10 @@ pub(crate) fn discover_or_exit(paths: &[PathBuf], filter: &str) -> Vec<(PathBuf,
 
 /// Walk each path; a directory yields its files recursively (sorted), a file
 /// yields itself. Returns `(scan root, file)` so `--specs` can mirror the
-/// relative path. Sidecar descriptors ride along with their structure rather
-/// than being rows of their own.
+/// relative path. Only schematics and descriptors are picked up, so renders and
+/// notes saved beside them are not mistaken for broken schematics. Sidecar
+/// descriptors ride along with their structure rather than being rows of their
+/// own.
 pub(crate) fn discover(paths: &[PathBuf], filter: &str) -> Vec<(PathBuf, PathBuf)> {
     fn walk(root: &Path, dir: &Path, filter: &str, into: &mut Vec<(PathBuf, PathBuf)>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -213,13 +229,27 @@ pub(crate) fn discover(paths: &[PathBuf], filter: &str) -> Vec<(PathBuf, PathBuf
             return false;
         }
         // A descriptor is a row of its own only when it stands alone; one with
-        // its `.snbt` twin beside it rides along as that structure's sidecar.
+        // its `.snbt` twin beside it rides along as that structure's sidecar,
+        // and one beside a schematic that embeds a test is what was embedded.
         if name.ends_with(".test.json") {
-            return !path.with_extension("").with_extension("snbt").is_file();
+            return !path.with_extension("").with_extension("snbt").is_file()
+                && !has_self_testing_twin(path);
         }
-        // Documentation and plain JSON are not carriers; everything else is
-        // expected to load, and fails loudly if it does not.
-        !name.ends_with(".md") && !name.ends_with(".json")
+        // Anything with a schematic's extension is expected to load, and fails
+        // loudly if it does not.
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            SCHEMATIC_EXTENSIONS
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(e))
+        })
+    }
+    /// Whether a schematic named like this descriptor carries a test itself.
+    fn has_self_testing_twin(descriptor: &Path) -> bool {
+        SCHEMATIC_EXTENSIONS
+            .iter()
+            .map(|ext| descriptor.with_extension("").with_extension(ext))
+            .filter(|twin| twin.is_file())
+            .any(|twin| read_schematic(&twin).is_ok_and(|s| s.metadata.embedded_test.is_some()))
     }
     let mut files = Vec::new();
     for path in paths {
@@ -355,23 +385,22 @@ fn run_anvil_world_combined(world_dir: &Path, options: &Options) -> FileOutcome 
     }
 }
 
+/// Read any schematic the `FormatManager` has an importer for.
+fn read_schematic(path: &Path) -> Result<UniversalSchematic, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("reading it: {e}"))?;
+    let manager = nucleation::formats::manager::get_manager();
+    let manager = manager.lock().map_err(|e| format!("format manager: {e}"))?;
+    manager
+        .read(&bytes)
+        .map_err(|e| format!("no importer recognises it: {e:?}"))
+}
+
 /// Any schematic the `FormatManager` reads: the suite is wherever the
 /// importer put `metadata.embedded_test`, and the format never matters here.
 fn run_schematic(path: &Path, what: &str, options: &Options) -> FileOutcome {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) => return FileOutcome::Broken(format!("reading it: {e}")),
-    };
-    let schematic = {
-        let manager = nucleation::formats::manager::get_manager();
-        let manager = match manager.lock() {
-            Ok(manager) => manager,
-            Err(e) => return FileOutcome::Broken(format!("format manager: {e}")),
-        };
-        match manager.read(&bytes) {
-            Ok(schematic) => schematic,
-            Err(e) => return FileOutcome::Broken(format!("no importer recognises it: {e:?}")),
-        }
+    let schematic = match read_schematic(path) {
+        Ok(schematic) => schematic,
+        Err(why) => return FileOutcome::Broken(why),
     };
     let Some(spec) = schematic.metadata.embedded_test.as_deref() else {
         return FileOutcome::Unported;
@@ -1277,5 +1306,38 @@ mod render {
         ro: &TestRenderOptions,
     ) -> Result<PathBuf, String> {
         match *ro {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// A format registered later has to be added to the scan, or left out on
+    /// purpose here.
+    #[test]
+    fn a_scan_covers_every_registered_schematic_format() {
+        let manager = nucleation::formats::manager::get_manager();
+        let manager = manager.lock().unwrap();
+        let mut schematic = UniversalSchematic::new("probe".to_string());
+        schematic.set_block_str(0, 0, 0, "minecraft:stone");
+        let scanned: BTreeSet<String> = SCHEMATIC_EXTENSIONS
+            .iter()
+            .map(|ext| {
+                let bytes = manager
+                    .write_auto(&format!("probe.{ext}"), &schematic, None)
+                    .unwrap_or_else(|e| panic!(".{ext}: {e}"));
+                manager.detect_format(&bytes).unwrap().to_lowercase()
+            })
+            .collect();
+        let registered: BTreeSet<String> = manager
+            .list_exporters()
+            .iter()
+            .map(|name| name.to_lowercase())
+            .filter(|name| name != "world")
+            .collect();
+        assert_eq!(scanned, registered);
     }
 }
