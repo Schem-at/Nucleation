@@ -1,0 +1,603 @@
+[
+  {
+    "checks": [
+      {
+        "count": 0,
+        "expect": "changes",
+        "tick": 200
+      },
+      {
+        "expect": "quiescent",
+        "tick": 200
+      },
+      {
+        "blocks": {
+          "10,2,13": "minecraft:observer[facing=down,powered=false]",
+          "10,3,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,4,13": "minecraft:honey_block",
+          "10,5,13": "minecraft:honey_block",
+          "10,5,14": "minecraft:honey_block",
+          "11,2,13": "minecraft:slime_block",
+          "11,2,14": "minecraft:slime_block",
+          "11,3,13": "minecraft:slime_block",
+          "11,4,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,5,13": "minecraft:observer[facing=up,powered=false]",
+          "11,5,14": "minecraft:white_concrete",
+          "12,2,13": "minecraft:redstone_block",
+          "12,2,14": "minecraft:orange_concrete",
+          "9,5,13": "minecraft:redstone_block",
+          "9,5,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 200
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                5,
+                14
+              ],
+              [
+                10,
+                5,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 200
+      }
+    ],
+    "name": "nobody calls: nothing moves and nothing is pending",
+    "settle": "in-world"
+  },
+  {
+    "actions": [
+      {
+        "tick": 2,
+        "use": [
+          5,
+          14,
+          16
+        ]
+      },
+      {
+        "tick": 302,
+        "use": [
+          5,
+          21,
+          16
+        ]
+      },
+      {
+        "tick": 602,
+        "use": [
+          5,
+          7,
+          16
+        ]
+      },
+      {
+        "tick": 902,
+        "use": [
+          5,
+          21,
+          16
+        ]
+      },
+      {
+        "tick": 1202,
+        "use": [
+          5,
+          14,
+          16
+        ]
+      },
+      {
+        "tick": 1502,
+        "use": [
+          5,
+          7,
+          16
+        ]
+      }
+    ],
+    "checks": [
+      {
+        "blocks": {
+          "10,10,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,11,13": "minecraft:honey_block",
+          "10,12,13": "minecraft:honey_block",
+          "10,12,14": "minecraft:honey_block",
+          "10,9,13": "minecraft:observer[facing=down,powered=false]",
+          "11,10,13": "minecraft:slime_block",
+          "11,11,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,12,13": "minecraft:observer[facing=up,powered=false]",
+          "11,12,14": "minecraft:white_concrete",
+          "11,9,13": "minecraft:slime_block",
+          "11,9,14": "minecraft:slime_block",
+          "12,9,13": "minecraft:redstone_block",
+          "12,9,14": "minecraft:orange_concrete",
+          "9,12,13": "minecraft:redstone_block",
+          "9,12,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 300
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                12,
+                14
+              ],
+              [
+                10,
+                12,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 300
+      },
+      {
+        "expect": "quiescent",
+        "tick": 300
+      },
+      {
+        "blocks": {
+          "10,16,13": "minecraft:observer[facing=down,powered=false]",
+          "10,17,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,18,13": "minecraft:honey_block",
+          "10,19,13": "minecraft:honey_block",
+          "10,19,14": "minecraft:honey_block",
+          "11,16,13": "minecraft:slime_block",
+          "11,16,14": "minecraft:slime_block",
+          "11,17,13": "minecraft:slime_block",
+          "11,18,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,19,13": "minecraft:observer[facing=up,powered=false]",
+          "11,19,14": "minecraft:white_concrete",
+          "12,16,13": "minecraft:redstone_block",
+          "12,16,14": "minecraft:orange_concrete",
+          "9,19,13": "minecraft:redstone_block",
+          "9,19,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 600
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                19,
+                14
+              ],
+              [
+                10,
+                19,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 600
+      },
+      {
+        "expect": "quiescent",
+        "tick": 600
+      },
+      {
+        "blocks": {
+          "10,2,13": "minecraft:observer[facing=down,powered=false]",
+          "10,3,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,4,13": "minecraft:honey_block",
+          "10,5,13": "minecraft:honey_block",
+          "10,5,14": "minecraft:honey_block",
+          "11,2,13": "minecraft:slime_block",
+          "11,2,14": "minecraft:slime_block",
+          "11,3,13": "minecraft:slime_block",
+          "11,4,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,5,13": "minecraft:observer[facing=up,powered=false]",
+          "11,5,14": "minecraft:white_concrete",
+          "12,2,13": "minecraft:redstone_block",
+          "12,2,14": "minecraft:orange_concrete",
+          "9,5,13": "minecraft:redstone_block",
+          "9,5,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 900
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                5,
+                14
+              ],
+              [
+                10,
+                5,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 900
+      },
+      {
+        "expect": "quiescent",
+        "tick": 900
+      },
+      {
+        "blocks": {
+          "10,16,13": "minecraft:observer[facing=down,powered=false]",
+          "10,17,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,18,13": "minecraft:honey_block",
+          "10,19,13": "minecraft:honey_block",
+          "10,19,14": "minecraft:honey_block",
+          "11,16,13": "minecraft:slime_block",
+          "11,16,14": "minecraft:slime_block",
+          "11,17,13": "minecraft:slime_block",
+          "11,18,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,19,13": "minecraft:observer[facing=up,powered=false]",
+          "11,19,14": "minecraft:white_concrete",
+          "12,16,13": "minecraft:redstone_block",
+          "12,16,14": "minecraft:orange_concrete",
+          "9,19,13": "minecraft:redstone_block",
+          "9,19,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 1200
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                19,
+                14
+              ],
+              [
+                10,
+                19,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 1200
+      },
+      {
+        "expect": "quiescent",
+        "tick": 1200
+      },
+      {
+        "blocks": {
+          "10,10,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,11,13": "minecraft:honey_block",
+          "10,12,13": "minecraft:honey_block",
+          "10,12,14": "minecraft:honey_block",
+          "10,9,13": "minecraft:observer[facing=down,powered=false]",
+          "11,10,13": "minecraft:slime_block",
+          "11,11,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,12,13": "minecraft:observer[facing=up,powered=false]",
+          "11,12,14": "minecraft:white_concrete",
+          "11,9,13": "minecraft:slime_block",
+          "11,9,14": "minecraft:slime_block",
+          "12,9,13": "minecraft:redstone_block",
+          "12,9,14": "minecraft:orange_concrete",
+          "9,12,13": "minecraft:redstone_block",
+          "9,12,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 1500
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                12,
+                14
+              ],
+              [
+                10,
+                12,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 1500
+      },
+      {
+        "expect": "quiescent",
+        "tick": 1500
+      },
+      {
+        "blocks": {
+          "10,2,13": "minecraft:observer[facing=down,powered=false]",
+          "10,3,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,4,13": "minecraft:honey_block",
+          "10,5,13": "minecraft:honey_block",
+          "10,5,14": "minecraft:honey_block",
+          "11,2,13": "minecraft:slime_block",
+          "11,2,14": "minecraft:slime_block",
+          "11,3,13": "minecraft:slime_block",
+          "11,4,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,5,13": "minecraft:observer[facing=up,powered=false]",
+          "11,5,14": "minecraft:white_concrete",
+          "12,2,13": "minecraft:redstone_block",
+          "12,2,14": "minecraft:orange_concrete",
+          "9,5,13": "minecraft:redstone_block",
+          "9,5,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 1800
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                5,
+                14
+              ],
+              [
+                10,
+                5,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 1800
+      },
+      {
+        "expect": "quiescent",
+        "tick": 1800
+      },
+      {
+        "expect": "initial",
+        "tick": 1800
+      }
+    ],
+    "name": "called to 1, 2, 0, 2, 1, 0: every trip between two floors, cart aboard, and all as it was",
+    "settle": "in-world"
+  },
+  {
+    "actions": [
+      {
+        "tick": 2,
+        "use": [
+          5,
+          21,
+          16
+        ]
+      },
+      {
+        "tick": 2,
+        "use": [
+          5,
+          14,
+          16
+        ]
+      }
+    ],
+    "checks": [
+      {
+        "blocks": {
+          "10,16,13": "minecraft:observer[facing=down,powered=false]",
+          "10,17,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,18,13": "minecraft:honey_block",
+          "10,19,13": "minecraft:honey_block",
+          "10,19,14": "minecraft:honey_block",
+          "11,16,13": "minecraft:slime_block",
+          "11,16,14": "minecraft:slime_block",
+          "11,17,13": "minecraft:slime_block",
+          "11,18,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,19,13": "minecraft:observer[facing=up,powered=false]",
+          "11,19,14": "minecraft:white_concrete",
+          "12,16,13": "minecraft:redstone_block",
+          "12,16,14": "minecraft:orange_concrete",
+          "9,19,13": "minecraft:redstone_block",
+          "9,19,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 600
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                19,
+                14
+              ],
+              [
+                10,
+                19,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 600
+      },
+      {
+        "expect": "quiescent",
+        "tick": 600
+      }
+    ],
+    "name": "called from 1 and 2 at once: 1 first, then 2",
+    "settle": "in-world"
+  },
+  {
+    "actions": [
+      {
+        "tick": 100,
+        "use": [
+          5,
+          21,
+          16
+        ]
+      },
+      {
+        "tick": 400,
+        "use": [
+          5,
+          7,
+          16
+        ]
+      }
+    ],
+    "checks": [
+      {
+        "blocks": {
+          "10,16,13": "minecraft:observer[facing=down,powered=false]",
+          "10,17,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,18,13": "minecraft:honey_block",
+          "10,19,13": "minecraft:honey_block",
+          "10,19,14": "minecraft:honey_block",
+          "11,16,13": "minecraft:slime_block",
+          "11,16,14": "minecraft:slime_block",
+          "11,17,13": "minecraft:slime_block",
+          "11,18,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,19,13": "minecraft:observer[facing=up,powered=false]",
+          "11,19,14": "minecraft:white_concrete",
+          "12,16,13": "minecraft:redstone_block",
+          "12,16,14": "minecraft:orange_concrete",
+          "9,19,13": "minecraft:redstone_block",
+          "9,19,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 398
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                19,
+                14
+              ],
+              [
+                10,
+                19,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 398
+      },
+      {
+        "expect": "quiescent",
+        "tick": 398
+      },
+      {
+        "blocks": {
+          "10,2,13": "minecraft:observer[facing=down,powered=false]",
+          "10,3,13": "minecraft:sticky_piston[extended=false,facing=up]",
+          "10,4,13": "minecraft:honey_block",
+          "10,5,13": "minecraft:honey_block",
+          "10,5,14": "minecraft:honey_block",
+          "11,2,13": "minecraft:slime_block",
+          "11,2,14": "minecraft:slime_block",
+          "11,3,13": "minecraft:slime_block",
+          "11,4,13": "minecraft:sticky_piston[extended=false,facing=down]",
+          "11,5,13": "minecraft:observer[facing=up,powered=false]",
+          "11,5,14": "minecraft:white_concrete",
+          "12,2,13": "minecraft:redstone_block",
+          "12,2,14": "minecraft:orange_concrete",
+          "9,5,13": "minecraft:redstone_block",
+          "9,5,14": "minecraft:white_concrete"
+        },
+        "expect": "blocks",
+        "tick": 698
+      },
+      {
+        "entities": [
+          {
+            "count": 1,
+            "kind": "minecraft:minecart",
+            "region": [
+              [
+                10,
+                5,
+                14
+              ],
+              [
+                10,
+                5,
+                14
+              ]
+            ]
+          }
+        ],
+        "expect": "entities",
+        "tick": 698
+      },
+      {
+        "expect": "quiescent",
+        "tick": 698
+      },
+      {
+        "expect": "initial",
+        "tick": 98
+      },
+      {
+        "expect": "quiescent",
+        "tick": 98
+      },
+      {
+        "expect": "initial",
+        "tick": 698
+      }
+    ],
+    "name": "pasted into a world, with no block updates, it waits for a call and answers it",
+    "settle": "quiet"
+  }
+]

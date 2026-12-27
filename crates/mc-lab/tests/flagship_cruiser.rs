@@ -7,14 +7,16 @@
 //! all three.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use mc_lab::slimestone::{
     analyze, dock_solver, optimize_adhesion, AdhesionReport, BlockMap, Cell, FlightConfig,
     FlightReport, IslandKind, Kick, PushFailure, SlimeIr, Verdict, View,
 };
-use mc_tick::{Dir, Pos, Simulation, Structure};
+use mc_tick::Dir;
 use serde_json::{json, Value};
+
+mod flagship;
+use flagship::{at_rest, folder, structure_text, Site};
 
 /// Blocks between the two docks.
 const DISTANCE: i32 = 48;
@@ -257,40 +259,14 @@ fn drawn(ship: &BlockMap) -> BlockMap {
 /// has been through it, so this is the drawing after one round trip.
 fn build() -> BlockMap {
     let drawn = drawn(&ship());
-    let (snbt, offset) = drawn.to_snbt();
-    let structure = Structure::parse(&snbt).unwrap();
-    let mut sim = Simulation::new(structure.bounds(4));
-    let (registry, world) = sim.registry_and_world_mut();
-    structure.place(world, registry, Pos::new(0, 0, 0));
-    mc_tick::intern_companions(sim.registry_mut());
-    let mut table = std::mem::take(sim.behaviours_mut());
-    mc_tick::register_all_at(sim.registry_mut(), &mut table, Pos::new(0, 0, 0));
-    *sim.behaviours_mut() = table;
-    assert_eq!(sim.unknown_report(), None);
-    let order = structure.placement_order(
-        mc_tick::vanilla::is_collision_full_cube,
-        mc_tick::vanilla::has_dynamic_shape,
-    );
-    sim.place_on_place(&order);
-    let at = Pos::new(LEVER[0] - offset[0], LEVER[1] - offset[1], LEVER[2] - offset[2]);
+    let mut site = Site::new(&drawn);
     for tick in 0..TRIP {
         if tick == RELEASE || tick == HOLD {
-            sim.use_block(at);
+            site.click(LEVER);
         }
-        sim.step();
+        site.sim.step();
     }
-    assert!(sim.is_quiescent());
-    let block = |(at, state): (Pos, _)| {
-        ([at.x, at.y, at.z], sim.registry().descriptor(state).unwrap().to_string())
-    };
-    let rest: BlockMap = sim.world().iter_non_air().map(block).collect();
-    let rest = rest.translated(offset);
-    assert_eq!(rest.len(), drawn.len());
-    for ((at, was), (now_at, now)) in drawn.iter().zip(rest.iter()) {
-        let dust = was.contains("redstone_wire") && now.contains("redstone_wire");
-        assert!(at == now_at && (dust || was == now), "{at:?}: {was} became {now}");
-    }
-    rest
+    at_rest(&drawn, &site)
 }
 
 fn lever(on: bool, tick: u64) -> Kick {
@@ -416,10 +392,6 @@ fn a_ship_all_of_slime_is_rescued_by_the_optimizer() {
 
 // The files.
 
-fn folder() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../research/slimestone-cruiser")
-}
-
 fn layout_text(build: &BlockMap) -> String {
     SlimeIr::from_blocks_in(build, View::Front).to_text()
 }
@@ -544,34 +516,6 @@ fn write_the_files() {
     std::fs::write(folder().join("flagship_cruiser.slime"), layout_text(&build)).unwrap();
     std::fs::write(folder().join("flagship_cruiser.test.json"), self_test(&build)).unwrap();
     if let Ok(path) = std::env::var("CRUISER_SNBT") {
-        std::fs::write(path, structure_text(&build)).unwrap();
+        std::fs::write(path, structure_text(&build, CART)).unwrap();
     }
-}
-
-/// Structure SNBT in the gametest spelling, which is what `nucleation port` reads.
-fn structure_text(build: &BlockMap) -> String {
-    let (lo, hi) = build.bounds().unwrap();
-    let spelled = |d: &str| d.replace('[', "{").replace(']', "}").replace('=', ":");
-    let palette: BTreeSet<String> = build.iter().map(|(_, d)| spelled(d)).collect();
-    let quoted: Vec<String> = palette.iter().map(|d| format!("\"{d}\"")).collect();
-    let data: Vec<String> = build
-        .iter()
-        .map(|(at, d)| {
-            let [x, y, z]: Cell = std::array::from_fn(|i| at[i] - lo[i]);
-            format!("{{pos: [{x}, {y}, {z}], state: \"{}\"}}", spelled(d))
-        })
-        .collect();
-    let [x, y, z]: Cell = std::array::from_fn(|i| hi[i] - lo[i] + 1);
-    let pos: [f64; 3] = std::array::from_fn(|i| CART[i] - f64::from(lo[i]));
-    let in_block = pos.map(|p| p.floor() as i32);
-    let pos = format!("[{}d, {}d, {}d]", pos[0], pos[1], pos[2]);
-    let cart = format!(
-        "{{blockPos: {in_block:?}, pos: {pos}, nbt: {{id: \"minecraft:minecart\", OnGround: 1b, \
-         Motion: [0.0d, 0.0d, 0.0d], Pos: {pos}}}}}"
-    );
-    format!(
-        "{{DataVersion: 4903, size: [{x}, {y}, {z}], data: [{}], entities: [{cart}], palette: [{}]}}",
-        data.join(", "),
-        quoted.join(", ")
-    )
 }
