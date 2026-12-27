@@ -9,41 +9,32 @@ use std::collections::BTreeMap;
 static FULL_SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn check_face(t: &BuiltTile, w: i32, h: i32) {
-    let (x0, y0, z0) = bulb(0, 0);
+    let mmio = t.name == "gpu_mmio_128x128";
+    let locate = if mmio { gpu_bulb } else { bulb };
+    let (x0, y0, z0) = locate(0, 0);
     let mut count = 0;
     for (&(x, y, z), state) in &t.blocks {
+        let (u, v, d) = if mmio {
+            (z0 - z, y - y0, x - x0)
+        } else {
+            (x - x0, y - y0, z - z0)
+        };
         if state.starts_with("minecraft:waxed_copper_bulb[") {
             count += 1;
-            assert_eq!(z, z0);
-            assert!((x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y));
+            assert_eq!(d, 0);
+            assert!((0..w).contains(&u) && (0..h).contains(&v));
+            assert_eq!(locate(u, v), (x, y, z));
+            let first = &t.blocks[&if mmio { (x - 1, y, z) } else { (x, y, z - 1) }];
+            assert!(if v % 2 == 1 {
+                first.starts_with("minecraft:observer[")
+            } else {
+                first.starts_with("minecraft:repeater[")
+            });
         } else {
-            assert!(z < z0, "obstruction at {x},{y},{z}");
+            assert!(d < 0, "obstruction at {x},{y},{z}");
         }
     }
     assert_eq!(count, w * h);
-    for y in 0..h {
-        for x in 0..w {
-            assert_eq!(bulb(x, y), (x0 + x, y0 + y, z0));
-            assert_eq!(gpu_bulb(x, y), bulb(x, y));
-            let mut p = (x0 + x, y0 + y, z0 - 1);
-            let end = (2 * x, 8 + 2 * y, 9 - 8 * (x % 2));
-            for _ in 0..210 {
-                if p == end {
-                    break;
-                }
-                match t.blocks[&p].as_str() {
-                    "minecraft:observer[facing=north,powered=false]" => p.2 -= 1,
-                    "minecraft:observer[facing=east,powered=false]" => p.0 += 1,
-                    "minecraft:observer[facing=west,powered=false]" => p.0 -= 1,
-                    "minecraft:observer[facing=up,powered=false]" => p.1 += 1,
-                    "minecraft:observer[facing=down,powered=false]" => p.1 -= 1,
-                    other => panic!("broken observer path at {p:?} ({other})"),
-                }
-            }
-            assert_eq!(p, end);
-            assert!(t.blocks[&p].starts_with("minecraft:repeater["));
-        }
-    }
 }
 
 fn check_placement(t: &BuiltTile) {
@@ -157,6 +148,8 @@ fn panel() {
     let (w, h) = (128, 128);
     let t = build_display(w, h);
     check_face(&t, w, h);
+    assert!(t.dims.0 <= 160 && t.dims.1 <= 147 && t.dims.2 <= 147);
+    assert!(t.blocks.len() < 1_850_000);
     let mut r = Rig::new(t);
     for j in 0..h {
         for i in 0..w {
@@ -436,11 +429,16 @@ impl Rig {
         self.drive("clk", 0);
     }
     fn check_wall(&self, on: &[bool]) {
+        let locate = if self.input.contains_key("px") {
+            bulb
+        } else {
+            gpu_bulb
+        };
         for y in 0..128 {
             for x in 0..128 {
                 let v = on[128 * y + x];
                 assert_eq!(
-                    self.read(gpu_bulb(x as i32, y as i32)),
+                    self.read(locate(x as i32, y as i32)),
                     (v, v),
                     "pixel {x},{y}"
                 );
@@ -453,19 +451,9 @@ fn mmio() {
     let _guard = FULL_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
     let t = build_gpu_mmio_128x128();
     check_face(&t, 128, 128);
-    // Account for the new front separately so extra observers cannot
-    // conceal a regression in the backing electronics.
-    let fan = t
-        .blocks
-        .iter()
-        .filter(|((_, _, z), s)| *z > 10 && s.starts_with("minecraft:observer["))
-        .count();
-    assert_eq!(fan, 128 * 128 * (65 + 64));
-    assert!(t.blocks.len() - fan < 1_163_000);
-    assert!(t.blocks.len() < 3_277_000);
+    assert!(t.blocks.len() < 2_480_000);
     let (w, h, d) = t.dims;
-    assert!(w < 350 && h < 280 && d <= 317);
-
+    assert!(w * h * d < 26_400_000);
     let pins = t.outputs.clone();
     let mut r = Rig::new(t);
     let read = |r: &mut Rig, a| {
@@ -722,11 +710,28 @@ fn dl04_bus_trace() {
 #[ignore = "long sweep of all 16384 XY addresses in both engines"]
 fn all_addresses() {
     let _guard = FULL_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut r = Rig::new(build_display_128x128());
+    // Compile one full world at a time to limit peak memory. Each worker
+    // checks its written columns and every other bulb on the full wall.
+    let startup = std::sync::Mutex::new(());
+    std::thread::scope(|scope| {
+        for start in (0..128).step_by(32) {
+            let lock = &startup;
+            scope.spawn(move || {
+                let guard = lock.lock().unwrap();
+                let r = Rig::new(build_display_128x128());
+                drop(guard);
+                verify_columns(r, start..start + 32);
+            });
+        }
+    });
+}
+
+fn verify_columns(mut r: Rig, columns: std::ops::Range<u32>) {
     let mut expected = vec![false; 128 * 128];
     r.drive("color", 1);
     r.run(512);
-    for x in 0..128 {
+    let first = columns.start;
+    for x in columns {
         r.drive("px", x);
         let mut time = 0;
         let mut pending = std::collections::VecDeque::new();
@@ -773,7 +778,7 @@ fn all_addresses() {
         r.run(512);
         r.check_wall(&expected);
         if x % 8 == 7 {
-            eprintln!("verified {} columns", x + 1);
+            eprintln!("verified columns {first} through {x}");
         }
     }
 }

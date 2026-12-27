@@ -1,35 +1,58 @@
 # ASTRA GPU
 
-The screen has 16,384 individually addressable waxed copper bulbs on a
-single **128 × 128** face at Z = 76. Look toward −Z from the south. Every
-other block lies strictly behind that plane. The half-cycle is **200 gt**.
+The production screen has 16,384 individually addressable waxed copper
+bulbs at unit pitch on one unobstructed plane. Plot writes a color, and
+repeating it has no visible effect. The shared decoder takes seven X bits,
+seven Y bits, data, plot and clear. These are the only 17 levers on the
+standalone panel. MMIO drives the same circuit through physical cables.
+The half-cycle is **200 gt**.
 
-**Stage 3.5 is partial.** The experimental wall in `tests/parity/mod.rs`
-has a 128 × 129 × 35 bounding box and 472,640 blocks including supports
-and 16,384 local levers. Both tick engines verified the entire wall.
-The levers are buried inside it. There is no shared XY decoder or
-idempotent write mechanism on this prototype.
+## Stage 3.6 measurements
 
-The production display and schematic retain the 2×2 latch grid and
-2,113,536 front observers. A smaller turn in the integrated rasterizer
-saved 6,910 blocks from the 3,283,113 at `2937f4e2`. Integrated volume
-remains 29,454,372 cells. This misses both 165 × 155 × 165 and 900k.
-The integrated build exceeds the standalone display by 610,557 blocks.
-Adding that difference to the experimental wall gives 1,083,197 blocks
-before allowing for the missing decoder and any rerouting. The standalone
-folds fit individually inside a 140 × 140 footprint. The ROM still uses
-binary taps.
+| Assembly | Previous blocks | Current blocks | Previous volume | Current volume |
+|---|---:|---:|---:|---:|
+| Standalone display | 2,665,646 | 1,844,102 | 13,672,536 | 3,457,440 |
+| Integrated GPU | 3,276,203 | 2,471,543 | 29,454,372 | 26,389,500 |
 
-Coordinates are X,Y,Z in builder space before Sponge origin translation.
-The integrated bounds are (−90,−4,−240) through (257,262,76).
+The 256 × 256 backing grid and 2,113,536-observer funnel are gone.
+Display volume fell 74.7% and block count fell 30.8%. The integrated
+savings are 10.4% and 24.6% respectively. **Both size targets remain
+open.** The display meets the 160 × 148 width and height limits, but
+exceeds 90 blocks of depth and 800k blocks total. The GPU meets the
+240-block depth limit but exceeds 175 × 160 and 1.3M blocks.
+
+The integrated register, raster, multiplication and read decks alone
+occupy 334 × 240 × 219. They retain the shared datapaths in `integrated()`.
+The three smaller standalone builders have different interfaces. In
+particular, standalone math takes two 16-bit operands and returns 16
+product bits. The MMIO multiplier takes two 32-bit operands and routes
+40 product bits to the low and Q8 reads. The ROM shares its output
+selection with other registers, and the rasterizer shares command,
+endpoint and busy wiring. Using the standalone folds in that assembly
+still requires redesigning these connections and their clock paths.
+
+### Orientation
+
+Builder coordinates precede Sponge origin translation. Y increases
+upward and row zero is at the bottom in both builders.
+
+* Standalone `bulb(x,y)` is (x,y,0). View from the south toward −Z.
+  Bounds are (−32,−19,−146) through (127,127,0).
+* Integrated `gpu_bulb(x,y)` is (401,34+y,−109−x). View from the east
+  toward −X. The quarter turn puts the entire arithmetic assembly
+  behind the face and keeps the west-facing CPU pins in place. Cables
+  descend on the west side, cross below the registers and rise to the
+  panel. Bounds are (−80,−3,−240) through (401,246,−22). This trade
+  increases the X span from 348 to 482 and reduces Z from 317 to 219.
+
 Bus bit zero is at the listed pin. Subsequent bits advance by two blocks
 along +Y unless indicated. Inputs are levers. Outputs are buffered repeaters,
 strength 0 or 15.
 
 | Builder | X × Y × Z | Blocks | Meaning of `latency_gt` |
 |---|---:|---:|---|
-| `build_gpu_mmio_128x128` | 348 × 267 × 317 | 3,276,203 | 376 gt from rising re with stable selection and data |
-| `build_display_128x128` | 296 × 267 × 173 | 2,665,646 | 512 gt per standalone phase |
+| `build_gpu_mmio_128x128` | 482 × 250 × 219 | 2,471,543 | 376 gt from rising re with stable selection and data |
+| `build_display_128x128` | 160 × 147 × 147 | 1,844,102 | 512 gt per standalone phase |
 | `build_bresenham_unit` | 138 × 97 × 140 | 127,577 | 108 gt from falling clk |
 | `build_math_mmio` | 115 × 69 × 126 | 83,611 | 126 gt from falling clk |
 | `build_rom` | 45 × 69 × 119 | 26,341 | 54 gt from falling clk |
@@ -141,12 +164,6 @@ vertical crossing and carry techniques in ASTRA's ALU.
   multiplicand modulo 2⁴⁰. The standalone 16-bit unit uses 24 product bits.
   Its clock splits before the ROM so the product port sits next to
   the accumulator instead of routing the full bus past the ROM.
-* Seven paired X rails drive 128 column inhibit towers. Each row decodes
-  seven Y tower taps and the plot gate. Even and odd column banks approach
-  one shared row line from opposite sides. Only the addressed repeater
-  unlocks. An observer detects a changed stored value and toggles its
-  copper bulb, so repeated writes are idempotent. Fill bypasses both
-  inhibits. The buffer isolates the observer from changes of lock state.
 
 ### Standalone folds
 
@@ -169,125 +186,94 @@ The control wires rise 36 blocks with even parity. The math clock takes
 that longer path too, increasing its blanking delay by 40 gt. The MMIO
 read deck still uses the in-line table and original read timing.
 
-### Testing parity decks
+### Production display
 
-`parity_tunnels` drives an 8 × 8 array with one lever per chain at
-Z = −4, −14, −24 or −34 according to `x%2 + 2*(y%2)`. It checks every
-bulb on every tick of both transitions. Adjacent straight chains work.
+Depth below is measured along −Z in standalone coordinates. Every
+4 × 2 group has eight bits of shadow memory and shares a pulse path.
+The three parts of that path account for most of the block cost.
 
-The problem appears when adding the nearest bank's selector. With the
-(0,0) bank nearest the face, the other three positions in **every**
-2 × 2 cell must carry through paths for the entire thickness of that
-bank. Its remaining positions are isolated along both X and Y. At
-(2i,2j,z) the existing latch uses (2i+1,2j,z) for a side lock. That is
-the (1,0) tunnel. Its tap at (2i,2j−1,z+1) occupies a (0,1) tunnel,
-and every odd X on the row bus conflicts as well. `nearest_deck_conflicts`
-checks those placements on a 4 × 4 bank. Changing the order of the four
-parities just translates the conflict. A straight observer can support
-a repeater above it, but cannot also occupy the repeater's position.
-Stone between two observers has no power-dependent state for the next
-observer to watch. This rules out directly replicating the existing
-selector on these four decks. Other selectors remain possible.
+| Region inside the 128 × 128 footprint | Depth | Blocks |
+|---|---:|---:|
+| Bulbs, output pairs and short observer runs | 0–25 | 358,400 |
+| Analog paths, selection gates and pulse bus | 26–74 | 702,080 |
+| Memory banks and collectors | 75–146 | 689,920 |
+| All wiring and supports outside the footprint | All | 93,702 |
 
-### Experimental paired outputs
+These counts include supports. The entire panel uses 395,264 observers.
+The gate and memory layers alone exceed the display block budget.
 
-`analog_panel` in the parity tests uses two row depths instead. Even
-rows drive the front directly. Odd rows traverse 18 observers that
-also support the even rows. Each group of four columns uses two mirrored
-pairs. Both outputs of a pair idle high. The selected output drops and
-returns high once per local 4 gt pulse.
+#### Color memory and addressing
 
-| Pulse | Shared strength | Reflected pair after subtracting 7 | Output that drops |
+X[6:2] selects one group of four columns. Each of its five address
+bits has true and inverted rails. A tap for each group combines
+mismatches on a longitudinal wire below the wall. X[1:0] and row parity
+choose the bank. Each bank decodes seven Y bits at the side of the
+panel, with alternating tap polarities to compensate for the torch
+towers. A row inhibit and a column inhibit feed the side lock of
+each memory repeater. Only an addressed bit can capture the color.
+
+Two buffer repeaters separate the lock from an upward observer. The
+observer sees a transition only when the stored bit changes. Its pulse
+joins the collector for that 4 × 2 group. A write of the current color
+therefore has no pulse to deliver. Clear overrides both address inhibits.
+The standalone clear line also subtracts the color input to force zero.
+MMIO fill retains the current FB_COLOR, including one.
+
+#### Selecting the right bulb
+
+A subtract comparator and delayed side input form a 16 gt pulse on
+a rising strobe. One branch starts the row write. A second starts a
+delay line for the selected four-column group, or all groups on fill.
+Each bank feeds the collector at a different distance. One phase tap
+unlocks the corresponding side repeater as that bank's pulse arrives.
+The gate closes after the side repeater returns low. The row and clock
+paths use the same tower pitch and horizontal regeneration interval,
+so they stay aligned across the panel.
+
+| Bank | X mod 4 | Y mod 2 | Memory depth | Gate tower depth | Gap from previous tap (gt) | Base latency (gt) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 3 | 1 | 86 | 70 | 28 | 208 |
+| 1 | 2 | 1 | 94 | 65 | 24 | 226 |
+| 2 | 2 | 0 | 102 | 59 | 28 | 248 |
+| 3 | 3 | 0 | 110 | 54 | 24 | 266 |
+| 4 | 0 | 1 | 118 | 46 | 34 | 286 |
+| 5 | 1 | 1 | 126 | 41 | 24 | 304 |
+| 6 | 1 | 0 | 134 | 35 | 32 | 330 |
+| 7 | 0 | 0 | 142 | 30 | 24 | 348 |
+
+The first gap starts at the clock distribution rail. The shared pulse
+runs on the two inner lanes and crosses at depth 47. Staggering the
+comparators on the two outer lanes lets stone carry analog power on
+one row while supporting the next. Odd rows reach the front through
+10, 11, 18 or 19 observers, depending on the column. Even rows drive
+the bulbs through repeaters.
+
+Two outputs share each analog path. Both idle high. One output drops
+and rises once to toggle its bulb. The reflected even pair subtracts
+seven to keep it from suppressing its neighbor.
+
+| Pulse | Shared strength | After subtracting seven | Output that drops |
 |---|---:|---:|---|
 | Idle | 8 | 1 | Neither |
 | Side input to subtractor | 0 | 0 | Dust feeding repeater |
-| Strong power through stone | 15 | 8 | Comparator with side input from dust |
+| Strong power through stone | 15 | 8 | Comparator with dust on its side |
 
-The comparator thresholds are 8 and 2. The reflected pair must stay at
-or below 8 to avoid suppressing the neighboring pair's comparator.
-A level-8 composter, comparator and two dust positions provide the
-7 used for subtraction. The two dust outputs are staggered by three
-blocks in Z. The simulator's initial placement pulses are compensated
-in the bulb states.
+The isolated lever fixtures in `tests/parity/mod.rs` remain electrical
+regression tests for the original pair and tunnel designs. The production
+builder and exported schematic have no per-pixel controls.
 
-For reproduction, run `cargo test --test gpu_mc_tick parity -- --nocapture`.
-In the test layout, the front is Z = 0. For a four-column group starting
-at X = 4k, let Z₀ = −18 × (Y mod 2). All four levers sit at pixel height.
-
-| Pixel X | Lever X | Lever Z |
-|---|---|---|
-| 4k | 4k+2 | Z₀−11 |
-| 4k+1 | 4k+2 | Z₀−12 |
-| 4k+2 | 4k+1 | Z₀−15 |
-| 4k+3 | 4k+1 | Z₀−14 |
-
-The two levers of a pair occupy consecutive Z positions. Their side
-repeaters point along X into the encoder, and the opposite pair needs
-the adjacent X lane. Replacing each lever with an independent straight
-rear feed would run the front feed through the rear input of that pair.
-
-`analog_rows` writes and erases each pixel of an 8 × 8 wall with
-tick-by-tick checks. `analog_parallel_pulses` exercises even and odd
-columns in separate phases. `analog_full` tests all 16,384 local inputs
-individually at 128 × 128, including the tick before the toggle, the
-toggle tick and a full frame check after each row. The four column
-delays are 26, 28, 34 and 32 gt. Odd rows add 32 gt. These inputs toggle
-pixels unconditionally. To use this layout with MMIO, a circuit must
-still route each requested change to the internal side inputs, suppress
-same-color writes and select changes during fill. The tests use direct
-lever interactions and do not implement any of those functions in software.
-
-### Wiring the face
-
-Both `bulb(x,y)` and `gpu_bulb(x,y)` return **(63+x,70+y,76)**. Firmware
-still counts upward. For a top-down image read `gpu_bulb(x,127-row)`.
-The same origin applies to small test panels.
-
-Start at the bulb and follow the observer at Z = 75 north. Each axis
-expands at depth `10 + abs(index − 63)`. At that layer a path moves from
-63 + index to 2 × index, with an additional fixed +7 on Y. Outer indices
-have already moved beyond the interval that the current index needs.
-Inner indices remain inside it. At equal radii the path moves along X
-first and Y second. The final upward observer watches the buffer at
-(2x,8+2y,9−8(x mod 2)). Every observer has a single watched neighbor.
-Two paths sharing any observer would end at the same buffer. The topology
-test follows every path and checks its distinct endpoint.
-
-For each of 16,384 paths there are 65 straight positions above Z = 10.
-The average absolute displacement from 63 is 32 on each axis. That gives
-16,384 × (65 + 32 + 32) observers before counting the bank connections.
-Subtracting these observers from the integrated count leaves 1,162,667
-blocks, already above the 900k target. The tests account for the exact
-front count, the backing electronics (under 1.163M), and the complete
-geometry separately. This is the cost of this
-routing scheme. It gives no lower bound for other circuits.
-
-For this specific latch there are two independent spacing constraints.
-The data repeater occupies (x,y,z) and its side lock occupies (x+1,y,z).
-Moving an identical cell one block sideways would place its data repeater
-on the previous lock. The upward observer below the output buffer occupies
-(x,y−1,z+1). Moving a row up one block would place its observer on the
-previous buffer. Staggering alternate columns in depth avoids some
-conflicts, but the continuous color and inhibit towers also need paths
-through all rows. The observer fan resolves this at the cost measured
-above.
-
-**Loading matters.** The raw builder accounts for the ordered placement
-updates in `nucleation_hdl::verify::simulate`. Every observer pulses
-during initialization. In the increasing X and Y directions an even
-positive run changes the initial parity, and matching positive runs
-join at the corner. The initial bulb flags compensate for these pulses.
-Let the raw circuit settle before driving it. The exported schematic
-instead contains the settled, dark wall for quiet loading. A paste that
-replays placement updates, changes their order or mirrors the circuit can
-desynchronize the bulbs from their latches. A normal clear cannot repair
-that situation. Live-world paste behavior has not been verified.
+**Loading matters.** The raw builder compensates for placement pulses
+during `nucleation_hdl::verify::simulate`. Let it settle before use.
+The export bakes the settled dark wall. A paste that replays updates,
+changes placement order or mirrors the circuit can desynchronize bulbs
+from their shadow bits. Clear cannot repair a bulb that disagrees with
+its memory. Live-world paste behavior has not been verified.
 
 ## Standalone pins
 
 | Tile | Inputs, bit zero | Outputs, bit zero, facing south unless marked |
 |---|---|---|
-| Display | px[7] (−10,−3,−96) −X, py[7] (−38,0,−13) +X, color (−6,4,−13), plot_strobe (−24,0,−13), clear_strobe (−14,−3,−22) | 128 × 128 bulb wall |
+| Display | px[7] (−9,−18,−2) −X, py[7] (−32,−3,−53) +X, color (−7,−3,−74), plot_strobe (−32,4,−49), clear_strobe (−28,4,−42) | 128 × 128 bulb wall |
 | Line | x0,x1,y0,y1 [7] at (x,0,0) for x = 8,12,128,132 respectively, clk (68,0,0), start (72,0,0) | px[7] (4,0,97), py[7] (124,0,77), plot_strobe (16,0,96), busy (20,0,77) |
 | ROM | angle[8] (8,0,0), clk (44,36,95) | sin[16] (16,36,−3) north, cos[16] (28,36,−6) north |
 | Math | mul_a[16] (0,0,0), mul_b[16] (48,0,0), angle[8] (80,0,0), clk (28,0,0), start (24,0,0) | product[16] (56,16,55), sin[16] (88,36,−3) north, cos[16] (100,36,−3) north |
@@ -299,11 +285,13 @@ standalone parallel outputs except busy. Read at the falling-edge offsets
 above. Math needs 24 shift-add clocks after loading. The ROM accepts a
 new angle at the rising edge.
 
-For the standalone panel use 512 gt setup, 512 gt strobe and 512 gt
-release. Standalone clear always writes zero. A changed pixel toggles
-`pixel_latency_gt(x,y)` gt after plot rises. The formula is
-`2 × (82 + 8 × (x mod 2) + y + 1 + floor((2x+1)/12) + |x−63| + |y−63|)`.
-For the longest routes this extends into the 512 gt release phase.
+The standalone panel retains a conservative 512 gt phase allowance.
+The full sweep uses 200 gt of setup followed by a 200 gt plot pulse.
+The next address can be set when the pulse falls. A changed pixel
+toggles `pixel_latency_gt(x,y)` gt after the rising edge, equal to
+`base + 2 × (floor(y/2) + floor((x+8)/12))` using the bank table above.
+The longest latency is 496 gt. The next request can be in progress
+when this happens.
 
 ## Reproduction and references
 
@@ -316,13 +304,18 @@ the standalone wall. The integrated build is available through Rust.
 
 `tests/gpu_mc_tick.rs` drives lever changes through `mc_tick::Simulation`
 and `mc_tick_jit::NativeTickGraph`. An 8×8 panel is written and erased
-pixel by pixel with every bulb sampled on every game tick. The full panel
+pixel by pixel with every bulb sampled on every game tick. A 16 × 16
+test repeats writes and tests clear with both data levels. Rectangular
+tests check the padding at the edge of incomplete 4 × 2 groups.
+The full panel
 uses 128 plot addresses with one visit per row and column, plus corner,
 clear and repeated-write probes. Every bulb is read after each operation.
 The separate `all_addresses` test writes all 16,384 addresses using
 200 gt setup and 200 gt strobe, with the rows in Gray code order. It
-checks each bulb just before and at its expected toggle and the whole
-frame after each column. It runs separately because of its runtime.
+runs four independent 32-column sweeps on complete panels. Each worker
+checks the addressed bulb one tick before and at its expected toggle,
+then checks the entire frame after each column. The sweep runs separately
+because of its runtime and memory use.
 Use `cargo test --test gpu_mc_tick all_addresses -- --ignored --nocapture`.
 
 The MMIO tests cover both fills, packed and unpacked writes, eight octants, a triangle,
