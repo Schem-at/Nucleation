@@ -289,21 +289,28 @@ fn look(spec: &PlotSpec, sim: &Simulation) -> Frame {
         }
     }
     if spec.fields.bodies {
-        let mut bodies: Vec<_> = sim
-            .entity_bodies()
-            .iter()
-            .filter(|b| !b.is_minecart && intersects(b.min, b.max))
-            .collect();
-        bodies.sort_by_key(|body| body.id);
+        let mut bodies: Vec<(u32, &str, [f64; 3])> = Vec::new();
+        for body in sim.entity_bodies() {
+            if !body.is_minecart && intersects(body.min, body.max) {
+                let feet = [
+                    (body.min[0] + body.max[0]) * 0.5,
+                    body.min[1],
+                    (body.min[2] + body.max[2]) * 0.5,
+                ];
+                bodies.push((body.id, body.kind.trim_start_matches("minecraft:"), feet));
+            }
+        }
+        // Lit TNT is kept apart from the other bodies.
+        for tnt in sim.primed_tnts().iter().filter(|t| !t.removed) {
+            let (min, max) = mc_tick::explosion::tnt_aabb(tnt.pos);
+            if intersects(min, max) {
+                bodies.push((tnt.id, "tnt", tnt.pos));
+            }
+        }
+        bodies.sort_by_key(|(id, ..)| *id);
         let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-        for body in bodies {
-            let kind = body.kind.trim_start_matches("minecraft:");
+        for (_, kind, feet) in bodies {
             let n = seen.entry(kind).or_default();
-            let feet = [
-                (body.min[0] + body.max[0]) * 0.5,
-                body.min[1],
-                (body.min[2] + body.max[2]) * 0.5,
-            ];
             let pos = feet.map(thousandths).join(",");
             frame.bodies.insert(format!("{kind}#{n}"), pos);
             *n += 1;

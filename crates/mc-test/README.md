@@ -21,7 +21,7 @@ The [`nucleation` CLI](../../services/cli) finds and runs them:
 ```bash
 cargo install --locked --path services/cli
 
-nucleation test worlds/mc-tick-oracle                # 330-plot Vanilla 26.2 Anvil oracle world
+nucleation test worlds/mc-tick-oracle                # 418-plot Vanilla 26.2 Anvil oracle world
 nucleation test worlds/mc-tick-oracle/showcase       # standalone self-testing .schem files
 nucleation test crates/nucleation/tests/scenarios    # tests stored inside .litematic files
 nucleation test crates/mc-tick/tests/cases           # .test.json files beside .snbt structures
@@ -41,7 +41,7 @@ It exits with status 1 if any test fails. A failure lists every missed check, pl
 | `<name>.test.json` beside `<name>.snbt` | One test, or an array of tests |
 | Inside a `.litematic` or `.schem` | The same JSON, in a root `NucleationTest` tag |
 
-`nucleation port --out <dir> [--format schem|litematic] [--filter <substr>] <paths>` converts `.snbt` gametest structures or Anvil oracle worlds into self-contained `.litematic` or `.schem` test files. See [`worlds/mc-tick-oracle/README.md`](../../worlds/mc-tick-oracle/README.md) for the 330-plot Minecraft 26.2 parity dataset.
+`nucleation port --out <dir> [--format schem|litematic] [--filter <substr>] <paths>` converts `.snbt` gametest structures or Anvil oracle worlds into self-contained `.litematic` or `.schem` test files. See [`worlds/mc-tick-oracle/README.md`](../../worlds/mc-tick-oracle/README.md) for the 418-plot Minecraft 26.2 parity dataset.
 
 ## A test
 

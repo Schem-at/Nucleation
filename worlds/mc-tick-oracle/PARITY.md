@@ -6,11 +6,11 @@ shows the same with the first differing tick of each plot.
 
 | Engine | Matches | Known differences | New differences | Not run |
 |---|--:|--:|--:|--:|
-| interpreted | 327 | 3 | 0 | 0 |
-| compiled | 58 | 0 | 0 | 272 |
-| jit | 47 | 0 | 0 | 283 |
+| interpreted | 387 | 30 | 0 | 1 |
+| compiled | 66 | 1 | 0 | 351 |
+| jit | 48 | 0 | 0 | 370 |
 
-Of 330 plots. The JIT does not report dust strengths, so dust is left out of its column.
+Of 418 plots. The JIT does not report dust strengths, so dust is left out of its column.
 In the tables, ✓ matches on every tick; ▲ differs as listed in
 `known-divergences.json`, ✕ in a new way, each with the first tick that differs and how
 many do; – was not run.
@@ -46,6 +46,7 @@ many do; – was not run.
 | `bookshelf_last_slot` | ✓ | – | – |  |
 | `cauldron_other` | ✓ | ✓ | – |  |
 | `cauldron_water` | ✓ | ✓ | – |  |
+| `comparator_click_mode` | ▲ 5 (10/27) | – | – | mc-tick's Comparator has no on_used: a right click must toggle compare/subtract and re-read the output (ComparatorBlock.useWithoutItem) |
 | `comparator_clock` | ✓ | – | ✓ |  |
 | `comparator_compare` | ✓ | – | – |  |
 | `comparator_fader` | ✓ | – | ✓ |  |
@@ -58,6 +59,15 @@ many do; – was not run.
 | `comparator_through_block` | ✓ | – | – |  |
 | `composter_ladder` | ✓ | ✓ | – |  |
 | `crafter_disabled_slots` | ✓ | – | – |  |
+| `cud_chest_insert` | ✓ | – | – |  |
+| `cud_hopper_passes_item` | ✓ | – | – |  |
+| `cud_observer_latch` | ▲ 36 (13/49) | – | – | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it |
+| `cud_piston_moves_composter` | ▲ 33 (12/45) | – | – | mc-tick never runs the hasAnalogOutputSignal half of Level.markAndNotifyBlock: a block set down with a comparator reading (cake, composter) must call updateNeighbourForOutputSignal, which reaches comparators through one solid block. The comparator stays stale until something else wakes it; here the block arrives by piston |
+| `cud_subtract_side` | ✓ | – | – |  |
+| `cud_through_block` | ✓ | – | – |  |
+| `hex_compare_subtract_table` | ✓ | ✓ | – |  |
+| `hex_fill_thresholds` | ✓ | – | – |  |
+| `hex_inverter` | ✓ | – | – |  |
 | `jukebox_discs` | ✓ | – | – |  |
 | `lectern_pages` | ✓ | ✓ | – |  |
 | `repeater_delays` | ✓ | ✓ | ✓ |  |
@@ -96,6 +106,8 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `instant_bubble_column` | ✓ | – | – |  |
+| `instant_rail_wire` | ✓ | ✓ | – |  |
 | `observer_chain` | ✓ | ✓ | ✓ |  |
 | `observer_clock` | ✓ | – | – |  |
 | `observer_diode` | ✓ | – | ✓ |  |
@@ -118,9 +130,15 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `flyer_dock_counts_arrival` | ✓ | – | – |  |
+| `flyer_docks_at_barrels` | ✓ | – | – |  |
 | `flyer_honey` | ✓ | – | – |  |
+| `flyer_honey_cargo` | ▲ 5 (86/91) | – | – | mc-tick runs PistonMovingBlockEntity.moveStuckEntities only for carts (and lit TNT): an item on moving honey must be carried 0.5 a tick, where mc-tick lets it slide off |
 | `flyer_long` | ✓ | – | – |  |
 | `flyer_slime` | ✓ | – | – |  |
+| `instant_dust_uncut` | ✓ | – | – |  |
+| `instant_repeater_falling_edge` | ✓ | – | – |  |
+| `lever_on_piston` | ▲ 5 (30/35) | – | – | mc-tick never re-checks a lever's support: LeverBlock.updateShape must drop it when the face behind stops being sturdy, as the side of an extending piston does |
 | `piston_breaks` | ✓ | – | – |  |
 | `piston_broken_in_half` | ✓ | – | – |  |
 | `piston_bud` | ✓ | – | – |  |
@@ -169,6 +187,16 @@ many do; – was not run.
 | `hopper_pickup` | ✓ | – | – |  |
 | `hopper_tie` | ✓ | – | – |  |
 | `hopper_timer` | ✓ | – | – |  |
+| `rng_composter_odds` | ✓ | – | – |  |
+| `rng_dispenser_compass` | ✓ | – | – |  |
+| `rng_dispenser_down_shaft` | ▲ 47 (14/61) | – | – | merge_neighbours keeps the ticking stack when both counts are equal; ItemEntity.tryToMerge keeps the other one, so the merged stack must lie where the newer item was. Every throw before that is bit-exact |
+| `rng_door_sound_draw` | ▲ 12 (49/61) | – | – | mc-tick draws nothing for a door's sound; vanilla takes one nextFloat from the level random for its pitch, which moves every later draw by one |
+| `rng_dropper_cascade` | ✓ | – | – |  |
+| `rng_dropper_lanes_reversed` | ✓ | – | – |  |
+| `rng_dropper_nine_slots` | ✓ | – | – |  |
+| `rng_dropper_up_fountain` | ✓ | – | – |  |
+| `rng_piston_break_draws` | ▲ 16 (45/61) | – | – | pop_item takes five draws from the level random; Block.popResource takes three, for the position. The throw comes from the item entity's own unseeded random. The piston's sound draw is missing as well (see rng_piston_sound_draw) |
+| `rng_piston_sound_draw` | ▲ 12 (49/61) | – | – | mc-tick draws nothing for a piston's sound; vanilla takes one nextFloat from the level random for its pitch on each stroke, which moves every later draw |
 | `rng_seeded_dispenser_item_vel` | ✓ | – | – |  |
 | `rng_seeded_dropper_slots` | ✓ | – | – |  |
 | `rs_chiseled_bookshelf_hopper_slots` | ✓ | – | – |  |
@@ -178,11 +206,19 @@ many do; – was not run.
 | `rs_hopper_push_vs_pull_order` | ✓ | – | – |  |
 | `rs_jukebox_hopper_insert_extract` | ✓ | – | – |  |
 | `rs_qc_dispenser_bud` | ✓ | – | – |  |
+| `shulker_dispense_blocked` | ✓ | – | – |  |
+| `shulker_dispense_facing` | ✓ | – | – |  |
+| `shulker_pack_and_ship` | ✓ | – | – |  |
+| `shulker_piston_break` | ✓ | – | – |  |
+| `shulker_refuses_shulker` | ▲ 8 (71/79) | – | – | mc-tick lets a hopper and a dropper put a shulker box into a shulker box; ShulkerBoxBlockEntity.canPlaceItemThroughFace refuses any item that does not fit inside container items |
+| `shulker_sticky_piston_leaves_it` | ✓ | – | – |  |
+| `shulker_two_colours_seeded` | ✓ | – | – |  |
 
 ## Inputs, outputs & physics
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `bell_powered_edges` | ✓ | – | – |  |
 | `bulb_counter` | ✓ | ✓ | ✓ |  |
 | `bulb_short_pulses` | ✓ | – | – |  |
 | `buttons` | ✓ | ✓ | ✓ |  |
@@ -190,6 +226,7 @@ many do; – was not run.
 | `gravel_fall` | ✓ | – | – |  |
 | `lamp_off_delay` | ✓ | – | ✓ |  |
 | `lava_flow` | ✓ | – | – |  |
+| `leaves_distance_wire` | ✓ | ✓ | – |  |
 | `note_block` | ✓ | – | – |  |
 | `openables` | ✓ | – | – |  |
 | `plates_items` | ✓ | – | – |  |
@@ -206,6 +243,7 @@ many do; – was not run.
 | `scaffolding_distance_signal` | ✓ | – | – |  |
 | `scaffolding_reach` | ✓ | – | – |  |
 | `target_block` | ✓ | – | – |  |
+| `target_pushed_while_lit` | ▲ 13 (38/51) | – | – | mc-tick has no TargetBlock.onPlace: a target that arrives with power and no pending tick must reset to 0 at once; mc-tick leaves it lit for good |
 | `tripwire_item` | ✓ | – | – |  |
 | `water_breaks_dust` | ✓ | – | – |  |
 | `water_drain` | ✓ | – | – |  |
@@ -225,6 +263,11 @@ many do; – was not run.
 | `comp_etho_clock_4_item` | ✓ | – | – |  |
 | `comp_minecart_call_station` | ✓ | – | – |  |
 | `comp_priority_encoder_4bit` | ✓ | ✓ | ✓ |  |
+| `hex_bus_gates` | ✓ | ✓ | ✓ |  |
+| `hex_decay_ring` | ✓ | ✓ | – |  |
+| `hex_one_hot_digit` | ✓ | ✓ | – |  |
+| `hex_peak_hold_ring` | ✓ | ✓ | – |  |
+| `hex_thermometer_decoder` | ✓ | ✓ | – |  |
 | `piston_door_2x2` | ✓ | – | – |  |
 | `piston_flip_flop` | ✓ | – | – |  |
 | `rising_edge` | ✓ | ✓ | ✓ |  |
@@ -282,16 +325,41 @@ many do; – was not run.
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
 | `rs_sculk_calibrated_freq_1_vs_8` | ✓ | – | – |  |
+| `sculk_amethyst_relay` | ✓ | – | – |  |
+| `sculk_broken_while_active` | ✓ | – | – |  |
 | `sculk_button_press_and_release` | ✓ | – | – |  |
 | `sculk_calibrated` | ✓ | – | – |  |
+| `sculk_carpet_breaks_silent` | ✓ | – | – |  |
+| `sculk_carpet_does_not_muffle` | ✓ | – | – |  |
 | `sculk_cooldown_deaf_window` | ✓ | – | – |  |
+| `sculk_diagonal_wool_gap` | ✓ | – | – |  |
 | `sculk_distance_delay_and_power` | ✓ | – | – |  |
 | `sculk_door_trapdoor_gate_freq` | ✓ | – | – |  |
+| `sculk_equal_distance_highest` | ✓ | – | – |  |
+| `sculk_freq10_bulbless_note` | ✓ | – | – |  |
+| `sculk_freq10_dispenser_empty` | ✓ | – | – |  |
+| `sculk_freq10_fence_gate` | ✓ | – | – |  |
+| `sculk_freq10_plate` | ✓ | – | – |  |
+| `sculk_freq11_composter` | ▲ 14 (47/61) | – | – | mc-tick emits no vibration for this: BLOCK_CHANGE (11) when a hopper raises a composter's level |
+| `sculk_freq11_jukebox` | ▲ 14 (97/111) | – | – | mc-tick emits no vibration for this: BLOCK_CHANGE (11) when a hopper puts a record in a jukebox |
+| `sculk_freq12_piston_breaks` | ✓ | – | – |  |
+| `sculk_freq12_water_taken` | ▲ 17 (44/61) | – | – | mc-tick emits no vibration for this: FLUID_PICKUP (12) when a dispenser fills a bucket |
+| `sculk_freq13_shulker_placed` | ▲ 17 (44/61) | – | – | mc-tick emits no vibration for this: BLOCK_PLACE (13) when a dispenser sets down a shulker box |
+| `sculk_freq13_water_placed` | ▲ 17 (44/61) | – | – | mc-tick emits no vibration for this: FLUID_PLACE (13) when a dispenser empties a bucket |
+| `sculk_freq2_falling_sand` | ▲ 24 (47/71) | – | – | mc-tick emits no vibration for this: HIT_GROUND (2) when a falling block lands |
+| `sculk_freq2_item_lands` | ▲ 23 (48/71) | – | – | mc-tick emits no vibration for this: HIT_GROUND (2) when an item lands. Items tagged as dampening vibrations, wool among them, stay silent |
+| `sculk_freq3_arrow_then_2` | ▲ 14 (47/61) | – | – | mc-tick emits no vibration for this: PROJECTILE_SHOOT (3) on an arrow's first tick and PROJECTILE_LAND (2) when it sticks |
 | `sculk_lever` | ✓ | – | – |  |
+| `sculk_nearest_wins` | ✓ | – | – |  |
 | `sculk_noteblock_freq6` | ✓ | – | – |  |
 | `sculk_piston_extend_retract_freq` | ✓ | – | – |  |
+| `sculk_radius_limits` | ✓ | – | – |  |
+| `sculk_retuned_in_flight` | ✓ | – | – |  |
+| `sculk_silent_components` | ✓ | – | – |  |
+| `sculk_strong_power_down` | ✓ | – | – |  |
 | `sculk_waterlogged_sensor` | ✓ | – | – |  |
 | `sculk_wool` | ✓ | – | – |  |
+| `sculk_wool_item_lands_silent` | ✓ | – | – |  |
 | `sculk_wool_piston_occlusion` | ✓ | – | – |  |
 
 ## Projectiles & Breeze
@@ -319,8 +387,10 @@ many do; – was not run.
 | `phys_arrow_waterlogged_slab` | ✓ | – | – |  |
 | `phys_breeze_multi_arrow_deflect` | ✓ | – | – |  |
 | `phys_wind_charge_candle_extinguish` | ✓ | – | – |  |
-| `phys_wind_charge_chain_openables` | ▲ 12 (10/46) | – | – | vanilla global server ENTITY_COUNTER % 4 item resting phase wakes the falling ingot 1 tick earlier in vanilla |
+| `phys_wind_charge_chain_openables` | ✓ | – | – |  |
 | `phys_wind_charge_oak_vs_iron_doors` | ✓ | – | – |  |
+| `rng_dispenser_wind_charges` | ✓ | – | – |  |
+| `rng_wind_burst_draws` | ▲ 36 (49/85) | ▲ 36 (49/85) | – | mc-tick skips the shuffle of the blocks a burst hit: ServerExplosion.interactWithBlocks runs Util.shuffle with the level random, one nextInt for each block but one. Replaying Java's generator with a shuffle of 61 positions per burst gives vanilla's slot picks, and without it mc-tick's. Any explosion that breaks or triggers blocks does the same |
 | `wind_charge_bell_ring` | ✓ | ✓ | – |  |
 | `wind_charge_burst_radius` | ✓ | ✓ | – |  |
 | `wind_charge_copper_bulb` | ✓ | – | – |  |
@@ -335,6 +405,9 @@ many do; – was not run.
 |---|---|---|---|---|
 | `boat_pressure_plate` | ✓ | – | – |  |
 | `boat_water_buoyancy` | ✓ | – | – |  |
+| `honey_carries_items` | ▲ 15 (36/51) | – | – | two gaps: moveStuckEntities is not applied to items, so honey does not carry them; and an item resting on a block a piston takes away falls at once, where vanilla leaves it until its next every-fourth-tick look |
+| `honey_carries_stands` | ▲ 15 (36/51) | – | – | two gaps: moveStuckEntities is not applied to armor stands, so honey does not carry them; and an armor stand whose floor a piston takes away hangs in the air instead of falling |
+| `honey_pushes_items` | ✓ | – | – |  |
 | `item_blue_ice_slide` | ✓ | – | – |  |
 | `item_bubble_column_up` | ✓ | – | – |  |
 | `item_cactus_destroy` | ✓ | – | – |  |
@@ -353,8 +426,9 @@ many do; – was not run.
 | `mob_chicken_egg_hopper` | ▲ 0 (60/81) | – | – | VanillaOracle ticks REST_TICKS=40 before tick 0, laying the EggLayTime=20 egg before recording starts |
 | `phys_boat_ice_piston_launch` | ✓ | – | – |  |
 | `phys_item_ice_corner_turn` | ✓ | – | – |  |
-| `phys_item_magma_vs_soul_column` | ▲ 23 (2/56) | – | – | vanilla global server ENTITY_COUNTER % 4 item resting phase causes a 2-tick 0.015-block floor pop difference |
+| `phys_item_magma_vs_soul_column` | ✓ | – | – |  |
 | `phys_stand_stacked_drop` | ✓ | – | – |  |
+| `slime_lift_items` | ▲ 17 (44/61) | – | – | an item riding honey or stone pushed upward sinks into the block in mc-tick instead of being raised with it and set down on top; the slime launch beside it is exact |
 | `stand_plate_piston_push` | ✓ | – | – |  |
 | `stand_trapdoor_drop` | ✓ | – | – |  |
 
@@ -362,6 +436,8 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `dispenser_drains_slab` | – | – | – | mc-tick refuses it: an empty bucket fired at a waterlogged block (SimpleWaterloggedBlock.pickupBlock) panics as unmeasured. Vanilla sets waterlogged=false and fills the bucket |
+| `dispenser_waterlogs_slab` | ▲ 8 (23/31) | – | – | mc-tick's dispenser empties a water bucket only into air: a waterloggable block in front must take the water (LiquidBlockContainer.placeLiquid) and leave an empty bucket, where mc-tick throws the bucket out |
 | `fall_anvil_lands_and_breaks` | ✓ | – | – |  |
 | `fall_concrete_powder_midair_water` | ✓ | – | – |  |
 | `fall_red_sand_on_scaffolding` | ✓ | – | – |  |
@@ -380,10 +456,16 @@ many do; – was not run.
 | `fluid_water_spares_lever_button` | ✓ | ✓ | – |  |
 | `fluid_waterlog_stairs` | ✓ | – | – |  |
 | `fluid_waterlog_trapdoor` | ✓ | – | – |  |
+| `lightning_rod_inert_and_wet` | ✓ | – | – |  |
 | `phys_fall_sand_through_cobweb` | ✓ | – | – |  |
 | `phys_fluid_water_cauldron_trough` | ✓ | – | – |  |
 | `phys_lava_water_all_three` | ✓ | – | – |  |
 | `phys_waterlogged_slab_containment` | ✓ | ✓ | – |  |
+| `waterlogged_chest_works` | ▲ 15 (46/61) | – | – | mc-tick's waterlogged chest does not schedule its water when a neighbour changes (ChestBlock.updateShape), so nothing flows out of it |
+| `waterlogged_leaves_hold_water` | ✓ | – | – |  |
+| `waterlogged_piston_strips` | ✓ | – | – |  |
+| `waterlogged_rail_washed_off` | ▲ 13 (98/111) | – | – | mc-tick's waterlogged rail does not schedule its water when a neighbour changes (BaseRailBlock.updateShape), so nothing flows until the rail breaks |
+| `waterlogged_scaffolding_falls` | ✓ | – | – |  |
 
 ## Doors & Contraptions
 
@@ -413,9 +495,15 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
+| `rng_tnt_block_rays` | ▲ 84 (13/97) | – | – | mc-tick skips the nextDouble PrimedTnt draws for the angle of its hop, and the hop itself (see tnt_prime_hop_seeded), so all 1352 ray rolls are off. The same blast from a TNT cart, which draws nothing first, is exact |
+| `rng_tnt_cart_rays_glass` | ✓ | – | – |  |
+| `rng_tnt_cart_rays_layers` | ✓ | – | – |  |
+| `rng_tnt_cart_rays_mixed` | ✓ | – | – |  |
+| `tnt_chain_random_fuse` | ▲ 107 (19/126) | – | – | mc-tick destroys TNT caught in a blast; TntBlock.wasExploded must light it instead, with a fuse of nextInt(fuse / 4) + fuse / 8 (10 to 29 ticks) |
 | `tnt_fall_into_pit` | ✓ | – | – |  |
 | `tnt_fuse_and_obsidian_shield` | ✓ | – | – |  |
 | `tnt_ignites_sculk_freq15` | ✓ | – | – |  |
 | `tnt_minecart_activator_rail` | ✓ | – | – |  |
+| `tnt_prime_hop_seeded` | ▲ 5 (79/91) | – | – | mc-tick lights TNT at rest; the PrimedTnt constructor gives it velocity (-sin a * 0.02, 0.2, -cos a * 0.02) with a = nextDouble() * 2 pi from the level random |
 | `tnt_water_absorbs_blast` | ✓ | – | – |  |
 | `tnt_water_flow_push` | ✓ | – | – |  |

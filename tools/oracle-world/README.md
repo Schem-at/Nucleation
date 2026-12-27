@@ -26,7 +26,9 @@ run.
 1. `oracle-world export` turns the books into `plan.json`.
 2. `java/VanillaOracle.java` opens a copy of the save in an in-process server
    (`GameTestServer`, so no EULA prompt, network or login), lets the game
-   upgrade it, plays every plot at once and records each tick.
+   upgrade it, plays the plots with a `#seed` one at a time and then all the
+   others at once, and records each tick. Entity ids are lined up so that a
+   resting item acts as if its plot were alone in the world.
 3. `oracle-world verify` holds those recordings to the books. If this fails, the
    *book* is wrong, or the new version changed behaviour. `oracle-world drift`
    then compares them with the committed recording, tick by tick.
