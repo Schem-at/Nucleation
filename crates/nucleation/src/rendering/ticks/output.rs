@@ -1,7 +1,7 @@
 //! Sample the shared scene lazily. Images and movies use the same frame path.
 use super::{camera_at, CameraKey, TickMovie, TickReport};
 use crate::rendering::{
-    render_animation_stream_iter,
+    render_draw_lists,
     video::{temporary_output_path, VideoEncoder},
     RenderConfig, RenderError, VideoConfig,
 };
@@ -171,7 +171,7 @@ impl TickMovie {
         });
         let stream = |sink: &mut dyn FnMut(usize, &[u8]) -> Result<(), RenderError>| {
             let mut canvas = Vec::new();
-            render_animation_stream_iter(&self.meshes, samples, config, None, |index, pixels| {
+            render_draw_lists(&self.meshes, samples, config, |index, pixels| {
                 if !o.overlay {
                     return sink(index, pixels);
                 }
@@ -218,26 +218,13 @@ impl TickMovie {
                             file.write_all(&png).map_err(RenderError::Io)
                         })?;
                     } else {
-                        use image::codecs::gif::{GifEncoder, Repeat};
-                        let mut encoder = GifEncoder::new_with_speed(&mut file, 10);
-                        encoder
-                            .set_repeat(Repeat::Infinite)
-                            .map_err(|e| e.to_string())?;
+                        let mut gif = super::gif::GifWriter::new(&mut file, width, height);
                         stream(&mut |i, pixels| {
                             // GIF stores centiseconds. Round boundaries to avoid accumulated drift.
                             let boundary = |n: usize| (n as f64 * 100. / o.fps).round() as u32;
-                            let delay = image::Delay::from_numer_denom_ms(
-                                (boundary(i + 1) - boundary(i)) * 10,
-                                1,
-                            );
-                            let rgba = image::RgbaImage::from_raw(width, height, pixels.to_vec())
-                                .ok_or_else(|| {
-                                RenderError::VideoEncode("Invalid frame dimensions".into())
-                            })?;
-                            encoder
-                                .encode_frame(image::Frame::from_parts(rgba, 0, 0, delay))
-                                .map_err(|e| RenderError::VideoEncode(e.to_string()))
+                            gif.push(pixels, (boundary(i + 1) - boundary(i)) * 10)
                         })?;
+                        gif.finish().map_err(|e| e.to_string())?;
                     }
                     file.flush().map_err(|e| e.to_string())?;
                     drop(file);
@@ -275,7 +262,7 @@ impl TickMovie {
             tick_ms: o.tick_ms / o.speed,
             meshes: self.meshes.len(),
             entities: self.tracks.len(),
-            spans: self.spans.iter().map(Vec::len).sum(),
+            spans: self.placements.iter().map(|p| p.spans.len()).sum(),
             aperture: self.aperture,
             camera_start: camera_at(&keys, 0., config),
             camera_end: camera_at(&keys, ticks as f64, config),

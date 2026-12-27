@@ -6,7 +6,7 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```
 //! use nucleation::SchematicBuilder;
 //!
 //! let schematic = SchematicBuilder::new()
@@ -27,6 +27,9 @@
 //!           "____"],
 //!     ])
 //!     .build()?;
+//!
+//! assert_eq!(schematic.get_block(2, 1, 1).unwrap().name, "minecraft:redstone_torch");
+//! # Ok::<(), String>(())
 //! ```
 
 pub mod palettes;
@@ -138,12 +141,21 @@ impl SchematicBuilder {
     /// This allows you to use entire schematics as building blocks!
     ///
     /// # Example
-    /// ```ignore
-    /// let one_bit_adder = create_1bit_adder();
-    /// let four_bit = SchematicBuilder::new()
-    ///     .map_schematic('A', one_bit_adder)
-    ///     .layers(&[&["AAAA"]])  // 4 adders in a row
+    /// ```
+    /// use nucleation::SchematicBuilder;
+    ///
+    /// let cell = SchematicBuilder::new()
+    ///     .map('s', "minecraft:stone")
+    ///     .map('r', "minecraft:redstone_wire")
+    ///     .layers(&[&["ss"], &["rr"]])
     ///     .build()?;
+    /// let row = SchematicBuilder::new()
+    ///     .map_schematic('A', cell)
+    ///     .layers(&[&["AAAA"]]) // 4 cells in a row
+    ///     .build()?;
+    ///
+    /// assert_eq!(row.get_dimensions(), (8, 2, 1));
+    /// # Ok::<(), String>(())
     /// ```
     pub fn map_schematic(mut self, ch: char, schematic: UniversalSchematic) -> Self {
         self.palette.insert(ch, PaletteEntry::Schematic(schematic));
@@ -162,11 +174,11 @@ impl SchematicBuilder {
     /// Use a standard Unicode palette
     ///
     /// # Example
-    /// ```ignore
+    /// ```
     /// use nucleation::SchematicBuilder;
     ///
     /// let schematic = SchematicBuilder::new()
-    ///     .use_standard_palette()  // Use Unicode characters!
+    ///     .use_standard_palette() // Use Unicode characters!
     ///     .layers(&[
     ///         &["███",
     ///           "███"],
@@ -174,6 +186,9 @@ impl SchematicBuilder {
     ///           "╋╋╋"],
     ///     ])
     ///     .build()?;
+    ///
+    /// assert_eq!(schematic.get_block(1, 1, 0).unwrap().name, "minecraft:repeater");
+    /// # Ok::<(), String>(())
     /// ```
     pub fn use_standard_palette(mut self) -> Self {
         let standard = palettes::StandardPalette::get();
@@ -529,10 +544,18 @@ impl SchematicBuilder {
     /// Only block entries are included.
     ///
     /// # Example
-    /// ```ignore
+    /// ```
+    /// use nucleation::SchematicBuilder;
+    ///
+    /// let builder = SchematicBuilder::new()
+    ///     .map('c', "minecraft:gray_concrete")
+    ///     .layers(&[&["cc"]]);
     /// let json = builder.to_json()?;
-    /// // Save to file or send over network
-    /// std::fs::write("circuit.json", json)?;
+    /// // Save it to a file or send it over the network, then load it again.
+    /// let copy = SchematicBuilder::from_json(&json)?.build()?;
+    ///
+    /// assert_eq!(copy.total_blocks(), 2);
+    /// # Ok::<(), String>(())
     /// ```
     #[cfg(feature = "serde")]
     pub fn to_json(&self) -> Result<String, String> {

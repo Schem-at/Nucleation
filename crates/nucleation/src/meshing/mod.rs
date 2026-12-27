@@ -9,7 +9,7 @@
 //! Enable the `meshing` feature in your `Cargo.toml` to use this module:
 //!
 //! ```toml
-//! nucleation = { version = "0.1", features = ["meshing"] }
+//! nucleation = { version = "0.24", features = ["meshing"] }
 //! ```
 //!
 //! # Meshing Modes
@@ -19,15 +19,21 @@
 //! Returns one [`MeshOutput`] for the entire schematic. Best when you just need
 //! a single GLB/USDZ file.
 //!
-//! ```ignore
-//! use nucleation::{UniversalSchematic, meshing::{MeshConfig, MeshOutput, ResourcePackSource}};
+//! ```
+//! use nucleation::meshing::{MeshConfig, MeshOutput, ResourcePackSource};
+//! use nucleation::UniversalSchematic;
 //!
-//! let schematic = UniversalSchematic::from_litematic_bytes(&data)?;
-//! let pack = ResourcePackSource::from_file("resourcepack.zip")?;
+//! // Or load a file: `nucleation::litematic::from_litematic(&bytes)?`.
+//! let mut schematic = UniversalSchematic::new("cube".into());
+//! schematic.set_block_str(0, 0, 0, "minecraft:stone");
+//! // Or a real pack: `ResourcePackSource::from_file("resourcepack.zip")?`.
+//! let pack = ResourcePackSource::builtin_procedural();
 //! let config = MeshConfig::default();
 //!
 //! let output: MeshOutput = schematic.to_mesh(&pack, &config)?;
-//! std::fs::write("output.glb", output.to_glb()?)?;
+//! let glb = output.to_glb()?; // Write this to `output.glb`.
+//! assert!(glb.starts_with(b"glTF"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ## 2. `mesh_by_region` — Per-region meshes
@@ -35,11 +41,17 @@
 //! Returns a `HashMap<String, MeshOutput>` keyed by region name. Best when
 //! your schematic has meaningful region structure (e.g., Litematic regions).
 //!
-//! ```ignore
+//! ```
+//! # use nucleation::{meshing::{MeshConfig, ResourcePackSource}, UniversalSchematic};
+//! # let mut schematic = UniversalSchematic::new("floor".into());
+//! # schematic.fill_cuboid_str((0, 0, 0), (19, 0, 3), "minecraft:stone");
+//! # let (pack, config) = (ResourcePackSource::builtin_procedural(), MeshConfig::default());
 //! let regions = schematic.mesh_by_region(&pack, &config)?;
 //! for (name, mesh) in &regions {
-//!     std::fs::write(format!("{}.glb", name), &mesh.to_glb()?)?;
+//!     println!("{name}.glb: {} bytes", mesh.to_glb()?.len());
 //! }
+//! # assert_eq!(regions.len(), 1);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ## 3. `mesh_chunks` — Lazy chunk iterator (large/massive schematics)
@@ -48,13 +60,21 @@
 //! Never loads the full world mesh into memory — ideal for streaming or
 //! progressive loading.
 //!
-//! ```ignore
+//! ```
+//! # use nucleation::{meshing::{MeshConfig, ResourcePackSource}, UniversalSchematic};
+//! # let mut schematic = UniversalSchematic::new("floor".into());
+//! # schematic.fill_cuboid_str((0, 0, 0), (19, 0, 3), "minecraft:stone");
+//! # let (pack, config) = (ResourcePackSource::builtin_procedural(), MeshConfig::default());
+//! # let mut chunks = 0;
 //! for chunk_result in schematic.mesh_chunks(&pack, &config, 16) {
 //!     let chunk_mesh = chunk_result?;
 //!     let (cx, cy, cz) = chunk_mesh.chunk_coord.unwrap();
 //!     println!("Chunk ({},{},{}) has {} vertices",
 //!         cx, cy, cz, chunk_mesh.total_vertices());
+//! #   chunks += 1;
 //! }
+//! # assert_eq!(chunks, 2);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use schematic_mesher::{
@@ -1216,10 +1236,18 @@ impl UniversalSchematic {
     /// (`Layer`, `Chunk`) for large builds: per-block meshing means one draw
     /// call per block.
     ///
-    /// ```ignore
-    /// let anim = BuildAnimator::from_schematic(&schem, Grouping::PerBlock);
-    /// let meshes = schem.mesh_groups(&pack, &config, anim.groups())?;
-    /// render_animation(&meshes, &anim.frames(24.0), &render_config, None)?;
+    /// ```
+    /// use nucleation::animation::{Axis, BuildAnimator, Grouping};
+    /// # use nucleation::{meshing::{MeshConfig, ResourcePackSource}, UniversalSchematic};
+    /// # let mut schematic = UniversalSchematic::new("floor".into());
+    /// # schematic.fill_cuboid_str((0, 0, 0), (19, 0, 3), "minecraft:stone");
+    /// # let (pack, config) = (ResourcePackSource::builtin_procedural(), MeshConfig::default());
+    /// let anim = BuildAnimator::from_schematic(&schematic, Grouping::Layer(Axis::Y));
+    /// let meshes = schematic.mesh_groups(&pack, &config, anim.groups())?;
+    /// // With the `rendering` feature, pass both to `render_animation`:
+    /// // `render_animation(&meshes, &anim.frames(24.0), &render_config, None)?`.
+    /// assert_eq!(meshes.len(), anim.groups().len());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn mesh_groups(
         &self,
@@ -1309,22 +1337,6 @@ impl UniversalSchematic {
         })
     }
 
-    /// Create a lazy chunk mesh iterator.
-    ///
-    /// Yields one [`MeshOutput`] per chunk of `chunk_size` blocks on each axis.
-    /// Never loads the full world mesh into memory — best for large/massive
-    /// schematics.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// for result in schematic.mesh_chunks(&pack, &config, 16) {
-    ///     let mesh = result?;
-    ///     let (cx, cy, cz) = mesh.chunk_coord.unwrap();
-    ///     println!("Chunk ({},{},{}) — {} triangles",
-    ///         cx, cy, cz, mesh.total_triangles());
-    /// }
-    /// ```
     /// Mesh the schematic in parallel using `std::thread::scope`.
     ///
     /// Splits the schematic into chunks of `chunk_size` blocks, then meshes
@@ -1336,12 +1348,18 @@ impl UniversalSchematic {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let meshes = schematic.mesh_chunks_parallel(&pack, &config, 32, 8)?;
+    /// ```
+    /// # use nucleation::{meshing::{MeshConfig, ResourcePackSource}, UniversalSchematic};
+    /// # let mut schematic = UniversalSchematic::new("floor".into());
+    /// # schematic.fill_cuboid_str((0, 0, 0), (19, 0, 3), "minecraft:stone");
+    /// # let (pack, config) = (ResourcePackSource::builtin_procedural(), MeshConfig::default());
+    /// let meshes = schematic.mesh_chunks_parallel(&pack, &config, 16, 8)?;
     /// println!("Meshed {} chunks", meshes.len());
     /// for mesh in &meshes {
     ///     println!("  {} triangles", mesh.total_triangles());
     /// }
+    /// # assert_eq!(meshes.len(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn mesh_chunks_parallel(
         &self,
@@ -1383,6 +1401,30 @@ impl UniversalSchematic {
         results.into_iter().map(|(_, result)| result).collect()
     }
 
+    /// Create a lazy chunk mesh iterator.
+    ///
+    /// Yields one [`MeshOutput`] per chunk of `chunk_size` blocks on each axis.
+    /// Never loads the full world mesh into memory — best for large/massive
+    /// schematics.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use nucleation::{meshing::{MeshConfig, ResourcePackSource}, UniversalSchematic};
+    /// # let mut schematic = UniversalSchematic::new("floor".into());
+    /// # schematic.fill_cuboid_str((0, 0, 0), (19, 0, 3), "minecraft:stone");
+    /// # let (pack, config) = (ResourcePackSource::builtin_procedural(), MeshConfig::default());
+    /// # let mut chunks = 0;
+    /// for chunk_result in schematic.mesh_chunks(&pack, &config, 16) {
+    ///     let chunk_mesh = chunk_result?;
+    ///     let (cx, cy, cz) = chunk_mesh.chunk_coord.unwrap();
+    ///     println!("Chunk ({},{},{}) has {} vertices",
+    ///         cx, cy, cz, chunk_mesh.total_vertices());
+    /// #   chunks += 1;
+    /// }
+    /// # assert_eq!(chunks, 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn mesh_chunks(
         &self,
         pack: &ResourcePackSource,

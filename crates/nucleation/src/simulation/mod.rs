@@ -8,10 +8,20 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use nucleation::simulation::{MchprsWorld, generate_truth_table};
+//! ```
+//! use nucleation::simulation::{BlockPos, MchprsWorld};
 //!
-//! let schematic = /* load your schematic */;
+//! // `schematic` is a lever at x=0 wired to a lamp at x=3.
+//! # use nucleation::UniversalSchematic;
+//! # let mut schematic = UniversalSchematic::new("lever and lamp".into());
+//! # for x in 0..4 {
+//! #     schematic.set_block_str(x, 0, 0, "minecraft:stone");
+//! # }
+//! # schematic.set_block_str(0, 1, 0, "minecraft:lever[facing=east,powered=false,face=floor]");
+//! # for x in 1..3 {
+//! #     schematic.set_block_str(x, 1, 0, "minecraft:redstone_wire[power=0,east=side,west=side,north=none,south=none]");
+//! # }
+//! # schematic.set_block_str(3, 1, 0, "minecraft:redstone_lamp[lit=false]");
 //! let mut world = MchprsWorld::new(schematic)?;
 //!
 //! // Interact with levers
@@ -19,8 +29,9 @@
 //! world.tick(20);
 //! world.flush();
 //!
-//! Check lamp state
-//! let is_lit = world.is_lit(BlockPos::new(15, 1, 0));
+//! // Check lamp state
+//! assert!(world.is_lit(BlockPos::new(3, 1, 0)));
+//! # Ok::<(), String>(())
 //! ```
 
 pub mod analysis;

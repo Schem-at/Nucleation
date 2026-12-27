@@ -179,10 +179,20 @@ impl ItemModelResult {
 /// share one item definition file with multiple `custom_model_data` cases.
 ///
 /// # Example
-/// ```ignore
-/// let result1 = schem1.to_item_model(&pack, &config1)?;
-/// let result2 = schem2.to_item_model(&pack, &config2)?;
+/// ```
+/// use nucleation::meshing::{build_resource_pack, ItemModelConfig};
+/// # use nucleation::{meshing::{ResourcePackSource}, UniversalSchematic};
+/// # let mut schematic = UniversalSchematic::new("floor".into());
+/// # schematic.fill_cuboid_str((0, 0, 0), (19, 0, 3), "minecraft:stone");
+/// # let pack = ResourcePackSource::builtin_procedural();
+/// let first = ItemModelConfig::new("floor").with_custom_model_data("1");
+/// let second = ItemModelConfig::new("floor_copy").with_custom_model_data("2");
+///
+/// let result1 = schematic.to_item_model(&pack, &first)?;
+/// let result2 = schematic.to_item_model(&pack, &second)?;
 /// let zip = build_resource_pack(&[&result1, &result2])?;
+/// assert!(zip.starts_with(b"PK"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn build_resource_pack(results: &[&ItemModelResult]) -> Result<Vec<u8>> {
     if results.is_empty() {

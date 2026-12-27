@@ -11,15 +11,25 @@ use std::collections::HashMap;
 ///
 /// # Example
 ///
-/// ```ignore
-/// let schematic = /* your redstone circuit */;
+/// ```
+/// use nucleation::simulation::generate_truth_table;
+///
+/// // `schematic` is a lever wired to a lamp.
+/// # use nucleation::UniversalSchematic;
+/// # let mut schematic = UniversalSchematic::new("lever and lamp".into());
+/// # for x in 0..4 {
+/// #     schematic.set_block_str(x, 0, 0, "minecraft:stone");
+/// # }
+/// # schematic.set_block_str(0, 1, 0, "minecraft:lever[facing=east,powered=false,face=floor]");
+/// # for x in 1..3 {
+/// #     schematic.set_block_str(x, 1, 0, "minecraft:redstone_wire[power=0,east=side,west=side,north=none,south=none]");
+/// # }
+/// # schematic.set_block_str(3, 1, 0, "minecraft:redstone_lamp[lit=false]");
 /// let truth_table = generate_truth_table(&schematic);
 ///
+/// assert_eq!(truth_table.len(), 2);
 /// for row in truth_table {
-///     println!("Input 0: {}, Output 0: {}",
-///         row.get("Input 0").unwrap(),
-///         row.get("Output 0").unwrap()
-///     );
+///     assert_eq!(row["Input 0"], row["Output 0"]);
 /// }
 /// ```
 pub fn generate_truth_table(schematic: &UniversalSchematic) -> Vec<HashMap<String, bool>> {

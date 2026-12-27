@@ -292,29 +292,56 @@ pub fn render_animation_stream_iter<I, F>(
     frames: I,
     config: &RenderConfig,
     hdri: Option<&HdriData>,
-    mut consume: impl FnMut(usize, &[u8]) -> Result<(), RenderError>,
+    consume: impl FnMut(usize, &[u8]) -> Result<(), RenderError>,
 ) -> Result<(), RenderError>
 where
     I: IntoIterator<Item = F>,
     F: std::borrow::Borrow<crate::animation::Frame>,
 {
+    let mut poses = vec![crate::animation::Pose::IDENTITY; meshes.len()];
+    stream_frames(meshes, frames, config, hdri, consume, |renderer, frame| {
+        poses.fill(crate::animation::Pose::IDENTITY);
+        for (id, pose) in &frame.poses {
+            if let Some(slot) = poses.get_mut(*id as usize) {
+                *slot = *pose;
+            }
+        }
+        renderer.set_poses(&poses);
+    })
+}
+
+/// [`render_animation_stream_iter`], except that a frame's poses are the list
+/// of draws: meshes it leaves out are hidden, and one listed twice is drawn
+/// twice. Draws keep their order, which is visible through transparent blocks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn render_draw_lists<F: std::borrow::Borrow<crate::animation::Frame>>(
+    meshes: &[MeshOutput],
+    frames: impl IntoIterator<Item = F>,
+    config: &RenderConfig,
+    consume: impl FnMut(usize, &[u8]) -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    stream_frames(meshes, frames, config, None, consume, |renderer, frame| {
+        renderer.set_draws(frame.poses.iter().copied())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_frames<F: std::borrow::Borrow<crate::animation::Frame>>(
+    meshes: &[MeshOutput],
+    frames: impl IntoIterator<Item = F>,
+    config: &RenderConfig,
+    hdri: Option<&HdriData>,
+    mut consume: impl FnMut(usize, &[u8]) -> Result<(), RenderError>,
+    mut pose: impl FnMut(&GpuRenderer, &crate::animation::Frame),
+) -> Result<(), RenderError> {
     pollster::block_on(async {
         let renderer = GpuRenderer::new(meshes, config.width, config.height, hdri).await?;
         renderer.set_grid(config.grid);
         let bounds = camera::merged_bounds(meshes);
-        let mut poses = vec![crate::animation::Pose::IDENTITY; meshes.len()];
 
         for (index, frame) in frames.into_iter().enumerate() {
             let frame = frame.borrow();
-            poses
-                .iter_mut()
-                .for_each(|pose| *pose = crate::animation::Pose::IDENTITY);
-            for (id, pose) in &frame.poses {
-                if let Some(slot) = poses.get_mut(*id as usize) {
-                    *slot = *pose;
-                }
-            }
-            renderer.set_poses(&poses);
+            pose(&renderer, frame);
             renderer.set_gizmos(&frame.gizmos);
 
             let camera = config.camera_with_pose(frame.camera.as_ref(), bounds);

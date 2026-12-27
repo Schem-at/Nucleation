@@ -404,11 +404,26 @@ impl TypedCircuitExecutor {
     /// it only advances the simulation.
     ///
     /// # Example
-    /// ```ignore
+    /// ```
+    /// # use nucleation::definition_region::DefinitionRegion;
+    /// # use nucleation::simulation::{typed_executor::*, CircuitBuilder};
+    /// # use nucleation::UniversalSchematic;
+    /// # use std::collections::HashMap;
+    /// # let mut schematic = UniversalSchematic::new("wire".into());
+    /// # for x in 0..3 {
+    /// #     schematic.set_block_str(x, 0, 0, "minecraft:stone");
+    /// #     schematic.set_block_str(x, 1, 0, "minecraft:redstone_wire[power=0,east=side,west=side,north=none,south=none]");
+    /// # }
+    /// # let at = |x| DefinitionRegion::from_bounds((x, 1, 0), (x, 1, 0));
+    /// # let mut executor = CircuitBuilder::new(schematic)
+    /// #     .with_input("go", IoType::Boolean, LayoutFunction::OneToOne, at(0))?
+    /// #     .with_output("done", IoType::Boolean, LayoutFunction::OneToOne, at(2))?
+    /// #     .build()?;
     /// executor.set_state_mode(StateMode::Manual);
-    /// // Set inputs manually via world
+    /// executor.set_input("go", &Value::Bool(true))?;
     /// executor.tick(10);
-    /// // Read outputs manually
+    /// assert_eq!(executor.read_output("done")?, Value::Bool(true));
+    /// # Ok::<(), String>(())
     /// ```
     pub fn tick(&mut self, ticks: u32) {
         self.world.tick(ticks);

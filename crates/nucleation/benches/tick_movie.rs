@@ -67,6 +67,28 @@ fn plan(depth: i32, ticks: u64) -> TickPlan {
     }
 }
 
+/// A real build from the repository, or `None` where the file is not there.
+fn build(path: &str) -> Option<UniversalSchematic> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
+    let Ok(bytes) = std::fs::read(&path) else {
+        println!("skipped: cannot read {}", path.display());
+        return None;
+    };
+    let manager = nucleation::formats::manager::get_manager();
+    let schematic = manager.lock().unwrap().read(&bytes);
+    Some(schematic.unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+/// `use` each block on its tick.
+fn uses(ticks: u64, at: &[(u64, [i32; 3])]) -> TickPlan {
+    let action = |&(tick, pos)| Action { tick, pos, state: None };
+    TickPlan {
+        ticks,
+        actions: at.iter().map(action).collect(),
+        ..TickPlan::default()
+    }
+}
+
 /// The procedural pack plus `mib` MiB of textures no block here uses: a real
 /// resource pack is mostly textures the scene does not need.
 fn pack(mib: usize) -> ResourcePackSource {
@@ -130,6 +152,17 @@ fn main() {
     let (wide, long) = (circuit(96, 8), plan(8, 400));
     case("capture/big_floor_400t", || record(&wide, &long, &small));
 
+    // Real moving machines. The cruiser flies 48 blocks, docks, and flies home.
+    const CRUISER: &str = "research/slimestone-cruiser/flagship_cruiser.schem";
+    let cruiser = build(CRUISER);
+    let lever = [5, 8, 5];
+    let leg = uses(540, &[(2, lever)]);
+    let trip = uses(1094, &[(2, lever), (200, lever)]);
+    if let Some(cruiser) = &cruiser {
+        case("capture/cruiser_leg_540t", || record(cruiser, &leg, &small));
+        case("capture/cruiser_trip_1094t", || record(cruiser, &trip, &small));
+    }
+
     // End to end: every pixel of a short clip, through the GIF encoder.
     let config = RenderConfig {
         width: 256,
@@ -146,6 +179,15 @@ fn main() {
         movie.render_to_file(&config, &playback, &out, None).unwrap();
         hash_of(std::fs::read(&out).unwrap())
     });
+    if let Some(cruiser) = &cruiser {
+        // Every fourth tick of one leg.
+        let movie = TickMovie::capture(cruiser, &small, &leg).unwrap();
+        let playback = Playback { speed: 4., ..playback.clone() };
+        case("render/cruiser_gif_135f", || {
+            movie.render_to_file(&config, &playback, &out, None).unwrap();
+            hash_of(std::fs::read(&out).unwrap())
+        });
+    }
     let _ = std::fs::remove_file(&out);
 
     // Drawing alone: 2048 block meshes of which a frame shows one in eight,

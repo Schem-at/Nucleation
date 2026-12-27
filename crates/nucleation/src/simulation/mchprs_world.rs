@@ -681,17 +681,30 @@ impl MchprsWorld {
     /// Returns a vector of changes in the order they occurred
     ///
     /// # Example
-    /// ```ignore
-    /// // After ticking
+    /// ```
+    /// use nucleation::simulation::{BlockPos, MchprsWorld, SimulationOptions};
+    /// # use nucleation::UniversalSchematic;
+    /// # let mut schematic = UniversalSchematic::new("wire".into());
+    /// # schematic.set_block_str(0, 0, 0, "minecraft:stone");
+    /// # schematic.set_block_str(0, 1, 0, "minecraft:redstone_wire[power=0]");
+    ///
+    /// let io = BlockPos::new(0, 1, 0);
+    /// let options = SimulationOptions { custom_io: vec![io], ..Default::default() };
+    /// let mut world = MchprsWorld::with_options(schematic, options)?;
+    /// world.check_custom_io_changes(); // The first check records the starting state.
+    ///
+    /// world.set_signal_strength(io, 15);
     /// world.tick(5);
     /// world.check_custom_io_changes();
     ///
     /// // Poll for changes
     /// let changes = world.poll_custom_io_changes();
-    /// for change in changes {
+    /// for change in &changes {
     ///     println!("IO at ({},{},{}) changed: {} -> {}",
     ///         change.x, change.y, change.z, change.old_power, change.new_power);
     /// }
+    /// assert_eq!((changes[0].old_power, changes[0].new_power), (0, 15));
+    /// # Ok::<(), String>(())
     /// ```
     pub fn poll_custom_io_changes(&mut self) -> Vec<CustomIoChange> {
         std::mem::take(&mut self.custom_io_changes)

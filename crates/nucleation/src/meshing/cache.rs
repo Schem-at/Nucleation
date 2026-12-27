@@ -25,14 +25,25 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```
 //! use nucleation::meshing::cache;
+//! # use nucleation::{meshing::{MeshConfig, ResourcePackSource}, UniversalSchematic};
+//! # let mut schematic = UniversalSchematic::new("floor".into());
+//! # schematic.fill_cuboid_str((0, 0, 0), (19, 0, 3), "minecraft:stone");
+//! # let (pack, config) = (ResourcePackSource::builtin_procedural(), MeshConfig::default());
+//! # let dir = std::env::temp_dir().join(format!("nucm_doc_{}", std::process::id()));
+//! # std::fs::create_dir_all(&dir)?;
+//! # let path = dir.join("scene.nucm");
+//! let meshes = vec![schematic.to_mesh(&pack, &config)?];
 //!
 //! // After meshing:
-//! cache::save_cached_mesh(&meshes, Path::new("scene.nucm"))?;
+//! cache::save_cached_mesh(&meshes, &path)?;
 //!
 //! // Later, load without re-meshing:
-//! let meshes = cache::load_cached_mesh(Path::new("scene.nucm"))?;
+//! let loaded = cache::load_cached_mesh(&path)?;
+//! assert_eq!(loaded[0].total_vertices(), meshes[0].total_vertices());
+//! # std::fs::remove_dir_all(&dir)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use flate2::read::DeflateDecoder;

@@ -37,48 +37,73 @@
 //!
 //! # Quick Start
 //!
-//! ```ignore
+//! ```
 //! use nucleation::simulation::typed_executor::*;
+//! use nucleation::simulation::{BlockPos, MchprsWorld, SimulationOptions};
 //! use std::collections::HashMap;
 //!
+//! // `schematic` holds eight parallel wires along X, one per bit.
+//! # use nucleation::UniversalSchematic;
+//! # let mut schematic = UniversalSchematic::new("wires".into());
+//! # for z in (0..16).step_by(2) {
+//! #     for x in 0..3 {
+//! #         schematic.set_block_str(x, 0, z, "minecraft:stone");
+//! #         schematic.set_block_str(x, 1, z, "minecraft:redstone_wire[power=0,east=side,west=side,north=none,south=none]");
+//! #     }
+//! # }
+//! let inputs_at: Vec<_> = (0..8).map(|bit| (0, 1, bit * 2)).collect();
+//! let outputs_at: Vec<_> = (0..8).map(|bit| (2, 1, bit * 2)).collect();
+//!
+//! // Signals are injected and read at these positions, so the world must know them.
+//! let options = SimulationOptions {
+//!     custom_io: inputs_at
+//!         .iter()
+//!         .chain(&outputs_at)
+//!         .map(|&(x, y, z)| BlockPos::new(x, y, z))
+//!         .collect(),
+//!     ..Default::default()
+//! };
+//! let world = MchprsWorld::with_options(schematic, options)?;
+//!
 //! // Build IO layout
+//! let byte = IoType::UnsignedInt { bits: 8 };
 //! let layout = IoLayoutBuilder::new()
-//!     .add_input(
-//!         "a",
-//!         IoType::UnsignedInt { bits: 32 },
-//!         LayoutFunction::Packed4,  // 8 nibbles instead of 32!
-//!         positions_a
-//!     )?
-//!     .add_output(
-//!         "result",
-//!         IoType::UnsignedInt { bits: 32 },
-//!         LayoutFunction::Packed4,
-//!         positions_result
-//!     )?
+//!     .add_input("a", byte.clone(), LayoutFunction::OneToOne, inputs_at)?
+//!     .add_output("result", byte, LayoutFunction::OneToOne, outputs_at)?
 //!     .build();
 //!
 //! // Create executor from world and layout
 //! let mut executor = TypedCircuitExecutor::from_layout(world, layout);
 //!
 //! // Execute with typed inputs
-//! let mut inputs = HashMap::new();
-//! inputs.insert("a".to_string(), Value::U32(42));
-//!
-//! let result = executor.execute(
-//!     inputs,
-//!     ExecutionMode::FixedTicks { ticks: 100 }
-//! )?;
+//! let inputs = HashMap::from([("a".to_string(), Value::U32(42))]);
+//! let result = executor.execute(inputs, ExecutionMode::FixedTicks { ticks: 10 })?;
 //!
 //! // Get typed output
-//! let output = result.outputs.get("result").unwrap();
-//! assert_eq!(*output, Value::U32(42));
+//! assert_eq!(result.outputs["result"], Value::U32(42));
+//! # Ok::<(), String>(())
 //! ```
 //!
 //! # Advanced Usage
 //!
 //! ## Conditional Execution
 //!
-//! ```ignore
+//! ```
+//! # use nucleation::definition_region::DefinitionRegion;
+//! # use nucleation::simulation::{typed_executor::*, CircuitBuilder};
+//! # use nucleation::UniversalSchematic;
+//! # use std::collections::HashMap;
+//! # let mut schematic = UniversalSchematic::new("wire".into());
+//! # for x in 0..3 {
+//! #     schematic.set_block_str(x, 0, 0, "minecraft:stone");
+//! #     schematic.set_block_str(x, 1, 0, "minecraft:redstone_wire[power=0,east=side,west=side,north=none,south=none]");
+//! # }
+//! # let at = |x| DefinitionRegion::from_bounds((x, 1, 0), (x, 1, 0));
+//! # let mut executor = CircuitBuilder::new(schematic)
+//! #     .with_input("go", IoType::Boolean, LayoutFunction::OneToOne, at(0))?
+//! #     .with_output("done", IoType::Boolean, LayoutFunction::OneToOne, at(2))?
+//! #     .build()?;
+//! # let inputs = HashMap::from([("go".to_string(), Value::Bool(true))]);
 //! // Run until "done" flag is true
 //! let result = executor.execute(
 //!     inputs,
@@ -87,31 +112,56 @@
 //!         condition: OutputCondition::Equals(Value::Bool(true)),
 //!         max_ticks: 1000,
 //!         check_interval: 10,
-//!     }
+//!     },
 //! )?;
 //!
-//! if result.condition_met {
-//!     println!("Completed in {} ticks", result.ticks_elapsed);
-//! }
+//! assert!(result.condition_met);
+//! println!("Completed in {} ticks", result.ticks_elapsed);
+//! # Ok::<(), String>(())
 //! ```
 //!
 //! ## Stateful Circuits
 //!
-//! ```ignore
+//! ```
+//! # use nucleation::definition_region::DefinitionRegion;
+//! # use nucleation::simulation::{typed_executor::*, CircuitBuilder};
+//! # use nucleation::UniversalSchematic;
+//! # use std::collections::HashMap;
+//! # let mut schematic = UniversalSchematic::new("wire".into());
+//! # for x in 0..3 {
+//! #     schematic.set_block_str(x, 0, 0, "minecraft:stone");
+//! #     schematic.set_block_str(x, 1, 0, "minecraft:redstone_wire[power=0,east=side,west=side,north=none,south=none]");
+//! # }
+//! # let at = |x| DefinitionRegion::from_bounds((x, 1, 0), (x, 1, 0));
+//! # let mut executor = CircuitBuilder::new(schematic)
+//! #     .with_input("go", IoType::Boolean, LayoutFunction::OneToOne, at(0))?
+//! #     .with_output("done", IoType::Boolean, LayoutFunction::OneToOne, at(2))?
+//! #     .build()?;
+//! # let mode = || ExecutionMode::FixedTicks { ticks: 5 };
+//! # let set = HashMap::from([("go".to_string(), Value::Bool(true))]);
 //! // Preserve state between executions (e.g., for counters, memory)
 //! executor.set_state_mode(StateMode::Stateful);
 //!
-//! executor.execute(inputs1, mode)?;  // State preserved
-//! executor.execute(inputs2, mode)?;  // Continues from previous state
+//! executor.execute(set, mode())?;
+//! // No inputs this time: the signal set above is still there.
+//! let result = executor.execute(HashMap::new(), mode())?;
+//! assert_eq!(result.outputs["done"], Value::Bool(true));
+//! # Ok::<(), String>(())
 //! ```
 //!
 //! ## Auto Layout Inference
 //!
-//! ```ignore
+//! ```
+//! use nucleation::simulation::typed_executor::{IoLayoutBuilder, IoType};
+//!
 //! // Automatically infer OneToOne or Packed4 based on position count
+//! let positions: Vec<_> = (0..8).map(|z| (0, 1, z)).collect();
 //! let layout = IoLayoutBuilder::new()
-//!     .add_input_auto("a", IoType::UnsignedInt { bits: 32 }, positions)?
+//!     .add_input_auto("a", IoType::UnsignedInt { bits: 32 }, positions)? // 8 nibbles
 //!     .build();
+//!
+//! assert_eq!(layout.inputs["a"].positions.len(), 8);
+//! # Ok::<(), String>(())
 //! ```
 
 pub mod backend;
