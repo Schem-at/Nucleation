@@ -1,6 +1,6 @@
 # The Nucleation Gallery
 
-Ten builds that show what composes, then four [machines that run](#working-machines).
+Ten builds that show what composes, then six [working machines](#working-machines).
 The static recipes live in
 [`tools/readme-media/generate.py`](https://github.com/Schem-at/Nucleation/blob/master/tools/readme-media/generate.py); the
 animated trefoil has its own public-Python generator. Everything is rendered by
@@ -243,8 +243,8 @@ for y in range(h):
 
 ## Working machines
 
-The builds above are sculpture. These run. The two films come from
-`nucleation test --render`, which replays a schematic's own test in the
+The builds above are sculpture. These are machines, though the last is still being
+wired up. The Breeze and TNT films come from `nucleation test --render`, which replays a schematic's own test in the
 [tick engine](features/tick-simulation.md). They use Minecraft's own textures,
 through `--pack` and a client JAR.
 
@@ -278,11 +278,12 @@ nucleation test worlds/mc-tick-oracle --filter tnt_fuse_and_obsidian_shield --re
   --pack client.jar
 ```
 
-### 418 tests in one world
+### 469 tests in one world
 
 The [oracle world](https://github.com/Schem-at/Nucleation/blob/master/worlds/mc-tick-oracle/README.md)
 is a Minecraft save where every build is a test. Each row is a category, and each
-build's chest holds a book saying what should happen.
+build's chest holds a book saying what should happen. `mc-tick` matches Minecraft 26.2
+on every tick of 462 of them.
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/oracle-world-map.png" width="820" alt="Isometric view of the oracle world: 15 rows of small redstone builds on coloured floor tiles, one row per category">
@@ -296,6 +297,8 @@ nucleation port --format schem --out tests/ worlds/mc-tick-oracle
 
 ### 32-bit adder
 
+One of 121 MIT-licensed
+[benchmark circuits](https://github.com/Schem-at/Nucleation/blob/master/benchmarks/schematics/README.md).
 A Kogge-Stone adder works out all its carries in parallel. This one is 154,153
 blocks, placed and routed by the
 [redstone EDA toolchain](https://github.com/Schem-at/Nucleation/blob/master/research/redstone-eda/README.md),
@@ -304,6 +307,61 @@ and ships with its tests inside
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/kogge-stone-adder32.png" width="820" alt="A 32-bit Kogge-Stone adder in redstone: a wide, flat lattice of magenta wiring between rows of small logic cells">
+</div>
+
+### Flagship cruiser
+
+Two lanes, three segments each, 72 blocks. Every segment is exactly the 12 blocks a
+piston can push. Slime doesn't stick to honey, so the two alternate and no segment
+drags its neighbour. It flies 48 blocks at 2 blocks a second, docks, waits two
+seconds, and comes home. All of this is proven in `mc-tick`, not yet in the game
+itself.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/cruiser-overview.png" width="820" alt="The slime and honey cruiser in flight between its two docks, above a line of marker buoys">
+<br>
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/cruiser-flight.gif" width="820" alt="The cruiser leaves its home dock, crosses to the far dock, turns round and returns">
+</div>
+
+The [schematic](https://github.com/Schem-at/Nucleation/blob/master/research/slimestone-cruiser/flagship_cruiser.schem) carries its own
+test, and [its page](https://github.com/Schem-at/Nucleation/blob/master/research/slimestone-cruiser/README.md) explains the mechanism:
+
+```sh
+nucleation test research/slimestone-cruiser/flagship_cruiser.schem
+```
+
+To design your own with an agent, the MCP server has eight `nuc.slime.*` tools and a
+[`slimestone` skill](https://github.com/Schem-at/Nucleation/blob/master/services/mcp/skills/slimestone/SKILL.md).
+Its [shuttle recipe](https://github.com/Schem-at/Nucleation/blob/master/services/mcp/skills/slimestone/recipes/shuttle.js)
+flies four lanes, slime and honey in turn, between two rows of docks and back.
+
+### Teapot-1
+
+The layout of a RISC-V computer: 663,154 blocks in 128×128×130. The large block at the
+back is 32 KiB of memory, one copper bulb per bit. The wall in front is a 128×128 screen,
+one bulb per pixel, with a second buffer behind it.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/teapot-1-computer.png" width="620" alt="Teapot-1 in 3D: a 128 by 128 copper bulb screen showing a diamond, in front of a tall block of bulb memory">
+</div>
+
+The processor isn't wired up in redstone yet. Programs run in a Rust model of the
+[design](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/SPEC.md), and that model drew the picture on the
+screen. What `mc-tick` has tested is the parts: a memory cell, a 16×16 piece of the
+screen, a one-bit ALU slice and the branch logic.
+
+```sh
+nucleation render research/riscv-teapot/synth/riscv_teapot_v1.schem -o teapot-1.png \
+  --width 2400 --height 2000 --yaw 38 --pitch 24 --tight
+```
+
+The name comes from its [firmware](https://github.com/Schem-at/Nucleation/blob/master/research/riscv-teapot/firmware/README.md), which
+turns the Utah teapot at about 19,000 instructions a frame. These frames come from the
+firmware's own emulator. Its memory map differs from the machine's, so the program needs
+porting before Teapot-1 can run it.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/showcase/utah-teapot-strip.png" width="820" alt="Eight frames of the Utah teapot turning, as a wireframe on a 128 by 128 one-bit screen">
 </div>
 
 ---

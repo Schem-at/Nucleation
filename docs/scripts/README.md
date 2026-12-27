@@ -23,7 +23,7 @@ A shot is a JSON file in [`shots/`](shots/), or anywhere else if you pass its pa
 |---|---|
 | [`slimestone-engine`](shots/slimestone-engine.json) | Ready. Builds its own schematic, so it also tests the setup |
 | [`teapot-screen`](shots/teapot-screen.json) | Framed for a flat 128×128 lamp wall. Needs `--schematic` |
-| [`slimestone-cruiser`](shots/slimestone-cruiser.json) | Starting point. Needs `--schematic`, a start action and camera positions |
+| [`slimestone-cruiser`](shots/slimestone-cruiser.json) | Ready. The [flagship cruiser](../../research/slimestone-cruiser/README.md) flying out and back |
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -55,8 +55,9 @@ directory. Files are taken in number order, so `frame-2` comes before `frame-10`
 python3 docs/scripts/render_media.py teapot-screen --schematic teapot-frames/
 ```
 
-**Cruiser.** Slimestone engines cover 1 block every 10 ticks. To follow one, move the
-camera's pan by the same distance between two keyframes.
+**Cruiser.** The shot has a fixed camera on both docks. Slimestone engines cover 1 block
+every 10 ticks. To follow one instead, move the camera's pan by the same distance
+between two keyframes.
 
 - Put scenery along the whole route. Blocks that fly outside the build's box can
   leave the picture.
@@ -66,5 +67,5 @@ camera's pan by the same distance between two keyframes.
   a moving one. Prefer the MP4 for tracking shots.
 
 ```sh
-python3 docs/scripts/render_media.py slimestone-cruiser --schematic cruiser.litematic --draft
+python3 docs/scripts/render_media.py slimestone-cruiser --draft
 ```

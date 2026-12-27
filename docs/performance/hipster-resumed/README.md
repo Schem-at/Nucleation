@@ -15,7 +15,7 @@ source patches, tests, raw pilot data, design, and final timings are preserved.
 
 The production source retains changes A–G from the handoff. No optimized package
 release or upstream master merge was performed. Work is on
-[`codex/simulation-performance`](https://github.com/Schem-at/Nucleation/tree/codex/simulation-performance).
+`codex/simulation-performance`, a branch since removed from GitHub.
 
 ## Recovery and provenance
 
