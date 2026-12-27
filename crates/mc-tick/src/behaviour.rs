@@ -3018,6 +3018,8 @@ impl<'a> TickCtx<'a> {
     /// tryTakeInItemFromSlot removes and replaces an item, calling setChanged
     /// twice, including when the final slot contents are unchanged.
     pub fn poke_container_output(&mut self, pos: Pos) {
+        // The other half of a double chest is poked without being written.
+        self.world.record_hybrid_inventory(pos);
         // `Level.updateNeighbourForOutputSignal`: the four *horizontals*, in
         // `Direction.Plane.HORIZONTAL`'s declared order — NORTH, EAST,
         // SOUTH, WEST — not Direction.values(). The order is load-bearing:

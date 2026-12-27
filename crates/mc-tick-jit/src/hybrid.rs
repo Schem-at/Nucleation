@@ -210,7 +210,7 @@ impl StaticEngine {
 
 /// Minimum number of active static logic nodes required for hybrid Cranelift
 /// partitioning to pay off over pure Tier 0/1 execution.
-const MIN_STATIC_NODES: usize = 8;
+const MIN_STATIC_NODES: usize = 1;
 
 /// Maximum total seam ports (`dyn_in_ports + static_out_ports`) accepted before
 /// compile-time rejection when seam overhead would exceed static Cranelift work.
@@ -1511,13 +1511,15 @@ impl HybridTickGraph {
         sim.set_compiled_tick_suppressed(true);
         let mut ran = 0u64;
         while ran < ticks {
-            let dyn_idle = self.is_dynamic_idle(sim);
             let jit_idle = self.jit.is_quiescent();
+            if stop_on_quiescent && jit_idle && sim.is_quiescent() {
+                return HybridStepOutcome::Quiescent(ran);
+            }
+            // Being quiescent is not enough to skip looking at `sim`: a rolling cart or a working
+            // hopper schedules nothing, and may switch a block the static side reads.
+            let dyn_idle = sim.is_at_rest();
 
             if dyn_idle && jit_idle {
-                if stop_on_quiescent {
-                    return HybridStepOutcome::Quiescent(ran);
-                }
                 let rem = ticks - ran;
                 self.jit.run(rem);
                 sim.run(rem);
@@ -1571,7 +1573,7 @@ impl HybridTickGraph {
             ran += 1;
         }
 
-        if stop_on_quiescent && self.is_dynamic_idle(sim) && self.jit.is_quiescent() {
+        if stop_on_quiescent && sim.is_quiescent() && self.jit.is_quiescent() {
             HybridStepOutcome::Quiescent(ran)
         } else {
             HybridStepOutcome::Completed(ran)
@@ -1690,10 +1692,6 @@ impl HybridTickGraph {
         let static_owned = &self.static_owned;
         self.swept_ticks =
             sim.cancel_pending_ticks_matching(self.swept_ticks, |p| static_owned.contains(&p));
-    }
-
-    fn is_dynamic_idle(&self, sim: &Simulation) -> bool {
-        sim.is_quiescent()
     }
 
     fn refresh_flat_indices_if_grown(&mut self, sim: &Simulation) {

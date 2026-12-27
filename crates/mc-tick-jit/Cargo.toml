@@ -22,6 +22,8 @@ pollster = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 
 [dev-dependencies]
+# So that `Simulation::run` in the tests is the compiled tick engine.
+mc-tick = { path = "../mc-tick", features = ["live-wire-plans"] }
 serde_json.workspace = true
 quartz_nbt.workspace = true
 

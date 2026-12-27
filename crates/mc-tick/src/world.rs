@@ -1558,6 +1558,14 @@ impl World {
         }
     }
 
+    /// A compiled comparator reading the container at `pos` must look again.
+    #[inline(always)]
+    pub(crate) fn record_hybrid_inventory(&mut self, pos: Pos) {
+        if self.hybrid_tracking && self.hybrid_dirty_invs.last() != Some(&pos) {
+            self.hybrid_dirty_invs.push(pos);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn record_hybrid_comparator(&mut self, pos: Pos) {
         if self.hybrid_tracking {

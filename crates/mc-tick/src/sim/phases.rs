@@ -150,30 +150,18 @@ impl Simulation {
     }
 
     /// Hand the current tick over to the interpreter partway through and run
-    /// whatever the compiled engine still owed it. Must run before `tick`
-    /// advances: the hand-over schedules relative to it.
+    /// what is still owed of it: every phase from `from` on. Must run before
+    /// `tick` advances: the hand-over schedules relative to it.
     #[cfg(feature = "live-wire-plans")]
     fn finish_bailed_tick(
         &mut self,
         eng: Box<crate::compiled_tick::CompiledTickEngine>,
+        from: Phase,
     ) -> Option<StopReason> {
         self.bail_compiled_to_dynamic(eng, true);
         let random_ticks = std::mem::take(&mut self.random_ticks_owed);
-        if !self.ticks.has_due(self.tick)
-            && self.events.is_empty()
-            && self.moves.is_empty()
-            && !random_ticks
-        {
-            return None;
-        }
         self.in_tick = true;
-        for phase in [
-            Phase::BlockTicks,
-            Phase::ChunkManager,
-            Phase::BlockEvents,
-            Phase::Entities,
-            Phase::BlockEntities,
-        ] {
+        for phase in PHASE_ORDER.into_iter().filter(|&phase| phase >= from) {
             if phase == Phase::ChunkManager && !random_ticks {
                 continue;
             }
@@ -632,8 +620,13 @@ impl Simulation {
             for entry in extracted {
                 eng.absorb_compiled_tick(entry.pos, entry.target, entry.priority);
             }
-            blocked.clear();
+            for (pos, _, kind) in blocked.drain(..) {
+                if kind == crate::behaviour::UpdateKind::Neighbor {
+                    eng.wake_lamp(pos, now);
+                }
+            }
         }
+        // Otherwise `blocked` stays: the hand-over delivers what is in it.
 
         changed.clear();
         dirty_invs.clear();
@@ -678,17 +671,21 @@ impl Simulation {
     /// Execute one tick in hybrid compiled mode (co-executing non-topology
     /// boundaries and isolated dynamic piston/dispenser/item pockets without
     /// bailing or recompiling the surrounding compiled redstone graph).
-    /// Returns `(stop_reason, should_bail)`.
+    /// Returns the stop reason, if any, and, if the interpreter has to take
+    /// over, the first phase of this tick it still owes. A phase that has run
+    /// must not run again: entities would move twice.
     #[cfg(feature = "live-wire-plans")]
     fn step_compiled_hybrid(
         &mut self,
         eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
-    ) -> (Option<StopReason>, bool) {
+    ) -> (Option<StopReason>, Option<Phase>) {
         let dyn_due = self.ticks.has_due(self.tick);
         let has_items = !self.item_entities.items.is_empty();
         let has_projectiles = !self.arrows.is_empty()
             || !self.wind_charges.is_empty()
             || !self.breeze_ai.is_empty();
+        // What stands on a plate keeps it down; nothing else a body does matters here.
+        let has_bodies = !self.bodies.is_empty() && self.behaviours.any_entity_inside;
         let has_moves = !self.moves.is_empty();
         self.random_ticks_owed = self.random_ticks_matter();
 
@@ -697,6 +694,7 @@ impl Simulation {
             && self.compiled_hoppers_idle
             && !has_moves
             && !has_items
+            && !has_bodies
             && !has_projectiles
             && self.events.is_empty()
         {
@@ -708,12 +706,12 @@ impl Simulation {
             let mut ci = eng.run_due_range(self.tick, 0, total_c);
             if ci == total_c && !eng.has_boundary_hits() {
                 eng.finish_step(self.tick);
-                return (None, false);
+                return (None, None);
             }
             while eng.has_boundary_hits() || ci < total_c {
                 if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                     eng.requeue_due_range(ci, total_c);
-                    return (None, true);
+                    return (None, Some(Phase::BlockTicks));
                 }
                 if ci < total_c {
                     ci = eng.run_due_range(self.tick, ci, total_c);
@@ -731,7 +729,7 @@ impl Simulation {
                     ci = eng.run_due_range(self.tick, ci, total_c);
                     if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
                         eng.requeue_due_range(ci, total_c);
-                        return (None, true);
+                        return (None, Some(Phase::BlockTicks));
                     }
                 }
             } else {
@@ -802,14 +800,14 @@ impl Simulation {
                     }
                     dyn_due_vec.clear();
                     self.hybrid_due_scratch = dyn_due_vec;
-                    return (None, true);
+                    return (None, Some(Phase::BlockTicks));
                 }
                 dyn_due_vec.clear();
                 self.hybrid_due_scratch = dyn_due_vec;
             }
             eng.finish_step(self.tick);
             if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true) {
-                return (None, true);
+                return (None, Some(Phase::BlockTicks));
             }
         }
 
@@ -817,7 +815,7 @@ impl Simulation {
         if self.random_ticks_owed {
             self.draw_random_ticks();
             if !self.random_hits.is_empty() {
-                return (None, true);
+                return (None, Some(Phase::ChunkManager));
             }
             self.random_ticks_owed = false;
         }
@@ -838,12 +836,12 @@ impl Simulation {
                 || !self.apply_hybrid_changes(eng, self.tick)
                 || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
             {
-                return (stop, true);
+                return (stop, Some(Phase::BlockEvents));
             }
         }
 
         // 3. Entities (dropped item entities + Breeze/arrow/wind-charge look detectors)
-        if !self.item_entities.items.is_empty() || has_projectiles {
+        if !self.item_entities.items.is_empty() || has_bodies || has_projectiles {
             if !self.behaviours.any_entity_inside
                 && self.minecarts.is_empty()
                 && self.tnts.is_empty()
@@ -927,7 +925,7 @@ impl Simulation {
                             || !self.apply_hybrid_changes(eng, self.tick)
                             || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                         {
-                            return (self.refusal().map(|_| StopReason::Unsupported), true);
+                            return (self.refusal().map(|_| StopReason::Unsupported), Some(Phase::BlockEntities));
                         }
                     }
                 }
@@ -946,7 +944,7 @@ impl Simulation {
                     || !self.apply_hybrid_changes(eng, self.tick)
                     || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
                 {
-                    return (stop, true);
+                    return (stop, Some(Phase::BlockEntities));
                 }
             }
         }
@@ -968,7 +966,7 @@ impl Simulation {
                 || !self.apply_hybrid_changes(eng, self.tick)
                 || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng, true))
             {
-                return (be_stop, true);
+                return (be_stop, Some(Phase::PlayerInputs));
             }
             self.compiled_hoppers_idle = self.all_hoppers_idle();
         }
@@ -976,7 +974,7 @@ impl Simulation {
         if !self.item_entities.items.is_empty() {
             self.item_entities.items.retain(|item| !item.removed);
         }
-        (None, false)
+        (None, None)
     }
 
     /// Run exactly one tick, walking all ten phases in order.
@@ -997,8 +995,8 @@ impl Simulation {
                 self.bail_compiled_to_dynamic(eng, true);
                 return stop;
             }
-            if bail {
-                if let Some(stop) = self.finish_bailed_tick(eng) {
+            if let Some(from) = bail {
+                if let Some(stop) = self.finish_bailed_tick(eng, from) {
                     return stop;
                 }
             } else {
@@ -1114,14 +1112,10 @@ impl Simulation {
         self.world.wire_net_stats()
     }
 
-    /// Fast-forward across consecutive pure-timer / idle ticks when all entities,
-    /// block-entity hoppers, fluids, moves, and events are at a verified exact
-    /// fixed point. Stops strictly before the next scheduled block tick, jukebox
-    /// expiry, or chicken egg lay so every observable event fires on the exact
-    /// vanilla tick.
-    fn try_fast_forward(&mut self, max_ticks: u64) -> u64 {
-        if max_ticks <= 1
-            || !self.fluids.is_empty()
+    /// Whether entities and block entities have nothing to do but count down.
+    /// Block ticks are not looked at.
+    fn only_countdowns_left(&self) -> bool {
+        if !self.fluids.is_empty()
             || !self.events.is_empty()
             || !self.moves.is_empty()
             || self.random_ticks_matter()
@@ -1136,12 +1130,8 @@ impl Simulation {
             || !self.item_entities.falling.is_empty()
             || !self.item_entities.pending_spawns.is_empty()
             || self.bodies_dirty
-            || self.ent_log.is_some()
-            || self.timeline.is_some()
-            || crate::diagnostics::tracing()
-            || self.refusal().is_some()
         {
-            return 0;
+            return false;
         }
         let cur_gen = (
             self.world.state_gen(),
@@ -1155,7 +1145,39 @@ impl Simulation {
             || (self.minecarts.is_empty() && self.bodies.is_empty());
         let tickers_quiet = self.tickers_rest_gen == Some(cur_gen)
             || (self.tickers.is_empty() && self.world.jukebox_ticks.is_empty());
-        if !entities_quiet || !tickers_quiet {
+        entities_quiet && tickers_quiet
+    }
+
+    /// Whether nothing will ever change unless something outside acts.
+    ///
+    /// Stricter than [`is_quiescent`](Self::is_quiescent), which only asks
+    /// whether anything is *scheduled*: a rolling cart, a falling item or a
+    /// hopper with something to move is quiescent and may switch a block in the
+    /// next tick. A build with such parts is found at rest once it has run a
+    /// tick in which none of them did anything.
+    pub fn is_at_rest(&self) -> bool {
+        self.is_quiescent()
+            && !self.has_egg_layers
+            && self.only_countdowns_left()
+            && !self
+                .tickers
+                .iter()
+                .any(|pos| self.hopper_state.get(pos).is_some_and(|h| h.cooldown > 0))
+    }
+
+    /// Fast-forward across consecutive pure-timer / idle ticks when all entities,
+    /// block-entity hoppers, fluids, moves, and events are at a verified exact
+    /// fixed point. Stops strictly before the next scheduled block tick, jukebox
+    /// expiry, or chicken egg lay so every observable event fires on the exact
+    /// vanilla tick.
+    fn try_fast_forward(&mut self, max_ticks: u64) -> u64 {
+        if max_ticks <= 1
+            || self.ent_log.is_some()
+            || self.timeline.is_some()
+            || crate::diagnostics::tracing()
+            || self.refusal().is_some()
+            || !self.only_countdowns_left()
+        {
             return 0;
         }
 
@@ -1274,8 +1296,8 @@ impl Simulation {
                     return stop;
                 }
                 remaining -= 1;
-                if bail {
-                    if let Some(stop) = self.finish_bailed_tick(eng) {
+                if let Some(from) = bail {
+                    if let Some(stop) = self.finish_bailed_tick(eng, from) {
                         return stop;
                     }
                     self.tick += 1;
@@ -1341,8 +1363,8 @@ impl Simulation {
                     return stop;
                 }
                 remaining -= 1;
-                if bail {
-                    if let Some(stop) = self.finish_bailed_tick(eng) {
+                if let Some(from) = bail {
+                    if let Some(stop) = self.finish_bailed_tick(eng, from) {
                         return stop;
                     }
                     self.tick += 1;
