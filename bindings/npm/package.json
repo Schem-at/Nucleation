@@ -13,6 +13,10 @@
       "types": "./veneer/design.d.ts",
       "default": "./veneer/design.mjs"
     },
+    "./helpers": {
+      "types": "./veneer/helpers.d.ts",
+      "default": "./veneer/helpers.mjs"
+    },
     "./script": {
       "types": "./veneer/script.d.ts",
       "default": "./veneer/script.mjs"
