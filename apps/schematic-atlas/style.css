@@ -186,3 +186,29 @@ kbd{font-family:var(--mono);font-size:12px;border:1px solid var(--line);border-b
   /* iOS zooms the page into any smaller field. */
   .search-wrap input,.select-wrap select{font-size:16px}
   .card-art .thumbnail-state-label{display:none}}
+
+/* Focus rings: one look everywhere, and inside the edge wherever a scrolling or
+   rounded container would otherwise cut them off. */
+:is(button,a,input,select,iframe,[tabindex]):focus-visible{outline:3px solid var(--accent-line);outline-offset:2px}
+:is(.card-open,.featured-preview,.nav-item,.table-title,.viewer-tabs button,.property-tabs button,.capture-controls select,.local-stage iframe,.live-stage iframe):focus-visible{outline-offset:-3px}
+/* The viewport and the featured panel are dark in both themes. */
+.viewport :focus-visible,.featured :focus-visible{outline-color:var(--lime)}
+@media(forced-colors:active){:focus-visible{outline-color:Highlight!important}}
+
+.shortcuts{max-height:calc(100dvh - 32px);overflow:auto}
+.shortcuts h3{margin:20px 0 11px;font-size:13px;font-weight:600}
+@media(pointer:coarse){.icon-button,.nav-item,.viewer-tabs button,.property-tabs button,.view-switch button,.detail-tools .button{min-height:44px}.icon-button{min-width:44px}}
+@media(max-width:480px){
+  .viewer-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:0}.viewer-tabs button{padding:10px 4px;white-space:normal}
+  .detail-top{padding:12px}.viewer-column{padding:12px}
+  .shortcuts{padding:18px}
+}
+/* The player sizes its picture so that the camera bar and the timeline stay in sight. */
+@media(min-width:761px){.replay-stage{container-type:size}.viewport:has(>.replay-pane:not([hidden])){min-height:500px}}
+.summary-stats{flex-wrap:wrap}
+/* A replay is taller than a phone's viewport box: let the page scroll it, not a box inside a box. */
+@media(max-width:760px){
+  .viewport:has(>.replay-pane:not([hidden])){flex:none;height:auto;min-height:0}
+  .viewport>.replay-pane:not([hidden]){position:static;height:auto}
+  .replay-stage{overflow:visible}
+}
