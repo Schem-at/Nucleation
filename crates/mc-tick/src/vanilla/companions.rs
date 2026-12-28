@@ -509,6 +509,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     descriptor.with("powered", "true"),
                 ]
             }
+            n if n == "minecraft:lightning_rod" || n.ends_with("_lightning_rod") => {
+                vec![
+                    descriptor.with("powered", "false"),
+                    descriptor.with("powered", "true"),
+                ]
+            }
             // String loses and gains its sides, and shows whether hooks hold it.
             "minecraft:tripwire" => (0..64u8)
                 .map(|bits| {

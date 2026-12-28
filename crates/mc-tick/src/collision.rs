@@ -310,7 +310,10 @@ impl Shape {
                     s.add([l, 0, z, h, y, zz]);
                 }
             }
-            "minecraft:end_rod" | "minecraft:lightning_rod" => {
+            n if n == "minecraft:end_rod"
+                || n == "minecraft:lightning_rod"
+                || n.ends_with("_lightning_rod") =>
+            {
                 match axis {
                     0 => s.add([0, 6, 6, 16, 10, 10]),
                     1 => s.add([6, 0, 6, 10, 16, 10]),

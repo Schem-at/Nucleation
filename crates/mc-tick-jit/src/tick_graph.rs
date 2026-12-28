@@ -588,7 +588,10 @@ impl DynEmitLuts {
                 "repeater" | "comparator" | "observer" | "lever" | "detector_rail"
                 | "tripwire_hook" | "lectern" | "lightning_rod" => Some(desc.with("powered", "true")),
                 "redstone_torch" | "redstone_wall_torch" => Some(desc.with("lit", "true")),
-                n if n.ends_with("_button") || n.ends_with("_pressure_plate") => {
+                n if n.ends_with("_button")
+                    || n.ends_with("_pressure_plate")
+                    || n.ends_with("_lightning_rod") =>
+                {
                     Some(desc.with("powered", "true"))
                 }
                 _ => None,

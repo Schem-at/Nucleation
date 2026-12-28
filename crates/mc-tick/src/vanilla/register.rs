@@ -85,7 +85,6 @@ const INERT: &[&str] = &[
     // Shulker boxes are matched by kind in the second registration pass.
     "minecraft:birch_wall_sign",
     "minecraft:player_wall_head",
-    "minecraft:lightning_rod",
 ];
 
 /// Register vanilla behaviour for every state currently in `registry`.
@@ -302,7 +301,7 @@ pub fn register_all_at(
         }
         // PistonBaseBlock is registered as immoveable. Piston movement
         // explicitly allows retracted bases and rejects extended ones.
-        let immovable = descriptor.physics.is_none_or(|p| {
+        let immovable = descriptor.physics.map_or(!is_lightning_rod(descriptor.name), |p| {
             if p.kind() == "minecraft:piston_base" {
                 descriptor.flag("extended")
             } else {
@@ -583,14 +582,17 @@ pub fn register_all_at(
             "minecraft:detector_rail" | "minecraft:tripwire_hook" => descriptor.flag("powered"),
             "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => descriptor.flag("lit"),
             "minecraft:lever" => descriptor.flag("powered"),
+            n if is_lightning_rod(n) => descriptor.flag("powered"),
             "minecraft:jukebox" => descriptor.flag("has_record"),
             _ => false,
         };
         if let Some(physics) = descriptor.physics {
-            if physics.signal_source() {
+            if physics.signal_source() || is_lightning_rod(descriptor.name) {
                 rules.signal_sources.push(*id);
             }
             rules.wire_faces[id.raw() as usize] = WireFaces::from_physics(physics);
+        } else if is_lightning_rod(descriptor.name) {
+            rules.signal_sources.push(*id);
         }
         if descriptor.leaves() {
             let distance = descriptor
@@ -734,6 +736,13 @@ pub fn register_all_at(
                 if let Some(attached) = lever_attachment(descriptor) {
                     rules.strong_into.insert(*id, attached);
                 }
+            }
+            // `LightningRodBlock.getDirectSignal`: strongly powers the mounted
+            // support block (`pos.relative(FACING.getOpposite())`) while emitting
+            // weak power 15 in all six directions.
+            if is_lightning_rod(descriptor.name) {
+                let facing = descriptor.facing().unwrap_or(Dir::Up);
+                rules.strong_into.insert(*id, facing.opposite());
             }
         }
         if matches!(
@@ -1829,10 +1838,32 @@ pub fn register_all_at(
             name if name.ends_with("_shelf") => {
                 table.register_inert(*id, Inert::new("shelf"));
             }
-            // MC 1.21.9+ / 26.x oxidized/waxed lightning rods (same inert fixed point
-            // as plain `minecraft:lightning_rod` when unpowered / without lightning).
-            name if name.ends_with("_lightning_rod") && !descriptor.flag("powered") => {
-                table.register_inert(*id, Inert::new("lightning_rod"));
+            // `minecraft:lightning_rod` and oxidized/waxed copper lightning rods.
+            name if is_lightning_rod(name) => {
+                let Some(states) = powered_pair(registry, descriptor) else {
+                    continue;
+                };
+                let facing = descriptor.facing().unwrap_or(Dir::Up);
+                let powered = descriptor.flag("powered");
+                let waterlogged = descriptor.flag("waterlogged");
+                let mut flags = FLAG_NO_NEIGHBOR;
+                if !waterlogged {
+                    flags |= FLAG_NO_SHAPE_UPDATE;
+                }
+                if powered {
+                    flags |= FLAG_HAS_ON_REMOVED;
+                }
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::LightningRod {
+                        powered,
+                        facing,
+                        waterlogged,
+                        states,
+                        rules: rules.clone(),
+                    }),
+                    flags,
+                );
             }
             // Fully oxidized copper cannot weather further and has no redstone behaviour.
             "minecraft:oxidized_copper" => {
@@ -2142,6 +2173,11 @@ fn powered_pair(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Opt
         off: registry.get(&descriptor.with("powered", "false"))?,
         on: registry.get(&descriptor.with("powered", "true"))?,
     })
+}
+
+/// Plain `minecraft:lightning_rod` and oxidized/waxed `*_lightning_rod` variants.
+fn is_lightning_rod(name: &str) -> bool {
+    name == "minecraft:lightning_rod" || name.ends_with("_lightning_rod")
 }
 
 fn lit_pair(registry: &StateRegistry, descriptor: &DescriptorRef<'_>) -> Option<StatePair> {

@@ -1228,6 +1228,280 @@ fn pre_1_21_9_chain_is_accepted_as_material() {
     assert_eq!(sim.unknown_report(), None);
 }
 
+#[test]
+fn lightning_rod_weak_and_strong_power_all_six_facings() {
+    use crate::Bounds;
+    use crate::behaviour::ComparatorOutputs;
+    use crate::components::PowerSource;
+
+    let facings = [
+        ("up", Dir::Up),
+        ("down", Dir::Down),
+        ("north", Dir::North),
+        ("south", Dir::South),
+        ("west", Dir::West),
+        ("east", Dir::East),
+    ];
+
+    for variant in ["minecraft:lightning_rod", "minecraft:waxed_oxidized_lightning_rod"] {
+        let mut reg = StateRegistry::new();
+        let mut table = BehaviourTable::new();
+        let stone = reg.intern("minecraft:stone").unwrap();
+        let slime = reg.intern("minecraft:slime_block").unwrap();
+        let terracotta = reg
+            .intern("minecraft:cyan_glazed_terracotta[facing=north]")
+            .unwrap();
+        let glass = reg.intern("minecraft:glass").unwrap();
+        let honey = reg.intern("minecraft:honey_block").unwrap();
+        let mut rods = Vec::new();
+        for &(fname, dir) in &facings {
+            let off = reg
+                .intern(&format!("{variant}[facing={fname},powered=false,waterlogged=false]"))
+                .unwrap();
+            let on = reg
+                .intern(&format!("{variant}[facing={fname},powered=true,waterlogged=false]"))
+                .unwrap();
+            rods.push((dir, off, on));
+        }
+        intern_companions(&mut reg);
+        let rules = register_all(&mut reg, &mut table);
+        assert!(table.unknown().next().is_none(), "{variant} left unknown states");
+
+        let outs = ComparatorOutputs::default();
+        let center = Pos::new(3, 3, 3);
+
+        for &(facing, off, on) in &rods {
+            assert!(rules.signal_sources.contains(&off));
+            assert!(rules.signal_sources.contains(&on));
+
+            // Unpowered emits 0 in all 6 directions.
+            let mut world = World::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(7, 7, 7)));
+            world.set(center, off);
+            for d in crate::pos::ALL_DIRS {
+                assert_eq!(rules.signal_strength(&world, &outs, center, d), 0);
+            }
+
+            // Powered emits weak 15 in all 6 directions, and strong 15 ONLY into facing.opposite().
+            world.set(center, on);
+            for d in crate::pos::ALL_DIRS {
+                assert_eq!(
+                    rules.signal_strength(&world, &outs, center, d),
+                    15,
+                    "{variant} facing={facing:?} should emit weak 15 toward {d:?}"
+                );
+                let side = center.offset(d);
+                world.set(side, stone);
+                let expected = if d == facing.opposite() { 15 } else { 0 };
+                assert_eq!(
+                    rules.signal_strength(&world, &outs, side, d),
+                    expected,
+                    "{variant} facing={facing:?} stone at {d:?} should relay {expected}"
+                );
+                world.set(side, StateId::AIR);
+            }
+
+            // Mounted support block conductivity: stone/slime/glazed_terracotta relay; glass/honey do not.
+            let mount = center.offset(facing.opposite());
+            for (support, expected) in [
+                (stone, 15),
+                (slime, 15),
+                (terracotta, 15),
+                (glass, 0),
+                (honey, 0),
+            ] {
+                world.set(mount, support);
+                assert_eq!(
+                    rules.signal_strength(&world, &outs, mount, facing.opposite()),
+                    expected,
+                    "{variant} facing={facing:?} through support {support:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lightning_rod_placed_powered_turns_off_after_8_ticks_and_updates_support() {
+    use crate::Bounds;
+
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(6, 6, 6)));
+    let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+    let lamp_off = sim
+        .registry_mut()
+        .intern("minecraft:redstone_lamp[lit=false]")
+        .unwrap();
+    let rod_on = sim
+        .registry_mut()
+        .intern("minecraft:lightning_rod[facing=up,powered=true,waterlogged=false]")
+        .unwrap();
+    let rod_off = sim
+        .registry_mut()
+        .intern("minecraft:lightning_rod[facing=up,powered=false,waterlogged=false]")
+        .unwrap();
+
+    // Rod at (3, 3, 3) pointing UP is mounted on stone at (3, 2, 3).
+    // Lamp below stone at (3, 1, 3) hears strong power through stone; lamp at (4, 3, 3) hears weak power.
+    sim.world_mut().set(Pos::new(3, 2, 3), stone);
+    sim.world_mut().set(Pos::new(3, 1, 3), lamp_off);
+    sim.world_mut().set(Pos::new(4, 3, 3), lamp_off);
+
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+
+    let lamp_on = sim
+        .registry()
+        .get("minecraft:redstone_lamp[lit=true]")
+        .unwrap();
+
+    // Placing a powered rod schedules an 8-tick turn-off (`LightningRodBlock.onPlace`).
+    sim.place_block(Pos::new(3, 3, 3), rod_on);
+    // Neighbor updates from place_block reach the adjacent lamp immediately.
+    assert_eq!(sim.world().get(Pos::new(4, 3, 3)), lamp_on);
+    // Notify the lamp under the support stone (simulating a lit state on the far side of support).
+    sim.place_block(Pos::new(3, 1, 3), lamp_on);
+
+    for t in 1..=7 {
+        sim.step();
+        assert_eq!(
+            sim.world().get(Pos::new(3, 3, 3)),
+            rod_on,
+            "rod should remain powered on tick {t}"
+        );
+    }
+    // Tick 8: scheduled tick clears powered=false and notifies both pos and support block neighbors.
+    sim.step();
+    assert_eq!(sim.world().get(Pos::new(3, 3, 3)), rod_off);
+    // Lamps turn off 4 ticks after losing power.
+    for _ in 0..4 {
+        sim.step();
+    }
+    assert_eq!(sim.world().get(Pos::new(4, 3, 3)), lamp_off);
+    assert_eq!(
+        sim.world().get(Pos::new(3, 1, 3)),
+        lamp_off,
+        "lamp beyond support stone must turn off via updateNeighbours"
+    );
+
+    // Removal while powered (`affectNeighborsAfterRemoval`) must also notify beyond support stone.
+    sim.place_block(Pos::new(3, 3, 3), rod_on);
+    sim.place_block(Pos::new(3, 1, 3), lamp_on);
+    sim.step();
+    assert_eq!(sim.world().get(Pos::new(3, 1, 3)), lamp_on);
+    sim.place_block(Pos::new(3, 3, 3), StateId::AIR);
+    for _ in 0..4 {
+        sim.step();
+    }
+    assert_eq!(
+        sim.world().get(Pos::new(3, 1, 3)),
+        lamp_off,
+        "breaking powered rod must notify support block's neighbors"
+    );
+}
+
+#[test]
+fn lightning_rod_pushed_by_piston_moves_powers_destination_and_compiled_matches() {
+    use crate::Bounds;
+
+    let build = |compiled: bool| {
+        let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(10, 6, 6)));
+        sim.set_compiled_tick_suppressed(!compiled);
+        let piston = sim
+            .registry_mut()
+            .intern("minecraft:piston[extended=false,facing=east]")
+            .unwrap();
+        let slime = sim.registry_mut().intern("minecraft:slime_block").unwrap();
+        let rod_on = sim
+            .registry_mut()
+            .intern("minecraft:lightning_rod[facing=up,powered=true,waterlogged=false]")
+            .unwrap();
+        let lever = sim
+            .registry_mut()
+            .intern("minecraft:lever[face=floor,facing=north,powered=false]")
+            .unwrap();
+        let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+        let lamp = sim
+            .registry_mut()
+            .intern("minecraft:redstone_lamp[lit=false]")
+            .unwrap();
+        let rep = sim
+            .registry_mut()
+            .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+            .unwrap();
+
+        // Piston at (2, 2, 2) pushes slime at (3, 2, 2) + powered rod above it at (3, 3, 2) east by 1.
+        // Rod lands at (4, 3, 2) mounted on slime at (4, 2, 2), which strongly powers a lamp at (4, 1, 2)
+        // and drives a repeater chain at (5, 2, 2) -> (6, 2, 2) -> (7, 2, 2).
+        sim.world_mut().set(Pos::new(2, 1, 3), stone);
+        sim.world_mut().set(Pos::new(2, 2, 3), lever);
+        sim.world_mut().set(Pos::new(2, 2, 2), piston);
+        sim.world_mut().set(Pos::new(3, 2, 2), slime);
+        sim.world_mut().set(Pos::new(3, 3, 2), rod_on);
+        sim.world_mut().set(Pos::new(4, 1, 2), lamp);
+        sim.world_mut().set(Pos::new(5, 1, 2), stone);
+        sim.world_mut().set(Pos::new(6, 1, 2), stone);
+        sim.world_mut().set(Pos::new(7, 1, 2), stone);
+        sim.world_mut().set(Pos::new(5, 2, 2), rep);
+        sim.world_mut().set(Pos::new(6, 2, 2), rep);
+        sim.world_mut().set(Pos::new(7, 2, 2), lamp);
+
+        intern_companions(sim.registry_mut());
+        let mut table = std::mem::take(sim.behaviours_mut());
+        register_all(sim.registry_mut(), &mut table);
+        *sim.behaviours_mut() = table;
+        sim
+    };
+
+    let mut plain = build(false);
+    let mut comp = build(true);
+    let rod_on = plain
+        .registry()
+        .get("minecraft:lightning_rod[facing=up,powered=true,waterlogged=false]")
+        .unwrap();
+    let rod_off = plain
+        .registry()
+        .get("minecraft:lightning_rod[facing=up,powered=false,waterlogged=false]")
+        .unwrap();
+    let lamp_on = plain
+        .registry()
+        .get("minecraft:redstone_lamp[lit=true]")
+        .unwrap();
+
+    plain.use_block(Pos::new(2, 2, 3));
+    comp.use_block(Pos::new(2, 2, 3));
+
+    let mut saw_landed_lit = false;
+    let mut saw_lamp_lit = false;
+    let mut saw_chain_lit = false;
+    for tick in 1..=25 {
+        plain.step();
+        comp.step();
+        assert_eq!(
+            plain.world().raw_states(),
+            comp.world().raw_states(),
+            "compiled vs plain diverged on tick {tick}"
+        );
+        if plain.world().get(Pos::new(4, 3, 2)) == rod_on {
+            saw_landed_lit = true;
+        }
+        if plain.world().get(Pos::new(4, 1, 2)) == lamp_on {
+            saw_lamp_lit = true;
+        }
+        if plain.world().get(Pos::new(7, 2, 2)) == lamp_on {
+            saw_chain_lit = true;
+        }
+    }
+    assert!(saw_landed_lit, "pushed lightning rod should land powered=true");
+    assert!(saw_lamp_lit, "landed rod should strongly power lamp through slime");
+    assert!(saw_chain_lit, "strong power through slime should drive downstream repeater chain");
+    assert_eq!(
+        plain.world().get(Pos::new(4, 3, 2)),
+        rod_off,
+        "stationary landed rod should turn off 8 ticks after landing"
+    );
+}
+
 mod indexed_wire_tests {
     use super::*;
     use crate::wire::{WireSide, WireWorld};

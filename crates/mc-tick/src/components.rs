@@ -4684,6 +4684,78 @@ impl<P: PowerSource> crate::behaviour::BlockBehaviour for Lever<P> {
     }
 }
 
+/// A lightning rod (`minecraft:lightning_rod` and oxidized/waxed copper
+/// variants — `LightningRodBlock`).
+///
+/// While `powered=true` it emits weak power 15 in all six directions and strong
+/// power 15 into its mounted support block (`pos.offset(facing.opposite())`).
+/// On placement while powered with no pending tick it schedules an 8-tick
+/// turn-off (`ACTIVATION_TICKS = 8`); on its scheduled tick it clears `powered`
+/// and notifies the support block's neighbours; on removal while powered it
+/// likewise notifies the support block's neighbours. Waterlogged rods spread
+/// source water on shape/fluid ticks.
+pub struct LightningRod<R: crate::fluid::FluidWorld> {
+    /// Current `powered`.
+    pub powered: bool,
+    /// Direction the rod points (`FACING`); its mounted support block is at
+    /// `pos.offset(facing.opposite())`.
+    pub facing: Dir,
+    /// Current `waterlogged`.
+    pub waterlogged: bool,
+    /// The unpowered/powered state pair (preserving `facing` and `waterlogged`).
+    pub states: StatePair,
+    /// Fluid rules for waterlogged source spread.
+    pub rules: R,
+}
+
+impl<R: crate::fluid::FluidWorld + 'static> BlockBehaviour for LightningRod<R> {
+    /// `LightningRodBlock.onPlace`: a powered rod placed (or landed from a
+    /// piston move) with no pending tick books its 8-tick turn-off.
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.powered && !ctx.ticks.is_pending(pos) {
+            ctx.schedule(pos, 8, TickPriority::Normal);
+        }
+    }
+
+    /// `LightningRodBlock.tick`: clear `powered` (loud write) and notify the
+    /// mounted support block's neighbours (`updateNeighbours`).
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.powered {
+            ctx.set(pos, self.states.off);
+            ctx.update_neighbors_at(pos.offset(self.facing.opposite()));
+        }
+    }
+
+    /// `LightningRodBlock.affectNeighborsAfterRemoval`: notify the mounted
+    /// support block's neighbours when a powered rod leaves.
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.powered {
+            ctx.update_neighbors_at(pos.offset(self.facing.opposite()));
+        }
+    }
+
+    /// `LightningRodBlock.updateShape`: schedule water spread when waterlogged.
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        if self.waterlogged {
+            crate::fluid::schedule_fluid(ctx, pos);
+        }
+    }
+
+    fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.waterlogged {
+            crate::fluid::spread(&self.rules, ctx, pos, crate::fluid::WaterKind::Source);
+        }
+    }
+
+    fn redstone_power(&self, _world: &World, _pos: Pos, _dir: Dir) -> u8 {
+        if self.powered { 15 } else { 0 }
+    }
+
+    fn name(&self) -> &'static str {
+        "lightning_rod"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

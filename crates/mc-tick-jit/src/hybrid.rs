@@ -639,6 +639,7 @@ impl HybridTickGraph {
                 | "chiseled_bookshelf" | "decorated_pot" => ScanRole::DynSeed,
                 n if n.ends_with("_pressure_plate")
                     || n.ends_with("_door")
+                    || n.ends_with("_lightning_rod")
                     || n.ends_with("command_block") =>
                 {
                     ScanRole::DynSeed
