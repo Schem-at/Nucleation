@@ -257,7 +257,7 @@ pub trait PowerSource: Send + Sync {
     /// Whether the block at `pos` offers the sturdy top face a rail's
     /// `canSurvive` wants. Defaults to `false`: a rule set that never
     /// registers rails never asks.
-    fn rail_support_at(&self, _world: &World, _pos: Pos) -> bool {
+    fn rail_support_at(&self, _ctx: &TickCtx<'_>, _pos: Pos) -> bool {
         false
     }
 
@@ -1152,14 +1152,25 @@ impl Jukebox {
             .is_some_and(|s| s.split('[').next() == Some("minecraft:jukebox"))
     }
 
+    fn with_record_state(ctx: &TickCtx<'_>, pos: Pos, has_record: bool) -> StateId {
+        let want = if has_record { "true" } else { "false" };
+        if let Some(cur) = ctx.states.descriptor(ctx.world.get(pos)) {
+            let target = crate::vanilla::Descriptor::parse(cur).with("has_record", want);
+            if let Some(id) = ctx.states.get(&target) {
+                return id;
+            }
+        }
+        let fallback = format!("minecraft:jukebox[has_record={want}]");
+        ctx.states
+            .get(&fallback)
+            .expect("intern_companions registers both jukebox states")
+    }
+
     fn start(ctx: &mut TickCtx<'_>, pos: Pos, seconds: u32) {
         // Vanilla changes HAS_RECORD with flag 2, then notifies all six
         // neighbours on the playing edge. The trailing second is part of
         // the powered interval (JukeboxSong.hasFinished).
-        let loaded = ctx
-            .states
-            .get("minecraft:jukebox[has_record=true]")
-            .expect("intern_companions registers both jukebox states");
+        let loaded = Self::with_record_state(ctx, pos, true);
         ctx.set_shape_only(pos, loaded);
         ctx.vibrate(pos, crate::sculk::CHANGES);
         if matches!(ctx.item_entities.data_version, Some(3953..)) {
@@ -1184,10 +1195,7 @@ impl Jukebox {
     }
 
     pub(crate) fn take_record(ctx: &mut TickCtx<'_>, pos: Pos) {
-        let empty = ctx
-            .states
-            .get("minecraft:jukebox[has_record=false]")
-            .expect("intern_companions registers both jukebox states");
+        let empty = Self::with_record_state(ctx, pos, false);
         ctx.set_shape_only(pos, empty);
         ctx.vibrate(pos, crate::sculk::CHANGES);
         Self::stop(ctx, pos);
@@ -1744,7 +1752,7 @@ pub(crate) fn rail_pops_off<P: PowerSource>(
     item: &'static str,
 ) -> bool {
     let has_support = |at: Pos| {
-        power.rail_support_at(ctx.world, at)
+        power.rail_support_at(ctx, at)
             || ctx
                 .states
                 .descriptor(ctx.world.get(at))
@@ -2318,6 +2326,11 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                 vx += (rng.next_double() - rng.next_double()) * DEV;
                 vy += (rng.next_double() - rng.next_double()) * DEV;
                 vz += (rng.next_double() - rng.next_double()) * DEV;
+                // MC 26.4+ (`ShootProjectileDispenseBehavior` + `wind_charge.json`):
+                // `playSuccessSound` samples `pitch = UniformFloat(1/3, 0.5)` from `level.random`.
+                if matches!(ctx.item_entities.data_version, Some(5116..)) {
+                    rng.skip_float();
+                }
             }
             ctx.item_entities
                 .pending_spawns
@@ -4381,9 +4394,15 @@ impl Composter {
             return;
         }
         let succeeds = level == 0
+            || chance >= 1.0
             || match ctx.item_entities.rng.as_mut() {
+                Some(rng) if matches!(ctx.item_entities.data_version, Some(5116..)) => {
+                    // MC 26.4+ (`Compostable` data-driven `WeightedList` of weight/100).
+                    let weight = (chance * 100.0).round() as i32;
+                    rng.next_int(100) < weight
+                }
                 Some(rng) => rng.next_double() < f64::from(chance),
-                None => chance >= 1.0,
+                None => false,
             };
         if !succeeds {
             return;

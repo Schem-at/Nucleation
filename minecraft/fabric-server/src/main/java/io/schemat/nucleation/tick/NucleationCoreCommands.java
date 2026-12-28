@@ -11,7 +11,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.suggestions.SuggestionContext;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -87,27 +87,27 @@ final class NucleationCoreCommands {
     record CaptureTarget(ServerLevel level, BoundingBox box, String label) {}
 
     private static final SuggestionProvider<CommandSourceStack> REGION_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(NucleationRegionManager.names(), builder);
+            (ctx, builder) -> SuggestionContext.suggest(NucleationRegionManager.names(), builder);
 
     private static final SuggestionProvider<CommandSourceStack> SDF_PRESET_SUGGESTIONS =
             (ctx, builder) -> {
                 List<String> items = new ArrayList<>();
                 items.add("list");
                 items.addAll(NucleationPresets.listSdfPresetNames());
-                return SharedSuggestionProvider.suggest(items, builder);
+                return SuggestionContext.suggest(items, builder);
             };
 
     private static final SuggestionProvider<CommandSourceStack> SHAPE_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(NucleationPresets.listShapeNames(), builder);
+            (ctx, builder) -> SuggestionContext.suggest(NucleationPresets.listShapeNames(), builder);
 
     private static final SuggestionProvider<CommandSourceStack> PALETTE_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(NucleationPresets.listPaletteNames(), builder);
+            (ctx, builder) -> SuggestionContext.suggest(NucleationPresets.listPaletteNames(), builder);
 
     private static final SuggestionProvider<CommandSourceStack> EXPORT_FORMAT_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(NucleationPresets.listExportFormats(), builder);
+            (ctx, builder) -> SuggestionContext.suggest(NucleationPresets.listExportFormats(), builder);
 
     private static final SuggestionProvider<CommandSourceStack> BUS_OPTION_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(
+            (ctx, builder) -> SuggestionContext.suggest(
                     List.of("block", "equalize", "margin", "refresh", "staircap", "paintfloor", "antitwist", "analog", "bridge"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> BUS_VALUE_SUGGESTIONS =
@@ -134,29 +134,29 @@ final class NucleationCoreCommands {
                     case "staircap", "stair_cap", "stair-cap", "stairs" -> List.of("2", "4", "6");
                     default -> List.of();
                 };
-                return SharedSuggestionProvider.suggest(options, builder);
+                return SuggestionContext.suggest(options, builder);
             };
 
     private static final SuggestionProvider<CommandSourceStack> NORMALIZE_PRESET_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(List.of("canonical", "registry_safe"), builder);
+            (ctx, builder) -> SuggestionContext.suggest(List.of("canonical", "registry_safe"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> RECOLOR_MODE_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(
+            (ctx, builder) -> SuggestionContext.suggest(
                     List.of("structures", "all", "tint:#26ebff", "tint:#ffb829"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> DIFF_PRESET_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(List.of("canonical", "exact", "palette"), builder);
+            (ctx, builder) -> SuggestionContext.suggest(List.of("canonical", "exact", "palette"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> DIFF_TARGET_SUGGESTIONS =
             (ctx, builder) -> {
                 Set<String> items = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
                 items.addAll(NucleationRegionManager.names());
                 items.addAll(SchematicLoader.listAvailableNames());
-                return SharedSuggestionProvider.suggest(items, builder);
+                return SuggestionContext.suggest(items, builder);
             };
 
     private static final SuggestionProvider<CommandSourceStack> MESH_FILE_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(listAvailableMeshes(), builder);
+            (ctx, builder) -> SuggestionContext.suggest(listAvailableMeshes(), builder);
 
     private static final SuggestionProvider<CommandSourceStack> SAVE_ARG_SUGGESTIONS =
             (ctx, builder) -> {
@@ -166,7 +166,7 @@ final class NucleationCoreCommands {
                 items.add("export.litematic");
                 items.add("export.nbt");
                 items.add("export.mcstructure");
-                return SharedSuggestionProvider.suggest(items, builder);
+                return SuggestionContext.suggest(items, builder);
             };
 
     private NucleationCoreCommands() {}

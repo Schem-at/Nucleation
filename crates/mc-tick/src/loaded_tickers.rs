@@ -13,7 +13,12 @@ fn insert(table: &mut [Option<Pos>], p: Pos, hash: u32) {
     table[slot] = Some(p);
 }
 
-fn ticker_order(tickers: &mut [Pos], block_entities: &[Pos], origin: Pos) {
+fn ticker_order(
+    tickers: &mut [Pos],
+    block_entities: &[Pos],
+    origin: Pos,
+    retrogen_pending_map: bool,
+) {
     let absolute = |p: Pos| {
         Pos::new(
             p.x.wrapping_add(origin.x),
@@ -45,6 +50,16 @@ fn ticker_order(tickers: &mut [Pos], block_entities: &[Pos], origin: Pos) {
             let h = hash(p);
             (h ^ (h >> 16)) as usize & mask
         });
+        if retrogen_pending_map {
+            // MC 26.4+ (`MoveNoiseBiomesFix`, v5116): upgrading a pre-26.4 chunk
+            // routes it through `ProtoChunk` -> `pendingBlockEntities` (`HashMap`),
+            // and `LevelChunk.postProcessGeneration` promotes tickers in that
+            // `HashMap` bucket order.
+            for &p in positions.iter() {
+                order.insert(p, order.len());
+            }
+            continue;
+        }
         // ChunkAccess.blockEntities is an Object2ObjectOpenHashMap. When
         // growing it reinserts entries from the end of the old table.
         let mut table = vec![None; 32];
@@ -72,7 +87,14 @@ impl Simulation {
     /// coordinates because a schematic does not retain chunk load timings.
     pub fn order_loaded_tickers(&mut self, structure: &crate::structure::Structure, origin: Pos) {
         if matches!(structure.data_version, Some(3953..)) && self.tickers.len() > 1 {
-            ticker_order(&mut self.tickers, &structure.block_entities, origin);
+            let retrogen_pending_map = matches!(structure.data_version, Some(..5116))
+                && matches!(self.data_version, Some(5116..));
+            ticker_order(
+                &mut self.tickers,
+                &structure.block_entities,
+                origin,
+                retrogen_pending_map,
+            );
         }
     }
 }
@@ -88,10 +110,10 @@ mod tests {
         let mut positions = vec![a, b];
         let mut tickers = [a, b];
         let origin = Pos::new(-230, 99, -101);
-        ticker_order(&mut tickers, &positions, origin);
+        ticker_order(&mut tickers, &positions, origin, false);
         assert_eq!(tickers, [b, a]); // small chunk, mixed buckets 16 and 8
         positions.extend((0..50).map(|y| Pos::new(1, y, 10)));
-        ticker_order(&mut tickers, &positions, origin);
+        ticker_order(&mut tickers, &positions, origin, false);
         assert_eq!(tickers, [a, b]); // 128 slots, buckets 104 and 80
     }
 }

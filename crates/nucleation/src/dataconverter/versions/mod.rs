@@ -182,6 +182,7 @@ mod v5008;
 mod v5012;
 mod v5014;
 mod v5016;
+mod v5125;
 mod v502;
 mod v700;
 mod v701;
@@ -391,4 +392,5 @@ pub fn register_all(reg: &mut RegistryBuilder) {
     v5012::register(reg);
     v5014::register(reg);
     v5016::register(reg);
+    v5125::register(reg);
 }

@@ -37,6 +37,7 @@ pub(crate) struct Options {
     pub(crate) specs: Option<PathBuf>,
     pub(crate) json: bool,
     pub(crate) trace_window: u64,
+    pub(crate) data_version: Option<i32>,
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) render: Option<TestRenderOptions>,
 }
@@ -64,6 +65,7 @@ pub(crate) fn test_main(mut args: impl Iterator<Item = String>) {
         specs: None,
         json: false,
         trace_window: 2,
+        data_version: None,
         paths: Vec::new(),
         render: None,
     };
@@ -88,6 +90,19 @@ pub(crate) fn test_main(mut args: impl Iterator<Item = String>) {
                     .next()
                     .and_then(|n| n.parse().ok())
                     .unwrap_or_else(|| usage_and_exit())
+            }
+            "--mc-version" | "--data-version" => {
+                let raw = args.next().unwrap_or_else(|| usage_and_exit());
+                match nucleation::dataconverter::resolve_mc_version(&raw) {
+                    Some(dv) => options.data_version = Some(dv),
+                    None => {
+                        eprintln!(
+                            "{arg} expects 'latest', a known MC version (e.g. {}, 26.2, 1.21.11), or a non-negative integer data version; got '{raw}'",
+                            nucleation::dataconverter::LATEST_MC_VERSION
+                        );
+                        std::process::exit(2);
+                    }
+                }
             }
             other if render.accept(other, &mut args) => {}
             other if other.starts_with("--") => usage_and_exit(),
@@ -297,10 +312,18 @@ fn run_anvil_world_rows(world_dir: &Path, options: &Options) -> Vec<(PathBuf, Fi
         Err(why) => return vec![(world_dir.to_path_buf(), FileOutcome::Broken(why))],
     };
     let truth = Truth::load(world_dir).ok().flatten();
+    let override_label = options
+        .data_version
+        .map(|dv| {
+            nucleation::dataconverter::mc_version_for_data_version(dv)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("data-version-{dv}"))
+        });
     let fallback_version = format!("data-version-{}", scanned.data_version);
-    let version = match truth.as_ref() {
-        Some(t) => (t.mc_version.as_str(), t.data_version),
-        None => (fallback_version.as_str(), scanned.data_version),
+    let version = match (options.data_version, override_label.as_deref(), truth.as_ref()) {
+        (Some(dv), Some(label), _) => (label, dv),
+        (_, _, Some(t)) => (t.mc_version.as_str(), t.data_version),
+        _ => (fallback_version.as_str(), scanned.data_version),
     };
     let mut rows = Vec::new();
     for (chest, why) in &scanned.broken {
@@ -426,12 +449,12 @@ fn run_schematic(path: &Path, what: &str, options: &Options) -> FileOutcome {
                 case.name
             ));
         }
-        // The file's stated data version is the authority on `Entity.load`
-        // motion semantics — see tests/embedded_cases.rs for why.
+        // Explicit --mc-version/--data-version wins; otherwise the file's stated
+        // data version is the authority on `Entity.load` motion semantics.
         let result = run_with(
             &structure,
             case,
-            schematic.metadata.source_data_version,
+            options.data_version.or(schematic.metadata.source_data_version),
             &run_options,
         );
         let render_path = maybe_render_case(
@@ -505,9 +528,9 @@ fn run_spec(
             Ok(structure) => structure,
             Err(e) => return FileOutcome::Broken(e),
         };
-        // An SNBT carrier has no save version of its own to speak for; these
-        // are captures of contraptions, not of a world's entities.
-        let result = run_with(&structure, case, None, &run_options);
+        // An SNBT carrier has no save version of its own to speak for unless
+        // the caller passed --mc-version / --data-version.
+        let result = run_with(&structure, case, options.data_version, &run_options);
         let render_path = options.render.as_ref().and_then(|ro| {
             if !ro.wants(result.outcome.is_ok()) {
                 return None;

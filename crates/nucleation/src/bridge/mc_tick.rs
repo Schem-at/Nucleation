@@ -1716,6 +1716,54 @@ pub mod ffi {
             }))
         }
 
+        /// Load from a schematic with an explicit Minecraft data version
+        /// override (`data_version <= 0` uses the schematic's stated version or
+        /// the latest canonical version `26.4.1` / `5141`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn from_schematic_for_version(
+            schematic: &Schematic,
+            settle: TickSettleMode,
+            origin_x: i32,
+            origin_y: i32,
+            origin_z: i32,
+            extra_states: &DiplomatStr,
+            data_version: i32,
+        ) -> Result<Box<TickSimulation>, NucleationError> {
+            super::clear_last_error();
+            let extra = std::str::from_utf8(extra_states).map_err(|_| {
+                super::set_last_error("extra_states is not valid UTF-8");
+                NucleationError::InvalidArgument
+            })?;
+            let extras: Vec<&str> = extra
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let hash_origin = mc_tick::Pos::new(origin_x, origin_y, origin_z);
+            let override_dv = (data_version > 0).then_some(data_version);
+            let sim = crate::tick::from_schematic_for_version(
+                &schematic.0,
+                settle.into(),
+                hash_origin,
+                &extras,
+                override_dv,
+            )
+            .map_err(|e| {
+                let kind = match e {
+                    crate::tick::LoadError::Volume(_) => NucleationError::InvalidArgument,
+                    crate::tick::LoadError::Simulation(_) => NucleationError::Simulation,
+                };
+                super::set_last_error(e.to_string());
+                kind
+            })?;
+            Ok(Box::new(TickSimulation {
+                sim,
+                hash_origin,
+                checkpoints: Vec::new(),
+                stopped_timeline: None,
+            }))
+        }
+
         /// GA fast path: construct from a flat genome-cell array — no SNBT
         /// text built or parsed. Corridor layout matches the flying-ga app:
         /// machine at `x_off`, world size `[bx + travel, by + 2, bz + 2]`,

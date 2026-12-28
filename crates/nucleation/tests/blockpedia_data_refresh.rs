@@ -67,6 +67,15 @@ fn new_26_x_blocks_are_resolvable() {
         instruments.contains(&"trumpet"),
         "note_block should have the 26.2 trumpet instrument"
     );
+
+    // 26.4 property schema is live: jukebox gained playlist_mode.
+    let jukebox = get_block("minecraft:jukebox").unwrap();
+    let (_, playlist_vals) = jukebox
+        .properties
+        .iter()
+        .find(|(name, _)| *name == "playlist_mode")
+        .expect("jukebox has a playlist_mode property in 26.4+");
+    assert!(playlist_vals.contains(&"false") && playlist_vals.contains(&"true"));
 }
 
 #[test]

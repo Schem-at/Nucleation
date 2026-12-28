@@ -2776,7 +2776,10 @@ impl Simulation {
                     inv_log: self.inv_log.as_mut(),
                     log: self.log.as_mut(),
                 };
+                ctx.world
+                    .set_landing_carried(due.iter().map(|m| (m.pos, m.state)));
                 for mut entry in due.drain(..) {
+                    ctx.world.advance_landing_cursor();
                     if !ctx.world.in_sim_bounds(entry.pos) {
                         continue;
                     }
@@ -2991,6 +2994,7 @@ impl Simulation {
                         }
                     }
                 }
+                ctx.world.clear_landing_carried();
                 self.moving_phase_scratch.due = due;
                 if land_first {
                     self.displace_entities_by_pistons();

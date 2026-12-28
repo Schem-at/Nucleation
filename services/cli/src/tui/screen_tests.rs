@@ -1460,6 +1460,7 @@ fn plots_run_one_by_one_come_out_as_the_command_line_has_them() {
         specs: None,
         json: false,
         trace_window: 2,
+        data_version: None,
         paths: Vec::new(),
         render: None,
     };

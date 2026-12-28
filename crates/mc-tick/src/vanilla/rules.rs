@@ -1901,7 +1901,9 @@ impl VanillaRules {
             let lo = [x, y, z].map(|v| -f64::from(v) * (1.0 - progress));
             crate::scaffolding::full_top_face(&[(lo, lo.map(|v| v + 1.0))])
         } else {
-            progress == 1.0 && self.scaffold_supports.contains(&movement.state)
+            progress == 1.0
+                && self.scaffold_supports.contains(&movement.state)
+                && !self.honey.contains(&movement.state)
         }
     }
 }
@@ -2207,7 +2209,12 @@ impl PowerSource for VanillaRules {
             let base = ctx.states.descriptor(movement.state).unwrap_or_default();
             return crate::state::prop(base, "facing") == Some(face.opposite().name());
         }
-        movement.resolve_on <= ctx.tick && self.sturdy_face(movement.state, face)
+        // `MovingPistonBlock` inherits `getBlockSupportShape` -> `getCollisionShape`
+        // (not the carried block's `getBlockSupportShape`), so a carried honey block
+        // still exposes its inset 1..15 collision box and cannot hold rigid support.
+        movement.resolve_on <= ctx.tick
+            && self.sturdy_face(movement.state, face)
+            && !self.honey.contains(&movement.state)
     }
 
     fn analog_signal(
@@ -2460,15 +2467,27 @@ impl PowerSource for VanillaRules {
         self.detector_rails.contains(&world.get(pos))
     }
 
-    fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
+    fn rail_support_at(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
         // The activator rail in the 6x6 door remains supported while its
-        // lower neighbour is itself in motion (tick 12).
-        let state = world.get(pos);
+        // lower neighbour is itself in motion (tick 12), except when the
+        // carried block is honey (`MovingPistonBlock` delegates
+        // `getBlockSupportShape` -> `getCollisionShape`, which for honey is
+        // the inset 1..15 box without a top face).
+        let state = ctx.world.get(pos);
+        if self.moving_pistons.contains(&state) {
+            let carried_is_honey = ctx.moves.iter().any(|m| {
+                m.resolve_on != u64::MAX && m.pos == pos && self.honey.contains(&m.state)
+            }) || ctx
+                .world
+                .landing_carried_state(pos)
+                .is_some_and(|s| self.honey.contains(&s));
+            return !carried_is_honey;
+        }
         if !self.extra_flags.is_empty() {
             return (self.extra_flags.get(state.raw() as usize).copied().unwrap_or(0) & (1 << 0))
                 != 0;
         }
-        self.scaffold_supports.contains(&state) || self.moving_pistons.contains(&state)
+        self.scaffold_supports.contains(&state)
     }
 
     #[inline]
@@ -3195,8 +3214,8 @@ impl PowerSource for Arc<VanillaRules> {
         self.as_ref().is_detector_rail(world, pos)
     }
 
-    fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
-        <VanillaRules as PowerSource>::rail_support_at(self.as_ref(), world, pos)
+    fn rail_support_at(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
+        <VanillaRules as PowerSource>::rail_support_at(self.as_ref(), ctx, pos)
     }
 
     #[inline]

@@ -1,5 +1,6 @@
 package io.schemat.nucleation.tick;
 
+import net.minecraft.commands.CommandPermissionLevels;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.server.level.ServerPlayer;
@@ -14,7 +15,7 @@ import net.minecraft.server.level.ServerPlayer;
  */
 public final class FabricPermissions {
     private static final java.util.function.Predicate<CommandSourceStack> OP_LEVEL_2 =
-            Commands.hasPermission(Commands.LEVEL_GAMEMASTERS);
+            Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS);
 
     private FabricPermissions() {}
 

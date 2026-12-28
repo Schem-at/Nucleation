@@ -533,7 +533,7 @@ fn java() -> Check {
 }
 
 fn judge_java(said: Option<&str>, from_home: bool) -> Check {
-    let uses = "replays the oracle world in Minecraft 26.2";
+    let uses = "replays the oracle world in Minecraft 26.4.1";
     judge_runtime("java", said, (25, 0), uses, || {
         if from_home {
             "point JAVA_HOME at a JDK 25, or unset it to use the one on PATH".to_string()

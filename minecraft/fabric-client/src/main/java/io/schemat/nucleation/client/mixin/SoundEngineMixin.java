@@ -5,7 +5,6 @@ import io.schemat.nucleation.client.ClientRegionManager;
 import io.schemat.nucleation.client.G4mespeedClientHook;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.SoundEngine;
-import net.minecraft.util.Mth;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -28,8 +27,8 @@ public abstract class SoundEngineMixin {
         }
         ClientRegionClock clock = ClientRegionManager.findControllingPoint(sound.getX(), sound.getY(), sound.getZ());
         if (clock != null && !clock.isPaused()) {
-            float basePitch = Mth.clamp(sound.getPitch(), 0.5f, 2.0f);
-            float scale = Mth.clamp(clock.getTargetTps() / 20.0f, 0.1f, 2.0f);
+            float basePitch = Math.clamp(sound.getPitch(), 0.5f, 2.0f);
+            float scale = Math.clamp(clock.getTargetTps() / 20.0f, 0.1f, 2.0f);
             cir.setReturnValue(basePitch * scale);
         }
     }

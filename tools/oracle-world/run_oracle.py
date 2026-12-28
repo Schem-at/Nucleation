@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run the oracle world through real Minecraft and mc-tick, and compare.
 
-    python3 tools/oracle-world/run_oracle.py                    # 26.2 vs mc-tick
+    python3 tools/oracle-world/run_oracle.py                    # latest release vs mc-tick
     python3 tools/oracle-world/run_oracle.py --mc-version 26.4.1
-    python3 tools/oracle-world/run_oracle.py --mc-version latest --upgrade
+    python3 tools/oracle-world/run_oracle.py --mc-version 26.2 --upgrade
 
 Everything is derived from the books in the world's chests. The server jar is
 fetched from Mojang's version manifest once and checked against its hash. The
@@ -179,7 +179,7 @@ def build_cli(engines, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--world", type=Path, default=REPO / "worlds" / "mc-tick-oracle")
-    parser.add_argument("--mc-version", default="26.2", help="a release from 26.1 on, or 'latest'")
+    parser.add_argument("--mc-version", default="latest", help="a release from 26.1 on, or 'latest' (default)")
     parser.add_argument("--server-jar", type=Path, help="use this bundler jar instead of downloading")
     parser.add_argument("--work", type=Path, help="downloads, saves and captures (default: <target>/oracle-world)")
     parser.add_argument(

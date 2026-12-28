@@ -20,19 +20,22 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut brush = BrushOptions::default();
     while let Some(arg) = args.next() {
         if arg == "--help" {
-            println!("nucleation scene [input] --set 'X,Y,Z=BLOCK_STATE'... -o scene.litematic\n  --sphere X,Y,Z  --cuboid X,Y,Z:X,Y,Z  --curve '[12*cos(t),4*t,12*sin(t)]' (jq)\n  --block STATE  --radius R  --steps N (global shape settings)\n  --name NAME  --data-version N  --to FORMAT  (- reads/writes a pipe)");
+            println!("nucleation scene [input] --set 'X,Y,Z=BLOCK_STATE'... -o scene.litematic\n  --sphere X,Y,Z  --cuboid X,Y,Z:X,Y,Z  --curve '[12*cos(t),4*t,12*sin(t)]' (jq)\n  --block STATE  --radius R  --steps N (global shape settings)\n  --name NAME  --mc-version VER (default: latest)  --data-version N  --to FORMAT  (- reads/writes a pipe)");
             return Ok(());
         }
         match arg.as_str() {
             "-o" | "--out" => output = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--to" => format = Some(value(&mut args, &arg)?),
             "--name" => name = Some(value(&mut args, &arg)?),
-            "--data-version" => {
+            "--mc-version" | "--data-version" => {
+                let raw = value(&mut args, &arg)?;
                 version = Some(
-                    value(&mut args, &arg)?
-                        .parse::<i32>()
-                        .map_err(|_| "--data-version needs an integer")?,
-                )
+                    nucleation::dataconverter::resolve_mc_version(&raw).ok_or_else(|| {
+                        format!(
+                            "{arg} expects 'latest', a known MC version (e.g. 26.4.1, 26.2, 1.21.11), or a non-negative integer data version; got '{raw}'"
+                        )
+                    })?,
+                );
             }
             "--set" => {
                 let v = value(&mut args, &arg)?;

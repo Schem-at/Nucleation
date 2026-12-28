@@ -14,7 +14,7 @@ use mc_test::oracle_world::scan::{scan, scan_world, Scan};
 use mc_test::oracle_world::{catalog, generate};
 use mc_test::Engine;
 
-const MC: (&str, i32) = ("26.2", 4903);
+const MC: (&str, i32) = ("26.4.1", 5141);
 
 fn world_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worlds/mc-tick-oracle")

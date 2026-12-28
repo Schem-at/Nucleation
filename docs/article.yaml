@@ -75,6 +75,9 @@ nav:
       - { title: Tick mechanics, page: features/tick-simulation-mechanics.md }
       - { title: Meshing and rendering, page: features/meshing-and-rendering.md }
       - { title: Animation, page: features/animation.md }
+      - { title: CLI scenes and video, page: cli-scenes-and-video.md }
+      - { title: Native animation and video API, page: animation-video-api.md }
+      - { title: CLI video validation, page: cli-scenes-and-video-validation.md }
       - { title: Analysis, page: features/analysis.md }
   - { title: Illustrations, page: illustrations.md }
   - { title: Gallery, page: gallery.md }

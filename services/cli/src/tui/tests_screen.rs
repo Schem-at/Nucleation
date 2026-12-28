@@ -287,6 +287,7 @@ impl TestsState {
             specs: self.specs.clone(),
             json: false,
             trace_window: self.trace_window,
+            data_version: None,
             paths: Vec::new(),
             render: None,
         }

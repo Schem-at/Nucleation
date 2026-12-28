@@ -21,9 +21,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import net.minecraft.ChatFormatting;
+import net.minecraft.commands.CommandPermissionLevels;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.suggestions.SuggestionContext;
 import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
@@ -59,26 +60,26 @@ import net.minecraft.world.phys.Vec3;
  */
 public final class NucleationCommand {
     private static final SuggestionProvider<CommandSourceStack> REGION_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(NucleationRegionManager.names(), builder);
+            (ctx, builder) -> SuggestionContext.suggest(NucleationRegionManager.names(), builder);
 
     private static final SuggestionProvider<CommandSourceStack> VISUAL_CLASS_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(
+            (ctx, builder) -> SuggestionContext.suggest(
                     List.of("wire", "diodes", "torches", "internal", "maponly"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> FUZZ_PRESET_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(
+            (ctx, builder) -> SuggestionContext.suggest(
                     List.of("door", "storage", "shulker", "farm"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> EVOLVE_PRESET_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(
+            (ctx, builder) -> SuggestionContext.suggest(
                     List.of("fast", "door", "storage", "shulker", "repair"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> HELP_TOPIC_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(
+            (ctx, builder) -> SuggestionContext.suggest(
                     List.of("basics", "paste", "time", "visuals", "debug", "tools", "build", "core", "config"), builder);
 
     private static final SuggestionProvider<CommandSourceStack> UI_TAB_SUGGESTIONS =
-            (ctx, builder) -> SharedSuggestionProvider.suggest(
+            (ctx, builder) -> SuggestionContext.suggest(
                     List.of("speed", "time", "visuals", "debug", "tools", "config"), builder);
 
     private static final List<String> HUD_PRESET_SUGGESTIONS =
@@ -108,7 +109,7 @@ public final class NucleationCommand {
         // command directly for per-region TPS control with Brigadier tab-completion.
         if (!G4mespeedBridge.G4MESPEED_SERVER_LOADED) {
             dispatcher.register(Commands.literal("tps")
-                    .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                    .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS))
                     .executes(ctx -> {
                         if (G4mespeedBridge.tryHandleTpsCommand(ctx.getSource(), "tps")) {
                             return 1;
@@ -280,11 +281,11 @@ public final class NucleationCommand {
                                 .executes(ctx -> setHudPreset(ctx, "timing")))
                         .then(Commands.literal("preset")
                                 .then(Commands.argument("preset", StringArgumentType.word())
-                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(HUD_PRESET_SUGGESTIONS, b))
+                                        .suggests((c, b) -> SuggestionContext.suggest(HUD_PRESET_SUGGESTIONS, b))
                                         .executes(ctx -> setHudPreset(ctx, StringArgumentType.getString(ctx, "preset")))))
                         .then(Commands.literal("widget")
                                 .then(Commands.argument("widget", StringArgumentType.word())
-                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(HudProfile.WIDGET_NAMES, b))
+                                        .suggests((c, b) -> SuggestionContext.suggest(HudProfile.WIDGET_NAMES, b))
                                         .executes(ctx -> setHudWidget(ctx, StringArgumentType.getString(ctx, "widget"), null))
                                         .then(Commands.literal("on")
                                                 .executes(ctx -> setHudWidget(ctx, StringArgumentType.getString(ctx, "widget"), Boolean.TRUE)))
@@ -328,7 +329,7 @@ public final class NucleationCommand {
                                                                 StringArgumentType.getString(ctx, "name"))))))
                                 .then(Commands.literal("preset")
                                         .then(Commands.argument("preset", StringArgumentType.word())
-                                                .suggests((c, b) -> SharedSuggestionProvider.suggest(PIN_PRESET_SUGGESTIONS, b))
+                                                .suggests((c, b) -> SuggestionContext.suggest(PIN_PRESET_SUGGESTIONS, b))
                                                 .executes(ctx -> setPinnedHudPreset(ctx, StringArgumentType.getString(ctx, "preset"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
                                                         .suggests(REGION_SUGGESTIONS)
@@ -338,7 +339,7 @@ public final class NucleationCommand {
                                                                 StringArgumentType.getString(ctx, "name"))))))
                                 .then(Commands.literal("widget")
                                         .then(Commands.argument("widget", StringArgumentType.word())
-                                                .suggests((c, b) -> SharedSuggestionProvider.suggest(HudProfile.WIDGET_NAMES, b))
+                                                .suggests((c, b) -> SuggestionContext.suggest(HudProfile.WIDGET_NAMES, b))
                                                 .executes(ctx -> setPinnedHudWidget(ctx, StringArgumentType.getString(ctx, "widget"), null, null))
                                                 .then(Commands.literal("on")
                                                         .executes(ctx -> setPinnedHudWidget(ctx, StringArgumentType.getString(ctx, "widget"), Boolean.TRUE, null))
@@ -352,7 +353,7 @@ public final class NucleationCommand {
                                                                 .executes(ctx -> setPinnedHudWidget(ctx, StringArgumentType.getString(ctx, "widget"), Boolean.FALSE, StringArgumentType.getString(ctx, "name")))))))
                                 .then(Commands.literal("face")
                                         .then(Commands.argument("dir", StringArgumentType.word())
-                                                .suggests((c, b) -> SharedSuggestionProvider.suggest(
+                                                .suggests((c, b) -> SuggestionContext.suggest(
                                                         List.of("north", "south", "east", "west", "up"), b))
                                                 .executes(ctx -> pinHudSurface(ctx, StringArgumentType.getString(ctx, "dir"), "cockpit", null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -1013,7 +1014,7 @@ public final class NucleationCommand {
                 .then(Commands.literal("wand")
                         .executes(ctx -> giveOmniWand(ctx, null))
                         .then(Commands.argument("mode", StringArgumentType.word())
-                                .suggests((c, b) -> SharedSuggestionProvider.suggest(
+                                .suggests((c, b) -> SuggestionContext.suggest(
                                         List.of("bus", "path", "wp", "probe", "stack", "inspect"), b))
                                 .executes(ctx -> giveOmniWand(ctx, StringArgumentType.getString(ctx, "mode")))));
         NucleationCoreCommands.attach(root);

@@ -89,7 +89,7 @@ fn remarks(name: &str) -> &'static str {
              It also looks for what only the SDKs and the repository use:\n\
              Python 3.12 for the Python SDK and the RISC\\-V firmware tools,\n\
              Node.js 18 for the npm SDK and Studio, and a JDK 25 for replaying\n\
-             the oracle world in Minecraft 26.2.\n\
+             the oracle world in Minecraft 26.4.1.\n\
              Each line is\n\
              .Ql [ok] ,\n\
              .Ql [optional]\n\

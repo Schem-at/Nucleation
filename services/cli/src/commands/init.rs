@@ -582,6 +582,7 @@ mod tests {
             specs: None,
             json: false,
             trace_window: 2,
+            data_version: None,
             paths: Vec::new(),
             render: None,
         }

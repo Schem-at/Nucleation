@@ -255,10 +255,10 @@ public final class NucleationPackServer {
         files.put("pack.mcmeta", ("""
                 {
                   "pack": {
-                    "pack_format": 97,
+                    "pack_format": 104,
                     "min_format": 46,
-                    "max_format": 97,
-                    "supported_formats": {"min_inclusive": 46, "max_inclusive": 97},
+                    "max_format": 104,
+                    "supported_formats": {"min_inclusive": 46, "max_inclusive": 104},
                     "description": "Nucleation Region & Debugger Shader (MC 1.21.4 - 26.x)"
                   },
                   "overlays": {

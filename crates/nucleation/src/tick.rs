@@ -180,6 +180,21 @@ pub fn from_schematic_with_volume_limit(
     load_checked(schematic, settle, origin, extra_states)
 }
 
+/// Load a schematic into `mc-tick`, overriding the simulation's target
+/// Minecraft data version when `data_version` is `Some(v)` (else using the
+/// schematic's stated `source_data_version`, defaulting to the latest canonical
+/// version [`crate::dataconverter::CANONICAL_DATA_VERSION`]).
+pub fn from_schematic_for_version(
+    schematic: &UniversalSchematic,
+    settle: TickSettleMode,
+    origin: Pos,
+    extra_states: &[&str],
+    data_version: Option<i32>,
+) -> Result<Simulation, LoadError> {
+    check_limit(dimensions(schematic), MAX_VOLUME).map_err(LoadError::Volume)?;
+    load_checked_for_version(schematic, settle, origin, extra_states, data_version)
+}
+
 fn dimensions(schematic: &UniversalSchematic) -> (i32, i32, i32) {
     let bb = schematic.get_bounding_box();
     let span = |min: i32, max: i32| max.saturating_sub(min).saturating_add(1);
@@ -196,20 +211,25 @@ fn load_checked(
     origin: Pos,
     extra_states: &[&str],
 ) -> Result<Simulation, LoadError> {
+    load_checked_for_version(schematic, settle, origin, extra_states, None)
+}
+
+fn load_checked_for_version(
+    schematic: &UniversalSchematic,
+    settle: TickSettleMode,
+    origin: Pos,
+    extra_states: &[&str],
+    data_version_override: Option<i32>,
+) -> Result<Simulation, LoadError> {
     let structure = if let Some(direct) = build_structure_direct(schematic) {
         direct
     } else {
         mc_tick::Structure::parse(&to_gametest_snbt(schematic))
             .map_err(|e| LoadError::Simulation(structure_parse_detail(&e, true)))?
     };
-    wire_simulation(
-        &structure,
-        origin,
-        settle,
-        extra_states,
-        schematic.metadata.source_data_version,
-    )
-    .map_err(LoadError::Simulation)
+    let effective_dv = data_version_override.or(schematic.metadata.source_data_version);
+    wire_simulation(&structure, origin, settle, extra_states, effective_dv)
+        .map_err(LoadError::Simulation)
 }
 
 /// Fast in-memory `UniversalSchematic -> mc_tick::Structure` path for modern

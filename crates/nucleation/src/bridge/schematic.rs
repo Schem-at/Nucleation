@@ -1327,8 +1327,19 @@ pub mod ffi {
         // --- Data-version conversion (datafixers) ---
 
         /// The canonical in-memory data version (the forward-conversion target).
+        /// The canonical (latest supported) Minecraft data version (MC 26.4.1 = 5141).
         pub fn canonical_data_version() -> i32 {
             crate::dataconverter::CANONICAL_DATA_VERSION
+        }
+
+        /// Resolve a Minecraft version string (`"latest"`, `"26.4.1"`, `"26.2"`,
+        /// `"1.21.11"`, or an integer data version like `"5141"`) to its world
+        /// `DataVersion`, or `-1` if unrecognized.
+        pub fn resolve_data_version(version: &DiplomatStr) -> i32 {
+            let Ok(spec) = std::str::from_utf8(version) else {
+                return -1;
+            };
+            crate::dataconverter::resolve_mc_version(spec).unwrap_or(-1)
         }
 
         /// Convert block/item/entity data between Minecraft data versions. Forward

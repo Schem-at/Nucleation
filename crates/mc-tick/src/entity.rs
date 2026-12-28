@@ -1304,7 +1304,7 @@ pub(crate) fn tick_item_versioned(
                 *coordinate += distance;
             }
         } else {
-            move_with_collision(entity, world, in_flight, movement);
+            move_with_collision(entity, world, in_flight, movement, version);
         }
         // Bubble columns and webs act during the move (`checkInsideBlocks`),
         // before drag.
@@ -1438,6 +1438,7 @@ fn move_with_collision(
     world: &dyn CollisionWorld,
     in_flight: &[([f64; 3], [f64; 3])],
     movement: [f64; 3],
+    version: Option<i32>,
 ) {
     let (mut min, mut max) = item_aabb(entity.pos);
     let mut movement = movement;
@@ -1492,7 +1493,14 @@ fn move_with_collision(
         entity.landed = std::mem::take(&mut entity.fell);
     }
     if clipped_y {
-        let bounced = if entity.on_ground && entity.vel[1] <= -ITEM_GRAVITY && attempted_y < 0.0 {
+        // MC 26.2 bounced when `-vy >= gravity` (`iflt`); MC 26.4+ (`v5116`)
+        // tightened `Entity.restituteMovementAfterCollisions` to `-vy > gravity` (`ifle`).
+        let bounces_speed = if matches!(version, Some(5116..)) {
+            entity.vel[1] < -ITEM_GRAVITY
+        } else {
+            entity.vel[1] <= -ITEM_GRAVITY
+        };
+        let bounced = if entity.on_ground && bounces_speed && attempted_y < 0.0 {
             let below = Pos::new(
                 entity.pos[0].floor() as i32,
                 (entity.pos[1] - 0.2).floor() as i32,

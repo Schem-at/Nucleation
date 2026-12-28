@@ -1,8 +1,10 @@
-//! `nucleation convert <in> -o <out> [--to FORMAT] [--format-version V]` —
+//! `nucleation convert <in> -o <out> [--to FORMAT] [--format-version V] [--mc-version VER]` —
 //! any supported format to any exporter the `FormatManager` knows.
 //!
 //! `--to` names the exporter (`litematic`, `schematic`, `structure_snbt`, ...);
-//! without it the output extension decides.
+//! without it the output extension decides. `--mc-version` (or `--data-version`)
+//! converts the schematic to a specific Minecraft version (defaults to the
+//! latest supported release).
 
 use std::path::PathBuf;
 
@@ -13,6 +15,7 @@ pub(crate) fn convert_main(args: impl Iterator<Item = String>) {
     let mut output: Option<PathBuf> = None;
     let mut to: Option<String> = None;
     let mut version: Option<String> = None;
+    let mut target_mc_version: Option<i32> = None;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -23,6 +26,19 @@ pub(crate) fn convert_main(args: impl Iterator<Item = String>) {
             }
             "--to" => to = Some(args.next().unwrap_or_else(|| usage_and_exit())),
             "--format-version" => version = Some(args.next().unwrap_or_else(|| usage_and_exit())),
+            "--mc-version" | "--data-version" => {
+                let raw = args.next().unwrap_or_else(|| usage_and_exit());
+                match nucleation::dataconverter::resolve_mc_version(&raw) {
+                    Some(dv) => target_mc_version = Some(dv),
+                    None => {
+                        eprintln!(
+                            "{arg} expects 'latest', a known MC version (e.g. {}, 26.2, 1.21.11), or a non-negative integer data version; got '{raw}'",
+                            nucleation::dataconverter::LATEST_MC_VERSION
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
             other if other.starts_with("--") => usage_and_exit(),
             other => input = Some(PathBuf::from(other)),
         }
@@ -43,9 +59,12 @@ pub(crate) fn convert_main(args: impl Iterator<Item = String>) {
         let from = manager
             .detect_format(&bytes)
             .unwrap_or_else(|| "unknown".to_string());
-        let schematic = manager
+        let mut schematic = manager
             .read(&bytes)
             .map_err(|e| format!("{}: unreadable: {e:?}", super::io::display_name(&input)))?;
+        if let Some(dv) = target_mc_version {
+            schematic.convert_to_data_version(dv);
+        }
         let written = match &to {
             Some(format) => manager
                 .write(format, &schematic, version.as_deref())

@@ -281,6 +281,11 @@ pub struct World {
     moves_index: std::collections::HashMap<Pos, u32, crate::pos::PosBuildHasher>,
     moves_indexed_len: usize,
     moves_has_dup_pos: bool,
+    /// `(pos, carried_state)` for piston moves currently in the landing batch
+    /// (`due` in `phases.rs`), so an earlier landing querying a neighbour still
+    /// represented as `moving_piston` can inspect the block it carries.
+    landing_carried: Vec<(Pos, StateId)>,
+    landing_cursor: usize,
     /// Small `(pos, facing, state_gen)` cache for resolved extend push plans so
     /// `Piston::on_block_event` reuses the exact plan computed in `on_neighbor_changed`
     /// whenever no block mutated in between.
@@ -418,6 +423,8 @@ impl World {
             moves_index: std::collections::HashMap::with_hasher(crate::pos::PosBuildHasher),
             moves_indexed_len: usize::MAX,
             moves_has_dup_pos: false,
+            landing_carried: Vec::new(),
+            landing_cursor: 0,
             push_plan_cache: Vec::new(),
             power_rules_ptr: 0,
             chunk_meta_version: 0,
@@ -430,6 +437,37 @@ impl World {
             power_chunk_x: 0,
             power_chunk_layer: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_landing_carried(&mut self, entries: impl Iterator<Item = (Pos, StateId)>) {
+        self.landing_carried.clear();
+        self.landing_carried.extend(entries);
+        self.landing_cursor = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn advance_landing_cursor(&mut self) {
+        if self.landing_cursor < self.landing_carried.len() {
+            self.landing_cursor += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_landing_carried(&mut self) {
+        self.landing_carried.clear();
+        self.landing_cursor = 0;
+    }
+
+    /// The carried block state for a `moving_piston` at `pos` that is due to
+    /// land later in the current tick's landing batch, if any.
+    #[inline]
+    pub(crate) fn landing_carried_state(&self, pos: Pos) -> Option<StateId> {
+        self.landing_carried
+            .get(self.landing_cursor..)?
+            .iter()
+            .find(|(p, _)| *p == pos)
+            .map(|(_, s)| *s)
     }
 
     #[inline(always)]
