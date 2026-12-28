@@ -230,24 +230,24 @@ X9 = light_gray_concrete
 ~10 = repeater[delay=1,facing=south,locked=false,powered=false]
 ~11 = redstone_wire[east=side,north=side,power=0,south=none,west=side]
 ~12 = redstone_wire[east=none,north=side,power=0,south=none,west=side]
-~13 = redstone_wire[east=none,north=none,power=0,south=none,west=none]
-~14 = repeater[delay=1,facing=east,locked=false,powered=false]
-~15 = stone_button[face=wall,facing=south,powered=false]
-~16 = comparator[facing=east,mode=compare,powered=false]
-~17 = redstone_wire[east=up,north=none,power=0,south=side,west=none]
-~18 = comparator[facing=south,mode=subtract,powered=false]
-~19 = repeater[delay=4,facing=south,locked=false,powered=false]
+~13 = redstone_wire[east=side,north=none,power=0,south=up,west=none]
+~14 = redstone_wire[east=up,north=side,power=0,south=none,west=none]
+~15 = repeater[delay=1,facing=east,locked=false,powered=false]
+~16 = redstone_wire[east=side,north=none,power=0,south=none,west=up]
+~17 = stone_button[face=wall,facing=south,powered=false]
+~18 = comparator[facing=east,mode=compare,powered=false]
+~19 = redstone_wire[east=up,north=none,power=0,south=side,west=none]
 ~2 = redstone_wire[east=none,north=side,power=0,south=side,west=none]
-~20 = comparator[facing=west,mode=compare,powered=false]
-~21 = redstone_wire[east=up,north=none,power=0,south=none,west=side]
-~22 = redstone_wire[east=side,north=side,power=0,south=side,west=side]
-~23 = redstone_wire[east=side,north=none,power=0,south=side,west=side]
-~24 = redstone_wall_torch[facing=south,lit=true]
-~25 = repeater[delay=1,facing=north,locked=false,powered=true]
-~26 = comparator[facing=east,mode=subtract,powered=false]
-~27 = redstone_wire[east=side,north=none,power=0,south=up,west=none]
-~28 = redstone_wire[east=none,north=side,power=0,south=up,west=side]
-~29 = redstone_wire[east=up,north=side,power=0,south=none,west=none]
+~20 = comparator[facing=south,mode=subtract,powered=false]
+~21 = repeater[delay=4,facing=south,locked=false,powered=false]
+~22 = comparator[facing=west,mode=compare,powered=false]
+~23 = redstone_wire[east=up,north=none,power=0,south=none,west=side]
+~24 = redstone_wire[east=side,north=side,power=0,south=side,west=side]
+~25 = redstone_wire[east=side,north=none,power=0,south=side,west=side]
+~26 = redstone_wall_torch[facing=south,lit=true]
+~27 = repeater[delay=1,facing=north,locked=false,powered=true]
+~28 = comparator[facing=east,mode=subtract,powered=false]
+~29 = redstone_wire[east=none,north=side,power=0,south=up,west=side]
 ~3 = repeater[delay=1,facing=north,locked=false,powered=false]
 ~30 = redstone_wire[east=none,north=none,power=0,south=side,west=side]
 ~31 = redstone_wire[east=none,north=side,power=0,south=side,west=side]
@@ -363,14 +363,14 @@ z=-10
 .
 .
 .
-.  .  .  .  .  .  .  .  ~27 ~5 ~23 ~37
+.  .  .  .  .  .  .  .  ~13 ~5 ~25 ~37
 .  .  .  .  .  .  .  .  X3  X3 X3  X3
 .
 .  .  .  ~8
 .  .  .  X3
 .  ~3 .  .  .  .  .  .  .   .  ~2
 .  X3 .  .  .  .  .  .  .   .  X3
-.  .  .  .  .  .  .  .  ~27 ~5 ~23 ~37
+.  .  .  .  .  .  .  .  ~13 ~5 ~25 ~37
 .  .  .  .  .  .  .  .  X3  X3 X3  X3
 .
 .  .  .  ~8
@@ -390,7 +390,7 @@ z=-9
 .
 .
 .
-.  .  .  .  .  .  .  .  ~8 .  .   ~28
+.  .  .  .  .  .  .  .  ~8 .  .   ~29
 .  .  .  .  .  .  .  .  X3 .  ~36 X3
 .  .  .  .  .  .  .  .  .  .  X3
 .  .  .  ~8
@@ -442,27 +442,27 @@ z=-7
 .
 .
 .
-.  .  .  .  .  .  .   .   .   .   .   ~13
-.  .  .  .  .  .  .   .   ~23 ~5  ~13 X3  ~5 ~30
-.  .  .  .  .  .  .   ~21 X3  X3  X3  ~2  X3 X3
-.  .  .  .  .  .  ~17 X3  ~9  ~30 .   X3
+.  .  .  .  .  .  .   .   .   .   .   ~5
+.  .  .  .  .  .  .   .   ~25 ~5  ~23 X3 ~16 ~30
+.  .  .  .  .  .  .   ~23 X3  X3  X3  ~2 X3  X3
+.  .  .  .  .  .  ~19 X3  ~9  ~30 .   X3
 .  .  .  .  .  .  X3  .   X3  X3
 .  .  .  ~8 .  .  .   .   .   .   ~2
 .  .  .  X3 .  .  .   .   .   .   X3
-.  .  .  .  .  .  .   .   .   .   .   ~13
-.  .  .  .  .  .  .   .   ~23 ~5  ~13 X3  ~5 ~30
-.  .  .  .  .  .  .   ~21 X3  X3  X3  ~2  X3 X3
-.  ~2 .  .  .  .  ~17 X3  ~9  ~30 ~32 X3
+.  .  .  .  .  .  .   .   .   .   .   ~5
+.  .  .  .  .  .  .   .   ~25 ~5  ~23 X3 ~16 ~30
+.  .  .  .  .  .  .   ~23 X3  X3  X3  ~2 X3  X3
+.  ~2 .  .  .  .  ~19 X3  ~9  ~30 ~32 X3
 .  X3 .  .  .  .  X3  .   X3  X3  X3
 .  .  .  ~8 .  .  .   .   .   .   ~2
 .  .  .  X3 .  .  .   .   .   .   X3
-.  .  .  .  .  .  .   .   .   .   .   ~13
-.  .  .  .  .  .  .   .   ~23 ~5  ~13 X3  ~5 ~30
-.  .  .  .  .  .  .   ~21 X3  X3  X3  .   X3 X3
-.  ~2 .  .  .  .  ~17 X3  .   .   ~32
+.  .  .  .  .  .  .   .   .   .   .   ~5
+.  .  .  .  .  .  .   .   ~25 ~5  ~23 X3 ~16 ~30
+.  .  .  .  .  .  .   ~23 X3  X3  X3  .  X3  X3
+.  ~2 .  .  .  .  ~19 X3  .   .   ~32
 .  X3 .  .  .  .  X3  .   .   .   X3
 .
-X1 X1 X1 X2 X1 X1 X1  X1  X1  X1  X2  X1  X1 X1  X1 X1 X1
+X1 X1 X1 X2 X1 X1 X1  X1  X1  X1  X2  X1 X1  X1  X1 X1 X1
 z=-6
 .
 .
@@ -473,21 +473,21 @@ z=-6
 .
 .  .  .  .  .  .  .   .   ~2  .  .   .   .  ~2
 .  .  .  .  .  .  .   .   X3  .  .   ~32 .  X3
-.  .  .  .  .  .  ~18 ~14 ~12 ~3 .   X3
+.  .  .  .  .  .  ~20 ~15 ~12 ~3 .   X3
 .  .  .  ~8 .  .  X3  X3  X3  X3
 .  .  .  X3 .  .  .   .   .   .  ~2
 .  .  .  .  .  .  .   .   .   .  X3
 .
 .  .  .  .  .  .  .   .   ~2  .  .   .   .  ~2
 .  .  .  .  .  .  .   .   X3  .  .   ~32 .  X3
-.  ~2 .  .  .  .  ~18 ~14 ~12 ~3 ~32 X3
+.  ~2 .  .  .  .  ~20 ~15 ~12 ~3 ~32 X3
 .  X3 .  ~8 .  .  X3  X3  X3  X3 X3
 .  .  .  X3 .  .  .   .   .   .  ~2
 .  .  .  .  .  .  .   .   .   .  X3
 .
 .  .  .  .  .  .  .   .   ~2  .  .   .   .  ~2
 .  .  .  .  .  .  .   .   X3  .  .   .   .  X3
-.  ~2 .  .  .  .  ~18 .   .   .  ~32
+.  ~2 .  .  .  .  ~20 .   .   .  ~32
 .  X3 .  .  .  .  X3  .   .   .  X3
 .
 X1 X1 X2 X1 X1 X1 X1  X1  X1  X2 X1  X1  X1 X1 X1 X1 X2
@@ -501,21 +501,21 @@ z=-5
 .
 .  .  .  .  .   .   ~2  .   ~2 .   .   .   .  ~2
 .  .  .  .  .   .   X3  .   X3 .   .   ~32 .  X3
-.  .  .  ~4 ~14 ~16 X11 ~20 ~6 ~31 .   X3
+.  .  .  ~4 ~15 ~18 X11 ~22 ~6 ~31 .   X3
 .  .  .  X3 X3  X3  .   X3  X3 X3
 .
 .  .  .  .  .   .   .   .   .  .   ~35
 .  .  .  .  .   .   .   .   .  .   X3
 .  .  .  .  .   .   ~2  .   ~2 .   .   .   .  ~2
 .  .  .  .  .   .   X3  .   X3 .   .   ~32 .  X3
-.  ~2 .  ~9 ~14 ~16 X11 ~20 ~6 ~22 ~33 X3
+.  ~2 .  ~9 ~15 ~18 X11 ~22 ~6 ~24 ~33 X3
 .  X3 .  X3 X3  X3  .   X3  X3 X3  X3
 .
 .  .  .  .  .   .   .   .   .  .   ~35
 .  .  .  .  .   .   .   .   .  .   X3
 .  .  .  .  .   .   ~2  .   ~2 .   .   .   .  ~2
 .  .  .  .  .   .   X3  .   X3 .   .   .   .  X3
-.  ~2 .  .  .   .   X11 ~20 ~6 ~23 ~33
+.  ~2 .  .  .   .   X11 ~22 ~6 ~25 ~33
 .  X3 .  .  .   .   .   X3  X3 X3  X3
 .
 X1 X2 X1 X1 X1  X1  X1  X1  X2 X1  X1  X1  X1 X1 X1 X2 X1
@@ -529,21 +529,21 @@ z=-4
 .
 .  .  .  .   .  .   ~2  .   ~2 .   .   .   .  ~2
 .  .  .  .   .  .   X3  .   X3 .   .   ~32 .  X3
-.  .  .  .   .  .   ~18 ~11 ~5 ~12 .   X3
+.  .  .  .   .  .   ~20 ~11 ~5 ~12 .   X3
 .  .  .  .   .  .   X3  X3  X3 X3
 .
 .
 .  .  .  .   .  .   .   .   .  .   ~35
 .  .  .  .   .  .   ~2  .   ~2 .   X3  .   .  ~2
 .  .  .  .   .  .   X3  .   X3 .   .   ~32 .  X3
-.  ~2 .  ~10 ~1 ~11 ~18 ~11 ~5 ~28 ~32 X3
+.  ~2 .  ~10 ~1 ~11 ~20 ~11 ~5 ~29 ~32 X3
 .  X3 .  X3  X3 X3  X3  X3  X3 X3  X3
 .
 .
 .  .  .  .   .  .   .   .   .  .   ~35
 .  .  .  .   .  .   ~2  .   ~2 .   X3  .   .  ~2
 .  .  .  .   .  .   X3  .   X3 .   .   .   .  X3
-.  ~2 .  .   ~1 ~5  ~18 ~11 ~5 ~28 ~32
+.  ~2 .  .   ~1 ~5  ~20 ~11 ~5 ~29 ~32
 .  X3 .  .   X3 X3  X3  X3  X3 X3  X3
 .
 X2 X1 X1 X1  X1 X1  X1  X2  X1 X1  X1  X1  X1 X1 X2 X1 X1
@@ -555,26 +555,26 @@ z=-3
 .
 .
 .
-.  .  .  .   .   .  ~2 .  X3 .   .   .  .  ~13
+.  .  .  .   .   .  ~2 .  X3 .   .   .  .  ~2
 .  .  .  .   .   .  X3 .  .  .   .   L  .  X3
 .  .  .  .   .   .  ~2
 .  .  .  .   .   .  X3
 .
 .
 .
-.  .  .  .   .   .  ~2 .  X3 .   ~34 .  .  ~13
-.  .  .  .   .   .  X3 .  .  ~29 X12 L  .  X3
+.  .  .  .   .   .  ~2 .  X3 .   ~34 .  .  ~2
+.  .  .  .   .   .  X3 .  .  ~14 X12 L  .  X3
 .  ~4 ~6 ~11 ~12 .  ~2 .  .  X12 L
 .  X3 X3 X3  X3  .  X3
 .
 .
 .
-.  .  .  .   .   .  ~2 .  X3 .   ~34 .  .  ~13
-.  .  .  .   .   .  X3 .  .  ~29 X12 .  .  X3
+.  .  .  .   .   .  ~2 .  X3 .   ~34 .  .  ~2
+.  .  .  .   .   .  X3 .  .  ~14 X12 .  .  X3
 .  ~4 ~6 ~5  ~12 .  ~2 .  .  X12 L
 .  X3 X3 X3  X3  .  X3
 .
-X1 X1 X1 X1  X1  X1 X2 X1 X1 X1  X1  X1 X1 X2  X1 X1 X1
+X1 X1 X1 X1  X1  X1 X2 X1 X1 X1  X1  X1 X1 X2 X1 X1 X1
 z=-2
 .
 .
@@ -583,110 +583,110 @@ z=-2
 .
 .
 .
-.  .  .  .  .  .  ~19 .  ~24
-.  .  .  .  .  .  X3  .  .   .  .  nO .  ~13
+.  .  .  .  .  .  ~21 .  ~26
+.  .  .  .  .  .  X3  .  .   .  .  nO .  ~35
 .  .  .  .  .  .  ~2  .  .   .  .  .  .  X3  ~41
 .  .  .  .  .  .  X3  .  .   .  .  .  .  ~38 ~40
 .  .  .  .  .  .  .   .  .   .  .  .  .  X3  X3
 .
 .
-.  .  .  .  .  .  ~19 .  ~24
-.  .  .  .  .  .  X3  .  .   .  .  nO .  ~13
+.  .  .  .  .  .  ~21 .  ~26
+.  .  .  .  .  .  X3  .  .   .  .  nO .  ~35
 .  .  .  .  .  .  ~2  .  .   .  nO .  .  X3  ~41
 .  .  .  .  .  .  X3  .  .   .  .  .  .  ~38 ~40
 .  .  .  .  .  .  .   .  .   .  .  .  .  X3  X3
 .
 .
-.  .  .  .  .  .  ~19 .  ~24
-.  .  .  .  .  .  X3  .  .   .  .  .  .  ~13
+.  .  .  .  .  .  ~21 .  ~26
+.  .  .  .  .  .  X3  .  .   .  .  .  .  ~35
 .  .  .  .  .  .  ~2  .  .   .  nO .  .  X3  ~41
 .  .  .  .  .  .  X3  .  .   .  .  .  .  ~38 ~40
 .  .  .  .  .  .  .   .  .   .  .  .  .  X3  X3
 X1 X1 X1 X1 X1 X2 X1  X1 X1  X1 X1 X1 X2 X1  X1  X1 X1
 z=-1
-.  .  .  .  .   .  .   .   X8  .  .  .  .  X8
-.  .  .  .  X5  X5 X5  X5  X5  X5 X5 X5 X5 X5  X5 X5
-.  .  .  .  .   .  .   .   .   .  G4 G3 .  G2
-.  .  .  .  .   .  .   .   .   .  G3 G4 .  G1
-.  .  .  .  .   .  .   .   .   .  G4 G3 .  G2
-.  .  .  .  .   .  .   ~1  ~5  X3 G3 G4 .  G1
-.  .  .  .  .   .  .   X12 X12 vO G4 G3 .  G2
-.  .  .  .  .   .  ~19 .   ~25 L  G3 G4 .  G1
-.  .  .  .  ~13 .  X3  .   X3  .  G4 #  .  G2
-.  .  .  .  X3  ~5 ~12 .   .   .  G3 G4 .  G1
-.  .  .  .  .   X3 X3  .   .   .  G4 G3 .  ~25
-.  .  .  .  .   .  .   .   .   .  G3 G4 .  X3
-.  .  .  .  .   .  .   ~1  ~5  X3 G4 G3 .  G2
-.  .  .  .  .   .  .   X12 X12 vO G3 G4 .  G1
-.  .  .  .  .   .  ~19 .   ~25 L  G4 G3 .  G2
-.  .  .  .  ~13 .  X3  .   X3  .  G3 #  .  G1
-.  .  .  .  X3  ~5 ~12 .   .   .  #  G3 .  G2
-.  .  .  .  .   X3 X3  .   .   .  G3 G4 .  ~25
-.  .  .  .  .   .  .   .   .   .  G4 G3 .  X3
-.  .  .  .  .   .  .   ~1  ~5  X3 G3 G4 .  G1
-.  .  .  .  .   .  .   X12 X12 vO G4 G3 .  G2
-.  .  .  .  .   .  ~19 .   ~25 L* G3 G4 .  G1
-.  .  .  .  ~13 .  X3  .   X3  .  G4 G3 .  G2
-.  .  .  .  X3  ~5 ~12 .   .   .  #  G4 .  G1
-.  .  .  .  .   X3 X3  .   .   .  G4 G3 .  ~25
-.  .  .  .  .   .  .   .   .   .  G3 G4 .  X3
-X1 X1 X1 X1 X2  X1 X1  X1  X1  X1 X1 X2 X1 X1  X1 X1 X1
+.  .  .  .  .   .   .   .   X8  .  .  .  .  X8
+.  .  .  .  X5  X5  X5  X5  X5  X5 X5 X5 X5 X5  X5 X5
+.  .  .  .  .   .   .   .   .   .  G4 G3 .  G2
+.  .  .  .  .   .   .   .   .   .  G3 G4 .  G1
+.  .  .  .  .   .   .   .   .   .  G4 G3 .  G2
+.  .  .  .  .   .   .   ~1  ~5  X3 G3 G4 .  G1
+.  .  .  .  .   .   .   X12 X12 vO G4 G3 .  G2
+.  .  .  .  .   .   ~21 .   ~27 L  G3 G4 .  G1
+.  .  .  .  ~13 .   X3  .   X3  .  G4 #  .  G2
+.  .  .  .  X3  ~16 ~12 .   .   .  G3 G4 .  G1
+.  .  .  .  .   X3  X3  .   .   .  G4 G3 .  ~27
+.  .  .  .  .   .   .   .   .   .  G3 G4 .  X3
+.  .  .  .  .   .   .   ~1  ~5  X3 G4 G3 .  G2
+.  .  .  .  .   .   .   X12 X12 vO G3 G4 .  G1
+.  .  .  .  .   .   ~21 .   ~27 L  G4 G3 .  G2
+.  .  .  .  ~13 .   X3  .   X3  .  G3 #  .  G1
+.  .  .  .  X3  ~16 ~12 .   .   .  #  G3 .  G2
+.  .  .  .  .   X3  X3  .   .   .  G3 G4 .  ~27
+.  .  .  .  .   .   .   .   .   .  G4 G3 .  X3
+.  .  .  .  .   .   .   ~1  ~5  X3 G3 G4 .  G1
+.  .  .  .  .   .   .   X12 X12 vO G4 G3 .  G2
+.  .  .  .  .   .   ~21 .   ~27 L* G3 G4 .  G1
+.  .  .  .  ~13 .   X3  .   X3  .  G4 G3 .  G2
+.  .  .  .  X3  ~16 ~12 .   .   .  #  G4 .  G1
+.  .  .  .  .   X3  X3  .   .   .  G4 G3 .  ~27
+.  .  .  .  .   .   .   .   .   .  G3 G4 .  X3
+X1 X1 X1 X1 X2  X1  X1  X1  X1  X1 X1 X2 X1 X1  X1 X1 X1
 z=0
 .
-.  .  .  .  X5  X9 X9 X9  X9  X9 X9 X9 X9 X9  X9 X5
+.  .  .  .  X5 X9 X9 X9  X9  X9 X9 X9 X9 X9  X9 X5
 .
 .
 .
-.  .  .  .  .   .  .  ~2
-.  .  .  .  .   .  .  X12
-.  .  .  .  ~13 .  ~2 X3  ~26
-.  .  .  .  X3  .  X3 .   X3
+.  .  .  .  .  .  .  ~2
+.  .  .  .  .  .  .  X12
+.  .  .  .  ~8 .  ~2 X3  ~28
+.  .  .  .  X3 .  X3 .   X3
 .
-.  .  .  .  .   .  .  .   .   .  .  .  .  ~39 X3
-.  .  .  .  .   .  .  .   .   .  .  .  .  X3
-.  .  .  .  .   .  .  ~2
-.  .  .  .  .   .  .  X12
-.  .  .  .  ~13 .  ~2 X3  ~26
-.  .  .  .  X3  .  X3 .   X3
+.  .  .  .  .  .  .  .   .   .  .  .  .  ~39 X3
+.  .  .  .  .  .  .  .   .   .  .  .  .  X3
+.  .  .  .  .  .  .  ~2
+.  .  .  .  .  .  .  X12
+.  .  .  .  ~8 .  ~2 X3  ~28
+.  .  .  .  X3 .  X3 .   X3
 .
-.  .  .  .  .   .  .  .   .   .  .  .  .  ~39 X3
-.  .  .  .  .   .  .  .   .   .  .  .  .  X3
-.  .  .  .  .   .  .  ~2
-.  .  .  .  .   .  .  X12
-.  .  .  .  ~13 .  ~2 X3  ~26 R  H  ^O
-.  .  .  .  X3  .  X3 .   X3  .  H  vS
-.  .  .  .  .   .  .  .   .   .  ^S S
-.  .  .  .  .   .  .  .   .   .  vO S  R  ~39 X3
-.  .  .  .  .   .  .  .   .   .  .  .  .  X3
-X1 X1 X1 X2 X1  X1 X1 X1  X1  X1 X2 X1 X1 X1  X1 X1 X1
+.  .  .  .  .  .  .  .   .   .  .  .  .  ~39 X3
+.  .  .  .  .  .  .  .   .   .  .  .  .  X3
+.  .  .  .  .  .  .  ~2
+.  .  .  .  .  .  .  X12
+.  .  .  .  ~8 .  ~2 X3  ~28 R  H  ^O
+.  .  .  .  X3 .  X3 .   X3  .  H  vS
+.  .  .  .  .  .  .  .   .   .  ^S S
+.  .  .  .  .  .  .  .   .   .  vO S  R  ~39 X3
+.  .  .  .  .  .  .  .   .   .  .  .  .  X3
+X1 X1 X1 X2 X1 X1 X1 X1  X1  X1 X2 X1 X1 X1  X1 X1 X1
 z=1
 .
-.  .  .  .  X5  X9  X9 X9  X9 X9 X9 X9 X9  X9 X9  X5
+.  .  .  .  X5  X9 X9 X9  X9 X9 X9 X9 X9  X9 X9  X5
 .
 .
 .
-.  .  .  .  .   ~13 .  ~13
-.  .  .  .  ~13 X3  .  X12 >P
-.  .  .  .  X3  .   .  ~22 X3
-.  .  .  .  .   .   .  X3
+.  .  .  .  .   ~5 .  ~2
+.  .  .  .  ~14 X3 .  X12 >P
+.  .  .  .  X3  .  .  ~24 X3
+.  .  .  .  .   .  .  X3
 .
-.  .  .  .  .   .   .  .   .  .  .  .  .   X3 ~22
-.  .  .  .  .   .   .  .   .  .  .  .  .   <P X3
-.  .  .  .  .   ~13 .  ~13
-.  .  .  .  ~13 X3  .  X12 >P
-.  .  .  .  X3  .   .  ~22 X3
-.  .  .  .  .   .   .  X3
+.  .  .  .  .   .  .  .   .  .  .  .  .   X3 ~24
+.  .  .  .  .   .  .  .   .  .  .  .  .   <P X3
+.  .  .  .  .   ~5 .  ~2
+.  .  .  .  ~14 X3 .  X12 >P
+.  .  .  .  X3  .  .  ~24 X3
+.  .  .  .  .   .  .  X3
 .
-.  .  .  .  .   .   .  .   .  .  .  .  .   X3 ~22
-.  .  .  .  .   .   .  .   .  .  .  .  .   <P X3
-.  .  .  .  .   ~13 .  ~13
-.  .  .  .  ~13 X3  .  X12 >P
-.  .  .  .  X3  .   .  ~22 X3 X4 H  X4
-.  .  .  .  .   .   .  X3
+.  .  .  .  .   .  .  .   .  .  .  .  .   X3 ~24
+.  .  .  .  .   .  .  .   .  .  .  .  .   <P X3
+.  .  .  .  .   ~5 .  ~2
+.  .  .  .  ~14 X3 .  X12 >P
+.  .  .  .  X3  .  .  ~24 X3 X4 H  X4
+.  .  .  .  .   .  .  X3
 .
-.  .  .  .  .   .   .  .   .  .  .  S  X14 X3 ~22
-.  .  .  .  .   .   .  .   .  .  .  .  .   <P X3
-X1 X1 X2 X1 X1  X1  X1 X1  X1 X2 X1 X1 X1  X1 X1  X1 X2
+.  .  .  .  .   .  .  .   .  .  .  S  X14 X3 ~24
+.  .  .  .  .   .  .  .   .  .  .  .  .   <P X3
+X1 X1 X2 X1 X1  X1 X1 X1  X1 X2 X1 X1 X1  X1 X1  X1 X2
 z=2
 .  .  .  .  .  .  .  .   X8 .  .  .  .  X8
 .  .  .  .  X5 X9 X9 X9  X9 X9 X9 X9 X9 X9 X9 X5
@@ -721,21 +721,21 @@ z=3
 .
 .
 .
-.  .  .  .  .  ~15
+.  .  .  .  .  ~17
 .  .  .  .  X7 .   .  .  .  .  .  .  .  .  .  X7
 .  .  .  .  X5 X9  X9 X9 X9 X9 X9 X9 X9 X9 X9 X5
 .
 .
 .
 .
-.  .  .  .  .  ~15
+.  .  .  .  .  ~17
 .  .  .  .  X7 .   .  .  .  .  .  .  .  .  .  X7
 .  .  .  .  X5 X9  X9 X9 X9 X9 X9 X9 X9 X9 X9 X5
 .
 .
 .
 .
-.  .  .  .  .  ~15
+.  .  .  .  .  ~17
 .
 .  .  .  .  X5 X9  X9 X9 X9 X9 X9 X9 X9 X9 X9 X5
 .  .  .  .  X2 .   .  .  .  .  .  .  .  .  .  X2

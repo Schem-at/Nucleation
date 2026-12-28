@@ -8,7 +8,7 @@ shows the same with the first differing tick of each plot.
 |---|--:|--:|--:|--:|
 | interpreted | 471 | 1 | 0 | 0 |
 | compiled | 153 | 0 | 0 | 319 |
-| jit | 70 | 1 | 0 | 401 |
+| jit | 71 | 0 | 0 | 401 |
 
 Of 472 plots. The JIT does not report dust strengths, so dust is left out of its column.
 In the tables, ✓ matches on every tick; ▲ differs as listed in
@@ -131,7 +131,7 @@ many do; – was not run.
 
 | Plot | interpreted | compiled | jit | |
 |---|---|---|---|---|
-| `flagship_cruiser_round_trip` | ✓ | – | ▲ 520 (581/1101) | JIT only: the hybrid splits the build by where things stand at the start. The far dock's observer watches a cell that is still air and no piston is near, so it, its bulb and its comparator go to the static side, which never hears the ship land. Nothing sends the ship home from there; the way out is exact |
+| `flagship_cruiser_round_trip` | ✓ | – | ✓ |  |
 | `flagship_elevator_multi_floor` | ✓ | – | – |  |
 | `flyer_convoy` | ✓ | – | – |  |
 | `flyer_dock_counts_arrival` | ✓ | ✓ | – |  |

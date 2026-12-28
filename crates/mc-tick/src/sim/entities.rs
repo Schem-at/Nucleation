@@ -4821,7 +4821,6 @@ impl Simulation {
                         let wc = &mut self.wind_charges[wi];
                         wc.vel = look;
                         wc.owner = Some(owner_uuid);
-                        wc.shooter_entity_id = None;
                         wc.acceleration_power = 0.1;
                         wc.deflected = true;
                     }
@@ -4951,6 +4950,24 @@ impl Simulation {
             }
             // `ProjectileUtil.getHitResultOnMoveVector(..., 0.3f)` against Breezes:
             // `Breeze.deflection(wind_charge) == NONE`, so the charge bursts on contact.
+            // Once a deflected charge exits its original shooter Breeze's AABB,
+            // clear `shooter_entity_id` so returning charges can strike it.
+            if self.wind_charges[wi].deflected {
+                if let Some(sid) = self.wind_charges[wi].shooter_entity_id {
+                    let (wmin, wmax) = self.wind_charges[wi].aabb();
+                    let still_near = self.item_entities.others.iter().any(|body| {
+                        if body.id != sid {
+                            return false;
+                        }
+                        let (bmin, bmax) =
+                            crate::projectiles::aabb_inflate(body.min, body.max, 0.3);
+                        crate::projectiles::aabb_intersects(wmin, wmax, bmin, bmax)
+                    });
+                    if !still_near {
+                        self.wind_charges[wi].shooter_entity_id = None;
+                    }
+                }
+            }
             let shooter = self.wind_charges[wi].shooter_entity_id;
             let mut best_breeze: Option<(f64, [f64; 3])> = None;
             for body in &self.item_entities.others {

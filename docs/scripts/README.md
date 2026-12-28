@@ -17,14 +17,14 @@ It needs the `nucleation` CLI, FFmpeg and Python 3.9 or later. Files go to
 
 ## Shots
 
-A shot is a JSON file in [`shots/`](shots/), or anywhere else if you pass its path.
+A shot is a JSON file in `docs/scripts/shots/`, or anywhere else if you pass its path.
 
 | Shot | State |
 |---|---|
 | [`slimestone-engine`](shots/slimestone-engine.json) | Ready. Builds its own schematic, so it also tests the setup |
 | [`teapot-screen`](shots/teapot-screen.json) | Framed for a flat 128×128 lamp wall. Needs `--schematic` |
-| [`slimestone-cruiser`](shots/slimestone-cruiser.json) | Ready. The [flagship cruiser](../../research/slimestone-cruiser/README.md) flying out and back |
-| [`slimestone-elevator`](shots/slimestone-elevator.json) | Ready. The [flagship elevator](../../research/slimestone-cruiser/README.md#the-elevator) going up two floors and down again |
+| [`slimestone-cruiser`](shots/slimestone-cruiser.json) | Ready. The flagship cruiser (`research/slimestone-cruiser/README.md`) flying out and back |
+| [`slimestone-elevator`](shots/slimestone-elevator.json) | Ready. The flagship elevator (`research/slimestone-cruiser/README.md`) going up two floors and down again |
 
 | Key | Default | Meaning |
 |---|---|---|

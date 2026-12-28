@@ -250,21 +250,100 @@ fn normalize_tile_entity_id(id: &str) -> String {
 // ─── legacy (id, meta) → BlockState ────────────────────────────────────────
 
 /// Convert a legacy MC 1.12 `(id, meta)` pair to a modern `BlockState` via the
-/// full Vanilla pre-1.13 flattening table. Unknown/modded ids fall back to
+/// full Vanilla pre-1.13 flattening table (when `legacy-upgrade` is enabled) or
+/// a minimal fallback otherwise. Unknown/modded ids fall back to
 /// `minecraft:stone` so the geometry is preserved.
 fn legacy_to_block_state(id: u16, meta: u8) -> BlockState {
-    if id < 256 {
-        let index = ((id as i32) << 4) | i32::from(meta & 0x0F);
-        if let Some((name, props)) = crate::dataconverter::flattening::get_flat_state_for_id(index)
-        {
-            let mut state = BlockState::new(name.to_string());
-            for &(k, v) in props {
-                state = state.with_property(k, v);
+    #[cfg(feature = "legacy-upgrade")]
+    {
+        if id < 256 {
+            let index = ((id as i32) << 4) | i32::from(meta & 0x0F);
+            if let Some((name, props)) =
+                crate::dataconverter::flattening::get_flat_state_for_id(index)
+            {
+                let mut state = BlockState::new(name.to_string());
+                for &(k, v) in props {
+                    state = state.with_property(k, v);
+                }
+                return state;
             }
-            return state;
+        }
+        BlockState::new("minecraft:stone".to_string())
+    }
+    #[cfg(not(feature = "legacy-upgrade"))]
+    {
+        let simple = |name: &str| BlockState::new(format!("minecraft:{name}"));
+        let horiz = |m: u8| match m & 0x03 {
+            0 => "south",
+            1 => "west",
+            2 => "north",
+            _ => "east",
+        };
+        let dir6 = |m: u8| match m & 0x07 {
+            0 => "down",
+            1 => "up",
+            2 => "north",
+            3 => "south",
+            4 => "west",
+            5 => "east",
+            _ => "north",
+        };
+        match id {
+            0 => simple("air"),
+            1 => simple("stone"),
+            33 => simple("piston")
+                .with_property("facing", dir6(meta))
+                .with_property("extended", if meta & 0x08 != 0 { "true" } else { "false" }),
+            34 => simple("piston_head")
+                .with_property("facing", dir6(meta))
+                .with_property("type", if meta & 0x08 != 0 { "sticky" } else { "normal" })
+                .with_property("short", "false"),
+            29 => simple("sticky_piston")
+                .with_property("facing", dir6(meta))
+                .with_property("extended", if meta & 0x08 != 0 { "true" } else { "false" }),
+            35 => {
+                const COLORS: [&str; 16] = [
+                    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+                    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+                ];
+                simple(&format!("{}_wool", COLORS[(meta & 0x0F) as usize]))
+            }
+            44 => {
+                const SLABS: [&str; 8] = [
+                    "smooth_stone", "sandstone", "oak", "cobblestone", "brick", "stone_brick",
+                    "nether_brick", "quartz",
+                ];
+                simple(&format!("{}_slab", SLABS[(meta & 0x07) as usize]))
+                    .with_property("type", if meta & 0x08 != 0 { "top" } else { "bottom" })
+            }
+            67 => {
+                let facing = match meta & 0x03 {
+                    0 => "east",
+                    1 => "west",
+                    2 => "south",
+                    _ => "north",
+                };
+                simple("cobblestone_stairs")
+                    .with_property("facing", facing)
+                    .with_property("half", if meta & 0x04 != 0 { "top" } else { "bottom" })
+            }
+            69 => simple("lever"),
+            93 | 94 => simple("repeater")
+                .with_property("facing", horiz(meta))
+                .with_property("delay", (((meta >> 2) & 0x03) + 1).to_string())
+                .with_property("powered", if id == 94 { "true" } else { "false" }),
+            149 | 150 => simple("comparator")
+                .with_property("facing", horiz(meta))
+                .with_property("mode", if meta & 0x04 != 0 { "subtract" } else { "compare" })
+                .with_property("powered", if id == 150 || (meta & 0x08 != 0) { "true" } else { "false" }),
+            152 => simple("redstone_block"),
+            158 => simple("dropper").with_property("facing", dir6(meta)),
+            218 => simple("observer")
+                .with_property("facing", dir6(meta))
+                .with_property("powered", if meta & 0x08 != 0 { "true" } else { "false" }),
+            _ => simple("stone"),
         }
     }
-    BlockState::new("minecraft:stone".to_string())
 }
 
 #[cfg(test)]
