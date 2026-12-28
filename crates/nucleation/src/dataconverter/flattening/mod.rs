@@ -310,6 +310,14 @@ fn nbt_for_id_raw(block: i32) -> Option<FlatState> {
     }
 }
 
+/// Flattened `(block_name, properties)` for a pre-1.13 `(id << 4) | (meta & 0x0f)`
+/// index, or `None` when `block` is unmapped / out of range.
+pub fn get_flat_state_for_id(
+    block: i32,
+) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
+    nbt_for_id_raw(block).map(|fs| (fs.name, fs.props))
+}
+
 /// `HelperBlockFlatteningV1450.flattenNBT`: flatten a legacy block-state map.
 /// Returns the new `{Name, Properties?}` compound, or `None` when the state is
 /// not a known pre-flattening (caller keeps the original, like Java returning

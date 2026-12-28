@@ -1328,6 +1328,89 @@ pub mod io {
     }
 }
 
+/// Insert `.0` before exponents on integer-mantissa float literals (`1e-05d` -> `1.0e-05d`)
+/// outside quoted strings so `quartz_nbt::snbt::parse` accepts standard scientific notation.
+fn normalize_snbt_exponents(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['e', 'E']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    let is_sep = |b: u8| {
+        b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'[' | b']' | b',' | b':' | b';')
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let at_start = i == 0 || is_sep(bytes[i - 1]);
+        if at_start && (b.is_ascii_digit() || matches!(b, b'+' | b'-')) {
+            let mut j = i;
+            if matches!(bytes[j], b'+' | b'-') {
+                j += 1;
+            }
+            let digits_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start && j < len && matches!(bytes[j], b'e' | b'E') {
+                let exp_pos = j;
+                j += 1;
+                if j < len && matches!(bytes[j], b'+' | b'-') {
+                    j += 1;
+                }
+                let exp_digits_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > exp_digits_start {
+                    if j < len && matches!(bytes[j], b'f' | b'F' | b'd' | b'D') {
+                        j += 1;
+                    }
+                    if j == len || is_sep(bytes[j]) {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(len + 8));
+                        buf.push_str(&text[copied..exp_pos]);
+                        buf.push_str(".0");
+                        copied = exp_pos;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
 /// Parse one SNBT compound typed or sent by a user.
 ///
 /// `quartz_nbt` calls itself for every nested list and compound, so text
@@ -1353,7 +1436,8 @@ pub fn parse_snbt(text: &str) -> Result<NbtCompound, String> {
             return Err(format!("nested more than {max_depth} deep"));
         }
     }
-    quartz_nbt::snbt::parse(text).map_err(|error| error.to_string())
+    let normalized = normalize_snbt_exponents(text);
+    quartz_nbt::snbt::parse(&normalized).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -1391,6 +1475,27 @@ mod snbt_roundtrip_tests {
             back.get("LastChanged"),
             Some(&NbtValue::Long(9_007_199_254_740_993))
         );
+    }
+
+    /// Regression for Schem-at/Nucleation#82: SNBT exponents without a decimal
+    /// point (e.g. `1e-05d`, `1E5f`, `-2e+3d`) parse cleanly without disturbing
+    /// quoted strings or unquoted identifiers.
+    #[test]
+    fn snbt_parses_exponents_without_decimal_point() {
+        let parsed = parse_snbt(
+            r#"{a:1.0E-5d,b:1e-05d,c:-2E+3f,d:5e2d,list:[1e-5d,2e3d],txt:"1e-05d",k1e2:a1e2}"#,
+        )
+        .expect("SNBT with integer-mantissa exponents should parse");
+        let map = NbtMap::from_quartz_nbt(&parsed);
+        assert_eq!(map.get("a"), Some(&NbtValue::Double(1e-5)));
+        assert_eq!(map.get("b"), Some(&NbtValue::Double(1e-5)));
+        assert_eq!(map.get("c"), Some(&NbtValue::Float(-2000.0)));
+        assert_eq!(map.get("d"), Some(&NbtValue::Double(500.0)));
+        assert_eq!(
+            map.get("txt"),
+            Some(&NbtValue::String("1e-05d".to_string()))
+        );
+        assert_eq!(map.get("k1e2"), Some(&NbtValue::String("a1e2".to_string())));
     }
 }
 

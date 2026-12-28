@@ -913,6 +913,114 @@ fn updates_json_range(sim: &mc_tick::Simulation, from: u64, to: u64) -> String {
     json
 }
 
+/// Format live item entities, minecarts, and frozen bodies as RFC 8259 JSON,
+/// emitting `null` for non-finite floats (`NaN`, `inf`, `-inf`).
+fn format_item_entities_json(sim: &mc_tick::Simulation) -> String {
+    use std::fmt::Write as _;
+
+    struct JsonFloat(f64);
+    impl std::fmt::Display for JsonFloat {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.0.is_finite() {
+                write!(f, "{}", self.0)
+            } else {
+                f.write_str("null")
+            }
+        }
+    }
+    let jf = JsonFloat;
+
+    let mut json = String::from("{\"items\":[");
+    let mut first = true;
+    for entity in sim.item_entities() {
+        if entity.removed {
+            continue;
+        }
+        if !first {
+            json.push(',');
+        }
+        first = false;
+        let _ = write!(
+            json,
+            "{{\"id\":{},\"item\":\"{}\",\"count\":{},\"pos\":[{},{},{}],\"vel\":[{},{},{}],\"on_ground\":{}",
+            entity.id,
+            entity.item.0,
+            entity.item.1,
+            jf(entity.pos[0]), jf(entity.pos[1]), jf(entity.pos[2]),
+            jf(entity.vel[0]), jf(entity.vel[1]), jf(entity.vel[2]),
+            entity.on_ground,
+        );
+        json.push_str(",\"contents\":[");
+        let contents = sim.item_contents(entity.id).unwrap_or(&[]);
+        for (i, stack) in contents.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let _ = write!(
+                json,
+                "{{\"id\":\"{}\",\"count\":{}}}",
+                stack.id, stack.count
+            );
+        }
+        json.push_str("]}");
+    }
+    json.push_str("],\"minecarts\":[");
+    let mut first = true;
+    for cart in sim.minecarts() {
+        if cart.removed {
+            continue;
+        }
+        if !first {
+            json.push(',');
+        }
+        first = false;
+        let _ = write!(
+            json,
+            "{{\"id\":{},\"kind\":\"{}\",\"pos\":[{},{},{}],\"vel\":[{},{},{}],\"yaw\":{}}}",
+            cart.id,
+            cart.kind,
+            jf(cart.pos[0]),
+            jf(cart.pos[1]),
+            jf(cart.pos[2]),
+            jf(cart.vel[0]),
+            jf(cart.vel[1]),
+            jf(cart.vel[2]),
+            jf(cart.yaw),
+        );
+    }
+    json.push_str("],\"frozen\":[");
+    let mut first = true;
+    for body in sim.entity_bodies() {
+        if body.is_minecart {
+            continue;
+        }
+        if !first {
+            json.push(',');
+        }
+        first = false;
+        // `size` is the measured hitbox, not a guess a viewer would
+        // otherwise have to make from the kind name — a boat is
+        // 1.375 x 0.5625 and nothing about "minecraft:oak_boat" says
+        // so. `leashed` distinguishes a tethered boat from one resting
+        // on the ground; they are the same box and not the same thing.
+        let _ = write!(
+            json,
+            "{{\"id\":{},\"kind\":\"{}\",\"pos\":[{},{},{}],\"size\":[{},{},{}],\"leashed\":{}}}",
+            body.id,
+            body.kind,
+            jf((body.min[0] + body.max[0]) / 2.0),
+            jf(body.min[1]),
+            jf((body.min[2] + body.max[2]) / 2.0),
+            jf(body.max[0] - body.min[0]),
+            jf(body.max[1] - body.min[1]),
+            jf(body.max[2] - body.min[2]),
+            body.leashed,
+        );
+    }
+    json.push_str("]}");
+    json
+}
+
 /// One detected cycle as `{"start":T,"end":T,"period":N,"drift":[x,y,z]}`, or
 /// `null` when none was found — a build with no recurrence is normal, not an
 /// error.
@@ -2523,96 +2631,10 @@ pub mod ffi {
         ///   "on_ground":bool,"contents":[{"id":"...","count":N}]}],
         ///  "minecarts":[{"id":N,"kind":"...","pos":[..],"vel":[..],"yaw":N}]}`.
         /// Cart yaw is the engine's polar XZ angle in degrees (0 = +X, 90 = +Z).
+        /// Non-finite floats (`NaN`, `inf`, `-inf`) are emitted as `null` so
+        /// the output is always valid JSON.
         pub fn item_entities_json(&self, out: &mut DiplomatWrite) {
-            let mut json = String::from("{\"items\":[");
-            let mut first = true;
-            for entity in self.sim.item_entities() {
-                if entity.removed {
-                    continue;
-                }
-                if !first {
-                    json.push(',');
-                }
-                first = false;
-                let _ = write!(
-                    json,
-                    "{{\"id\":{},\"item\":\"{}\",\"count\":{},\"pos\":[{},{},{}],\"vel\":[{},{},{}],\"on_ground\":{}",
-                    entity.id,
-                    entity.item.0,
-                    entity.item.1,
-                    entity.pos[0], entity.pos[1], entity.pos[2],
-                    entity.vel[0], entity.vel[1], entity.vel[2],
-                    entity.on_ground,
-                );
-                json.push_str(",\"contents\":[");
-                let contents = self.sim.item_contents(entity.id).unwrap_or(&[]);
-                for (i, stack) in contents.iter().enumerate() {
-                    if i > 0 {
-                        json.push(',');
-                    }
-                    let _ = write!(
-                        json,
-                        "{{\"id\":\"{}\",\"count\":{}}}",
-                        stack.id, stack.count
-                    );
-                }
-                json.push_str("]}");
-            }
-            json.push_str("],\"minecarts\":[");
-            let mut first = true;
-            for cart in self.sim.minecarts() {
-                if cart.removed {
-                    continue;
-                }
-                if !first {
-                    json.push(',');
-                }
-                first = false;
-                let _ = write!(
-                    json,
-                    "{{\"id\":{},\"kind\":\"{}\",\"pos\":[{},{},{}],\"vel\":[{},{},{}],\"yaw\":{}}}",
-                    cart.id,
-                    cart.kind,
-                    cart.pos[0],
-                    cart.pos[1],
-                    cart.pos[2],
-                    cart.vel[0],
-                    cart.vel[1],
-                    cart.vel[2],
-                    cart.yaw,
-                );
-            }
-            json.push_str("],\"frozen\":[");
-            let mut first = true;
-            for body in self.sim.entity_bodies() {
-                if body.is_minecart {
-                    continue;
-                }
-                if !first {
-                    json.push(',');
-                }
-                first = false;
-                // `size` is the measured hitbox, not a guess a viewer would
-                // otherwise have to make from the kind name — a boat is
-                // 1.375 x 0.5625 and nothing about "minecraft:oak_boat" says
-                // so. `leashed` distinguishes a tethered boat from one resting
-                // on the ground; they are the same box and not the same thing.
-                let _ = write!(
-                    json,
-                    "{{\"id\":{},\"kind\":\"{}\",\"pos\":[{},{},{}],\"size\":[{},{},{}],\"leashed\":{}}}",
-                    body.id,
-                    body.kind,
-                    (body.min[0] + body.max[0]) / 2.0,
-                    body.min[1],
-                    (body.min[2] + body.max[2]) / 2.0,
-                    body.max[0] - body.min[0],
-                    body.max[1] - body.min[1],
-                    body.max[2] - body.min[2],
-                    body.leashed,
-                );
-            }
-            json.push_str("]}");
-            let _ = write!(out, "{json}");
+            let _ = write!(out, "{}", super::format_item_entities_json(&self.sim));
         }
 
         /// Which `Entity.load` Motion semantics this run uses:
@@ -4103,5 +4125,120 @@ mod tests {
         assert!(err.is_err(), "unknown block should be rejected");
         let detail = crate::bridge::last_error_detail();
         assert!(detail.contains("totally_unknown_widget"), "unexpected detail: {detail}");
+    }
+
+    /// Regression for Schem-at/Nucleation#85: `item_frame` and `glow_item_frame`
+    /// load through `TickSimulation::from_schematic`, and comparators read a
+    /// frame's `ItemRotation` analog output through its supporting solid block.
+    #[test]
+    fn item_frames_and_glow_item_frames_load_and_drive_comparators() {
+        use crate::bridge::schematic::ffi::Schematic;
+
+        for id in ["minecraft:item_frame", "minecraft:glow_item_frame"] {
+            // Exact Glinte #85 reproducer: decorative empty frame on stone.
+            let mut bare = Schematic::create(b"repro85_bare");
+            bare.set_block_from_string(0, 0, 0, b"minecraft:stone")
+                .unwrap();
+            let bare_snbt = format!(
+                r#"{{id:"{id}",Pos:[0.5d,0.5d,1.03125d],Facing:3b,block_pos:[I;0,0,1],Motion:[0.0d,0.0d,0.0d],Rotation:[0.0f,0.0f]}}"#
+            );
+            bare.add_entity_from_snbt(bare_snbt.as_bytes()).unwrap();
+            super::ffi::TickSimulation::from_schematic(
+                &bare,
+                super::ffi::TickSettleMode::InWorld,
+                0,
+                0,
+                0,
+                b"",
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "bare {id} should load: {e:?}: {}",
+                    crate::bridge::last_error_detail()
+                )
+            });
+
+            // Comparator on a solid floor reading an item frame through stone:
+            // floor at (0,0,0), comparator at (0,1,0) facing south, stone at (0,1,1),
+            // item frame at (0,1,2) facing south (+Z, Facing:3b) with ItemRotation=4 -> signal 5.
+            let mut schem = Schematic::create(b"repro85_cmp");
+            schem
+                .set_block_from_string(0, 0, 0, b"minecraft:stone")
+                .unwrap();
+            schem
+                .set_block_from_string(
+                    0,
+                    1,
+                    0,
+                    b"minecraft:comparator[facing=south,mode=compare,powered=false]",
+                )
+                .unwrap();
+            schem
+                .set_block_from_string(0, 1, 1, b"minecraft:stone")
+                .unwrap();
+            let snbt = format!(
+                r#"{{id:"{id}",Pos:[0.5d,1.5d,2.03125d],Facing:3b,block_pos:[I;0,1,2],Motion:[0.0d,0.0d,0.0d],Rotation:[0.0f,0.0f],Item:{{id:"minecraft:diamond",count:1b}},ItemRotation:4b}}"#
+            );
+            schem.add_entity_from_snbt(snbt.as_bytes()).unwrap();
+
+            let mut sim = super::ffi::TickSimulation::from_schematic(
+                &schem,
+                super::ffi::TickSettleMode::InWorld,
+                0,
+                0,
+                0,
+                b"",
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{id} should load: {e:?}: {}",
+                    crate::bridge::last_error_detail()
+                )
+            });
+
+            // Trigger a neighbor update on the comparator so it samples ItemRotation=4 -> signal 5.
+            sim.place_block(1, 1, 0, b"minecraft:stone").unwrap();
+            sim.run(4);
+            let cmp_pos = mc_tick::Pos::new(0, 1, 0);
+            assert_eq!(
+                sim.sim.comparator_outputs().get(&cmp_pos).copied(),
+                Some(5),
+                "{id} with ItemRotation=4 should produce comparator signal 5"
+            );
+        }
+    }
+
+    /// Regression for Schem-at/Nucleation#86: `item_entities_json` must emit valid
+    /// JSON (`null` for non-finite floats) instead of bare `NaN` / `inf`.
+    #[test]
+    fn item_entities_json_sanitizes_non_finite_floats() {
+        use crate::bridge::schematic::ffi::Schematic;
+
+        let mut schem = Schematic::create(b"nan86");
+        schem
+            .set_block_from_string(0, 0, 0, b"minecraft:rail[shape=north_south]")
+            .unwrap();
+        let mut sim = super::ffi::TickSimulation::from_schematic(
+            &schem,
+            super::ffi::TickSettleMode::InWorld,
+            0,
+            0,
+            0,
+            b"",
+        )
+        .unwrap();
+        sim.sim.spawn_minecart(
+            "minecraft:minecart".to_string(),
+            [0.5, 0.0625, 0.5],
+            [0.0, f64::INFINITY, f64::NAN],
+        );
+
+        let text = super::format_item_entities_json(&sim.sim);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{text}"));
+        let vel = parsed["minecarts"][0]["vel"].as_array().unwrap();
+        assert_eq!(vel[0].as_f64(), Some(0.0));
+        assert!(vel[1].is_null(), "expected null for +inf: {text}");
+        assert!(vel[2].is_null(), "expected null for NaN: {text}");
     }
 }

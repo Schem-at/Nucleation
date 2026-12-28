@@ -249,429 +249,22 @@ fn normalize_tile_entity_id(id: &str) -> String {
 
 // ─── legacy (id, meta) → BlockState ────────────────────────────────────────
 
-/// Convert a legacy MC 1.12 `(id, meta)` pair to a modern `BlockState`.
-///
-/// Covers common building blocks, wool, slabs, stairs, logs, leaves, glass,
-/// and redstone basics. Unknown ids fall back to `minecraft:stone` so the
-/// geometry is preserved even if the exact block isn't recognised.
+/// Convert a legacy MC 1.12 `(id, meta)` pair to a modern `BlockState` via the
+/// full Vanilla pre-1.13 flattening table. Unknown/modded ids fall back to
+/// `minecraft:stone` so the geometry is preserved.
 fn legacy_to_block_state(id: u16, meta: u8) -> BlockState {
-    // Helpers ---------------------------------------------------------------
-    let simple = |name: &str| BlockState::new(format!("minecraft:{}", name));
-    let with_facing = |name: &str, facing: &str| {
-        BlockState::new(format!("minecraft:{}", name)).with_property("facing", facing)
-    };
-
-    match id {
-        0 => simple("air"),
-        1 => match meta {
-            0 => simple("stone"),
-            1 => simple("granite"),
-            2 => simple("polished_granite"),
-            3 => simple("diorite"),
-            4 => simple("polished_diorite"),
-            5 => simple("andesite"),
-            6 => simple("polished_andesite"),
-            _ => simple("stone"),
-        },
-        2 => simple("grass_block"),
-        3 => match meta {
-            1 => simple("coarse_dirt"),
-            2 => simple("podzol"),
-            _ => simple("dirt"),
-        },
-        4 => simple("cobblestone"),
-        5 => simple(wood_variant(meta, "planks")),
-        6 => simple(&format!("{}_sapling", wood_variant(meta & 0x07, ""))),
-        7 => simple("bedrock"),
-        8 | 9 => simple("water"),
-        10 | 11 => simple("lava"),
-        12 => match meta {
-            1 => simple("red_sand"),
-            _ => simple("sand"),
-        },
-        13 => simple("gravel"),
-        14 => simple("gold_ore"),
-        15 => simple("iron_ore"),
-        16 => simple("coal_ore"),
-        17 => log_block(meta, false),
-        18 => leaves_block(meta, false),
-        19 => simple(if meta == 1 { "wet_sponge" } else { "sponge" }),
-        20 => simple("glass"),
-        21 => simple("lapis_ore"),
-        22 => simple("lapis_block"),
-        23 => with_facing("dispenser", facing_north_s_e_w_u_d(meta & 0x07)),
-        24 => match meta {
-            1 => simple("chiseled_sandstone"),
-            2 => simple("smooth_sandstone"),
-            _ => simple("sandstone"),
-        },
-        25 => simple("note_block"),
-        26 => simple("red_bed"), // color lost — approximate
-        27 => simple("powered_rail"),
-        28 => simple("detector_rail"),
-        29 => with_facing("sticky_piston", facing_north_s_e_w_u_d(meta & 0x07))
-            .with_property("extended", if meta & 0x08 != 0 { "true" } else { "false" }),
-        30 => simple("cobweb"),
-        31 => match meta {
-            1 => simple("grass"),
-            2 => simple("fern"),
-            _ => simple("dead_bush"),
-        },
-        32 => simple("dead_bush"),
-        33 => with_facing("piston", facing_north_s_e_w_u_d(meta & 0x07))
-            .with_property("extended", if meta & 0x08 != 0 { "true" } else { "false" }),
-        34 => with_facing("piston_head", facing_north_s_e_w_u_d(meta & 0x07))
-            .with_property("type", if meta & 0x08 != 0 { "sticky" } else { "normal" })
-            .with_property("short", "false"),
-        35 => wool_block(meta),
-        37 => simple("dandelion"),
-        38 => simple("poppy"), // many flower subtypes by meta
-        39 => simple("brown_mushroom"),
-        40 => simple("red_mushroom"),
-        41 => simple("gold_block"),
-        42 => simple("iron_block"),
-        43 => double_stone_slab(meta),
-        44 => stone_slab(meta),
-        45 => simple("bricks"),
-        46 => simple("tnt"),
-        47 => simple("bookshelf"),
-        48 => simple("mossy_cobblestone"),
-        49 => simple("obsidian"),
-        50 => torch_block("torch", meta),
-        51 => simple("fire"),
-        52 => simple("spawner"),
-        53 => stairs_block("oak_stairs", meta),
-        54 => with_facing("chest", facing_2_3_4_5(meta & 0x07)),
-        55 => simple("redstone_wire"),
-        56 => simple("diamond_ore"),
-        57 => simple("diamond_block"),
-        58 => simple("crafting_table"),
-        59 => simple("wheat"),
-        60 => simple("farmland"),
-        61 => with_facing("furnace", facing_2_3_4_5(meta & 0x07)),
-        62 => with_facing("lit_furnace", facing_2_3_4_5(meta & 0x07)),
-        63 => simple("sign"),
-        64 => simple("oak_door"),
-        65 => with_facing("ladder", facing_2_3_4_5(meta & 0x07)),
-        66 => simple("rail"),
-        67 => stairs_block("cobblestone_stairs", meta),
-        68 => with_facing("wall_sign", facing_2_3_4_5(meta & 0x07)),
-        69 => simple("lever"),
-        70 => simple("stone_pressure_plate"),
-        71 => simple("iron_door"),
-        72 => simple("oak_pressure_plate"),
-        73 => simple("redstone_ore"),
-        74 => simple("redstone_ore"),
-        75 => torch_block("redstone_wall_torch", meta),
-        76 => torch_block("redstone_wall_torch", meta),
-        77 => simple("stone_button"),
-        78 => simple("snow"),
-        79 => simple("ice"),
-        80 => simple("snow_block"),
-        81 => simple("cactus"),
-        82 => simple("clay"),
-        83 => simple("sugar_cane"),
-        84 => simple("jukebox"),
-        85 => simple("oak_fence"),
-        86 => simple("pumpkin"),
-        87 => simple("netherrack"),
-        88 => simple("soul_sand"),
-        89 => simple("glowstone"),
-        90 => simple("nether_portal"),
-        91 => simple("jack_o_lantern"),
-        95 => stained_glass_block("stained_glass", meta),
-        96 => simple("oak_trapdoor"),
-        97 => simple("infested_stone"),
-        98 => match meta {
-            1 => simple("mossy_stone_bricks"),
-            2 => simple("cracked_stone_bricks"),
-            3 => simple("chiseled_stone_bricks"),
-            _ => simple("stone_bricks"),
-        },
-        99 => simple("brown_mushroom_block"),
-        100 => simple("red_mushroom_block"),
-        101 => simple("iron_bars"),
-        102 => simple("glass_pane"),
-        103 => simple("melon"),
-        108 => stairs_block("brick_stairs", meta),
-        109 => stairs_block("stone_brick_stairs", meta),
-        112 => simple("nether_bricks"),
-        113 => simple("nether_brick_fence"),
-        114 => stairs_block("nether_brick_stairs", meta),
-        121 => simple("end_stone"),
-        123 => simple("redstone_lamp"),
-        124 => simple("redstone_lamp"),
-        126 => wood_slab(meta),
-        128 => stairs_block("sandstone_stairs", meta),
-        129 => simple("emerald_ore"),
-        133 => simple("emerald_block"),
-        134 => stairs_block("spruce_stairs", meta),
-        135 => stairs_block("birch_stairs", meta),
-        136 => stairs_block("jungle_stairs", meta),
-        139 => simple(if meta == 1 {
-            "mossy_cobblestone_wall"
-        } else {
-            "cobblestone_wall"
-        }),
-        152 => simple("redstone_block"),
-        155 => match meta {
-            1 => simple("chiseled_quartz_block"),
-            2 => simple("quartz_pillar"),
-            _ => simple("quartz_block"),
-        },
-        156 => stairs_block("quartz_stairs", meta),
-        159 => stained_glass_block("stained_terracotta", meta),
-        160 => stained_glass_block("stained_glass_pane", meta),
-        161 => leaves_block(meta & 0x01, true),
-        162 => log_block(meta & 0x01, true),
-        163 => stairs_block("acacia_stairs", meta),
-        164 => stairs_block("dark_oak_stairs", meta),
-        170 => simple("hay_block"),
-        171 => wool_block(meta), // carpet — color mapping matches wool
-        172 => simple("terracotta"),
-        173 => simple("coal_block"),
-        174 => simple("packed_ice"),
-        179 => match meta {
-            1 => simple("chiseled_red_sandstone"),
-            2 => simple("smooth_red_sandstone"),
-            _ => simple("red_sandstone"),
-        },
-        180 => stairs_block("red_sandstone_stairs", meta),
-        181 => double_red_sandstone_slab(),
-        182 => simple("red_sandstone_slab"),
-        183 => simple("spruce_fence_gate"),
-        184 => simple("birch_fence_gate"),
-        185 => simple("jungle_fence_gate"),
-        186 => simple("dark_oak_fence_gate"),
-        187 => simple("acacia_fence_gate"),
-        188 => simple("spruce_fence"),
-        189 => simple("birch_fence"),
-        190 => simple("jungle_fence"),
-        191 => simple("dark_oak_fence"),
-        192 => simple("acacia_fence"),
-        199 => simple("chorus_plant"),
-        200 => simple("chorus_flower"),
-        201 => simple("purpur_block"),
-        202 => simple("purpur_pillar"),
-        203 => stairs_block("purpur_stairs", meta),
-        205 => simple("purpur_slab"),
-        206 => simple("end_stone_bricks"),
-        208 => simple("grass_path"),
-        210 => simple("repeating_command_block"),
-        211 => simple("chain_command_block"),
-        213 => simple("magma_block"),
-        214 => simple("nether_wart_block"),
-        215 => simple("red_nether_bricks"),
-        216 => simple("bone_block"),
-        251 => wool_block(meta), // concrete — reuse color mapping
-        252 => wool_block(meta), // concrete powder — reuse color mapping
-
-        // Unknown — preserve geometry as stone so the shape survives the import.
-        _ => simple("stone"),
-    }
-}
-
-fn wood_variant(meta: u8, _suffix: &str) -> &'static str {
-    match meta & 0x07 {
-        0 => "oak",
-        1 => "spruce",
-        2 => "birch",
-        3 => "jungle",
-        4 => "acacia",
-        5 => "dark_oak",
-        _ => "oak",
-    }
-}
-
-fn wool_block(meta: u8) -> BlockState {
-    let color = match meta & 0x0F {
-        0 => "white",
-        1 => "orange",
-        2 => "magenta",
-        3 => "light_blue",
-        4 => "yellow",
-        5 => "lime",
-        6 => "pink",
-        7 => "gray",
-        8 => "light_gray",
-        9 => "cyan",
-        10 => "purple",
-        11 => "blue",
-        12 => "brown",
-        13 => "green",
-        14 => "red",
-        _ => "black",
-    };
-    BlockState::new(format!("minecraft:{}_wool", color))
-}
-
-fn stained_glass_block(suffix: &str, meta: u8) -> BlockState {
-    let color = match meta & 0x0F {
-        0 => "white",
-        1 => "orange",
-        2 => "magenta",
-        3 => "light_blue",
-        4 => "yellow",
-        5 => "lime",
-        6 => "pink",
-        7 => "gray",
-        8 => "light_gray",
-        9 => "cyan",
-        10 => "purple",
-        11 => "blue",
-        12 => "brown",
-        13 => "green",
-        14 => "red",
-        _ => "black",
-    };
-    BlockState::new(format!("minecraft:{}_{}", color, suffix))
-}
-
-fn log_block(meta: u8, id2: bool) -> BlockState {
-    let species = if id2 {
-        // id 162: acacia / dark_oak
-        match meta & 0x03 {
-            0 => "acacia",
-            _ => "dark_oak",
+    if id < 256 {
+        let index = ((id as i32) << 4) | i32::from(meta & 0x0F);
+        if let Some((name, props)) = crate::dataconverter::flattening::get_flat_state_for_id(index)
+        {
+            let mut state = BlockState::new(name.to_string());
+            for &(k, v) in props {
+                state = state.with_property(k, v);
+            }
+            return state;
         }
-    } else {
-        // id 17: oak / spruce / birch / jungle
-        match meta & 0x03 {
-            0 => "oak",
-            1 => "spruce",
-            2 => "birch",
-            _ => "jungle",
-        }
-    };
-    let axis = match (meta >> 2) & 0x03 {
-        0 => "y",
-        1 => "x",
-        2 => "z",
-        _ => "none",
-    };
-    BlockState::new(format!("minecraft:{}_log", species)).with_property("axis", axis)
-}
-
-fn leaves_block(meta: u8, id2: bool) -> BlockState {
-    let species = if id2 {
-        match meta & 0x01 {
-            0 => "acacia",
-            _ => "dark_oak",
-        }
-    } else {
-        match meta & 0x03 {
-            0 => "oak",
-            1 => "spruce",
-            2 => "birch",
-            _ => "jungle",
-        }
-    };
-    BlockState::new(format!("minecraft:{}_leaves", species))
-}
-
-fn stone_slab(meta: u8) -> BlockState {
-    let variant = match meta & 0x07 {
-        0 => "smooth_stone",
-        1 => "sandstone",
-        2 => "oak", // "wooden" slab — represented as oak in modern ids
-        3 => "cobblestone",
-        4 => "brick",
-        5 => "stone_brick",
-        6 => "nether_brick",
-        7 => "quartz",
-        _ => "smooth_stone",
-    };
-    let half = if meta & 0x08 != 0 { "top" } else { "bottom" };
-    BlockState::new(format!("minecraft:{}_slab", variant)).with_property("type", half)
-}
-
-fn double_stone_slab(meta: u8) -> BlockState {
-    let variant = match meta & 0x07 {
-        0 => "smooth_stone",
-        1 => "sandstone",
-        2 => "oak",
-        3 => "cobblestone",
-        4 => "brick",
-        5 => "stone_brick",
-        6 => "nether_brick",
-        7 => "quartz",
-        _ => "smooth_stone",
-    };
-    BlockState::new(format!("minecraft:{}_slab", variant)).with_property("type", "double")
-}
-
-fn double_red_sandstone_slab() -> BlockState {
-    BlockState::new("minecraft:red_sandstone_slab".to_string()).with_property("type", "double")
-}
-
-fn wood_slab(meta: u8) -> BlockState {
-    let species = match meta & 0x07 {
-        0 => "oak",
-        1 => "spruce",
-        2 => "birch",
-        3 => "jungle",
-        4 => "acacia",
-        5 => "dark_oak",
-        _ => "oak",
-    };
-    let half = if meta & 0x08 != 0 { "top" } else { "bottom" };
-    BlockState::new(format!("minecraft:{}_slab", species)).with_property("type", half)
-}
-
-fn stairs_block(name: &str, meta: u8) -> BlockState {
-    // facing bits 0-1: 0=east, 1=west, 2=south, 3=north
-    let facing = match meta & 0x03 {
-        0 => "east",
-        1 => "west",
-        2 => "south",
-        _ => "north",
-    };
-    // half bit 2: 0=bottom, 1=top
-    let half = if meta & 0x04 != 0 { "top" } else { "bottom" };
-    BlockState::new(format!("minecraft:{}", name))
-        .with_property("facing", facing)
-        .with_property("half", half)
-}
-
-fn facing_north_s_e_w_u_d(meta: u8) -> &'static str {
-    match meta & 0x07 {
-        0 => "down",
-        1 => "up",
-        2 => "north",
-        3 => "south",
-        4 => "west",
-        5 => "east",
-        _ => "north",
     }
-}
-
-fn facing_2_3_4_5(meta: u8) -> &'static str {
-    match meta & 0x07 {
-        2 => "north",
-        3 => "south",
-        4 => "west",
-        5 => "east",
-        _ => "north",
-    }
-}
-
-fn torch_block(name: &str, meta: u8) -> BlockState {
-    // For wall torches the legacy meta encodes which wall it's on.
-    // meta=5 means standing torch on floor; 1..4 means wall-mounted.
-    if crate::blockpedia::get_block(&format!("minecraft:{name}"))
-        .is_some_and(|f| f.has_property("facing"))
-    {
-        let facing = match meta {
-            1 => "east",
-            2 => "west",
-            3 => "south",
-            4 => "north",
-            _ => "north",
-        };
-        BlockState::new(format!("minecraft:{}", name)).with_property("facing", facing)
-    } else {
-        BlockState::new("minecraft:torch".to_string())
-    }
+    BlockState::new("minecraft:stone".to_string())
 }
 
 #[cfg(test)]
@@ -837,5 +430,52 @@ mod tests {
     fn legacy_mapping_wool_red() {
         let bs = legacy_to_block_state(35, 14);
         assert_eq!(bs.name, "minecraft:red_wool");
+    }
+
+    /// Regression for Schem-at/Nucleation#83: MCEdit .schematic import must map
+    /// repeaters, comparators, observers, droppers, pistons, levers, and redstone blocks
+    /// via the full pre-1.13 flattening table instead of turning them into stone.
+    #[test]
+    fn mcedit_redstone_blocks_do_not_become_stone() {
+        let ids: Vec<i8> = [93u8, 149, 218, 158, 33, 69, 152]
+            .into_iter()
+            .map(|b| b as i8)
+            .collect();
+        let data: Vec<i8> = [1i8, 1, 2, 3, 5, 1, 0].to_vec();
+
+        let mut root = NbtCompound::new();
+        root.insert("Width", NbtTag::Short(ids.len() as i16));
+        root.insert("Height", NbtTag::Short(1));
+        root.insert("Length", NbtTag::Short(1));
+        root.insert("Materials", NbtTag::String("Alpha".to_string()));
+        root.insert("Blocks", NbtTag::ByteArray(ids));
+        root.insert("Data", NbtTag::ByteArray(data));
+        root.insert("Entities", NbtTag::List(quartz_nbt::NbtList::new()));
+        root.insert("TileEntities", NbtTag::List(quartz_nbt::NbtList::new()));
+
+        let bytes = encode_classic(&root);
+        let schem = ClassicSchematicFormat.read(&bytes).expect("classic schematic reads");
+
+        let names: Vec<String> = (0..7)
+            .map(|x| {
+                schem
+                    .get_block(x, 0, 0)
+                    .expect("block present")
+                    .name
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "minecraft:repeater",
+                "minecraft:comparator",
+                "minecraft:observer",
+                "minecraft:dropper",
+                "minecraft:piston",
+                "minecraft:lever",
+                "minecraft:redstone_block",
+            ]
+        );
     }
 }

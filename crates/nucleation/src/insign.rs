@@ -628,10 +628,29 @@ pub fn compile_insign(signs: Vec<SignInput>) -> Result<JsonValue, CompileError> 
     Ok(serde_json::to_value(result).expect("Failed to serialize Insign output"))
 }
 
-/// Compile Insign from a schematic and return the result
-/// This is the main entry point for schematic-level Insign compilation
+/// Compile Insign from a schematic and return the result.
+///
+/// Decorative signs whose text is not an Insign program (e.g. `"by @bob"` or
+/// plain labels/handles that fail Insign syntax parsing on their own) are
+/// skipped instead of rejecting the entire schematic. Cross-sign references
+/// (e.g. `@core=a+b`) still pass individual syntax checks and are compiled
+/// together.
 pub fn compile_schematic_insign(schematic: &UniversalSchematic) -> Result<JsonValue, CompileError> {
-    compile_insign(extract_signs(schematic))
+    let candidates: Vec<SignInput> = extract_signs(schematic)
+        .into_iter()
+        .filter(|sign| {
+            if !is_insign_program(&sign.text) {
+                return false;
+            }
+            // Keep any sign that parses as valid Insign syntax, even if it
+            // references regions declared on other signs (`UndefinedRegion`, etc.).
+            !matches!(
+                compile_signs(&[(sign.pos, sign.text.clone())]),
+                Err(CompileError::Parser(_))
+            )
+        })
+        .collect();
+    compile_insign(candidates)
 }
 
 #[cfg(test)]
@@ -1346,5 +1365,59 @@ mod tests {
         );
         assert_eq!(schematic.get_block(2, 0, 0).unwrap().name, "minecraft:air");
         assert_eq!(schematic.get_block_entities_as_list().len(), 1);
+    }
+
+    /// Regression for Schem-at/Nucleation#80: sign lines stored as JSON objects,
+    /// JSON string literals, bare NBT strings, or native NBT compounds all extract.
+    #[test]
+    fn extract_signs_handles_json_string_and_native_nbt_lines() {
+        let forms = [
+            NbtValue::String(r#"{"text":"hello"}"#.to_string()),
+            NbtValue::String(r#""hello""#.to_string()),
+            NbtValue::String("hello".to_string()),
+            compound([("text", string("hello"))]),
+        ];
+        for msg in forms {
+            let mut schematic = UniversalSchematic::new("sign80".to_string());
+            schematic
+                .set_block_from_string(0, 0, 0, "minecraft:oak_sign[rotation=0]")
+                .unwrap();
+            let mut sign = BlockEntity::new("minecraft:sign".to_string(), (0, 0, 0));
+            sign.nbt_mut().insert(
+                "front_text".to_string(),
+                compound([(
+                    "messages",
+                    NbtValue::List(vec![msg.clone(), msg.clone(), msg.clone(), msg]),
+                )]),
+            );
+            schematic.set_block_entity(crate::block_position::BlockPosition { x: 0, y: 0, z: 0 }, sign);
+            let extracted = extract_signs(&schematic);
+            assert_eq!(extracted.len(), 1);
+            assert_eq!(extracted[0].text, "hello\nhello\nhello\nhello");
+        }
+    }
+
+    /// Regression for Schem-at/Nucleation#81: unrelated signs with `@` (like `"by @bob"`
+    /// or `"@bob"`) are skipped by `compile_schematic_insign` rather than rejecting
+    /// the whole schematic or losing valid annotations on other signs.
+    #[test]
+    fn compile_schematic_insign_skips_unrelated_at_signs() {
+        let mut schematic = UniversalSchematic::new("sign81".to_string());
+        place_insign_sign(&mut schematic, [0, 0, 0], 0, "by @bob").unwrap();
+        place_insign_sign(&mut schematic, [1, 0, 0], 0, "@alice\nmade this").unwrap();
+        place_insign_sign(
+            &mut schematic,
+            [2, 0, 0],
+            0,
+            "@io.in=rc([0,0,0],[1,1,1])\n#io.in:label=\"ok\"",
+        )
+        .unwrap();
+
+        let compiled = compile_schematic_insign(&schematic)
+            .expect("decorative @ signs must not break schematic compilation");
+        assert!(
+            compiled.to_string().contains("io.in"),
+            "valid annotation should survive: {compiled}"
+        );
     }
 }

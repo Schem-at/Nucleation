@@ -13,6 +13,117 @@ fn utf8(bytes: &[u8]) -> Result<&str, NucleationError> {
     std::str::from_utf8(bytes).map_err(|_| NucleationError::InvalidArgument)
 }
 
+/// Convert a JSON value to an [`crate::nbt::NbtValue`], preserving numbers,
+/// booleans, lists, and nested objects instead of dropping non-string fields.
+fn json_value_to_nbt(value: &serde_json::Value) -> Result<crate::nbt::NbtValue, NucleationError> {
+    use crate::nbt::{NbtMap, NbtValue};
+    match value {
+        serde_json::Value::Null => Err(NucleationError::Parse),
+        serde_json::Value::Bool(b) => Ok(NbtValue::Byte(i8::from(*b))),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if let Ok(i32_val) = i32::try_from(i) {
+                    Ok(NbtValue::Int(i32_val))
+                } else {
+                    Ok(NbtValue::Long(i))
+                }
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u)
+                    .map(NbtValue::Long)
+                    .map_err(|_| NucleationError::Parse)
+            } else if let Some(f) = n.as_f64() {
+                Ok(NbtValue::Double(f))
+            } else {
+                Err(NucleationError::Parse)
+            }
+        }
+        serde_json::Value::String(s) => Ok(NbtValue::String(s.clone())),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(json_value_to_nbt)
+            .collect::<Result<Vec<_>, _>>()
+            .map(NbtValue::List),
+        serde_json::Value::Object(map) => {
+            let mut out = NbtMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), json_value_to_nbt(v)?);
+            }
+            Ok(NbtValue::Compound(out))
+        }
+    }
+}
+
+/// Parse a JSON object string into an [`crate::nbt::NbtMap`].
+fn nbt_map_from_json(json: &str) -> Result<crate::nbt::NbtMap, NucleationError> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|_| NucleationError::Parse)?;
+    let serde_json::Value::Object(map) = value else {
+        return Err(NucleationError::Parse);
+    };
+    let mut out = crate::nbt::NbtMap::new();
+    for (k, v) in &map {
+        out.insert(k.clone(), json_value_to_nbt(v)?);
+    }
+    Ok(out)
+}
+
+/// Convert a JSON value into an [`crate::entity::NbtValue`].
+fn json_value_to_entity_nbt(
+    value: &serde_json::Value,
+) -> Result<crate::entity::NbtValue, NucleationError> {
+    use crate::entity::NbtValue;
+    match value {
+        serde_json::Value::Null => Err(NucleationError::Parse),
+        serde_json::Value::Bool(b) => Ok(NbtValue::Boolean(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if let Ok(i32_val) = i32::try_from(i) {
+                    Ok(NbtValue::Int(i32_val))
+                } else {
+                    Ok(NbtValue::Long(i))
+                }
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u)
+                    .map(NbtValue::Long)
+                    .map_err(|_| NucleationError::Parse)
+            } else if let Some(f) = n.as_f64() {
+                Ok(NbtValue::Double(f))
+            } else {
+                Err(NucleationError::Parse)
+            }
+        }
+        serde_json::Value::String(s) => Ok(NbtValue::String(s.clone())),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(json_value_to_entity_nbt)
+            .collect::<Result<Vec<_>, _>>()
+            .map(NbtValue::List),
+        serde_json::Value::Object(map) => {
+            let mut out = std::collections::HashMap::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), json_value_to_entity_nbt(v)?);
+            }
+            Ok(NbtValue::Compound(out))
+        }
+    }
+}
+
+/// Parse a JSON object string into an entity's NBT map.
+fn entity_nbt_map_from_json(
+    json: &str,
+) -> Result<std::collections::HashMap<String, crate::entity::NbtValue>, NucleationError> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|_| NucleationError::Parse)?;
+    let serde_json::Value::Object(map) = value else {
+        return Err(NucleationError::Parse);
+    };
+    let mut out = std::collections::HashMap::with_capacity(map.len());
+    for (k, v) in &map {
+        out.insert(k.clone(), json_value_to_entity_nbt(v)?);
+    }
+    Ok(out)
+}
+
 /// Standard base64 encode, shared with other bridge modules that need it but
 /// aren't otherwise gated on `meshing` (e.g. `mc_tick`'s `selection_schematic_b64`)
 /// — this module is unconditionally part of `bridge`, so it's reachable from any
@@ -1175,10 +1286,8 @@ pub mod ffi {
             let id_str = utf8(id)?.to_string();
             let json = utf8(nbt_json)?;
             let mut entity = crate::entity::Entity::new(id_str, (x, y, z));
-            if !json.is_empty() {
-                if let Ok(nbt_map) = serde_json::from_str(json) {
-                    entity.nbt = nbt_map;
-                }
+            if !json.trim().is_empty() {
+                entity.nbt = super::entity_nbt_map_from_json(json)?;
             }
             self.0.add_entity(entity);
             Ok(())
@@ -2674,8 +2783,7 @@ pub mod ffi {
 
         // --- More block setters ---
 
-        /// Set a block with NBT data given as a JSON object of string→string
-        /// (may be empty).
+        /// Set a block with NBT data given as a JSON object (may be empty).
         pub fn set_block_with_nbt(
             &mut self,
             x: i32,
@@ -2686,15 +2794,23 @@ pub mod ffi {
         ) -> Result<(), NucleationError> {
             let name = utf8(block_name)?;
             let json = utf8(nbt_json)?;
-            let nbt: HashMap<String, String> = if json.is_empty() {
-                HashMap::new()
+            let nbt = if json.trim().is_empty() {
+                crate::nbt::NbtMap::new()
             } else {
-                serde_json::from_str(json).unwrap_or_default()
+                super::nbt_map_from_json(json)?
             };
-            self.0
-                .set_block_with_nbt(x, y, z, name, nbt)
-                .map(|_| ())
-                .map_err(|_| NucleationError::Parse)
+            let (block_state, _) = crate::UniversalSchematic::parse_block_string(name)
+                .map_err(|_| NucleationError::Parse)?;
+            if self.0.set_block(x, y, z, &block_state) {
+                let mut block_entity =
+                    crate::block_entity::BlockEntity::new(block_state.name.to_string(), (x, y, z));
+                block_entity.nbt = std::sync::Arc::new(nbt);
+                self.0.set_block_entity(
+                    crate::block_position::BlockPosition { x, y, z },
+                    block_entity,
+                );
+            }
+            Ok(())
         }
 
         /// Set a block (by name) in a named region.
@@ -3163,5 +3279,58 @@ mod file_convenience_alias_tests {
         assert!(Brush::solid(b"minecraft:stone[").is_err());
         assert!(Brush::solid(b"minecraft:barrel{signal=3}").is_err());
         assert_eq!(s.0.total_blocks(), 0);
+    }
+
+    /// Regression for Schem-at/Nucleation#79: `set_block_with_nbt` and `add_entity`
+    /// must preserve strings, integers, booleans, lists, and nested objects — and
+    /// return an error on invalid JSON rather than silently dropping NBT.
+    #[test]
+    fn set_block_with_nbt_and_add_entity_preserve_json_nbt() {
+        use crate::nbt::NbtValue;
+
+        for payload in [
+            r#"{"Lock":"abc"}"#,
+            r#"{"Lock":"abc","n":3,"flag":true,"Items":[{"Slot":0,"id":"minecraft:redstone","count":16}]}"#,
+        ] {
+            let mut s = Schematic::create(b"nbt79");
+            s.set_block_with_nbt(0, 0, 0, b"minecraft:chest", payload.as_bytes())
+                .expect("set_block_with_nbt accepts valid JSON");
+            s.add_entity(b"minecraft:pig", 0.0, 0.0, 0.0, payload.as_bytes())
+                .expect("add_entity accepts valid JSON");
+
+            let be = s
+                .0
+                .get_block_entity_owned(crate::block_position::BlockPosition { x: 0, y: 0, z: 0 })
+                .expect("chest block entity saved");
+            assert_eq!(be.nbt.get("Lock"), Some(&NbtValue::String("abc".into())));
+
+            let entities = s.0.get_entities_as_list();
+            assert_eq!(entities.len(), 1);
+            assert_eq!(
+                entities[0].nbt.get("Lock"),
+                Some(&crate::entity::NbtValue::String("abc".into()))
+            );
+            if payload.contains("\"n\":3") {
+                assert_eq!(be.nbt.get("n"), Some(&NbtValue::Int(3)));
+                assert_eq!(be.nbt.get("flag"), Some(&NbtValue::Byte(1)));
+                assert!(matches!(be.nbt.get("Items"), Some(NbtValue::List(v)) if v.len() == 1));
+                assert_eq!(
+                    entities[0].nbt.get("n"),
+                    Some(&crate::entity::NbtValue::Int(3))
+                );
+                assert_eq!(
+                    entities[0].nbt.get("flag"),
+                    Some(&crate::entity::NbtValue::Boolean(true))
+                );
+            }
+        }
+
+        let mut s = Schematic::create(b"bad");
+        assert!(s
+            .set_block_with_nbt(0, 0, 0, b"minecraft:chest", b"not json")
+            .is_err());
+        assert!(s
+            .add_entity(b"minecraft:pig", 0.0, 0.0, 0.0, b"[1,2,3]")
+            .is_err());
     }
 }

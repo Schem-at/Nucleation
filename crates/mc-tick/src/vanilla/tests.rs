@@ -1502,6 +1502,61 @@ fn lightning_rod_pushed_by_piston_moves_powers_destination_and_compiled_matches(
     );
 }
 
+/// Regression for Schem-at/Nucleation#84: oxidized/exposed/weathered copper
+/// blocks/grates/chains, lanterns, plain candle, copper torches, carved pumpkins,
+/// infested cobblestone, fern, and all potted plants must load as materials.
+#[test]
+fn decorative_sibling_blocks_load_without_refusal() {
+    use crate::Bounds;
+
+    let blocks = [
+        "minecraft:cut_copper",
+        "minecraft:exposed_cut_copper",
+        "minecraft:weathered_cut_copper",
+        "minecraft:oxidized_cut_copper",
+        "minecraft:exposed_copper",
+        "minecraft:weathered_copper",
+        "minecraft:oxidized_copper",
+        "minecraft:chiseled_copper",
+        "minecraft:exposed_chiseled_copper",
+        "minecraft:weathered_chiseled_copper",
+        "minecraft:oxidized_chiseled_copper",
+        "minecraft:copper_grate[waterlogged=false]",
+        "minecraft:exposed_copper_grate[waterlogged=false]",
+        "minecraft:oxidized_copper_grate[waterlogged=false]",
+        "minecraft:waxed_copper_grate[waterlogged=false]",
+        "minecraft:waxed_oxidized_copper_grate[waterlogged=false]",
+        "minecraft:copper_chain[axis=y,waterlogged=false]",
+        "minecraft:oxidized_copper_chain[axis=y,waterlogged=false]",
+        "minecraft:lantern[hanging=false,waterlogged=false]",
+        "minecraft:soul_lantern[hanging=false,waterlogged=false]",
+        "minecraft:candle[candles=1,lit=false,waterlogged=false]",
+        "minecraft:white_candle[candles=1,lit=false,waterlogged=false]",
+        "minecraft:copper_torch",
+        "minecraft:copper_wall_torch[facing=north]",
+        "minecraft:carved_pumpkin[facing=north]",
+        "minecraft:infested_cobblestone",
+        "minecraft:potted_poppy",
+        "minecraft:potted_dandelion",
+        "minecraft:potted_cactus",
+        "minecraft:fern",
+    ];
+
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(40, 4, 4)));
+    for (i, block) in blocks.iter().enumerate() {
+        let id = sim
+            .registry_mut()
+            .intern(block)
+            .unwrap_or_else(|e| panic!("failed to intern {block}: {e}"));
+        sim.world_mut().set(Pos::new(i as i32, 1, 1), id);
+    }
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+    assert_eq!(sim.unknown_report(), None);
+}
+
 mod indexed_wire_tests {
     use super::*;
     use crate::wire::{WireSide, WireWorld};
