@@ -206,11 +206,11 @@ mechanism dies:
 - `Schematic.get_entities_json()` renders the record door's six NaN components as
   `null`. A converter routed through it loses the machine before the engine ever
   sees it; the bridge reads the typed NBT directly for exactly this reason.
-- `TickSimulation.item_entities_json()` goes the other way and emits the bare
-  token `NaN`, which is **not valid JSON**. Python's `json.loads` accepts it by
-  default and hands you `float('nan')`, which is usually what you want; a strict
-  parser rejects it, and `JSON.parse` in JS throws. If you need strict JSON,
-  substitute before parsing and accept that you are erasing the mechanism.
+- `TickSimulation.item_entities_json()` emits valid RFC 8259 JSON and encodes
+  non-finite floats as `"NaN"`, `"Infinity"`, and `"-Infinity"` strings. That
+  matches the SNBT spellings, passes strict parsers like `JSON.parse`, and
+  preserves the distinction between `NaN` and `±Infinity` (both JS `Number()`
+  and Python `float()` parse those strings directly back to IEEE-754 values).
 
 One more measured detail: on the record door the count is 6 NaN components and 0
 Infinity. The ±Infinity values are intermediate states that have already

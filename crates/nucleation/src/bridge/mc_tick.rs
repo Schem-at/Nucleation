@@ -914,7 +914,9 @@ fn updates_json_range(sim: &mc_tick::Simulation, from: u64, to: u64) -> String {
 }
 
 /// Format live item entities, minecarts, and frozen bodies as RFC 8259 JSON,
-/// emitting `null` for non-finite floats (`NaN`, `inf`, `-inf`).
+/// emitting `"NaN"`, `"Infinity"`, and `"-Infinity"` for non-finite floats so
+/// `JSON.parse` succeeds while preserving the exact IEEE-754 distinction
+/// (matching SNBT spellings and parseable with `Number()` / `float()`).
 fn format_item_entities_json(sim: &mc_tick::Simulation) -> String {
     use std::fmt::Write as _;
 
@@ -923,8 +925,12 @@ fn format_item_entities_json(sim: &mc_tick::Simulation) -> String {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             if self.0.is_finite() {
                 write!(f, "{}", self.0)
+            } else if self.0.is_nan() {
+                f.write_str("\"NaN\"")
+            } else if self.0.is_sign_positive() {
+                f.write_str("\"Infinity\"")
             } else {
-                f.write_str("null")
+                f.write_str("\"-Infinity\"")
             }
         }
     }
@@ -4256,8 +4262,10 @@ mod tests {
         }
     }
 
-    /// Regression for Schem-at/Nucleation#86: `item_entities_json` must emit valid
-    /// JSON (`null` for non-finite floats) instead of bare `NaN` / `inf`.
+    /// Regression for Schem-at/Nucleation#86: `item_entities_json` must emit
+    /// valid RFC 8259 JSON while preserving `NaN`, `+inf`, and `-inf` as
+    /// `"NaN"`, `"Infinity"`, and `"-Infinity"` strings instead of bare tokens
+    /// or lossy `null`.
     #[test]
     fn item_entities_json_sanitizes_non_finite_floats() {
         use crate::bridge::schematic::ffi::Schematic;
@@ -4278,15 +4286,26 @@ mod tests {
         sim.sim.spawn_minecart(
             "minecraft:minecart".to_string(),
             [0.5, 0.0625, 0.5],
-            [0.0, f64::INFINITY, f64::NAN],
+            [f64::NEG_INFINITY, f64::INFINITY, f64::NAN],
+        );
+        sim.sim.spawn_minecart(
+            "minecraft:minecart".to_string(),
+            [0.5, 0.0625, 0.5],
+            [0.0, 0.25, -0.5],
         );
 
         let text = super::format_item_entities_json(&sim.sim);
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{text}"));
-        let vel = parsed["minecarts"][0]["vel"].as_array().unwrap();
-        assert_eq!(vel[0].as_f64(), Some(0.0));
-        assert!(vel[1].is_null(), "expected null for +inf: {text}");
-        assert!(vel[2].is_null(), "expected null for NaN: {text}");
+        let carts = parsed["minecarts"].as_array().unwrap();
+        let non_finite_vel = carts[0]["vel"].as_array().unwrap();
+        assert_eq!(non_finite_vel[0].as_str(), Some("-Infinity"));
+        assert_eq!(non_finite_vel[1].as_str(), Some("Infinity"));
+        assert_eq!(non_finite_vel[2].as_str(), Some("NaN"));
+
+        let finite_vel = carts[1]["vel"].as_array().unwrap();
+        assert_eq!(finite_vel[0].as_f64(), Some(0.0));
+        assert_eq!(finite_vel[1].as_f64(), Some(0.25));
+        assert_eq!(finite_vel[2].as_f64(), Some(-0.5));
     }
 }
